@@ -1,0 +1,151 @@
+import {
+  DEFAULT_THEME_SCHEDULE,
+  type CleanMessageView,
+  type DeliveryStage,
+  type ResolvedTheme,
+  type StateTrackEntry,
+  type ThemeMode,
+  type ThemeSchedule,
+} from "../api/types.ts";
+
+function parseClockMinutes(hhmm: string, fallback: number): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return fallback;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return fallback;
+  return h * 60 + min;
+}
+
+export function getBeijingMinutes(now: Date = new Date()): number {
+  const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  return (utcMinutes + 8 * 60) % 1440;
+}
+
+export function resolveThemeBySchedule(
+  mode: ThemeMode,
+  schedule: ThemeSchedule = DEFAULT_THEME_SCHEDULE,
+  now: Date = new Date()
+): ResolvedTheme {
+  if (mode === "light") return "light";
+  if (mode === "warm_dark") return "warm-dark";
+  if (mode === "midnight_blue") return "midnight-blue";
+
+  const bjt = getBeijingMinutes(now);
+  const points: Array<{ min: number; theme: ResolvedTheme }> = [
+    { min: parseClockMinutes(schedule.light_start, 7 * 60), theme: "light" },
+    { min: parseClockMinutes(schedule.warm_dark_start, 18 * 60 + 30), theme: "warm-dark" },
+    { min: parseClockMinutes(schedule.midnight_start, 22 * 60 + 30), theme: "midnight-blue" },
+  ];
+  points.sort((a, b) => a.min - b.min);
+
+  let active = points[points.length - 1].theme;
+  for (const pt of points) {
+    if (bjt >= pt.min) {
+      active = pt.theme;
+    }
+  }
+  return active;
+}
+
+export function formatBeijingClock(now: Date = new Date()): string {
+  const bjt = getBeijingMinutes(now);
+  const h = String(Math.floor(bjt / 60)).padStart(2, "0");
+  const m = String(bjt % 60).padStart(2, "0");
+  return `${h}:${m} BJT`;
+}
+
+export interface StageSummary {
+  stage: DeliveryStage;
+  label: string;
+  tone: "muted" | "info" | "success" | "working" | "danger";
+  latencyMs: number | null;
+  note: string | null;
+}
+
+export const STAGE_LABELS: Record<DeliveryStage, string> = {
+  1: "云存",
+  2: "达机",
+  3: "入核",
+  4: "注入",
+  5: "完成",
+};
+
+export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
+  if (!msg.states || msg.states.length === 0) {
+    return { stage: 1, label: "发送中", tone: "muted", latencyMs: null, note: null };
+  }
+
+  let best: StateTrackEntry = msg.states[0];
+  for (const st of msg.states) {
+    if (
+      st.stage > best.stage ||
+      (st.stage === best.stage && (st.ack_seq > best.ack_seq || st.updated_at_ms > best.updated_at_ms))
+    ) {
+      best = st;
+    }
+  }
+
+  const latencyMs =
+    best.updated_at_ms >= msg.created_at_ms ? best.updated_at_ms - msg.created_at_ms : null;
+
+  if (best.stage === 5) {
+    if (best.result === "failed") {
+      return { stage: 5, label: "处理失败", tone: "danger", latencyMs, note: best.note };
+    }
+    if (best.result === "processing") {
+      return { stage: 5, label: "处理中", tone: "working", latencyMs, note: best.note };
+    }
+    return { stage: 5, label: "已处理", tone: "success", latencyMs, note: best.note };
+  }
+  if (best.stage === 4) {
+    return { stage: 4, label: "已送达对话", tone: "info", latencyMs, note: best.note };
+  }
+  if (best.stage === 3) {
+    return { stage: 3, label: "核心已入账", tone: "info", latencyMs, note: best.note };
+  }
+  if (best.stage === 2) {
+    return { stage: 2, label: "已达目标机", tone: "muted", latencyMs, note: best.note };
+  }
+  return { stage: 1, label: "已达云端", tone: "muted", latencyMs, note: best.note };
+}
+
+export function mergeMessageStateUpdate(
+  messages: CleanMessageView[],
+  update: StateTrackEntry
+): CleanMessageView[] {
+  let changed = false;
+  const next = messages.map((msg) => {
+    if (msg.msg_id !== update.msg_id) return msg;
+    const existingIdx = msg.states.findIndex(
+      (s) => s.reporter_peer === update.reporter_peer && s.stage === update.stage
+    );
+    const states = [...msg.states];
+    if (existingIdx >= 0) {
+      if (update.ack_seq >= states[existingIdx].ack_seq) {
+        states[existingIdx] = update;
+        changed = true;
+      }
+    } else {
+      states.push(update);
+      changed = true;
+    }
+    return changed ? { ...msg, states } : msg;
+  });
+  return changed ? next : messages;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatShortTime(tsMs: number): string {
+  const d = new Date(tsMs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.92"
+repository = "https://github.com/JuryBu/CatLink"
+authors = ["CatLink Contributors"]
+description = "CatLink - Lightweight cross-device messaging, collaboration board and future remote-connect client"
+
+[workspace.dependencies]
+tauri = { version = "2.10", features = ["tray-icon", "image-png"] }
+tauri-build = "2.5"
+tauri-plugin-notification = "2.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+anyhow = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+
+[profile.dev]
+debug = 0
+incremental = true

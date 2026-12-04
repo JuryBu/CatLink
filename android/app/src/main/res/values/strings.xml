@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">猫猫连线</string>
+    <string name="notif_channel_service">后台常驻保活</string>
+    <string name="notif_channel_messages">新消息与协作板提醒</string>
+</resources>

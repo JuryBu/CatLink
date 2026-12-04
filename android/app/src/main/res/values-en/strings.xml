@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">CatLink</string>
+    <string name="notif_channel_service">Background Connection</string>
+    <string name="notif_channel_messages">Messages &amp; Boards</string>
+</resources>

@@ -1,0 +1,155 @@
+name: Android CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - "ui/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "scripts/**"
+      - ".github/workflows/android-ci.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "ui/**"
+      - ".github/workflows/android-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Generic Android arm64-v8a Release APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.30.3"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Gate 1 - Public sanitization gate
+        run: node scripts/ci/check_public_sanitization.mjs
+
+      - name: Gate 2 - Build unified frontend and bundle into Android assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test:ui
+          pnpm build
+          pnpm sync:android-web
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle 8.11.1 (wrapper-free)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Prepare APK signing keystore (Secrets or ephemeral debug fallback)
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            KS_FILE="${RUNNER_TEMP}/catlink-release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            {
+              echo "KEYSTORE_PATH=$KS_FILE"
+              echo "KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}"
+              echo "KEY_ALIAS=${ANDROID_KEY_ALIAS}"
+              echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
+              echo "SIGNING_MODE=release-secrets"
+            } >> "$GITHUB_ENV"
+            echo "Configured persistent release signing from repository Secrets."
+          else
+            KS_FILE="${RUNNER_TEMP}/catlink-ephemeral-debug.keystore"
+            keytool -genkeypair -noprompt -v \
+              -keystore "$KS_FILE" \
+              -storepass "android" \
+              -alias "androiddebugkey" \
+              -keypass "android" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=CatLink Ephemeral CI,O=CatLink,C=CN" >/dev/null 2>&1
+            chmod 600 "$KS_FILE"
+            {
+              echo "KEYSTORE_PATH=$KS_FILE"
+              echo "KEYSTORE_PASSWORD=android"
+              echo "KEY_ALIAS=androiddebugkey"
+              echo "KEY_PASSWORD=android"
+              echo "SIGNING_MODE=ephemeral-debug"
+            } >> "$GITHUB_ENV"
+            echo "Secrets not configured; generated ephemeral CI debug keystore."
+          fi
+
+      - name: Gate 3 - Run Android Kotlin JVM unit tests
+        working-directory: android
+        run: gradle :app:testReleaseUnitTest --stacktrace
+
+      - name: Gate 4 - Assemble signed Release APK (arm64-v8a)
+        working-directory: android
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Gate 5 - Verify APK signature and size budget (<= 20 MiB)
+        id: apk_report
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="android/app/build/outputs/apk/release"
+          APK_PATH="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          if [[ -z "${APK_PATH:-}" || ! -f "$APK_PATH" ]]; then
+            echo "ERROR: No signed release APK found in $APK_DIR" >&2
+            ls -la "$APK_DIR" || true
+            exit 1
+          fi
+          SDK_BASE="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_BASE/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner binary not found under $SDK_BASE/build-tools" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$APK_PATH"
+          BYTES="$(stat -c%s "$APK_PATH")"
+          echo "APK Size: $BYTES bytes"
+          if (( BYTES > 20 * 1024 * 1024 )); then
+            echo "ERROR: APK exceeds 20 MiB budget" >&2
+            exit 1
+          fi
+          STAGE_DIR="${RUNNER_TEMP}/android-apk-artifact"
+          mkdir -p "$STAGE_DIR"
+          cp "$APK_PATH" "$STAGE_DIR/catlink-android-arm64-v8a-release.apk"
+          echo "artifact_dir=$STAGE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Upload installable Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: catlink-android-arm64-v8a-release-apk
+          path: ${{ steps.apk_report.outputs.artifact_dir }}/catlink-android-arm64-v8a-release.apk
+          retention-days: 14

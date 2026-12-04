@@ -1,0 +1,319 @@
+package io.github.jurybu.catlink
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewAssetLoader
+import org.json.JSONObject
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var webView: WebView
+    private lateinit var store: RelayConfigStore
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingTargetEntity: String? = null
+    private var pendingPairingUri: String? = null
+    private var safeTopDp: Int = 0
+    private var safeBottomDp: Int = 0
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        filePathCallback?.onReceiveValue(uris.toTypedArray())
+        filePathCallback = null
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+
+        store = RelayConfigStore(this)
+        pendingTargetEntity = intent?.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
+        intent?.dataString?.takeIf { it.startsWith("catlink://pair", ignoreCase = true) }?.let {
+            pendingPairingUri = it
+        }
+
+        ensureForegroundService()
+        requestNotificationPermissionIfNeeded()
+
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#16181D"))
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = false
+                allowContentAccess = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+            }
+            addJavascriptInterface(CatLinkJsBridge(), "CatLinkAndroid")
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val u = request?.url ?: return false
+                    if (u.host == "appassets.androidplatform.net") return false
+                    if (u.scheme.equals("catlink", ignoreCase = true)) {
+                        emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(u.toString())}}}""")
+                        return true
+                    }
+                    return try {
+                        startActivity(Intent(Intent.ACTION_VIEW, u))
+                        true
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    injectSafeAreaCss()
+                    ViewCompat.requestApplyInsets(webView)
+                    pendingTargetEntity?.let { entity ->
+                        if (entity.isNotBlank()) {
+                            emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
+                        }
+                        pendingTargetEntity = null
+                    }
+                    pendingPairingUri?.let { uriStr ->
+                        emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
+                        pendingPairingUri = null
+                    }
+                }
+            }
+            setDownloadListener { url, _, _, _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Exception) {
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    callback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = callback
+                    val accept = fileChooserParams?.acceptTypes?.firstOrNull { it.isNotBlank() } ?: "*/*"
+                    return try {
+                        fileChooserLauncher.launch(accept)
+                        true
+                    } catch (_: Exception) {
+                        filePathCallback = null
+                        false
+                    }
+                }
+            }
+        }
+
+        setContentView(webView)
+
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val density = resources.displayMetrics.density
+            safeTopDp = (bars.top / density).toInt()
+            safeBottomDp = (bars.bottom / density).toInt()
+            injectSafeAreaCss()
+            insets
+        }
+
+        RelayPushService.onRealtimeEvent = { rawJson ->
+            emitToJs(rawJson)
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                webView.evaluateJavascript(
+                    "(window.__catlinkHandleBack && window.__catlinkHandleBack()) ? 'handled' : 'exit'"
+                ) { result ->
+                    if (result != "\"handled\"") {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
+        })
+
+        webView.loadUrl("https://appassets.androidplatform.net/assets/web/index.html")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val entity = intent.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
+        if (!entity.isNullOrBlank()) {
+            emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
+        }
+        intent.dataString?.takeIf { it.startsWith("catlink://pair", ignoreCase = true) }?.let { uriStr ->
+            emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
+        }
+    }
+
+    private fun injectSafeAreaCss() {
+        val js = """
+            document.documentElement.style.setProperty('--safe-top', '${safeTopDp}px');
+            document.documentElement.style.setProperty('--safe-bottom', '${safeBottomDp}px');
+        """.trimIndent()
+        if (::webView.isInitialized) {
+            webView.post { webView.evaluateJavascript(js, null) }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        RelayPushService.isAppForeground = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        RelayPushService.isAppForeground = false
+    }
+
+    override fun onDestroy() {
+        RelayPushService.onRealtimeEvent = null
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    private fun ensureForegroundService() {
+        val intent = Intent(this, RelayPushService::class.java)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun emitToJs(rawJson: String) {
+        val quoted = JSONObject.quote(rawJson)
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "window.__catlinkNativeEvent && window.__catlinkNativeEvent($quoted);",
+                    null
+                )
+            }
+        }
+    }
+
+    inner class CatLinkJsBridge {
+        @JavascriptInterface
+        fun getLocalBridgeBaseUrl(): String {
+            val port = RelayPushService.localBridgePort
+            return if (port > 0) "http://127.0.0.1:$port" else ""
+        }
+
+        @JavascriptInterface
+        fun getConnectionConfig(): String = store.loadConnectionConfig().toJsonString()
+
+        @JavascriptInterface
+        fun saveConnectionConfig(json: String): String {
+            val saved = store.saveConnectionConfig(json)
+            val reload = Intent(this@MainActivity, RelayPushService::class.java).apply {
+                action = RelayPushService.ACTION_RELOAD_CONFIG
+            }
+            ContextCompat.startForegroundService(this@MainActivity, reload)
+            return saved.toJsonString()
+        }
+
+        @JavascriptInterface
+        fun loadUiPrefs(): String = store.loadUiPrefs()
+
+        @JavascriptInterface
+        fun saveUiPrefs(json: String) {
+            store.saveUiPrefs(json)
+        }
+
+        @JavascriptInterface
+        fun setActiveEntity(entityId: String) {
+            RelayPushService.activeEntityInUi = entityId
+        }
+
+        @JavascriptInterface
+        fun setStatusBarLight(isLight: Boolean) {
+            runOnUiThread {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = isLight
+                controller.isAppearanceLightNavigationBars = isLight
+            }
+        }
+
+        @JavascriptInterface
+        fun isIgnoringBatteryOptimizations(): Boolean {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            return pm.isIgnoringBatteryOptimizations(packageName)
+        }
+
+        @JavascriptInterface
+        fun openBatteryOptimizationSettings() {
+            runOnUiThread {
+                try {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getPlatformInfo(): String {
+            val obj = JSONObject()
+            obj.put("platform", "android")
+            obj.put("version", BuildConfig.VERSION_NAME)
+            obj.put("sdk", Build.VERSION.SDK_INT)
+            obj.put("model", Build.MODEL)
+            return obj.toString()
+        }
+    }
+}

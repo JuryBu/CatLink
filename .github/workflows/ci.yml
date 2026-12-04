@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sanitization-and-frontend:
+    name: Sanitization, UI Tests & Production Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.30.3"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Run public sanitization gate
+        run: node scripts/ci/check_public_sanitization.mjs
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run UI unit tests
+        run: pnpm test:ui
+
+      - name: Typecheck and build UI
+        run: pnpm build
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: catlink-ui-dist
+          path: ui/dist
+          retention-days: 1
+
+  desktop-check:
+    name: Tauri Desktop Check (Windows)
+    needs: [sanitization-and-frontend]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: catlink-ui-dist
+          path: ui/dist
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: catlink-desktop-win
+
+      - name: Cargo check and test
+        run: cargo test --workspace
+
+      - name: Build Windows Release binary
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Upload Windows desktop executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: catlink-windows-x64-exe
+          path: target/release/catlink-desktop.exe
+          retention-days: 14

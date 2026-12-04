@@ -1,0 +1,287 @@
+export type DeliveryStage = 1 | 2 | 3 | 4 | 5;
+
+export type OriginKind = "human_owner" | "agent_peer" | "external_event" | string;
+
+export interface StateTrackEntry {
+  msg_id: string;
+  target_entity: string;
+  from_peer: string;
+  reporter_peer: string;
+  stage: DeliveryStage;
+  stage_name: string;
+  ack_seq: number;
+  result: "processing" | "done" | "failed" | null;
+  note: string | null;
+  meta: Record<string, unknown>;
+  updated_at_ms: number;
+}
+
+export interface BundleEntryMeta {
+  name: string;
+  raw_bytes: number;
+  stored_bytes?: number;
+  compression?: string;
+  sha256?: string;
+  mime?: string;
+}
+
+export interface BundleRef {
+  bundle_id: string;
+  bundle_sha256?: string;
+  total_bytes: number;
+  node_id?: string;
+  entries: BundleEntryMeta[];
+}
+
+export interface SenderDisplay {
+  title: string;
+  host: string;
+  machine_id: string;
+  avatar_hint?: string;
+}
+
+export interface CleanMessageView {
+  msg_id: string;
+  dedupe_key?: string;
+  target_entity: string;
+  from_peer: string;
+  from_machine: string;
+  origin_kind: OriginKind;
+  external_event_id?: string | null;
+  created_at_ms: number;
+  local_cursor_seq?: number | null;
+  plain_sha256?: string | null;
+  op: string;
+  source?: string;
+  recipients: string[];
+  in_reply_to?: string | null;
+  floor_number?: number | null;
+  body: string;
+  meta: Record<string, unknown>;
+  bundle_ref?: BundleRef | null;
+  sender_display: SenderDisplay;
+  states: StateTrackEntry[];
+}
+
+export type EntityKind = "inbox" | "board" | "conversation" | "peer" | "event";
+
+export interface SafeAttachmentMeta {
+  file_id: string;
+  name: string;
+  mime_type?: string;
+  bytes: number;
+  sha256?: string;
+  preview_url?: string;
+}
+
+export interface BackendStorageStats {
+  ring_store?: {
+    envelopes: number;
+    totalBytes: number;
+    stateTracks: number;
+    tombstones: number;
+  };
+  uploads_cache?: {
+    bytes: number;
+    files?: number;
+    budget_bytes: number;
+    tracked_items: number;
+  };
+  bundle_preview_cache?: {
+    bytes: number;
+    files?: number;
+    budget_bytes: number;
+    tracked_items: number;
+  };
+}
+
+export interface BoardPostItem {
+  seq?: number;
+  floor?: number;
+  post_id?: string;
+  author_title?: string;
+  author_host?: string;
+  author_machine?: string;
+  body: string;
+  created_at_ms?: number;
+  created_at?: string;
+  attachments?: SafeAttachmentMeta[];
+}
+
+export interface DirectoryEntity {
+  entity_id: string;
+  title: string;
+  kind: EntityKind;
+  machine_id?: string;
+  host?: string;
+  conversation_id?: string;
+  board_id?: string;
+  online?: boolean;
+  running?: boolean;
+  muted?: boolean;
+  pinned?: boolean;
+  unread_count?: number;
+  read_cursor_seq?: number;
+  member_count?: number;
+  latest_floor?: number;
+  last_preview?: string;
+  last_activity_ms?: number;
+  pin_protected?: boolean;
+}
+
+export interface CloudNodeMetric {
+  node_id: string;
+  state: "JOINING" | "ACTIVE" | "DRAINING" | "IDLE" | "RETIRED" | string;
+  connected?: boolean;
+  ewma_rtt_ms?: number | null;
+  last_rtt_ms?: number | null;
+  ewma_upload_bps?: number | null;
+  free_bytes?: number | null;
+  high_bandwidth?: boolean;
+  failures?: number;
+  success_count?: number;
+  transport_mode?: string;
+  endpoints?: Array<{ host: string; port: number; high_bandwidth?: boolean }>;
+}
+
+export interface LanMeshStatus {
+  enabled?: boolean;
+  connected_peers?: string[];
+  port?: number;
+  rtt_ms?: number | null;
+}
+
+export interface GatewayStatusSnapshot {
+  peer_id: string;
+  machine_id: string;
+  role?: string;
+  epoch: number;
+  subscribed_entities: string[];
+  nodes: CloudNodeMetric[];
+  lan_mesh?: LanMeshStatus;
+  ring_stats?: {
+    envelopes: number;
+    totalBytes: number;
+    stateTracks: number;
+    tombstones: number;
+  };
+}
+
+export interface RelayEndpointConfig {
+  url: string;
+  sni?: string;
+  cert_sha256?: string;
+  label?: string;
+  mode?: "http" | "cloud_rpc";
+  node_id?: string;
+}
+
+export interface ConnectionProfile {
+  endpoints: RelayEndpointConfig[];
+  auth_token: string;
+  cluster_secret?: string;
+  owner_peer_id: string;
+  muted_entities: string[];
+  notifications_enabled: boolean;
+}
+
+export type ThemeMode = "auto" | "light" | "warm_dark" | "midnight_blue";
+export type ResolvedTheme = "light" | "warm-dark" | "midnight-blue";
+export type WallpaperPresetId =
+  | "none"
+  | "warm-sunset"
+  | "midnight-stars"
+  | "sky-mist"
+  | "aurora-teal"
+  | "custom";
+
+export interface ThemeSchedule {
+  light_start: string;
+  warm_dark_start: string;
+  midnight_start: string;
+}
+
+export interface UiPersonalization {
+  theme_mode: ThemeMode;
+  theme_schedule: ThemeSchedule;
+  wallpaper_preset: WallpaperPresetId;
+  custom_wallpaper_data_url: string | null;
+  custom_wallpaper_name: string | null;
+  /** Optional separate wallpaper for the conversation list column; null = unified full-bleed */
+  list_wallpaper_data_url: string | null;
+  /** Per-conversation custom wallpaper overrides (entity_id -> dataUrl) */
+  entity_wallpapers: Record<string, string>;
+  /** Per-conversation / board custom avatar overrides (entity_id -> compressed square dataUrl) */
+  entity_avatars: Record<string, string>;
+  /** Full-bleed floating pill chrome vs classic docked bars */
+  floating_chrome: boolean;
+  /** Independent transparency controls (0.0 .. 0.96) */
+  chrome_opacity: number; // Top/Bottom floating pills & titlebar
+  sidebar_opacity: number; // Left rail & conversation list glass
+  bubble_opacity: number; // Chat bubbles glass
+  panel_opacity: number; // Drawers & modals glass
+  glass_blur_px: number; // 0 .. 28
+  wallpaper_dim: number; // 0.0 .. 0.72
+  spring_animations: boolean; // Telegram-like fluid spring motion
+  reduced_motion: boolean;
+  compact_bubbles: boolean;
+  font_scale: number; // 0.9 .. 1.2
+  show_right_drawer: boolean;
+  owner_display_name: string;
+  owner_avatar_data_url: string | null;
+}
+
+export interface StoredAppState {
+  connection: ConnectionProfile;
+  personalization: UiPersonalization;
+}
+
+export interface PairingQrPayload {
+  version?: number;
+  uri?: string;
+  payload?: Record<string, unknown>;
+  endpoints?: RelayEndpointConfig[];
+  auth_token?: string;
+  owner_peer_id?: string;
+  expires_at_ms?: number;
+  qr_text?: string;
+}
+
+export const DEFAULT_THEME_SCHEDULE: ThemeSchedule = {
+  light_start: "07:00",
+  warm_dark_start: "18:30",
+  midnight_start: "22:30",
+};
+
+export const DEFAULT_PERSONALIZATION: UiPersonalization = {
+  theme_mode: "auto",
+  theme_schedule: { ...DEFAULT_THEME_SCHEDULE },
+  wallpaper_preset: "sky-mist",
+  custom_wallpaper_data_url: null,
+  custom_wallpaper_name: null,
+  list_wallpaper_data_url: null,
+  entity_wallpapers: {},
+  entity_avatars: {},
+  floating_chrome: true,
+  chrome_opacity: 0.68,
+  sidebar_opacity: 0.62,
+  bubble_opacity: 0.88,
+  panel_opacity: 0.78,
+  glass_blur_px: 16,
+  wallpaper_dim: 0.16,
+  spring_animations: true,
+  reduced_motion: false,
+  compact_bubbles: false,
+  font_scale: 1.0,
+  show_right_drawer: true,
+  owner_display_name: "主人",
+  owner_avatar_data_url: null,
+};
+
+export const DEFAULT_CONNECTION_PROFILE: ConnectionProfile = {
+  endpoints: [],
+  auth_token: "",
+  owner_peer_id: "P_owner",
+  muted_entities: [],
+  notifications_enabled: true,
+};

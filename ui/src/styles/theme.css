@@ -1,0 +1,330 @@
+@import "tailwindcss";
+
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --font-scale: 1;
+  --chrome-alpha: 0.42;
+  --sidebar-alpha: 0.56;
+  --bubble-alpha: 0.84;
+  --panel-alpha: 0.74;
+  --glass-blur: 16px;
+  --wallpaper-dim: 0.18;
+
+  /* Spring curve matching Telegram fluid motion (GPU transform/opacity only) */
+  --spring-ease: cubic-bezier(0.22, 1.15, 0.36, 1);
+  --smooth-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --motion-fast: 180ms;
+  --motion-mid: 280ms;
+
+  /* Default light (清透浅雾 / 悬浮药丸日间) tokens */
+  --surface-rgb: 255, 255, 255;
+  --surface-elevated-rgb: 247, 250, 255;
+  --surface-muted-rgb: 236, 244, 253;
+  --bubble-in-rgb: 255, 255, 255;
+  --bubble-out-rgb: 205, 234, 255;
+  --border-color: rgba(255, 255, 255, 0.65);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --text-primary: #142033;
+  --text-secondary: #485b74;
+  --text-muted: #6c7f99;
+  --accent: #2f9bf4;
+  --accent-strong: #177ee0;
+  --accent-soft: rgba(47, 155, 244, 0.16);
+  --accent-text: #ffffff;
+  --ok: #12b886;
+  --warn: #e59918;
+  --danger: #e5484d;
+  --shadow-glass: 0 8px 28px rgba(15, 32, 60, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --dim-color: 245, 249, 255;
+}
+
+:root[data-theme="warm-dark"] {
+  --surface-rgb: 28, 29, 34;
+  --surface-elevated-rgb: 38, 39, 46;
+  --surface-muted-rgb: 48, 46, 44;
+  --bubble-in-rgb: 36, 37, 43;
+  --bubble-out-rgb: 118, 86, 44;
+  --border-color: rgba(246, 206, 148, 0.22);
+  --border-subtle: rgba(255, 245, 230, 0.10);
+  --text-primary: #f6efe4;
+  --text-secondary: #cfc2af;
+  --text-muted: #9a8f7f;
+  --accent: #ebb05e;
+  --accent-strong: #f3c178;
+  --accent-soft: rgba(235, 176, 94, 0.18);
+  --accent-text: #1c1812;
+  --ok: #3cd09f;
+  --warn: #f5b356;
+  --danger: #f06565;
+  --shadow-glass: 0 10px 32px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 238, 210, 0.12);
+  --dim-color: 14, 14, 18;
+}
+
+:root[data-theme="midnight-blue"] {
+  --surface-rgb: 18, 27, 46;
+  --surface-elevated-rgb: 24, 37, 63;
+  --surface-muted-rgb: 31, 49, 82;
+  --bubble-in-rgb: 25, 39, 66;
+  --bubble-out-rgb: 28, 92, 138;
+  --border-color: rgba(114, 206, 255, 0.24);
+  --border-subtle: rgba(186, 226, 255, 0.11);
+  --text-primary: #edf6ff;
+  --text-secondary: #a8c4e3;
+  --text-muted: #7b99bd;
+  --accent: #5ac8fa;
+  --accent-strong: #82d9ff;
+  --accent-soft: rgba(90, 200, 250, 0.18);
+  --accent-text: #0a1929;
+  --ok: #38d9a9;
+  --warn: #f5b356;
+  --danger: #ff6b6b;
+  --shadow-glass: 0 10px 32px rgba(4, 10, 24, 0.42), inset 0 1px 0 rgba(160, 224, 255, 0.14);
+  --dim-color: 8, 14, 28;
+}
+
+:root[data-reduced-motion="true"] {
+  --motion-fast: 1ms;
+  --motion-mid: 1ms;
+  --spring-ease: linear;
+  --smooth-ease: linear;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-size: calc(14px * var(--font-scale));
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
+  color: var(--text-primary);
+  background: rgb(var(--dim-color));
+  user-select: none;
+}
+
+/* Built-in zero-external-asset high-taste wallpaper presets */
+.catlink-wp-sky-mist {
+  background:
+    radial-gradient(ellipse 75% 58% at 74% 80%, rgba(255, 206, 188, 0.88), transparent 62%),
+    radial-gradient(ellipse 68% 55% at 24% 72%, rgba(255, 224, 232, 0.78), transparent 62%),
+    radial-gradient(ellipse 80% 55% at 50% 12%, rgba(134, 198, 255, 0.92), transparent 68%),
+    linear-gradient(168deg, #8cc8ff 0%, #c8e5ff 42%, #f9dee8 78%, #f7e4d2 100%);
+}
+
+.catlink-wp-warm-sunset {
+  background:
+    radial-gradient(ellipse 70% 55% at 75% 78%, rgba(242, 152, 84, 0.48), transparent 60%),
+    radial-gradient(ellipse 65% 50% at 22% 22%, rgba(126, 98, 142, 0.34), transparent 60%),
+    linear-gradient(160deg, #1b1d28 0%, #2b2430 48%, #47302c 84%, #221d1e 100%);
+}
+
+.catlink-wp-midnight-stars {
+  background:
+    radial-gradient(circle at 22% 26%, rgba(120, 210, 255, 0.28) 0, transparent 32%),
+    radial-gradient(circle at 80% 72%, rgba(72, 156, 245, 0.30) 0, transparent 40%),
+    radial-gradient(1.5px 1.5px at 14% 18%, rgba(255, 255, 255, 0.72), transparent),
+    radial-gradient(1.5px 1.5px at 42% 32%, rgba(190, 232, 255, 0.65), transparent),
+    radial-gradient(1px 1px at 66% 20%, rgba(255, 255, 255, 0.6), transparent),
+    radial-gradient(1.5px 1.5px at 84% 40%, rgba(165, 220, 255, 0.7), transparent),
+    radial-gradient(1px 1px at 30% 76%, rgba(255, 255, 255, 0.55), transparent),
+    linear-gradient(165deg, #091326 0%, #102140 52%, #0c1a33 100%);
+}
+
+.catlink-wp-aurora-teal {
+  background:
+    radial-gradient(ellipse 80% 55% at 20% 20%, rgba(58, 214, 186, 0.36), transparent 62%),
+    radial-gradient(ellipse 75% 55% at 85% 75%, rgba(78, 168, 246, 0.34), transparent 60%),
+    linear-gradient(155deg, #0d1d26 0%, #132c38 50%, #102233 100%);
+}
+
+.catlink-wp-none {
+  background: rgb(var(--dim-color));
+}
+
+/* Independent translucent glass surfaces (zero forced solid white slabs!) */
+.glass-chrome {
+  background: rgba(var(--surface-rgb), var(--chrome-alpha));
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.35);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.35);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-glass);
+}
+
+/* Higher-legibility frosted liquid-glass pill for mobile floating bottom navigation */
+.glass-nav-pill {
+  background: rgba(var(--surface-rgb), max(var(--chrome-alpha), 0.84));
+  backdrop-filter: blur(max(var(--glass-blur), 22px)) saturate(1.6);
+  -webkit-backdrop-filter: blur(max(var(--glass-blur), 22px)) saturate(1.6);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 10px 30px rgba(10, 22, 46, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+/* Soft feathering masks so scrolled text gracefully fades before reaching floating pills (zero bleed-through overlap) */
+@media (max-width: 767px) {
+  .catlink-mobile-list-fade {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 92px), transparent calc(100% - 14px));
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 92px), transparent calc(100% - 14px));
+  }
+}
+
+.catlink-chat-scroll-fade {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 78px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 78px), transparent 100%);
+}
+
+.glass-sidebar {
+  background: rgba(var(--surface-rgb), var(--sidebar-alpha));
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-glass);
+}
+
+.glass-panel {
+  background: rgba(var(--surface-elevated-rgb), var(--panel-alpha));
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-glass);
+}
+
+.glass-bubble-in {
+  background: rgba(var(--bubble-in-rgb), var(--bubble-alpha));
+  backdrop-filter: blur(calc(var(--glass-blur) * 0.75)) saturate(1.2);
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) * 0.75)) saturate(1.2);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 4px 16px rgba(10, 20, 38, 0.08);
+}
+
+.glass-bubble-out {
+  background: rgba(var(--bubble-out-rgb), var(--bubble-alpha));
+  backdrop-filter: blur(calc(var(--glass-blur) * 0.75)) saturate(1.25);
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) * 0.75)) saturate(1.25);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 4px 18px rgba(10, 20, 38, 0.10);
+}
+
+/* Telegram-inspired GPU spring motion primitives */
+@keyframes catlinkBubbleIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes catlinkSlideInRight {
+  0% {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes catlinkPopIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.anim-bubble {
+  animation: catlinkBubbleIn var(--motion-mid) var(--spring-ease) both;
+  will-change: transform, opacity;
+}
+
+.anim-slide-in {
+  animation: catlinkSlideInRight var(--motion-mid) var(--spring-ease) both;
+  will-change: transform, opacity;
+}
+
+.anim-pop {
+  animation: catlinkPopIn var(--motion-fast) var(--spring-ease) both;
+  will-change: transform, opacity;
+}
+
+.spring-btn {
+  transition:
+    transform var(--motion-fast) var(--spring-ease),
+    background-color var(--motion-fast) var(--smooth-ease),
+    border-color var(--motion-fast) var(--smooth-ease),
+    opacity var(--motion-fast) var(--smooth-ease);
+}
+
+.spring-btn:active {
+  transform: scale(0.94);
+}
+
+.selectable-text {
+  user-select: text;
+}
+
+/* Soft frosted-glass range sliders matching Theme D */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  height: 18px;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(120, 152, 198, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  margin-top: -6px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 2px 8px rgba(24, 96, 180, 0.28);
+  transition: transform 0.16s var(--spring-ease), box-shadow 0.16s ease;
+}
+
+input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+  box-shadow: 0 3px 12px rgba(24, 96, 180, 0.42);
+}
+
+/* Thin unobtrusive scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 148, 178, 0.34);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 148, 178, 0.56);
+}

@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend build output
+ui/dist/
+ui/.vite/
+
+# Rust / Tauri build artifacts
+target/
+src-tauri/gen/
+src-tauri/target/
+
+# Android build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/web/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Local secrets & private configs (STRICTLY FORBIDDEN IN PUBLIC REPO)
+.env
+.env.*
+*.private.json
+*.private.mjs
+*.local.json
+*connection*.json
+*secret*
+*.pem
+*.key
+
+# OS / Editor / Temp
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
+.idea/
+.vscode/
+scratch/
