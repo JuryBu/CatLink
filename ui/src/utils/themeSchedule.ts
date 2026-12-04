@@ -116,7 +116,15 @@ export function mergeMessageStateUpdate(
 ): CleanMessageView[] {
   let changed = false;
   const next = messages.map((msg) => {
-    if (msg.msg_id !== update.msg_id) return msg;
+    const metaCoreId =
+      typeof msg.meta?.core_message_id === "string" ? msg.meta.core_message_id : null;
+    const metaClientId =
+      typeof msg.meta?.client_msg_id === "string" ? msg.meta.client_msg_id : null;
+    const matches =
+      msg.msg_id === update.msg_id ||
+      (metaCoreId !== null && metaCoreId === update.msg_id) ||
+      (metaClientId !== null && metaClientId === update.msg_id);
+    if (!matches) return msg;
     const existingIdx = msg.states.findIndex(
       (s) => s.reporter_peer === update.reporter_peer && s.stage === update.stage
     );

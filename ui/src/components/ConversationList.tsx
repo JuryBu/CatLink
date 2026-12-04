@@ -1,203 +1,857 @@
-import { BellOff, Hash, Radio, Search, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import type { DirectoryEntity } from "../api/types";
-import { formatShortTime } from "../utils/themeSchedule";
+import {
+  Archive,
+  ArrowLeft,
+  Bell,
+  BellOff,
+  BookUser,
+  Check,
+  ChevronRight,
+  Edit3,
+  EyeOff,
+  Filter,
+  Hash,
+  Inbox,
+  MoreHorizontal,
+  Pin,
+  PinOff,
+  Radio,
+  Search,
+  Sparkles,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { looksLikeRawConversationId } from "../api/client";
+import type {
+  DirectoryEntity,
+  EntityPresenceState,
+  NotifyMode,
+  UiPersonalization,
+} from "../api/types";
+import {
+  NOTIFY_MODE_META,
+  formatHostName,
+  formatMachineName,
+  formatRelativeTimeShort,
+  getDisplayTitle,
+  getEffectiveNotifyMode,
+  shouldShowInMainMessages,
+} from "../utils/entityHelpers";
+import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 
-export type ListFilterKind = "all" | "inbox" | "board" | "conversation";
+export type ListFilterKind = "all" | "board" | "inbox" | "direct";
 
-interface ConversationListProps {
+export interface ConversationListProps {
   entities: DirectoryEntity[];
   selectedEntityId: string | null;
   mutedSet: Set<string>;
-  entityAvatars: Record<string, string>;
+  personalization: UiPersonalization;
+  chattedEntityIds: Set<string>;
+  presenceByEntity: Record<string, EntityPresenceState>;
   defaultFilter?: ListFilterKind;
-  listWallpaperDataUrl: string | null;
   connected: boolean;
+  inAssistantView?: boolean;
+  onChangeAssistantView?: (open: boolean) => void;
   onSelectEntity: (entityId: string) => void;
+  onOpenContacts: () => void;
   onOpenSettings: () => void;
+  onTogglePin: (entityId: string) => void;
+  onChangeNotifyMode: (entityId: string, mode: NotifyMode) => void;
+  onRenameAlias: (entityId: string, alias: string) => void;
+  onHideFromMessages: (entityId: string) => void;
 }
 
 const FILTER_TABS: Array<{ id: ListFilterKind; label: string }> = [
   { id: "all", label: "全部" },
   { id: "inbox", label: "提醒" },
   { id: "board", label: "交流板" },
-  { id: "conversation", label: "私聊" },
+  { id: "direct", label: "私聊" },
 ];
 
-function machineTag(machineId?: string): string | null {
-  if (!machineId) return null;
+const HOST_FILTER_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
+const NOTIFY_MODE_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"];
+
+function normalizeMachineKey(machineId?: string): string {
+  if (!machineId) return "";
   const low = machineId.toLowerCase();
-  if (low.includes("dev")) return "开发机";
-  if (low.includes("train")) return "训练机";
+  if (low === "development" || low.includes("dev")) return "development";
+  if (low === "training" || low.includes("train")) return "training";
   return machineId;
 }
 
-function hostTag(host?: string): string | null {
-  if (!host) return null;
-  const low = host.toLowerCase();
-  if (low.includes("antigravity")) return "AG";
-  if (low.includes("codex")) return "Codex";
-  if (low.includes("windsurf") || low.includes("devin")) return "WSF";
-  if (low.includes("claude")) return "CC";
-  return host.toUpperCase();
+function getReadableEntityTitle(
+  entity: DirectoryEntity,
+  personalization: UiPersonalization
+): { title: string; isFallbackShortId: boolean } {
+  const raw = getDisplayTitle(entity, personalization);
+  if (!looksLikeRawConversationId(raw, entity.conversation_id)) {
+    return { title: raw, isFallbackShortId: false };
+  }
+  const shortTail = (entity.conversation_id || entity.entity_id).replace(/^conv:[^:]+:/, "").slice(0, 8);
+  const host = formatHostName(entity.host);
+  const machine = entity.machine_id ? formatMachineName(entity.machine_id) : "";
+  if (entity.workspace) {
+    return { title: `${entity.workspace} · ${shortTail}`, isFallbackShortId: true };
+  }
+  if (host || machine) {
+    return {
+      title: `${[machine, host].filter(Boolean).join(" ")} · ${shortTail}`,
+      isFallbackShortId: true,
+    };
+  }
+  return { title: `会话 ${shortTail}`, isFallbackShortId: true };
+}
+
+function getPresenceDisplay(
+  presence: EntityPresenceState | undefined
+): { active: boolean; text: string } | null {
+  if (!presence) return null;
+  if (presence.phase === "typing") {
+    return { active: true, text: presence.text || "正在输入回复..." };
+  }
+  if (presence.phase === "thinking") {
+    return { active: true, text: presence.text || "正在思考处理..." };
+  }
+  if (presence.phase === "queued") {
+    return { active: true, text: presence.text || "已入队等待处理..." };
+  }
+  return null;
+}
+
+function renderNotifyModeIcon(mode: NotifyMode, className = "w-3.5 h-3.5") {
+  switch (mode) {
+    case "notify":
+      return <Bell className={className} />;
+    case "quiet":
+      return <BellOff className={className} />;
+    case "assistant":
+      return <Archive className={className} />;
+    case "mute":
+      return <VolumeX className={className} />;
+  }
 }
 
 export function ConversationList({
   entities,
   selectedEntityId,
   mutedSet,
-  entityAvatars,
+  personalization,
+  chattedEntityIds,
+  presenceByEntity,
   defaultFilter = "all",
-  listWallpaperDataUrl,
   connected,
+  inAssistantView: inAssistantViewProp,
+  onChangeAssistantView,
   onSelectEntity,
+  onOpenContacts,
   onOpenSettings,
+  onTogglePin,
+  onChangeNotifyMode,
+  onRenameAlias,
+  onHideFromMessages,
 }: ConversationListProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ListFilterKind>(defaultFilter);
+  const [machineFilter, setMachineFilter] = useState<string>("all");
+  const [hostFilter, setHostFilter] = useState<string>("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
+  const [localInAssistantView, setLocalInAssistantView] = useState(false);
+
+  const isAssistantControlled = inAssistantViewProp !== undefined;
+  const inAssistantView = isAssistantControlled
+    ? Boolean(inAssistantViewProp)
+    : localInAssistantView;
+
+  const setInAssistantView = useCallback(
+    (open: boolean) => {
+      if (!isAssistantControlled) {
+        setLocalInAssistantView(open);
+      }
+      onChangeAssistantView?.(open);
+    },
+    [isAssistantControlled, onChangeAssistantView]
+  );
+
+  const [menuState, setMenuState] = useState<{
+    entityId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const [renameTarget, setRenameTarget] = useState<DirectoryEntity | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setFilter(defaultFilter);
   }, [defaultFilter]);
 
-  const filtered = useMemo(() => {
+  useEffect(() => {
+    if (!menuState) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
+        setMenuState(null);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setMenuState(null);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [menuState]);
+
+  const machineOptions = useMemo(() => {
+    const base = new Set<string>(["development", "training"]);
+    for (const e of entities) {
+      const k = normalizeMachineKey(e.machine_id);
+      if (k) base.add(k);
+    }
+    return ["all", ...Array.from(base)];
+  }, [entities]);
+
+  const workspaceOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of entities) {
+      const ws = (e.workspace || e.group || "").trim();
+      if (ws) set.add(ws);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [entities]);
+
+  const activeDimFilterCount =
+    (machineFilter !== "all" ? 1 : 0) +
+    (hostFilter !== "all" ? 1 : 0) +
+    (workspaceFilter !== "all" ? 1 : 0);
+
+  const matchesSearchAndDims = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return entities
-      .filter((e) => {
-        if (filter === "board" && e.kind !== "board") return false;
-        if (filter === "inbox" && e.kind !== "inbox" && e.kind !== "event") return false;
-        if (filter === "conversation" && e.kind !== "conversation" && e.kind !== "peer") return false;
-        if (!q) return true;
-        return (
-          e.title.toLowerCase().includes(q) ||
-          e.entity_id.toLowerCase().includes(q) ||
-          (e.machine_id || "").toLowerCase().includes(q) ||
-          (e.last_preview || "").toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => (b.last_activity_ms || 0) - (a.last_activity_ms || 0));
-  }, [entities, filter, query]);
+    return (e: DirectoryEntity) => {
+      if (machineFilter !== "all" && normalizeMachineKey(e.machine_id) !== machineFilter) {
+        return false;
+      }
+      if (hostFilter !== "all" && formatHostName(e.host) !== hostFilter) {
+        return false;
+      }
+      if (workspaceFilter !== "all") {
+        const ws = (e.workspace || e.group || "").trim();
+        if (ws !== workspaceFilter) return false;
+      }
+      if (!q) return true;
+      const readable = getReadableEntityTitle(e, personalization).title.toLowerCase();
+      return (
+        readable.includes(q) ||
+        e.title.toLowerCase().includes(q) ||
+        e.entity_id.toLowerCase().includes(q) ||
+        (e.workspace || "").toLowerCase().includes(q) ||
+        (e.group || "").toLowerCase().includes(q) ||
+        (e.machine_id || "").toLowerCase().includes(q) ||
+        formatMachineName(e.machine_id).toLowerCase().includes(q) ||
+        formatHostName(e.host).toLowerCase().includes(q) ||
+        (e.last_preview || "").toLowerCase().includes(q)
+      );
+    };
+  }, [query, machineFilter, hostFilter, workspaceFilter, personalization]);
+
+  const sortEntities = useMemo(() => {
+    const pinnedSet = new Set(personalization.pinned_entities || []);
+    return (list: DirectoryEntity[]) =>
+      [...list].sort((a, b) => {
+        const aPinned = pinnedSet.has(a.entity_id) || Boolean(a.pinned);
+        const bPinned = pinnedSet.has(b.entity_id) || Boolean(b.pinned);
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
+        const tDiff = (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+        if (tDiff !== 0) return tDiff;
+        const aTitle = getDisplayTitle(a, personalization);
+        const bTitle = getDisplayTitle(b, personalization);
+        return aTitle.localeCompare(bTitle, "zh-CN");
+      });
+  }, [personalization]);
+
+  const { mainList, assistantList, assistantUnreadTotal, hiddenCatalogCount } = useMemo(() => {
+    const isBoardTab = defaultFilter === "board";
+    const isBoardOnlyMode = isBoardTab || filter === "board";
+    const assistantItems: DirectoryEntity[] = [];
+    const mainItems: DirectoryEntity[] = [];
+    let hiddenCount = 0;
+
+    for (const e of entities) {
+      const notifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
+
+      // Inside Message Assistant folder, never silently stack hidden main-list search/dimension filters
+      if (inAssistantView) {
+        if (notifyMode === "assistant" && (!isBoardTab || e.kind === "board")) {
+          assistantItems.push(e);
+        }
+        continue;
+      }
+
+      if (isBoardOnlyMode) {
+        if (e.kind !== "board") continue;
+        if (notifyMode === "assistant") {
+          if (matchesSearchAndDims(e)) {
+            assistantItems.push(e);
+          }
+          continue;
+        }
+        if (matchesSearchAndDims(e)) {
+          mainItems.push(e);
+        }
+        continue;
+      }
+
+      if (notifyMode === "assistant") {
+        if (matchesSearchAndDims(e)) {
+          assistantItems.push(e);
+        }
+        continue;
+      }
+
+      const inMainByRule = shouldShowInMainMessages(
+        e,
+        personalization,
+        chattedEntityIds,
+        mutedSet
+      );
+      const isActiveSelected =
+        e.entity_id === selectedEntityId &&
+        !(personalization.hidden_from_messages || []).includes(e.entity_id);
+
+      if (!inMainByRule && !isActiveSelected) {
+        if (e.kind === "conversation" || e.kind === "peer") {
+          hiddenCount += 1;
+        }
+        continue;
+      }
+
+      if (filter === "inbox" && e.kind !== "inbox" && e.kind !== "event") continue;
+      if (filter === "direct" && e.kind !== "conversation" && e.kind !== "peer") continue;
+
+      if (matchesSearchAndDims(e)) {
+        mainItems.push(e);
+      }
+    }
+
+    const sortedAssistant = sortEntities(assistantItems);
+    const unreadSum = sortedAssistant.reduce((acc, item) => acc + (item.unread_count ?? 0), 0);
+
+    return {
+      mainList: sortEntities(mainItems),
+      assistantList: sortedAssistant,
+      assistantUnreadTotal: unreadSum,
+      hiddenCatalogCount: hiddenCount,
+    };
+  }, [
+    entities,
+    defaultFilter,
+    filter,
+    inAssistantView,
+    personalization,
+    mutedSet,
+    chattedEntityIds,
+    selectedEntityId,
+    matchesSearchAndDims,
+    sortEntities,
+  ]);
+
+  // If all items leave assistant mode while viewing it, smoothly return to main list
+  useEffect(() => {
+    if (inAssistantView && entities.length > 0 && assistantList.length === 0) {
+      setInAssistantView(false);
+    }
+  }, [inAssistantView, entities.length, assistantList.length, setInAssistantView]);
+
+  const activeMenuEntity = useMemo(
+    () => (menuState ? entities.find((e) => e.entity_id === menuState.entityId) || null : null),
+    [menuState, entities]
+  );
+
+  const openMenuAt = (entityId: string, clientX: number, clientY: number) => {
+    const menuWidth = 208;
+    const menuHeight = 372;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const x = Math.max(10, Math.min(clientX, vw - menuWidth - 10));
+    const y = Math.max(10, Math.min(clientY, vh - menuHeight - 10));
+    setMenuState({ entityId, x, y });
+  };
+
+  const openRenameModal = (entity: DirectoryEntity) => {
+    setMenuState(null);
+    setRenameTarget(entity);
+    setRenameDraft(personalization.entity_aliases?.[entity.entity_id] || "");
+  };
+
+  const submitRename = () => {
+    if (!renameTarget) return;
+    onRenameAlias(renameTarget.entity_id, renameDraft.trim());
+    setRenameTarget(null);
+  };
+
+  const resetDimFilters = () => {
+    setMachineFilter("all");
+    setHostFilter("all");
+    setWorkspaceFilter("all");
+  };
+
+  const listWallpaperDataUrl = sanitizeRasterImageDataUrl(personalization.list_wallpaper_data_url);
+  const entityAvatars = personalization.entity_avatars || {};
+  const pinnedSet = useMemo(
+    () => new Set(personalization.pinned_entities || []),
+    [personalization.pinned_entities]
+  );
+
+  const isBoardOnlyTab = defaultFilter === "board";
+  const visibleItems = inAssistantView ? assistantList : mainList;
 
   return (
     <section
-      className="relative flex flex-col w-full md:w-[238px] lg:w-[278px] xl:w-[304px] shrink-0 h-full md:h-auto md:mb-3 md:ml-2.5 md:rounded-[22px] overflow-hidden glass-sidebar"
+      className="relative flex flex-col w-full md:w-[244px] lg:w-[286px] xl:w-[310px] shrink-0 h-full md:h-auto md:mb-3 md:ml-2.5 md:rounded-[22px] overflow-hidden glass-sidebar"
       style={
         listWallpaperDataUrl
           ? {
-              backgroundImage: `linear-gradient(rgba(var(--surface-rgb), var(--sidebar-alpha)), rgba(var(--surface-rgb), var(--sidebar-alpha))), url(${listWallpaperDataUrl})`,
+              backgroundImage: `linear-gradient(rgba(var(--surface-rgb), var(--sidebar-alpha)), rgba(var(--surface-rgb), var(--sidebar-alpha))), url("${listWallpaperDataUrl}")`,
               backgroundSize: "cover",
               backgroundPosition: "center",
             }
           : undefined
       }
     >
-      {/* Mobile floating top header inside list view (no opaque white slab!) */}
+      {/* Mobile floating top header */}
       <div
-        className="md:hidden flex items-center justify-between px-4 pb-2 shrink-0"
+        className="md:hidden flex items-center justify-between px-4 pb-2 shrink-0 gap-2"
         style={{ paddingTop: "calc(12px + var(--safe-top))" }}
       >
-        <div className="flex items-center gap-2">
-          <span className="font-bold text-[17px] tracking-tight">猫猫连线</span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-bold text-[17px] tracking-tight truncate">
+            {isBoardOnlyTab ? "协作交流板" : "猫猫连线"}
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="glass-chrome spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer"
-        >
-          <span
-            className="w-2 h-2 rounded-full"
-            style={{ background: connected ? "var(--ok)" : "var(--danger)" }}
-          />
-          <Radio className="w-3 h-3 opacity-80" />
-          <span>{connected ? "443 在线" : "待配对"}</span>
-        </button>
-      </div>
-
-      {/* Search pill & category pills */}
-      <div className="px-3 pt-3 pb-2 space-y-2 shrink-0">
-        <div className="glass-chrome flex items-center gap-2 px-3 py-1.5 rounded-full">
-          <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索对话、机器或交流板..."
-            className="w-full bg-transparent outline-none text-[12.5px] placeholder:opacity-55"
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenContacts}
+            title="去通讯录找对话"
+            className="glass-chrome spring-btn p-1.5 rounded-full cursor-pointer"
             style={{ color: "var(--text-primary)" }}
-          />
-        </div>
-
-        <div className="flex items-center gap-1">
-          {FILTER_TABS.map((t) => {
-            const active = filter === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setFilter(t.id)}
-                className="spring-btn flex-1 py-1 rounded-full text-[11.5px] font-medium cursor-pointer"
-                style={{
-                  background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.35)",
-                  color: active ? "var(--accent-text)" : "var(--text-secondary)",
-                }}
-              >
-                {t.label}
-              </button>
-            );
-          })}
+          >
+            <BookUser className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="glass-chrome spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer"
+          >
+            <span
+              className="w-2 h-2 rounded-full"
+              style={{ background: connected ? "var(--ok)" : "var(--danger)" }}
+            />
+            <Radio className="w-3 h-3 opacity-80" />
+            <span>{connected ? "443 在线" : "待配对"}</span>
+          </button>
         </div>
       </div>
 
-      {/* Scrollable conversation list (mobile bottom feather prevents text bleeding behind bottom nav pill) */}
-      <div className="catlink-mobile-list-fade flex-1 overflow-y-auto px-2 pb-28 md:pb-3 space-y-1">
-        {filtered.length === 0 ? (
-          <div className="px-4 py-10 text-center space-y-2 opacity-75">
-            <Sparkles className="w-6 h-6 mx-auto opacity-60" />
-            <div className="text-[13px] font-medium">
-              {connected ? "暂无匹配会话" : "尚未连接消息网关"}
+      {/* Assistant Folder Sub-Header when drilling into Message Assistant */}
+      {inAssistantView ? (
+        <div className="px-3 pt-3 pb-2 shrink-0 space-y-2 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setInAssistantView(false)}
+              className="spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium cursor-pointer"
+              style={{ background: "rgba(var(--surface-rgb), 0.45)", color: "var(--text-primary)" }}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{isBoardOnlyTab ? "返回交流板" : "返回消息"}</span>
+            </button>
+            <span className="text-[11px] font-medium opacity-75">
+              {assistantList.length} 个收纳会话
+            </span>
+          </div>
+          <div className="px-1">
+            <div className="text-[13px] font-semibold flex items-center gap-1.5">
+              <Archive className="w-3.5 h-3.5" style={{ color: "var(--accent-strong)" }} />
+              <span>{isBoardOnlyTab ? "交流板消息助手" : "消息助手收纳盒"}</span>
             </div>
-            <p className="text-[11.5px] leading-relaxed opacity-75">
-              {connected
-                ? "收到新消息或从通讯录发起直连后，会话会立刻出现在这里。"
-                : "前往「设置」填入或扫码配对本地/双云网关，即刻接收全机消息。"}
+            <p className="text-[11px] opacity-70 mt-0.5">
+              统一批阅低打扰会话（已自动忽略主列表筛选），右键或点三点可随时移回主列表。
             </p>
-            {!connected && (
+          </div>
+        </div>
+      ) : (
+        /* Search pill, primary category tabs & compact multi-dim filter strip */
+        <div className="px-3 pt-3 pb-2 space-y-2 shrink-0">
+          <div className="glass-chrome flex items-center gap-2 px-3 py-1.5 rounded-full">
+            <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={isBoardOnlyTab ? "搜索协作交流板..." : "搜备注、对话、机器或工作区..."}
+              className="w-full min-w-0 bg-transparent outline-none text-[12.5px] placeholder:opacity-55"
+              style={{ color: "var(--text-primary)" }}
+            />
+            {query && (
               <button
                 type="button"
-                onClick={onOpenSettings}
-                className="spring-btn mt-1 px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
-                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                onClick={() => setQuery("")}
+                aria-label="清空搜索"
+                className="opacity-60 hover:opacity-100 cursor-pointer shrink-0"
               >
-                去配对连线
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
+
+          {!isBoardOnlyTab && (
+            <div className="flex items-center gap-1">
+              {FILTER_TABS.map((t) => {
+                const active = filter === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setFilter(t.id)}
+                    className="spring-btn flex-1 py-1 rounded-full text-[11.5px] font-medium cursor-pointer truncate"
+                    style={{
+                      background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.35)",
+                      color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Compact single-row quick filter strip (machine pills + expandable host/workspace) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                onClick={() => setFiltersExpanded((v) => !v)}
+                className="spring-btn shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                style={{
+                  background:
+                    filtersExpanded || activeDimFilterCount > 0
+                      ? "var(--accent-soft)"
+                      : "rgba(var(--surface-rgb), 0.36)",
+                  color:
+                    filtersExpanded || activeDimFilterCount > 0
+                      ? "var(--accent-strong)"
+                      : "var(--text-secondary)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <Filter className="w-2.5 h-2.5" />
+                <span>筛选</span>
+                {activeDimFilterCount > 0 && (
+                  <span
+                    className="px-1 rounded-full text-[9.5px] font-bold"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    {activeDimFilterCount}
+                  </span>
+                )}
+              </button>
+
+              {machineOptions.map((m) => {
+                const active = machineFilter === m;
+                const label = m === "all" ? "全机" : formatMachineName(m);
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMachineFilter(m)}
+                    className="spring-btn shrink-0 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                    style={{
+                      background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.3)",
+                      color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+
+              {hostFilter !== "all" && !filtersExpanded && (
+                <button
+                  type="button"
+                  onClick={() => setHostFilter("all")}
+                  title="取消宿主筛选"
+                  className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  <span>{hostFilter}</span>
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+
+              {workspaceFilter !== "all" && !filtersExpanded && (
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceFilter("all")}
+                  title={`取消工作区筛选：${workspaceFilter}`}
+                  className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium max-w-[96px] cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  <span className="truncate">{workspaceFilter}</span>
+                  <X className="w-2.5 h-2.5 shrink-0" />
+                </button>
+              )}
+
+              {activeDimFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={resetDimFilters}
+                  title="清空维度筛选"
+                  className="spring-btn shrink-0 px-1.5 py-0.5 rounded-full text-[10px] opacity-75 hover:opacity-100 cursor-pointer"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  重置
+                </button>
+              )}
+            </div>
+
+            {filtersExpanded && (
+              <div
+                className="anim-pop p-2 rounded-2xl space-y-2"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.42)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="space-y-1">
+                  <div className="text-[10px] font-medium opacity-65 px-0.5">宿主端</div>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {HOST_FILTER_OPTIONS.map((h) => {
+                      const active = hostFilter === h;
+                      return (
+                        <button
+                          key={h}
+                          type="button"
+                          onClick={() => setHostFilter(h)}
+                          className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                          style={{
+                            background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
+                            color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {h === "all" ? "全部端" : h}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {workspaceOptions.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium opacity-65 px-0.5">工作区 / 分组</div>
+                    <select
+                      value={workspaceFilter}
+                      onChange={(e) => setWorkspaceFilter(e.target.value)}
+                      className="w-full px-2.5 py-1 rounded-xl text-[11px] outline-none cursor-pointer"
+                      style={{
+                        background: "rgba(var(--surface-elevated-rgb), 0.78)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <option value="all">全部工作区（{workspaceOptions.length}）</option>
+                      {workspaceOptions.map((ws) => (
+                        <option key={ws} value={ws}>
+                          {ws}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Scrollable conversation list (mobile bottom feather prevents bleed-through behind bottom pill bar) */}
+      <div className="catlink-mobile-list-fade flex-1 overflow-y-auto px-2 pb-28 md:pb-3 space-y-1">
+        {/* Folded Message Assistant capsule card at top of main list (including Board tab) */}
+        {!inAssistantView &&
+          (isBoardOnlyTab || filter === "all" || filter === "direct" || filter === "board") &&
+          assistantList.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setInAssistantView(true)}
+            className="spring-btn w-full text-left px-3 py-2.5 rounded-[16px] flex items-center gap-2.5 cursor-pointer mb-1"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.48)",
+              border: "1px solid var(--border-color)",
+            }}
+          >
+            <div
+              className="w-10 h-10 rounded-[14px] shrink-0 flex items-center justify-center"
+              style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+            >
+              <Archive className="w-[18px] h-[18px]" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-semibold catlink-scaled-title truncate">消息助手</span>
+                <span className="text-[10.5px] opacity-65 shrink-0 flex items-center gap-0.5">
+                  <span>{assistantList.length} 个会话</span>
+                  <ChevronRight className="w-3 h-3" />
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 mt-0.5">
+                <p
+                  className="catlink-scaled-preview truncate"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {assistantList[0]
+                    ? `${getReadableEntityTitle(assistantList[0], personalization).title}：${
+                        assistantList[0].last_preview || "点击展开统一查看"
+                      }`
+                    : "收纳低打扰对话"}
+                </p>
+                {assistantUnreadTotal > 0 && (
+                  <span
+                    className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
+                    style={{
+                      background: "rgba(128, 148, 178, 0.36)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {assistantUnreadTotal > 99 ? "99+" : assistantUnreadTotal}
+                  </span>
+                )}
+              </div>
+            </div>
+          </button>
+        )}
+
+        {visibleItems.length === 0 ? (
+          <div className="px-4 py-8 text-center space-y-2.5 opacity-85">
+            <Sparkles className="w-6 h-6 mx-auto opacity-60" />
+            <div className="text-[13px] font-medium">
+              {inAssistantView
+                ? "消息助手里暂无收纳会话"
+                : !connected
+                  ? "尚未连接消息网关"
+                  : query || activeDimFilterCount > 0
+                    ? "没有符合当前筛选条件的会话"
+                    : isBoardOnlyTab
+                      ? "暂无协作交流板"
+                      : "主消息列表很清爽"}
+            </div>
+            <p className="text-[11.5px] leading-relaxed opacity-75">
+              {inAssistantView
+                ? "在主列表中将任意会话的提醒级别设为「收录到消息助手」即可在此统一批阅。"
+                : !connected
+                  ? "前往「设置」填入或扫码配对本地/双云网关，即刻接收全机消息。"
+                  : query || activeDimFilterCount > 0
+                    ? "试试放宽机器、宿主或工作区筛选，或去通讯录做全机检索。"
+                    : "已自动过滤未聊过天的闲置绑定；有新消息或从通讯录发起聊天就会立刻出现。"}
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
+              {inAssistantView ? (
+                <button
+                  type="button"
+                  onClick={() => setInAssistantView(false)}
+                  className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  {isBoardOnlyTab ? "返回交流板" : "返回消息列表"}
+                </button>
+              ) : !connected ? (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  去配对连线
+                </button>
+              ) : (
+                <>
+                  {(query || activeDimFilterCount > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuery("");
+                        resetDimFilters();
+                      }}
+                      className="spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.5)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      清空筛选
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onOpenContacts}
+                    className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer flex items-center gap-1"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    <BookUser className="w-3.5 h-3.5" />
+                    <span>去通讯录找对话</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
         ) : (
-          filtered.map((item) => {
+          visibleItems.map((item) => {
             const selected = item.entity_id === selectedEntityId;
-            const muted = Boolean(item.muted || mutedSet.has(item.entity_id));
-            const mTag = machineTag(item.machine_id);
-            const hTag = hostTag(item.host);
+            const notifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
+            const isPinned = pinnedSet.has(item.entity_id) || Boolean(item.pinned);
+            const mTag = item.machine_id ? formatMachineName(item.machine_id) : null;
+            const hTag = formatHostName(item.host);
             const unread = item.unread_count ?? 0;
-            const customAvatar = entityAvatars[item.entity_id] || null;
+            const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[item.entity_id]);
+            const { title: displayTitle } = getReadableEntityTitle(item, personalization);
+            const presenceInfo = getPresenceDisplay(presenceByEntity[item.entity_id]);
 
             return (
-              <button
+              <div
                 key={item.entity_id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectEntity(item.entity_id)}
-                className="spring-btn w-full text-left px-3 py-2.5 rounded-[16px] flex items-start gap-2.5 cursor-pointer"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectEntity(item.entity_id);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  openMenuAt(item.entity_id, e.clientX, e.clientY);
+                }}
+                className="group spring-btn relative w-full text-left px-2.5 py-2.5 rounded-[16px] flex items-start gap-2.5 cursor-pointer outline-none"
                 style={{
                   background: selected
                     ? "rgba(var(--surface-rgb), calc(var(--bubble-alpha) * 0.92))"
-                    : "transparent",
+                    : isPinned
+                      ? "rgba(var(--surface-rgb), 0.24)"
+                      : "transparent",
                   border: selected ? "1px solid var(--border-color)" : "1px solid transparent",
                   boxShadow: selected ? "0 4px 14px rgba(10, 20, 40, 0.08)" : "none",
                 }}
               >
-                {/* Avatar circle (supports per-entity custom uploaded avatar) */}
+                {/* Avatar circle (matches AvatarCropModal live preview) */}
                 <div
-                  className="relative w-10 h-10 rounded-[14px] shrink-0 flex items-center justify-center font-semibold text-[14px]"
+                  className={`relative w-10 h-10 shrink-0 flex items-center justify-center font-semibold text-[14px] ${
+                    item.kind === "board" || item.kind === "inbox" ? "rounded-[14px]" : "rounded-full"
+                  }`}
                   style={{
                     background: customAvatar
                       ? "transparent"
@@ -212,15 +866,29 @@ export function ConversationList({
                   {customAvatar ? (
                     <img
                       src={customAvatar}
-                      alt={item.title}
-                      className="w-10 h-10 rounded-[14px] object-cover"
+                      alt={displayTitle}
+                      className={`w-10 h-10 object-cover ${
+                        item.kind === "board" || item.kind === "inbox" ? "rounded-[14px]" : "rounded-full"
+                      }`}
                     />
                   ) : item.kind === "board" ? (
                     <Hash className="w-4 h-4" />
+                  ) : item.kind === "inbox" ? (
+                    <Inbox className="w-4 h-4" />
                   ) : (
-                    item.title.slice(0, 1).toUpperCase()
+                    displayTitle.slice(0, 1).toUpperCase()
                   )}
-                  {item.online && (
+
+                  {/* Active thinking/typing pulse dot takes priority over plain online dot */}
+                  {presenceInfo?.active ? (
+                    <span
+                      className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 animate-pulse"
+                      style={{
+                        background: "var(--ok)",
+                        borderColor: "rgba(var(--surface-rgb), 0.95)",
+                      }}
+                    />
+                  ) : item.online ? (
                     <span
                       className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
                       style={{
@@ -228,21 +896,44 @@ export function ConversationList({
                         borderColor: "rgba(var(--surface-rgb), 0.9)",
                       }}
                     />
-                  )}
+                  ) : null}
                 </div>
 
-                {/* Meta & clean preview */}
+                {/* Title, tags, preview & right actions */}
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="font-semibold text-[13px] truncate">{item.title}</span>
-                    {item.last_activity_ms ? (
-                      <span className="text-[10.5px] opacity-60 shrink-0">
-                        {formatShortTime(item.last_activity_ms)}
-                      </span>
-                    ) : null}
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-1 min-w-0">
+                      {isPinned && (
+                        <Pin
+                          className="w-3 h-3 shrink-0 opacity-75"
+                          style={{ color: "var(--accent-strong)" }}
+                        />
+                      )}
+                      <span className="font-semibold catlink-scaled-title truncate">{displayTitle}</span>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {item.last_activity_ms ? (
+                        <span className="text-[10.5px] opacity-60 tabular-nums">
+                          {formatRelativeTimeShort(item.last_activity_ms)}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        aria-label="更多操作"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openMenuAt(item.entity_id, rect.right - 196, rect.bottom + 6);
+                        }}
+                        className="p-0.5 rounded-lg opacity-55 md:opacity-0 md:group-hover:opacity-85 hover:!opacity-100 hover:bg-black/10 transition-opacity cursor-pointer"
+                      >
+                        <MoreHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
-                  {/* Machine + Host / Board Floor micro badges (ZERO ugly text prefix!) */}
+                  {/* Micro badges + prominent notify mode indicator */}
                   <div className="flex items-center gap-1 mt-0.5 flex-wrap">
                     {item.kind === "board" && (
                       <span
@@ -276,34 +967,280 @@ export function ConversationList({
                         {hTag}
                       </span>
                     )}
-                    {muted && <BellOff className="w-3 h-3 opacity-55 ml-0.5" />}
+                    {item.workspace && (
+                      <span
+                        className="px-1.5 py-[1px] rounded-md text-[10px] opacity-75 max-w-[92px] truncate"
+                        style={{ background: "rgba(var(--surface-rgb), 0.38)" }}
+                        title={item.workspace}
+                      >
+                        {item.workspace}
+                      </span>
+                    )}
+                    {notifyMode === "quiet" && (
+                      <span
+                        title="提醒但免打扰"
+                        className="inline-flex items-center opacity-60 ml-0.5"
+                      >
+                        <BellOff className="w-3 h-3" />
+                      </span>
+                    )}
+                    {notifyMode === "mute" && (
+                      <span
+                        title="已完全静音"
+                        className="inline-flex items-center opacity-70 ml-0.5"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <VolumeX className="w-3 h-3" />
+                      </span>
+                    )}
                   </div>
 
+                  {/* Preview or live presence indicator + unread badge */}
                   <div className="flex items-center justify-between gap-2 mt-1">
-                    <p
-                      className="text-[11.5px] truncate"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      {item.last_preview || "点击进入纯净聊天流"}
-                    </p>
-                    {unread > 0 && (
+                    {presenceInfo?.active ? (
+                      <div
+                        className="flex items-center gap-1.5 catlink-scaled-preview font-medium truncate min-w-0"
+                        style={{ color: "var(--ok)" }}
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0 animate-pulse"
+                          style={{ background: "var(--ok)" }}
+                        />
+                        <span className="truncate">{presenceInfo.text}</span>
+                      </div>
+                    ) : (
+                      <p
+                        className="catlink-scaled-preview truncate"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {item.last_preview || "点击进入纯净聊天流"}
+                      </p>
+                    )}
+
+                    {/* Unread indicator respects 4-tier notify mode */}
+                    {unread > 0 && notifyMode === "notify" && (
                       <span
-                        className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10.5px] font-semibold flex items-center justify-center shrink-0"
+                        className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10.5px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
+                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                      >
+                        {unread > 99 ? "99+" : unread}
+                      </span>
+                    )}
+                    {unread > 0 && (notifyMode === "quiet" || notifyMode === "assistant") && (
+                      <span
+                        className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
                         style={{
-                          background: muted ? "rgba(128,148,178,0.45)" : "var(--accent)",
-                          color: muted ? "var(--text-primary)" : "var(--accent-text)",
+                          background: "rgba(128, 148, 178, 0.36)",
+                          color: "var(--text-secondary)",
                         }}
+                        title={
+                          notifyMode === "quiet" ? "免打扰未读提示" : "消息助手未读数"
+                        }
                       >
                         {unread > 99 ? "99+" : unread}
                       </span>
                     )}
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })
         )}
+
+        {/* Elegant discovery footer CTA to ContactsView */}
+        {!inAssistantView && !isBoardOnlyTab && visibleItems.length > 0 && (
+          <div className="pt-2 px-1">
+            <button
+              type="button"
+              onClick={onOpenContacts}
+              className="spring-btn w-full px-3 py-2.5 rounded-[16px] flex items-center justify-between gap-2 text-left cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.34)",
+                border: "1px dashed var(--border-color)",
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <BookUser
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: "var(--accent-strong)" }}
+                />
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium truncate">
+                    去通讯录找更多对话 / 最近活跃对话
+                  </div>
+                  <div className="text-[10.5px] opacity-65 truncate">
+                    {hiddenCatalogCount > 0
+                      ? `已为你收起 ${hiddenCatalogCount} 个未聊过天的历史绑定`
+                      : "按机器、宿主端、工作区浏览与跨机模糊搜"}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Context / three-dot floating glass action menu */}
+      {menuState && activeMenuEntity && (
+        <div
+          ref={menuRef}
+          className="anim-pop fixed z-50 w-[208px] max-h-[calc(100vh-20px)] overflow-y-auto rounded-[18px] p-1.5 glass-panel text-[12px] space-y-0.5"
+          style={{ left: `${menuState.x}px`, top: `${menuState.y}px` }}
+        >
+          <button
+            type="button"
+            onClick={() => openRenameModal(activeMenuEntity)}
+            className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+          >
+            <Edit3 className="w-3.5 h-3.5 opacity-80" />
+            <span>修改备注名</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onTogglePin(activeMenuEntity.entity_id);
+              setMenuState(null);
+            }}
+            className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+          >
+            {pinnedSet.has(activeMenuEntity.entity_id) || activeMenuEntity.pinned ? (
+              <>
+                <PinOff className="w-3.5 h-3.5 opacity-80" />
+                <span>取消置顶</span>
+              </>
+            ) : (
+              <>
+                <Pin className="w-3.5 h-3.5 opacity-80" />
+                <span>置顶对话</span>
+              </>
+            )}
+          </button>
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <div className="px-2.5 pt-0.5 pb-1 text-[10.5px] font-medium opacity-60">
+            提醒级别（4 档）
+          </div>
+
+          {NOTIFY_MODE_ORDER.map((mode) => {
+            const currentMode = getEffectiveNotifyMode(
+              activeMenuEntity.entity_id,
+              personalization,
+              mutedSet
+            );
+            const selectedMode = currentMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => {
+                  onChangeNotifyMode(activeMenuEntity.entity_id, mode);
+                  setMenuState(null);
+                }}
+                className="spring-btn w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                style={{
+                  background: selectedMode ? "var(--accent-soft)" : "transparent",
+                  color: selectedMode ? "var(--accent-strong)" : "var(--text-primary)",
+                }}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {renderNotifyModeIcon(mode, "w-3.5 h-3.5 shrink-0")}
+                  <span className="truncate">{NOTIFY_MODE_META[mode].label}</span>
+                </span>
+                {selectedMode && <Check className="w-3.5 h-3.5 shrink-0" />}
+              </button>
+            );
+          })}
+
+          {activeMenuEntity.kind !== "inbox" && (
+            <>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  onHideFromMessages(activeMenuEntity.entity_id);
+                  setMenuState(null);
+                }}
+                className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                style={{ color: "var(--danger)" }}
+              >
+                <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                <span>移出消息列表</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Inline remark rename modal */}
+      {renameTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 backdrop-blur-[3px]"
+          onClick={() => setRenameTarget(null)}
+        >
+          <div
+            className="anim-pop glass-panel w-full max-w-[340px] rounded-[22px] p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold text-[14px]">修改会话备注名</div>
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="p-1 rounded-full opacity-65 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-[11px] opacity-70 truncate">
+              原始标识：{renameTarget.title || renameTarget.entity_id}
+            </div>
+            <input
+              type="text"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitRename();
+                } else if (e.key === "Escape") {
+                  setRenameTarget(null);
+                }
+              }}
+              placeholder="输入顺手的备注名（留空恢复默认）"
+              className="w-full px-3 py-2 rounded-xl text-[13px] outline-none selectable-text"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.55)",
+                border: "1px solid var(--border-color)",
+                color: "var(--text-primary)",
+              }}
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="spring-btn px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.45)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={submitRename}
+                className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                保存备注
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

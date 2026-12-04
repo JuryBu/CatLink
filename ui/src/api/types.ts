@@ -2,6 +2,23 @@ export type DeliveryStage = 1 | 2 | 3 | 4 | 5;
 
 export type OriginKind = "human_owner" | "agent_peer" | "external_event" | string;
 
+export type NotifyMode = "notify" | "quiet" | "assistant" | "mute";
+
+export type PresencePhase =
+  | "idle"
+  | "queued"
+  | "thinking"
+  | "typing"
+  | "done_no_reply"
+  | "offline";
+
+export interface EntityPresenceState {
+  phase: PresencePhase;
+  text?: string;
+  updated_at_ms: number;
+  last_msg_id?: string;
+}
+
 export interface StateTrackEntry {
   msg_id: string;
   target_entity: string;
@@ -65,6 +82,13 @@ export interface CleanMessageView {
 
 export type EntityKind = "inbox" | "board" | "conversation" | "peer" | "event";
 
+export type DirectorySourceKind =
+  | "shared_contact"
+  | "recent_live"
+  | "binding"
+  | "board"
+  | "inbox";
+
 export interface SafeAttachmentMeta {
   file_id: string;
   name: string;
@@ -72,6 +96,17 @@ export interface SafeAttachmentMeta {
   bytes: number;
   sha256?: string;
   preview_url?: string;
+  duration_ms?: number;
+  transcript?: string;
+  kind?: "image" | "voice" | "sticker" | "file";
+}
+
+export interface CustomSticker {
+  id: string;
+  label: string;
+  data_url: string;
+  approx_bytes?: number;
+  created_at_ms: number;
 }
 
 export interface BackendStorageStats {
@@ -114,8 +149,14 @@ export interface DirectoryEntity {
   kind: EntityKind;
   machine_id?: string;
   host?: string;
+  surface?: string;
   conversation_id?: string;
   board_id?: string;
+  workspace?: string;
+  group?: string;
+  alias?: string;
+  note?: string;
+  source_kind?: DirectorySourceKind;
   online?: boolean;
   running?: boolean;
   muted?: boolean;
@@ -127,6 +168,18 @@ export interface DirectoryEntity {
   last_preview?: string;
   last_activity_ms?: number;
   pin_protected?: boolean;
+}
+
+export interface ConversationSearchHit {
+  entity_id: string;
+  conversation_id: string;
+  title: string;
+  machine_id: string;
+  host: string;
+  workspace?: string;
+  snippet?: string;
+  last_activity_ms?: number;
+  source_kind?: DirectorySourceKind;
 }
 
 export interface CloudNodeMetric {
@@ -213,22 +266,77 @@ export interface UiPersonalization {
   entity_wallpapers: Record<string, string>;
   /** Per-conversation / board custom avatar overrides (entity_id -> compressed square dataUrl) */
   entity_avatars: Record<string, string>;
+  /** Per-conversation / board custom remark names (entity_id -> remark) */
+  entity_aliases: Record<string, string>;
+  /** Per-conversation 4-tier notification preference */
+  entity_notify_modes: Record<string, NotifyMode>;
+  /** Pinned conversations at top of message list */
+  pinned_entities: string[];
+  /** Owner's personal address book additions */
+  my_contact_ids: string[];
+  /** Entities explicitly removed from owner's personal address book */
+  removed_contact_ids: string[];
+  /** Entities manually removed/hidden from the main message list (reappear on new incoming message) */
+  hidden_from_messages: string[];
+  /** Locally resolved human-readable titles cached from real messages / search */
+  resolved_titles: Record<string, string>;
+  /** Custom user stickers (compact WebP + text label sent to AI models) */
+  custom_stickers: CustomSticker[];
   /** Full-bleed floating pill chrome vs classic docked bars */
   floating_chrome: boolean;
   /** Independent transparency controls (0.0 .. 0.96) */
-  chrome_opacity: number; // Top/Bottom floating pills & titlebar
-  sidebar_opacity: number; // Left rail & conversation list glass
-  bubble_opacity: number; // Chat bubbles glass
-  panel_opacity: number; // Drawers & modals glass
-  glass_blur_px: number; // 0 .. 28
-  wallpaper_dim: number; // 0.0 .. 0.72
-  spring_animations: boolean; // Telegram-like fluid spring motion
+  chrome_opacity: number;
+  sidebar_opacity: number;
+  bubble_opacity: number;
+  panel_opacity: number;
+  glass_blur_px: number;
+  wallpaper_dim: number;
+  spring_animations: boolean;
   reduced_motion: boolean;
   compact_bubbles: boolean;
-  font_scale: number; // 0.9 .. 1.2
+  font_scale: number;
   show_right_drawer: boolean;
   owner_display_name: string;
   owner_avatar_data_url: string | null;
+  /** Global notification & chat behavior settings */
+  global_notify_mode: "normal" | "dnd";
+  sound_enabled: boolean;
+  show_notif_preview: boolean;
+  send_on_enter: boolean;
+  burst_merge_ms: number;
+  auto_download_media: boolean;
+  voice_to_text_enabled: boolean;
+  profile_updated_at_ms: number;
+}
+
+export interface OwnerProfileSyncPayload {
+  version: 2;
+  updated_at_ms: number;
+  owner_display_name: string;
+  owner_avatar_data_url: string | null;
+  entity_aliases: Record<string, string>;
+  entity_avatars: Record<string, string>;
+  entity_notify_modes: Record<string, NotifyMode>;
+  pinned_entities: string[];
+  my_contact_ids: string[];
+  removed_contact_ids: string[];
+  hidden_from_messages: string[];
+  custom_stickers: CustomSticker[];
+  theme_mode: ThemeMode;
+  theme_schedule: ThemeSchedule;
+  wallpaper_preset: WallpaperPresetId;
+  chrome_opacity: number;
+  sidebar_opacity: number;
+  bubble_opacity: number;
+  panel_opacity: number;
+  glass_blur_px: number;
+  wallpaper_dim: number;
+  font_scale: number;
+  compact_bubbles: boolean;
+  global_notify_mode: "normal" | "dnd";
+  sound_enabled: boolean;
+  send_on_enter: boolean;
+  burst_merge_ms: number;
 }
 
 export interface StoredAppState {
@@ -262,6 +370,14 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   list_wallpaper_data_url: null,
   entity_wallpapers: {},
   entity_avatars: {},
+  entity_aliases: {},
+  entity_notify_modes: {},
+  pinned_entities: [],
+  my_contact_ids: [],
+  removed_contact_ids: [],
+  hidden_from_messages: [],
+  resolved_titles: {},
+  custom_stickers: [],
   floating_chrome: true,
   chrome_opacity: 0.68,
   sidebar_opacity: 0.62,
@@ -276,6 +392,14 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   show_right_drawer: true,
   owner_display_name: "主人",
   owner_avatar_data_url: null,
+  global_notify_mode: "normal",
+  sound_enabled: true,
+  show_notif_preview: true,
+  send_on_enter: true,
+  burst_merge_ms: 2000,
+  auto_download_media: true,
+  voice_to_text_enabled: false,
+  profile_updated_at_ms: 0,
 };
 
 export const DEFAULT_CONNECTION_PROFILE: ConnectionProfile = {

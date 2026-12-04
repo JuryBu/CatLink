@@ -90,6 +90,31 @@
   --smooth-ease: linear;
 }
 
+:root[data-spring-animations="false"] {
+  --spring-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Global font-scale aware utility classes consumed by real bubbles, composer & list */
+.catlink-scaled-msg {
+  font-size: calc(13.5px * var(--font-scale));
+  line-height: 1.56;
+}
+
+.catlink-scaled-title {
+  font-size: calc(13px * var(--font-scale));
+}
+
+.catlink-scaled-preview {
+  font-size: calc(11.5px * var(--font-scale));
+}
+
+.catlink-sender-chip {
+  background: rgba(var(--surface-rgb), 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border-subtle);
+}
+
 * {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;
@@ -176,8 +201,8 @@ body,
 }
 
 .catlink-chat-scroll-fade {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 78px), transparent 100%);
-  mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 78px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 92px), transparent calc(100% - 12px));
+  mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 92px), transparent calc(100% - 12px));
 }
 
 .glass-sidebar {

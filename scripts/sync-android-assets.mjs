@@ -24,6 +24,20 @@ function copyTree(from, to) {
   }
 }
 
+function purgeDir(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      purgeDir(full);
+      fs.rmdirSync(full);
+    } else {
+      fs.unlinkSync(full);
+    }
+  }
+}
+
+purgeDir(dstDir);
 fs.rmSync(dstDir, { recursive: true, force: true });
 copyTree(srcDir, dstDir);
 console.log("Synced ui/dist -> android/app/src/main/assets/web");

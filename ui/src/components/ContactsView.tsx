@@ -1,0 +1,1164 @@
+import {
+  Archive,
+  BellOff,
+  BookUser,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Edit3,
+  Folder,
+  FolderOpen,
+  History,
+  MessageCircle,
+  RefreshCw,
+  Search,
+  Server,
+  Sparkles,
+  UserMinus,
+  UserPlus,
+  Users,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { useMemo, useState } from "react";
+import { looksLikeRawConversationId } from "../api/client";
+import type {
+  ConversationSearchHit,
+  DirectoryEntity,
+  UiPersonalization,
+} from "../api/types";
+import {
+  formatHostName,
+  formatMachineName,
+  formatRelativeTimeShort,
+  getDisplayTitle,
+  getEffectiveNotifyMode,
+  hostFilterToApiValue,
+  isEntityInMyContacts,
+} from "../utils/entityHelpers";
+import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
+
+export interface ContactsViewProps {
+  entities: DirectoryEntity[];
+  personalization: UiPersonalization;
+  chattedEntityIds: Set<string>;
+  mutedSet: Set<string>;
+  onOpenConversation: (entityId: string, tempEntity?: DirectoryEntity) => void;
+  onAddToMyContacts: (entityId: string) => void;
+  onRemoveFromMyContacts: (entityId: string) => void;
+  onRenameAlias: (entityId: string, alias: string) => void;
+  onSearchRemote: (params: {
+    q: string;
+    machine_id?: string;
+    host?: string;
+    workspace?: string;
+  }) => Promise<{ supported: boolean; hits: ConversationSearchHit[] }>;
+  onRefreshDirectory: () => Promise<void>;
+}
+
+type ContactsSectionTab = "my" | "shared" | "recent" | "history";
+
+const HOST_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
+
+function normalizeMachineKey(machineId?: string): string {
+  if (!machineId) return "";
+  const low = machineId.toLowerCase();
+  if (low === "development" || low.includes("dev")) return "development";
+  if (low === "training" || low.includes("train")) return "training";
+  return machineId;
+}
+
+function getReadableContactTitle(
+  entity: DirectoryEntity,
+  personalization: UiPersonalization
+): string {
+  const title = getDisplayTitle(entity, personalization);
+  if (!looksLikeRawConversationId(title, entity.conversation_id)) {
+    return title;
+  }
+  const shortTail = (entity.conversation_id || entity.entity_id).replace(/^conv:[^:]+:/, "").slice(0, 8);
+  const host = formatHostName(entity.host);
+  const machine = entity.machine_id ? formatMachineName(entity.machine_id) : "";
+  if (entity.workspace) return `${entity.workspace} · ${shortTail}`;
+  if (machine || host) return `${[machine, host].filter(Boolean).join(" ")} · ${shortTail}`;
+  return `会话 ${shortTail}`;
+}
+
+export function ContactsView({
+  entities,
+  personalization,
+  chattedEntityIds,
+  mutedSet,
+  onOpenConversation,
+  onAddToMyContacts,
+  onRemoveFromMyContacts,
+  onRenameAlias,
+  onSearchRemote,
+  onRefreshDirectory,
+}: ContactsViewProps) {
+  const [activeSection, setActiveSection] = useState<ContactsSectionTab>("my");
+  const [query, setQuery] = useState("");
+  const [machineFilter, setMachineFilter] = useState<string>("all");
+  const [hostFilter, setHostFilter] = useState<string>("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+
+  const [refreshing, setRefreshing] = useState(false);
+  const [searchingRemote, setSearchingRemote] = useState(false);
+  const [remoteSearchedQuery, setRemoteSearchedQuery] = useState<string | null>(null);
+  const [remoteSupported, setRemoteSupported] = useState<boolean | null>(null);
+  const [remoteHits, setRemoteHits] = useState<ConversationSearchHit[]>([]);
+
+  const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
+  const [renameTarget, setRenameTarget] = useState<DirectoryEntity | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  const entityAvatars = personalization.entity_avatars || {};
+
+  const chatableEntities = useMemo(
+    () => entities.filter((e) => e.kind !== "inbox" && e.kind !== "board"),
+    [entities]
+  );
+
+  const machineOptions = useMemo(() => {
+    const set = new Set<string>(["development", "training"]);
+    for (const e of chatableEntities) {
+      const k = normalizeMachineKey(e.machine_id);
+      if (k) set.add(k);
+    }
+    return ["all", ...Array.from(set)];
+  }, [chatableEntities]);
+
+  const workspaceOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of chatableEntities) {
+      const ws = (e.workspace || e.group || "").trim();
+      if (ws) set.add(ws);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [chatableEntities]);
+
+  const matchesFilters = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (e: DirectoryEntity) => {
+      if (machineFilter !== "all" && normalizeMachineKey(e.machine_id) !== machineFilter) {
+        return false;
+      }
+      if (hostFilter !== "all" && formatHostName(e.host) !== hostFilter) {
+        return false;
+      }
+      if (workspaceFilter !== "all") {
+        const ws = (e.workspace || e.group || "").trim() || "未分组工作区";
+        if (ws !== workspaceFilter) return false;
+      }
+      if (!q) return true;
+      const readable = getReadableContactTitle(e, personalization).toLowerCase();
+      return (
+        readable.includes(q) ||
+        e.title.toLowerCase().includes(q) ||
+        e.entity_id.toLowerCase().includes(q) ||
+        (e.workspace || "").toLowerCase().includes(q) ||
+        (e.group || "").toLowerCase().includes(q) ||
+        (e.note || "").toLowerCase().includes(q) ||
+        (e.last_preview || "").toLowerCase().includes(q) ||
+        formatMachineName(e.machine_id).toLowerCase().includes(q) ||
+        formatHostName(e.host).toLowerCase().includes(q)
+      );
+    };
+  }, [query, machineFilter, hostFilter, workspaceFilter, personalization]);
+
+  const sortByRecent = (list: DirectoryEntity[]) =>
+    [...list].sort((a, b) => {
+      const onlineDiff = Number(Boolean(b.online || b.running)) - Number(Boolean(a.online || a.running));
+      if (onlineDiff !== 0) return onlineDiff;
+      const tDiff = (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+      if (tDiff !== 0) return tDiff;
+      return getReadableContactTitle(a, personalization).localeCompare(
+        getReadableContactTitle(b, personalization),
+        "zh-CN"
+      );
+    });
+
+  const myContacts = useMemo(
+    () =>
+      sortByRecent(
+        chatableEntities.filter(
+          (e) => isEntityInMyContacts(e, personalization, chattedEntityIds) && matchesFilters(e)
+        )
+      ),
+    [chatableEntities, personalization, chattedEntityIds, matchesFilters]
+  );
+
+  const sharedContactsGrouped = useMemo(() => {
+    const list = sortByRecent(
+      chatableEntities.filter((e) => e.source_kind === "shared_contact" && matchesFilters(e))
+    );
+    const groups = new Map<string, DirectoryEntity[]>();
+    for (const item of list) {
+      const key = (item.group || "双机共有维护分组").trim();
+      const arr = groups.get(key) || [];
+      arr.push(item);
+      groups.set(key, arr);
+    }
+    return {
+      total: list.length,
+      groups: Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0], "zh-CN")),
+    };
+  }, [chatableEntities, matchesFilters, personalization]);
+
+  const recentLiveTree = useMemo(() => {
+    const candidates = chatableEntities.filter((e) => {
+      if (!matchesFilters(e)) return false;
+      return (
+        e.source_kind === "recent_live" ||
+        Boolean(e.running) ||
+        Boolean(e.online) ||
+        Boolean(e.workspace || e.group) ||
+        Boolean(e.last_activity_ms)
+      );
+    });
+    const sorted = sortByRecent(candidates);
+
+    const byMachine = new Map<string, Map<string, DirectoryEntity[]>>();
+    for (const item of sorted) {
+      const mKey = normalizeMachineKey(item.machine_id) || "other";
+      const wsKey = (item.workspace || item.group || "").trim() || "未分组工作区";
+      let wsMap = byMachine.get(mKey);
+      if (!wsMap) {
+        wsMap = new Map<string, DirectoryEntity[]>();
+        byMachine.set(mKey, wsMap);
+      }
+      const arr = wsMap.get(wsKey) || [];
+      arr.push(item);
+      wsMap.set(wsKey, arr);
+    }
+
+    const machineOrder = (m: string) =>
+      m === "development" ? 0 : m === "training" ? 1 : 2;
+
+    const tree = Array.from(byMachine.entries())
+      .sort((a, b) => machineOrder(a[0]) - machineOrder(b[0]) || a[0].localeCompare(b[0]))
+      .map(([machineId, wsMap]) => ({
+        machineId,
+        machineLabel: machineId === "other" ? "其它来源" : formatMachineName(machineId),
+        workspaces: Array.from(wsMap.entries()).sort((a, b) => {
+          if (a[0] === "未分组工作区") return 1;
+          if (b[0] === "未分组工作区") return -1;
+          const aLatest = a[1][0]?.last_activity_ms || 0;
+          const bLatest = b[1][0]?.last_activity_ms || 0;
+          return bLatest - aLatest;
+        }),
+        count: Array.from(wsMap.values()).reduce((sum, items) => sum + items.length, 0),
+      }));
+
+    return { total: sorted.length, tree };
+  }, [chatableEntities, matchesFilters, personalization]);
+
+  const historyBindings = useMemo(() => {
+    const q = query.trim();
+    const list = chatableEntities.filter((e) => {
+      if (!matchesFilters(e)) return false;
+      if (q) return true;
+      return e.source_kind === "binding" || !e.source_kind;
+    });
+    return sortByRecent(list);
+  }, [chatableEntities, matchesFilters, query, personalization]);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefreshDirectory();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleTriggerRemoteSearch = async () => {
+    const trimmed = query.trim();
+    setSearchingRemote(true);
+    setActiveSection("history");
+    try {
+      const res = await onSearchRemote({
+        q: trimmed,
+        machine_id: machineFilter !== "all" ? machineFilter : undefined,
+        host: hostFilterToApiValue(hostFilter),
+        workspace:
+          workspaceFilter !== "all" && workspaceFilter !== "未分组工作区"
+            ? workspaceFilter
+            : undefined,
+      });
+      setRemoteSearchedQuery(trimmed || "(全机条件筛选)");
+      setRemoteSupported(res.supported);
+      setRemoteHits(res.hits || []);
+    } finally {
+      setSearchingRemote(false);
+    }
+  };
+
+  const handleOpenHit = (hit: ConversationSearchHit) => {
+    const existing = entities.find((e) => e.entity_id === hit.entity_id);
+    if (existing) {
+      onOpenConversation(existing.entity_id, existing);
+      return;
+    }
+    const tempEntity: DirectoryEntity = {
+      entity_id: hit.entity_id,
+      conversation_id: hit.conversation_id,
+      title: hit.title || hit.conversation_id,
+      kind: "conversation",
+      machine_id: hit.machine_id,
+      host: hit.host,
+      workspace: hit.workspace,
+      last_preview: hit.snippet,
+      last_activity_ms: hit.last_activity_ms,
+      source_kind: hit.source_kind || "recent_live",
+      online: undefined,
+    };
+    onOpenConversation(hit.entity_id, tempEntity);
+  };
+
+  const toggleCollapse = (key: string) => {
+    setCollapsedNodes((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const openRename = (entity: DirectoryEntity) => {
+    setRenameTarget(entity);
+    setRenameDraft(personalization.entity_aliases?.[entity.entity_id] || "");
+  };
+
+  const submitRename = () => {
+    if (!renameTarget) return;
+    onRenameAlias(renameTarget.entity_id, renameDraft.trim());
+    setRenameTarget(null);
+  };
+
+  const hasActiveFilter =
+    query.trim().length > 0 ||
+    machineFilter !== "all" ||
+    hostFilter !== "all" ||
+    workspaceFilter !== "all" ||
+    remoteSearchedQuery !== null;
+
+  const renderEntityCard = (
+    entity: DirectoryEntity,
+    options?: { compact?: boolean; showGroupBadge?: boolean }
+  ) => {
+    const title = getReadableContactTitle(entity, personalization);
+    const inMy = isEntityInMyContacts(entity, personalization, chattedEntityIds);
+    const notifyMode = getEffectiveNotifyMode(entity.entity_id, personalization, mutedSet);
+    const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[entity.entity_id]);
+    const mTag = entity.machine_id ? formatMachineName(entity.machine_id) : null;
+    const hTag = formatHostName(entity.host);
+
+    return (
+      <div
+        key={entity.entity_id}
+        className={`rounded-2xl transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+          options?.compact ? "p-2.5" : "p-3"
+        }`}
+        style={{
+          background: "rgba(var(--surface-rgb), 0.44)",
+          border: "1px solid var(--border-subtle)",
+        }}
+      >
+        <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+          {/* Avatar */}
+          <div
+            className="relative w-10 h-10 rounded-full shrink-0 flex items-center justify-center font-semibold text-[14px]"
+            style={{
+              background: customAvatar ? "transparent" : "var(--accent-soft)",
+              color: "var(--accent-strong)",
+            }}
+          >
+            {customAvatar ? (
+              <img
+                src={customAvatar}
+                alt={title}
+                className="w-10 h-10 rounded-full object-cover"
+              />
+            ) : (
+              title.slice(0, 1).toUpperCase()
+            )}
+            {(entity.online || entity.running) && (
+              <span
+                className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
+                style={{
+                  background: "var(--ok)",
+                  borderColor: "rgba(var(--surface-rgb), 0.92)",
+                }}
+              />
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-semibold text-[13px] truncate max-w-full">{title}</span>
+              {notifyMode === "quiet" && (
+                <span title="免打扰" className="opacity-60">
+                  <BellOff className="w-3 h-3" />
+                </span>
+              )}
+              {notifyMode === "assistant" && (
+                <span title="收录消息助手" className="opacity-65">
+                  <Archive className="w-3 h-3" />
+                </span>
+              )}
+              {notifyMode === "mute" && (
+                <span title="已静音" className="opacity-65">
+                  <VolumeX className="w-3 h-3" />
+                </span>
+              )}
+              {entity.last_activity_ms ? (
+                <span className="text-[10.5px] opacity-60 tabular-nums flex items-center gap-0.5">
+                  <Clock className="w-2.5 h-2.5" />
+                  {formatRelativeTimeShort(entity.last_activity_ms)}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-1 mt-1 flex-wrap">
+              {mTag && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  {mTag}
+                </span>
+              )}
+              {hTag && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-85"
+                  style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                >
+                  {hTag}
+                </span>
+              )}
+              {entity.workspace && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80 max-w-[160px] truncate"
+                  style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                  title={entity.workspace}
+                >
+                  {entity.workspace}
+                </span>
+              )}
+              {options?.showGroupBadge && entity.group && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{ background: "rgba(18, 184, 134, 0.14)", color: "var(--ok)" }}
+                >
+                  {entity.group}
+                </span>
+              )}
+            </div>
+
+            {(entity.note || entity.last_preview) && (
+              <p
+                className="text-[11.5px] truncate mt-1"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {entity.note || entity.last_preview}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Action buttons */}
+        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+          <button
+            type="button"
+            onClick={() => openRename(entity)}
+            title="修改备注名"
+            className="spring-btn p-1.5 rounded-xl cursor-pointer opacity-75 hover:opacity-100"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.5)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+          </button>
+
+          {inMy ? (
+            <button
+              type="button"
+              onClick={() => onRemoveFromMyContacts(entity.entity_id)}
+              title="移出我的通讯录"
+              className="spring-btn px-2 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 cursor-pointer opacity-80 hover:opacity-100"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.5)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <UserMinus className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">移出</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onAddToMyContacts(entity.entity_id)}
+              title="加入我的通讯录"
+              className="spring-btn px-2 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+              style={{
+                background: "rgba(18, 184, 134, 0.16)",
+                color: "var(--ok)",
+              }}
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>加通讯录</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onOpenConversation(entity.entity_id, entity)}
+            className="spring-btn px-3 py-1.5 rounded-xl text-[11.5px] font-medium flex items-center gap-1 cursor-pointer"
+            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>发消息</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const SECTION_TABS: Array<{
+    id: ContactsSectionTab;
+    label: string;
+    count: number;
+    Icon: typeof BookUser;
+  }> = [
+    { id: "my", label: "我的通讯录", count: myContacts.length, Icon: BookUser },
+    { id: "shared", label: "双机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
+    { id: "recent", label: "各机器最近对话", count: recentLiveTree.total, Icon: Server },
+    {
+      id: "history",
+      label: "历史通信与检索",
+      count: remoteHits.length > 0 ? remoteHits.length : historyBindings.length,
+      Icon: History,
+    },
+  ];
+
+  return (
+    <main
+      className="catlink-mobile-list-fade flex-1 overflow-y-auto px-3 sm:px-5 md:px-6 pb-28 md:pb-6 min-w-0"
+      style={{ paddingTop: "calc(14px + var(--safe-top))" }}
+    >
+      <div className="max-w-5xl mx-auto space-y-4">
+        {/* Top Banner */}
+        <div className="glass-panel rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-[17px] font-bold flex items-center gap-2">
+              <BookUser className="w-5 h-5 shrink-0" style={{ color: "var(--accent)" }} />
+              <span className="truncate">通讯录与全机对话目录</span>
+            </h1>
+            <p className="text-[12px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
+              按机器、宿主端与工作区秒找任意新老对话；常用伙伴收进「我的通讯录」，主消息页从此清清爽爽。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className="text-[11px] font-medium px-2.5 py-1 rounded-full tabular-nums"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.45)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              已同步 {chatableEntities.length} 个会话
+            </span>
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+              className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              <span>刷新目录</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Multi-dimensional filter & remote fuzzy search console */}
+        <section className="glass-panel rounded-[24px] p-3.5 sm:p-4 space-y-3">
+          {/* Search Bar + Remote Search CTA */}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div className="glass-chrome flex-1 flex items-center gap-2 px-3.5 py-2 rounded-2xl min-w-0">
+              <Search className="w-4 h-4 opacity-65 shrink-0" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (activeSection === "history") {
+                      void handleTriggerRemoteSearch();
+                    }
+                  }
+                }}
+                placeholder="输入对话标题、备注名、工作区或记忆正文关键词..."
+                className="w-full min-w-0 bg-transparent outline-none text-[13px] selectable-text placeholder:opacity-55"
+                style={{ color: "var(--text-primary)" }}
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setRemoteSearchedQuery(null);
+                    setRemoteHits([]);
+                    setRemoteSupported(null);
+                  }}
+                  aria-label="清空搜索"
+                  className="opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={searchingRemote}
+              onClick={() => void handleTriggerRemoteSearch()}
+              className="spring-btn px-4 py-2 rounded-2xl text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+            >
+              {searchingRemote ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              <span>全机模糊搜新老对话</span>
+            </button>
+          </div>
+
+          {/* 3-dimensional filters: Machine + Host + Workspace */}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+            {/* Machine */}
+            <div className="md:col-span-4 flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-medium opacity-65 shrink-0">机器</span>
+              {machineOptions.map((m) => {
+                const active = machineFilter === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMachineFilter(m)}
+                    className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                    style={{
+                      background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.42)",
+                      color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {m === "all" ? "全部机器" : formatMachineName(m)}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Host */}
+            <div className="md:col-span-5 flex items-center gap-1 flex-wrap">
+              <span className="text-[11px] font-medium opacity-65 shrink-0 mr-0.5">宿主</span>
+              {HOST_OPTIONS.map((h) => {
+                const active = hostFilter === h;
+                return (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => setHostFilter(h)}
+                    className="spring-btn px-2 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                    style={{
+                      background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.42)",
+                      color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {h === "all" ? "全部端" : h}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Workspace dropdown */}
+            <div className="md:col-span-3 flex items-center gap-1.5 min-w-0">
+              <Folder className="w-3.5 h-3.5 opacity-65 shrink-0" />
+              <select
+                value={workspaceFilter}
+                onChange={(e) => setWorkspaceFilter(e.target.value)}
+                className="flex-1 min-w-0 px-2.5 py-1 rounded-xl text-[11.5px] outline-none cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.78)",
+                  color: "var(--text-primary)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <option value="all">全部工作区（{workspaceOptions.length}）</option>
+                {workspaceOptions.map((ws) => (
+                  <option key={ws} value={ws}>
+                    {ws}
+                  </option>
+                ))}
+                <option value="未分组工作区">未分组工作区</option>
+              </select>
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setMachineFilter("all");
+                    setHostFilter("all");
+                    setWorkspaceFilter("all");
+                    setRemoteSearchedQuery(null);
+                    setRemoteHits([]);
+                    setRemoteSupported(null);
+                  }}
+                  title="重置所有筛选"
+                  className="spring-btn px-2 py-1 rounded-xl text-[11px] opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                  style={{ background: "rgba(var(--surface-rgb), 0.42)" }}
+                >
+                  重置
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 4 Section Tabs */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          {SECTION_TABS.map(({ id, label, count, Icon }) => {
+            const active = activeSection === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveSection(id)}
+                className="spring-btn shrink-0 flex items-center gap-1.5 px-3.5 py-2 rounded-full text-[12px] font-medium cursor-pointer"
+                style={{
+                  background: active ? "var(--accent)" : "rgba(var(--surface-elevated-rgb), 0.62)",
+                  color: active ? "var(--accent-text)" : "var(--text-primary)",
+                  border: active ? "1px solid transparent" : "1px solid var(--border-color)",
+                }}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+                <span
+                  className="px-1.5 py-[1px] rounded-full text-[10px] font-semibold tabular-nums"
+                  style={{
+                    background: active ? "rgba(255,255,255,0.22)" : "rgba(var(--surface-rgb), 0.65)",
+                  }}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Section 1: My Contacts */}
+        {activeSection === "my" && (
+          <section className="glass-panel rounded-[24px] p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[13.5px] font-semibold">我的通讯录</div>
+                <div className="text-[11px] opacity-70">
+                  自动收拢双机共有维护对话、与你聊过天的伙伴以及手动添加的常用会话。
+                </div>
+              </div>
+            </div>
+            {myContacts.length === 0 ? (
+              <div className="py-10 text-center space-y-2 opacity-75">
+                <BookUser className="w-6 h-6 mx-auto opacity-60" />
+                <div className="text-[13px] font-medium">暂无匹配的常用联系人</div>
+                <p className="text-[11.5px]">
+                  可切换至「双机共有通讯录」或「各机器最近对话」挑选并加入。
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {myContacts.map((entity) => renderEntityCard(entity, { showGroupBadge: true }))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Section 2: Dual-Machine Shared Contacts */}
+        {activeSection === "shared" && (
+          <section className="glass-panel rounded-[24px] p-4 space-y-3">
+            <div>
+              <div className="text-[13.5px] font-semibold">双机共有通讯录</div>
+              <div className="text-[11px] opacity-70">
+                来自跨机共有维护目录的长期主线，按业务分组整理；曾移出的会话可随时一键加回「我的通讯录」。
+              </div>
+            </div>
+            {sharedContactsGrouped.groups.length === 0 ? (
+              <div className="py-10 text-center space-y-2 opacity-75">
+                <Users className="w-6 h-6 mx-auto opacity-60" />
+                <div className="text-[13px] font-medium">当前筛选下暂无双机共有通讯录条目</div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {sharedContactsGrouped.groups.map(([groupName, items]) => {
+                  const key = `shared:${groupName}`;
+                  const collapsed = Boolean(collapsedNodes[key]);
+                  return (
+                    <div
+                      key={groupName}
+                      className="rounded-2xl p-2.5 space-y-2"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.28)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleCollapse(key)}
+                        className="w-full flex items-center justify-between px-1 py-0.5 text-left cursor-pointer"
+                      >
+                        <span className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                          {collapsed ? (
+                            <ChevronRight className="w-4 h-4 opacity-70" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 opacity-70" />
+                          )}
+                          <span>{groupName}</span>
+                        </span>
+                        <span className="text-[11px] opacity-65 tabular-nums">
+                          {items.length} 个会话
+                        </span>
+                      </button>
+                      {!collapsed && (
+                        <div className="space-y-2">
+                          {items.map((entity) => renderEntityCard(entity, { compact: true }))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Section 3: Recent Live Conversations by Machine -> Workspace Tree */}
+        {activeSection === "recent" && (
+          <section className="glass-panel rounded-[24px] p-4 space-y-3">
+            <div>
+              <div className="text-[13.5px] font-semibold">各机器最近对话（按机器 → 工作区折叠）</div>
+              <div className="text-[11px] opacity-70">
+                对齐桌面端侧边栏项目树结构，快速定位开发机与训练机上最近活跃的任意对话。
+              </div>
+            </div>
+            {recentLiveTree.tree.length === 0 ? (
+              <div className="py-10 text-center space-y-2 opacity-75">
+                <Server className="w-6 h-6 mx-auto opacity-60" />
+                <div className="text-[13px] font-medium">暂无匹配的最近活跃对话</div>
+                <p className="text-[11.5px]">
+                  点击右上角「刷新目录」或使用上方「全机模糊搜新老对话」唤醒更多记录。
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {recentLiveTree.tree.map((machineNode) => {
+                  const mKey = `machine:${machineNode.machineId}`;
+                  const mCollapsed = Boolean(collapsedNodes[mKey]);
+                  return (
+                    <div
+                      key={machineNode.machineId}
+                      className="rounded-2xl p-3 space-y-2.5"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.3)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleCollapse(mKey)}
+                        className="w-full flex items-center justify-between text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2">
+                          {mCollapsed ? (
+                            <ChevronRight className="w-4 h-4 opacity-70" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 opacity-70" />
+                          )}
+                          <Server
+                            className="w-4 h-4"
+                            style={{ color: "var(--accent-strong)" }}
+                          />
+                          <span className="font-semibold text-[13.5px]">
+                            {machineNode.machineLabel}
+                          </span>
+                        </div>
+                        <span className="text-[11px] opacity-70 tabular-nums">
+                          {machineNode.workspaces.length} 个工作区 · {machineNode.count} 个对话
+                        </span>
+                      </button>
+
+                      {!mCollapsed && (
+                        <div className="space-y-2 pl-1 sm:pl-3">
+                          {machineNode.workspaces.map(([wsName, items]) => {
+                            const wsKey = `ws:${machineNode.machineId}:${wsName}`;
+                            const wsCollapsed = Boolean(collapsedNodes[wsKey]);
+                            return (
+                              <div
+                                key={wsKey}
+                                className="rounded-2xl p-2 space-y-2"
+                                style={{
+                                  background: "rgba(var(--surface-elevated-rgb), 0.36)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleCollapse(wsKey)}
+                                  className="w-full flex items-center justify-between px-1 py-0.5 text-left cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-1.5 text-[12px] font-medium min-w-0">
+                                    {wsCollapsed ? (
+                                      <Folder className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                                    ) : (
+                                      <FolderOpen
+                                        className="w-3.5 h-3.5 shrink-0"
+                                        style={{ color: "var(--accent-strong)" }}
+                                      />
+                                    )}
+                                    <span className="truncate">{wsName}</span>
+                                  </span>
+                                  <span className="text-[10.5px] opacity-65 shrink-0 tabular-nums">
+                                    {items.length}
+                                  </span>
+                                </button>
+                                {!wsCollapsed && (
+                                  <div className="space-y-1.5">
+                                    {items.map((entity) =>
+                                      renderEntityCard(entity, { compact: true })
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Section 4: History Bindings & Remote Full-Machine Fuzzy Search Results */}
+        {activeSection === "history" && (
+          <div className="space-y-3">
+            {/* Remote Search Results Card */}
+            {remoteSearchedQuery !== null && (
+              <section className="glass-panel rounded-[24px] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                    <span className="text-[13.5px] font-semibold">
+                      跨机模糊检索结果 ·「{remoteSearchedQuery}」
+                    </span>
+                  </div>
+                  {remoteSupported === true && (
+                    <span
+                      className="text-[11px] font-medium px-2.5 py-0.5 rounded-full tabular-nums"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                    >
+                      命中 {remoteHits.length} 条对话
+                    </span>
+                  )}
+                </div>
+
+                {remoteSupported === false ? (
+                  <div
+                    className="p-3 rounded-2xl text-[12px] leading-relaxed"
+                    style={{
+                      background: "rgba(229, 153, 24, 0.14)",
+                      border: "1px solid rgba(229, 153, 24, 0.28)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    后端全文检索升级中，当前已为你精准筛选本机已同步对话（详见下方匹配列表）。
+                  </div>
+                ) : remoteHits.length === 0 ? (
+                  <div className="py-6 text-center text-[12px] opacity-75">
+                    未在全机历史索引中命中相关正文或标题，试试换个关键词或放宽机器/宿主筛选。
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {remoteHits.map((hit) => (
+                      <div
+                        key={`${hit.entity_id}:${hit.conversation_id}`}
+                        className="p-3 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.46)",
+                          border: "1px solid var(--border-color)",
+                        }}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-[13px] truncate">
+                              {hit.title || hit.conversation_id}
+                            </span>
+                            {hit.last_activity_ms ? (
+                              <span className="text-[10.5px] opacity-60 tabular-nums">
+                                {formatRelativeTimeShort(hit.last_activity_ms)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span
+                              className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                              style={{
+                                background: "var(--accent-soft)",
+                                color: "var(--accent-strong)",
+                              }}
+                            >
+                              {formatMachineName(hit.machine_id)}
+                            </span>
+                            {hit.host && (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                              >
+                                {formatHostName(hit.host)}
+                              </span>
+                            )}
+                            {hit.workspace && (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80 truncate max-w-[180px]"
+                                style={{ background: "rgba(var(--surface-rgb), 0.44)" }}
+                              >
+                                {hit.workspace}
+                              </span>
+                            )}
+                          </div>
+                          {hit.snippet && (
+                            <p
+                              className="text-[11.5px] leading-relaxed line-clamp-2 px-2.5 py-1.5 rounded-xl"
+                              style={{
+                                background: "rgba(var(--surface-elevated-rgb), 0.48)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {hit.snippet}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenHit(hit)}
+                          className="spring-btn px-3.5 py-1.5 rounded-xl text-[12px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 self-end sm:self-center"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>拉进聊天</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Local History / Binding Directory */}
+            <section className="glass-panel rounded-[24px] p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[13.5px] font-semibold">
+                    {query.trim()
+                      ? `本机已同步匹配对话（${historyBindings.length} 条）`
+                      : "历史通信与未归类绑定"}
+                  </div>
+                  <div className="text-[11px] opacity-70">
+                    平时不打扰主消息页的历史绑定均静默收纳在此，可随时改备注名、加入通讯录或直接开聊。
+                  </div>
+                </div>
+              </div>
+              {historyBindings.length === 0 ? (
+                <div className="py-8 text-center text-[12px] opacity-75">
+                  当前筛选条件下暂无历史绑定记录。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {historyBindings.map((entity) => renderEntityCard(entity, { compact: true }))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </div>
+
+      {/* Inline remark rename modal */}
+      {renameTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 backdrop-blur-[3px]"
+          onClick={() => setRenameTarget(null)}
+        >
+          <div
+            className="anim-pop glass-panel w-full max-w-[350px] rounded-[22px] p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold text-[14px]">修改备注名</div>
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="p-1 rounded-full opacity-65 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-[11px] opacity-70 truncate">
+              原始标题：{renameTarget.title || renameTarget.entity_id}
+            </div>
+            <input
+              type="text"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitRename();
+                } else if (e.key === "Escape") {
+                  setRenameTarget(null);
+                }
+              }}
+              placeholder="输入顺手的备注名（留空恢复默认）"
+              className="w-full px-3 py-2 rounded-xl text-[13px] outline-none selectable-text"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.55)",
+                border: "1px solid var(--border-color)",
+                color: "var(--text-primary)",
+              }}
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="spring-btn px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.45)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={submitRename}
+                className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                保存备注
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}

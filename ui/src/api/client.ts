@@ -1,12 +1,16 @@
 import { detectPlatform, getAndroidLocalBridgeUrl } from "./platform";
+import { hostFilterToApiValue, looksLikeRawConversationId as isRawId } from "../utils/entityHelpers";
 import type {
   BackendStorageStats,
   BoardPostItem,
   BundleRef,
   CleanMessageView,
   ConnectionProfile,
+  ConversationSearchHit,
   DirectoryEntity,
+  DirectorySourceKind,
   GatewayStatusSnapshot,
+  OwnerProfileSyncPayload,
   PairingQrPayload,
   StateTrackEntry,
 } from "./types";
@@ -24,6 +28,8 @@ export interface GatewayRealtimeEvent {
     | "message"
     | "owner_notification"
     | "state_update"
+    | "presence_update"
+    | "profile_sync"
     | "topology_updated"
     | "drain_notice"
     | "peer_presence"
@@ -35,6 +41,8 @@ export interface GatewayRealtimeEvent {
     | "subscribed"
     | "native_status"
     | "open_entity"
+    | "open_pairing_uri"
+    | "bridge_ready"
     | string;
   data?: unknown;
 }
@@ -46,31 +54,82 @@ interface RawDirectoryResponse {
     inbox?: Array<Record<string, unknown>>;
     boards?: Array<Record<string, unknown>>;
     conversations?: Array<Record<string, unknown>>;
+    recent?: Array<Record<string, unknown>>;
     devices?: Array<Record<string, unknown>>;
   };
   ring_summaries?: Array<Record<string, unknown>>;
   entities?: DirectoryEntity[];
 }
 
+export function looksLikeRawConversationId(title: string, convId?: string): boolean {
+  return isRawId(title, convId);
+}
+
+function inferSourceKind(
+  raw: Record<string, unknown>,
+  fallbackKind: DirectoryEntity["kind"]
+): DirectorySourceKind {
+  const explicit = raw.source_kind ?? raw.source;
+  if (
+    explicit === "shared_contact" ||
+    explicit === "recent_live" ||
+    explicit === "binding" ||
+    explicit === "board" ||
+    explicit === "inbox"
+  ) {
+    return explicit;
+  }
+  if (fallbackKind === "inbox") return "inbox";
+  if (fallbackKind === "board") return "board";
+  if (raw.alias || raw.group || raw.note) return "shared_contact";
+  if (raw.running === true || raw.online === true || raw.workspace) return "recent_live";
+  return "binding";
+}
+
 function normalizeDirectoryItem(
   raw: Record<string, unknown>,
   fallbackKind: DirectoryEntity["kind"]
 ): DirectoryEntity {
-  const lastMsg = raw.last_message as { body?: string; created_at_ms?: number } | null | undefined;
+  const lastMsg = raw.last_message as {
+    body?: string;
+    created_at_ms?: number;
+    sender_display?: { title?: string; host?: string; machine_id?: string };
+  } | null | undefined;
   const entityId = String(
     raw.entity_id ??
       (raw.board_id ? `board:${raw.machine_id ?? "development"}:${raw.board_id}` : raw.conversation_id ?? "")
   );
+  const convId = raw.conversation_id ? String(raw.conversation_id) : undefined;
+  let title = String(raw.title ?? raw.name ?? entityId);
+  if (
+    looksLikeRawConversationId(title, convId) &&
+    lastMsg?.sender_display?.title &&
+    !looksLikeRawConversationId(lastMsg.sender_display.title, convId) &&
+    lastMsg.sender_display.title !== "主人"
+  ) {
+    title = lastMsg.sender_display.title;
+  }
+
   return {
     entity_id: entityId,
-    title: String(raw.title ?? raw.name ?? entityId),
+    title,
     kind: (raw.kind as DirectoryEntity["kind"]) || fallbackKind,
     machine_id: raw.machine_id ? String(raw.machine_id) : undefined,
     host: raw.host ? String(raw.host) : undefined,
-    conversation_id: raw.conversation_id ? String(raw.conversation_id) : undefined,
+    surface: raw.surface ? String(raw.surface) : undefined,
+    conversation_id: convId,
     board_id: raw.board_id ? String(raw.board_id) : undefined,
-    online: raw.online !== undefined ? Boolean(raw.online) : Boolean(raw.running),
-    running: raw.running !== undefined ? Boolean(raw.running) : undefined,
+    workspace: raw.workspace
+      ? String(raw.workspace)
+      : raw.project_name
+        ? String(raw.project_name)
+        : undefined,
+    group: raw.group ? String(raw.group) : undefined,
+    alias: raw.alias ? String(raw.alias) : undefined,
+    note: raw.note ? String(raw.note) : undefined,
+    source_kind: inferSourceKind(raw, fallbackKind),
+    online: raw.online !== undefined && raw.online !== null ? Boolean(raw.online) : Boolean(raw.running),
+    running: raw.running !== undefined && raw.running !== null ? Boolean(raw.running) : undefined,
     muted: Boolean(raw.muted),
     pinned: Boolean(raw.pinned),
     unread_count: Number(raw.unread_count ?? 0) || 0,
@@ -86,9 +145,11 @@ function normalizeDirectoryItem(
     last_activity_ms:
       typeof raw.last_activity_ms === "number"
         ? raw.last_activity_ms
-        : typeof lastMsg?.created_at_ms === "number"
-          ? lastMsg.created_at_ms
-          : undefined,
+        : typeof raw.last_active_at_ms === "number"
+          ? raw.last_active_at_ms
+          : typeof lastMsg?.created_at_ms === "number"
+            ? lastMsg.created_at_ms
+            : undefined,
   };
 }
 
@@ -107,8 +168,16 @@ export class CatLinkGatewayClient {
   }
 
   updateProfile(profile: ConnectionProfile): void {
+    const prevBase = this.getEffectiveBaseUrl();
+    const prevToken = this.profile.auth_token.trim();
+    const prevEndpointsSig = JSON.stringify(this.profile.endpoints);
     this.profile = profile;
-    if (detectPlatform() !== "android") {
+    const nextBase = this.getEffectiveBaseUrl();
+    const nextToken = this.profile.auth_token.trim();
+    const nextEndpointsSig = JSON.stringify(this.profile.endpoints);
+    const transportChanged =
+      prevBase !== nextBase || prevToken !== nextToken || prevEndpointsSig !== nextEndpointsSig;
+    if (detectPlatform() !== "android" && transportChanged) {
       this.disconnectWs();
       if (this.hasCredentials()) {
         this.connectRealtime();
@@ -209,7 +278,7 @@ export class CatLinkGatewayClient {
       };
 
       ws.onmessage = (msg) => {
-        if (typeof msg.data !== "string") return;
+        if (this.ws !== ws || typeof msg.data !== "string") return;
         try {
           const parsed = JSON.parse(msg.data) as GatewayRealtimeEvent;
           this.emitEvent(parsed);
@@ -219,13 +288,13 @@ export class CatLinkGatewayClient {
       };
 
       ws.onerror = () => {
+        if (this.ws !== ws) return;
         this.emitConn(false, "连接波动，正在重连...");
       };
 
       ws.onclose = () => {
-        if (this.ws === ws) {
-          this.ws = null;
-        }
+        if (this.ws !== ws) return;
+        this.ws = null;
         this.clearPing();
         if (!this.disposed) {
           this.emitConn(false, "连接断开，准备重连...");
@@ -253,12 +322,17 @@ export class CatLinkGatewayClient {
       this.reconnectTimer = null;
     }
     if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.onclose = null;
       try {
-        this.ws.close(1000, "client_reset");
+        old.close(1000, "client_reset");
       } catch {
         // ignore
       }
-      this.ws = null;
     }
   }
 
@@ -296,9 +370,19 @@ export class CatLinkGatewayClient {
         body,
         signal: controller.signal,
       });
-      const json = (await resp.json()) as GatewayEnvelope<T>;
-      if (!resp.ok || !json.ok) {
-        throw new Error(json.error_message || json.error_code || `HTTP ${resp.status}`);
+      const rawText = await resp.text();
+      let json: GatewayEnvelope<T> | null = null;
+      try {
+        json = rawText ? (JSON.parse(rawText) as GatewayEnvelope<T>) : null;
+      } catch {
+        json = null;
+      }
+      if (!resp.ok || !json || !json.ok) {
+        const msg =
+          json?.error_message ||
+          json?.error_code ||
+          (resp.status === 401 ? "HTTP 401 UNAUTHORIZED" : `HTTP ${resp.status}`);
+        throw new Error(msg);
       }
       return json.data !== undefined ? json.data : (json as unknown as T);
     } finally {
@@ -327,10 +411,22 @@ export class CatLinkGatewayClient {
           if (!prev) {
             byId.set(item.entity_id, item);
           } else {
+            const prevIsRaw = looksLikeRawConversationId(prev.title, prev.conversation_id);
+            const nextIsRaw = looksLikeRawConversationId(item.title, item.conversation_id);
             byId.set(item.entity_id, {
               ...prev,
               ...item,
-              title: prev.title && prev.title !== prev.entity_id ? prev.title : item.title,
+              title: !nextIsRaw ? item.title : !prevIsRaw ? prev.title : item.title,
+              workspace: item.workspace || prev.workspace,
+              group: item.group || prev.group,
+              alias: item.alias || prev.alias,
+              note: item.note || prev.note,
+              source_kind:
+                prev.source_kind === "shared_contact"
+                  ? "shared_contact"
+                  : item.source_kind === "recent_live"
+                    ? "recent_live"
+                    : prev.source_kind || item.source_kind,
               last_preview: item.last_preview || prev.last_preview,
               last_activity_ms: Math.max(prev.last_activity_ms ?? 0, item.last_activity_ms ?? 0) || undefined,
               unread_count: Math.max(prev.unread_count ?? 0, item.unread_count ?? 0),
@@ -338,7 +434,18 @@ export class CatLinkGatewayClient {
           }
         };
         for (const item of dir.sections?.inbox || []) {
-          upsert(normalizeDirectoryItem(item, "inbox"));
+          const norm = normalizeDirectoryItem(item, "inbox");
+          // Keep system inbox title stable and clear of direct-chat duplicates
+          const lastMsg = item.last_message as { meta?: Record<string, unknown> } | null | undefined;
+          const convMeta = typeof lastMsg?.meta?.conversation_entity === "string" ? lastMsg.meta.conversation_entity : "";
+          const isDuplicatedDirect = Boolean(convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:")));
+          upsert({
+            ...norm,
+            entity_id: "owner:inbox",
+            title: "主人通知收件箱",
+            last_preview: isDuplicatedDirect ? undefined : norm.last_preview,
+            unread_count: isDuplicatedDirect ? 0 : norm.unread_count,
+          });
         }
         for (const item of dir.sections?.boards || []) {
           upsert(normalizeDirectoryItem(item, "board"));
@@ -346,29 +453,50 @@ export class CatLinkGatewayClient {
         for (const item of dir.sections?.conversations || []) {
           upsert(normalizeDirectoryItem(item, "conversation"));
         }
+        for (const item of dir.sections?.recent || []) {
+          upsert(normalizeDirectoryItem({ ...item, source_kind: "recent_live" }, "conversation"));
+        }
         for (const sum of dir.ring_summaries || []) {
-          const eid = String(sum.entity_id ?? "");
-          if (!eid) continue;
-          const inferredKind: DirectoryEntity["kind"] =
-            eid === "owner:inbox" || eid === "P_owner"
-              ? "inbox"
-              : eid.startsWith("L_board") || eid.startsWith("board:")
-                ? "board"
-                : "conversation";
+          const rawEid = String(sum.entity_id ?? "");
+          if (!rawEid) continue;
           const lastMsg = sum.last_message as {
             body?: string;
             created_at_ms?: number;
             from_machine?: string;
+            meta?: Record<string, unknown>;
             sender_display?: { title?: string; host?: string; machine_id?: string };
           } | null | undefined;
+
+          // Normalize P_owner into owner:inbox and skip mirrored direct/board chat previews
+          if (rawEid === "P_owner" || rawEid === "owner:inbox") {
+            const convMeta = typeof lastMsg?.meta?.conversation_entity === "string" ? lastMsg.meta.conversation_entity : "";
+            if (convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))) {
+              continue;
+            }
+            if (!byId.has("owner:inbox")) {
+              upsert({
+                entity_id: "owner:inbox",
+                title: "主人通知收件箱",
+                kind: "inbox",
+                source_kind: "inbox",
+                last_preview: typeof lastMsg?.body === "string" ? lastMsg.body : undefined,
+                last_activity_ms: typeof lastMsg?.created_at_ms === "number" ? lastMsg.created_at_ms : undefined,
+              });
+            }
+            continue;
+          }
+
+          const inferredKind: DirectoryEntity["kind"] =
+            rawEid.startsWith("L_board") || rawEid.startsWith("board:") ? "board" : "conversation";
           const normalized = normalizeDirectoryItem(
             {
               ...sum,
+              entity_id: rawEid,
               title:
                 sum.title ??
                 (lastMsg?.sender_display?.title && lastMsg.sender_display.title !== lastMsg.sender_display.machine_id
                   ? lastMsg.sender_display.title
-                  : eid),
+                  : rawEid),
               machine_id: sum.machine_id ?? lastMsg?.sender_display?.machine_id ?? lastMsg?.from_machine,
               host: sum.host ?? lastMsg?.sender_display?.host,
             },
@@ -402,6 +530,7 @@ export class CatLinkGatewayClient {
               : "conversation",
         machine_id: ent.machine_id,
         host: ent.host,
+        source_kind: "shared_contact",
       });
     }
     for (const peer of contacts.peers || []) {
@@ -412,10 +541,76 @@ export class CatLinkGatewayClient {
           kind: "peer",
           machine_id: peer.machine_id,
           host: peer.host,
+          source_kind: "shared_contact",
         });
       }
     }
     return merged;
+  }
+
+  /**
+   * Optional v1.2 full-machine fuzzy title/content search endpoint backed by communication-core + memory-store.
+   * Gracefully returns supported=false when talking to a v1.1 gateway.
+   */
+  async searchConversations(params: {
+    q: string;
+    machine_id?: string;
+    host?: string;
+    workspace?: string;
+    limit?: number;
+  }): Promise<{ supported: boolean; hits: ConversationSearchHit[] }> {
+    try {
+      const qs = new URLSearchParams();
+      if (params.q.trim()) {
+        qs.set("q", params.q.trim());
+        qs.set("search_body", "1");
+      }
+      if (params.machine_id && params.machine_id !== "all") qs.set("machine_id", params.machine_id);
+      const apiHost = hostFilterToApiValue(params.host);
+      if (apiHost) qs.set("host", apiHost);
+      if (params.workspace && params.workspace !== "all") qs.set("workspace", params.workspace);
+      qs.set("limit", String(params.limit ?? 30));
+      const data = await this.requestJson<{ hits?: ConversationSearchHit[]; items?: ConversationSearchHit[] }>(
+        `/api/v1/conversations/search?${qs.toString()}`,
+        { timeoutMs: 12000 }
+      );
+      return {
+        supported: true,
+        hits: Array.isArray(data.hits) ? data.hits : Array.isArray(data.items) ? data.items : [],
+      };
+    } catch {
+      return { supported: false, hits: [] };
+    }
+  }
+
+  /**
+   * Optional v1.2 encrypted cross-device owner profile sync (remarks, avatars, contacts, prefs).
+   * Gracefully degrades on v1.1 gateways without throwing.
+   */
+  async fetchOwnerProfileSync(): Promise<{ supported: boolean; profile: OwnerProfileSyncPayload | null }> {
+    try {
+      const data = await this.requestJson<{ profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>>(
+        "/api/v1/profile/sync",
+        { timeoutMs: 8000 }
+      );
+      const profile = data.profile || (data.version === 2 ? (data as OwnerProfileSyncPayload) : null);
+      return { supported: true, profile };
+    } catch {
+      return { supported: false, profile: null };
+    }
+  }
+
+  async pushOwnerProfileSync(payload: OwnerProfileSyncPayload): Promise<{ supported: boolean; synced: boolean }> {
+    try {
+      await this.requestJson("/api/v1/profile/sync", {
+        method: "PUT",
+        body: payload,
+        timeoutMs: 10000,
+      });
+      return { supported: true, synced: true };
+    } catch {
+      return { supported: false, synced: false };
+    }
   }
 
   async fetchMessages(params: {
@@ -456,7 +651,13 @@ export class CatLinkGatewayClient {
   async postBoardMessage(
     machineId: string,
     boardId: string,
-    payload: { body: string; mentions?: string[]; file_ids?: string[]; client_post_id?: string }
+    payload: {
+      body: string;
+      mentions?: string[];
+      file_ids?: string[];
+      client_post_id?: string;
+      meta?: Record<string, unknown>;
+    }
   ): Promise<unknown> {
     return this.requestJson(
       `/api/v1/boards/${encodeURIComponent(machineId)}/${encodeURIComponent(boardId)}/posts`,
@@ -465,35 +666,43 @@ export class CatLinkGatewayClient {
   }
 
   async uploadFile(
-    file: File
+    file: File | Blob,
+    explicitName?: string
   ): Promise<{ file_id: string; name: string; mime_type?: string; bytes: number; preview_url?: string }> {
     const base = this.getEffectiveBaseUrl();
     if (!base) throw new Error("尚未配置猫猫连线网关地址");
+    const fileName = explicitName || (file instanceof File ? file.name : `upload-${Date.now()}.bin`);
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 60000);
     try {
       const resp = await fetch(
-        `${base}/api/v1/files/upload?filename=${encodeURIComponent(file.name)}`,
+        `${base}/api/v1/files/upload?filename=${encodeURIComponent(fileName)}`,
         {
           method: "POST",
           headers: {
             Authorization: `Bearer ${this.profile.auth_token.trim()}`,
             "Content-Type": file.type || "application/octet-stream",
-            "X-Filename": encodeURIComponent(file.name),
+            "X-Filename": encodeURIComponent(fileName),
           },
           body: file,
           signal: controller.signal,
         }
       );
-      const json = (await resp.json()) as GatewayEnvelope<{
+      const rawText = await resp.text();
+      let json: GatewayEnvelope<{
         file_id: string;
         name: string;
         mime_type?: string;
         bytes: number;
         preview_url?: string;
-      }>;
-      if (!resp.ok || !json.ok || !json.data) {
-        throw new Error(json.error_message || json.error_code || `上传失败 (${resp.status})`);
+      }> | null = null;
+      try {
+        json = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        json = null;
+      }
+      if (!resp.ok || !json || !json.ok || !json.data) {
+        throw new Error(json?.error_message || json?.error_code || `上传失败 (HTTP ${resp.status})`);
       }
       return json.data;
     } finally {

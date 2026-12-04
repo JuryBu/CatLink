@@ -310,6 +310,23 @@ class RelayPushService : Service() {
             if (entityId.isNotEmpty() && cfg.mutedEntities.contains(entityId)) return
             if (isAppForeground && activeEntityInUi == entityId) return
 
+            // Respect owner's global DND, per-conversation 4-tier notify mode, and lock-screen preview privacy
+            var showPreview = true
+            try {
+                val uiPrefsRaw = store.loadUiPrefs()
+                if (uiPrefsRaw.isNotBlank()) {
+                    val uiPrefs = JSONObject(uiPrefsRaw)
+                    if (uiPrefs.optString("global_notify_mode", "normal") == "dnd") return
+                    showPreview = uiPrefs.optBoolean("show_notif_preview", true)
+                    val modesObj = uiPrefs.optJSONObject("entity_notify_modes")
+                    if (modesObj != null && entityId.isNotEmpty()) {
+                        val mode = modesObj.optString(entityId, "notify")
+                        if (mode != "notify") return
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
             val senderObj = data.optJSONObject("sender_display")
             val senderTitle = senderObj?.optString("title", "")?.ifBlank { fromPeer } ?: fromPeer
             val rawMachine = senderObj?.optString("machine_id", "") ?: data.optString("from_machine", "")
@@ -319,7 +336,11 @@ class RelayPushService : Service() {
                 else -> rawMachine
             }
             val title = if (machineLabel.isNotBlank()) "$senderTitle · $machineLabel" else senderTitle.ifBlank { "猫猫连线新消息" }
-            val body = data.optString("body", "").trim().ifBlank { "[收到图片/文件]" }
+            val body = if (showPreview) {
+                data.optString("body", "").trim().ifBlank { "[收到图片/文件]" }
+            } else {
+                "收到一条新消息"
+            }
 
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -345,6 +366,11 @@ class RelayPushService : Service() {
             nm.notify(notifCounter.incrementAndGet(), notif)
         } catch (_: Exception) {
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        updateServiceStatus("后台保活已达系统配额，下次唤醒自动重连")
+        stopSelf(startId)
     }
 
     private fun dispatchEventToUi(rawJson: String) {

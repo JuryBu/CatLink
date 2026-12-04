@@ -11,8 +11,9 @@ const SKIP_DIRS = new Set([
   "target",
   ".gradle",
   "build",
-  "assets",
 ]);
+
+const SKIP_REL_PREFIXES = ["android/app/src/main/assets/web"];
 
 const SKIP_EXTS = new Set([
   ".png",
@@ -69,13 +70,14 @@ function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
+    const rel = path.relative(root, full).replace(/\\/g, "/");
+    if (SKIP_REL_PREFIXES.some((p) => rel === p || rel.startsWith(`${p}/`))) continue;
     if (entry.isDirectory()) {
       walk(full);
       continue;
     }
     const ext = path.extname(entry.name).toLowerCase();
     if (SKIP_EXTS.has(ext)) continue;
-    const rel = path.relative(root, full).replace(/\\/g, "/");
     if (rel === "scripts/ci/check_public_sanitization.mjs") continue;
 
     let content = "";

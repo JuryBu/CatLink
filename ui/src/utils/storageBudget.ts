@@ -1,6 +1,6 @@
 /**
  * CatCloud-grade memory & storage hygiene:
- * - Zero uncontrolled disk sprawl: wallpapers are downscaled & compressed cleanly in-memory before storing.
+ * - Zero uncontrolled disk sprawl: wallpapers, avatars & stickers are downscaled & compressed cleanly in-memory.
  * - Strict bounded ObjectURL LRU cache for attachment images: evicts and revokes promptly so memory stays flat.
  */
 
@@ -10,13 +10,25 @@ export interface MemoryImageCacheStats {
   approxBytes: number;
 }
 
+/**
+ * Strict raster data URL sanitizer: blocks data:image/svg+xml XSS and arbitrary http(s) SSRF tracking URLs.
+ */
+export function sanitizeRasterImageDataUrl(url: string | null | undefined): string | null {
+  if (!url || typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (/^data:image\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
 export class BoundedObjectUrlCache {
   private readonly maxEntries: number;
   private readonly maxBytes: number;
   private readonly map = new Map<string, { url: string; bytes: number }>();
   private totalBytes = 0;
 
-  constructor(maxEntries = 36, maxBytes = 24 * 1024 * 1024) {
+  constructor(maxEntries = 64, maxBytes = 36 * 1024 * 1024) {
     this.maxEntries = maxEntries;
     this.maxBytes = maxBytes;
   }
@@ -24,7 +36,6 @@ export class BoundedObjectUrlCache {
   get(key: string): string | null {
     const found = this.map.get(key);
     if (!found) return null;
-    // Refresh LRU order
     this.map.delete(key);
     this.map.set(key, found);
     return found.url;
@@ -33,9 +44,10 @@ export class BoundedObjectUrlCache {
   put(key: string, blob: Blob): string {
     const existing = this.map.get(key);
     if (existing) {
-      URL.revokeObjectURL(existing.url);
-      this.totalBytes -= existing.bytes;
+      // Reuse existing live ObjectURL to avoid revoking an actively rendered <img>
       this.map.delete(key);
+      this.map.set(key, existing);
+      return existing.url;
     }
 
     const url = URL.createObjectURL(blob);
@@ -114,9 +126,35 @@ export async function compressImageFileToWallpaperDataUrl(
 }
 
 /**
- * Center-crops and compresses a user-selected image into a crisp square avatar (default 160x160, ~6-12 KB)
- * so setting avatars for dozens of conversations keeps storage footprint tiny.
+ * Interactive crop exporter used by AvatarCropModal:
+ * Draws an exact source rectangle (sx, sy, sw, sh in natural pixels) into a crisp square WebP/JPEG (~6-12 KB).
  */
+export function exportCroppedAvatarDataUrl(
+  img: HTMLImageElement,
+  crop: { sx: number; sy: number; sw: number; sh: number },
+  size = 160,
+  quality = 0.86
+): { dataUrl: string; approxBytes: number } {
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("浏览器不支持 Canvas 裁剪");
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.clearRect(0, 0, size, size);
+  ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, size, size);
+
+  let dataUrl = canvas.toDataURL("image/webp", quality);
+  if (!dataUrl.startsWith("data:image/webp")) {
+    dataUrl = canvas.toDataURL("image/jpeg", quality);
+  }
+  const approxBytes = Math.round((dataUrl.length * 3) / 4);
+  return { dataUrl, approxBytes };
+}
+
 export async function compressImageFileToAvatarDataUrl(
   file: File | Blob,
   size = 160,
@@ -136,21 +174,45 @@ export async function compressImageFileToAvatarDataUrl(
     const crop = Math.min(nw, nh);
     const sx = Math.floor((nw - crop) / 2);
     const sy = Math.floor((nh - crop) / 2);
+    return exportCroppedAvatarDataUrl(img, { sx, sy, sw: crop, sh: crop }, size, quality);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function compressStickerFileToDataUrl(
+  file: File | Blob,
+  maxDimension = 180,
+  quality = 0.82
+): Promise<{ dataUrl: string; approxBytes: number }> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("表情包图片解码失败"));
+      el.src = objectUrl;
+    });
+
+    const nw = Math.max(1, img.naturalWidth || 1);
+    const nh = Math.max(1, img.naturalHeight || 1);
+    const scale = Math.min(1, maxDimension / Math.max(nw, nh));
+    const width = Math.max(1, Math.round(nw * scale));
+    const height = Math.max(1, Math.round(nh * scale));
 
     const canvas = document.createElement("canvas");
-    canvas.width = size;
-    canvas.height = size;
+    canvas.width = width;
+    canvas.height = height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("浏览器不支持 Canvas 裁剪");
-    }
+    if (!ctx) throw new Error("浏览器不支持 Canvas");
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(img, sx, sy, crop, crop, 0, 0, size, size);
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
 
     let dataUrl = canvas.toDataURL("image/webp", quality);
     if (!dataUrl.startsWith("data:image/webp")) {
-      dataUrl = canvas.toDataURL("image/jpeg", quality);
+      dataUrl = canvas.toDataURL("image/png");
     }
     const approxBytes = Math.round((dataUrl.length * 3) / 4);
     return { dataUrl, approxBytes };

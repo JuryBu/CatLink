@@ -39,8 +39,8 @@ export function DevicesPage({ connected, status, onSyncNow }: DevicesPageProps) 
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <div className="max-w-3xl mx-auto space-y-4">
-        <div className="glass-panel rounded-[24px] p-5 flex items-center justify-between gap-3">
-          <div>
+        <div className="glass-panel rounded-[24px] p-5 flex items-center justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
             <h1 className="text-[17px] font-bold flex items-center gap-2">
               <Monitor className="w-5 h-5" style={{ color: "var(--accent)" }} />
               <span>我的设备、多云阵列与二期远控</span>
@@ -61,7 +61,7 @@ export function DevicesPage({ connected, status, onSyncNow }: DevicesPageProps) 
 
         {/* Active Machine & Cloud Topology */}
         <section className="glass-panel rounded-[24px] p-4 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-[13px] font-semibold">在线设备与局域网快道</span>
             <span
               className="text-[11.5px] font-medium px-2.5 py-0.5 rounded-full"
@@ -166,7 +166,7 @@ export function DevicesPage({ connected, status, onSyncNow }: DevicesPageProps) 
           className="glass-panel rounded-[24px] p-5 space-y-2.5"
           style={{ borderStyle: "dashed" }}
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 font-bold text-[14px]">
               <Smartphone className="w-4 h-4" style={{ color: "var(--accent)" }} />
               <span>二期预留：高刷原画远控 & 手机电脑协同</span>

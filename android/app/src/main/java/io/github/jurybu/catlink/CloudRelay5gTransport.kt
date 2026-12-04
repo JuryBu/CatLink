@@ -333,10 +333,27 @@ class CloudRelay5gTransport(
                 return
             }
 
+            if (op == "catlink_profile_sync") {
+                val meta = payloadObj.optJSONObject("meta") ?: return
+                val bodyStr = payloadObj.optString("body", "")
+                val profileJson = try {
+                    if (bodyStr.isNotBlank()) JSONObject(bodyStr) else meta.optJSONObject("profile")
+                } catch (_: Exception) {
+                    null
+                }
+                if (profileJson != null) {
+                    onRealtimeEvent(JSONObject().put("type", "profile_sync").put("data", profileJson).toString())
+                }
+                return
+            }
+
+            val logicalTarget = payloadObj.optJSONObject("meta")?.optString("conversation_entity", targetEntity)
+                ?.ifBlank { targetEntity } ?: targetEntity
+
             val clean = JSONObject()
                 .put("msg_id", msgId)
                 .put("dedupe_key", env.optString("dedupe_key", msgId))
-                .put("target_entity", payloadObj.optJSONObject("meta")?.optString("conversation_entity", targetEntity) ?: targetEntity)
+                .put("target_entity", logicalTarget)
                 .put("from_peer", fromPeer)
                 .put("from_machine", env.optString("from_machine", ""))
                 .put("origin_kind", originKind)
@@ -348,10 +365,11 @@ class CloudRelay5gTransport(
                 .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
                 .put("states", JSONArray())
 
-            if (op == "owner_outbound") {
+            if (op == "owner_outbound" && (logicalTarget == "owner:inbox" || logicalTarget == "P_owner")) {
                 onRealtimeEvent(JSONObject().put("type", "owner_notification").put("data", clean).toString())
+            } else {
+                onRealtimeEvent(JSONObject().put("type", "message").put("data", clean).toString())
             }
-            onRealtimeEvent(JSONObject().put("type", "message").put("data", clean).toString())
         } else if (frameType == 0x12) {
             val st = JSONObject(String(payloadBytes, Charsets.UTF_8))
             onRealtimeEvent(JSONObject().put("type", "state_update").put("data", st).toString())

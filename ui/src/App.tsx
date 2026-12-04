@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CatLinkGatewayClient, type GatewayRealtimeEvent } from "./api/client";
+import { CatLinkGatewayClient, looksLikeRawConversationId, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
+  listenDesktopTrayActions,
   loadStoredState,
   notifyActiveEntityToNative,
+  playSoftNotificationChime,
   pushDesktopNotification,
   readLocalGatewayBootstrap,
   saveStoredState,
@@ -17,22 +19,104 @@ import {
   type BundleRef,
   type CleanMessageView,
   type ConnectionProfile,
+  type CustomSticker,
   type DirectoryEntity,
+  type EntityPresenceState,
   type GatewayStatusSnapshot,
+  type NotifyMode,
+  type OwnerProfileSyncPayload,
   type StateTrackEntry,
+  type ThemeMode,
   type UiPersonalization,
 } from "./api/types";
 import { AppearancePage } from "./components/AppearancePage";
 import { ChatView } from "./components/ChatView";
+import { ContactsView } from "./components/ContactsView";
 import { ConversationList } from "./components/ConversationList";
 import { DevicesPage } from "./components/DevicesPage";
 import { NavRail, type MainNavTab } from "./components/NavRail";
 import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage } from "./components/SettingsPage";
 import { TitleBar } from "./components/TitleBar";
+import {
+  getDisplayTitle,
+  getEffectiveNotifyMode,
+  isEntityInMyContacts,
+} from "./utils/entityHelpers";
 import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pairing";
-import { BoundedObjectUrlCache } from "./utils/storageBudget";
+import { BoundedObjectUrlCache, sanitizeRasterImageDataUrl } from "./utils/storageBudget";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
+
+interface QueuedBurstItem {
+  target_entity_id?: string;
+  body: string;
+  in_reply_to: string | null;
+  file_ids: string[];
+  bundle_ref: BundleRef | null;
+  meta?: Record<string, unknown>;
+}
+
+function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPayload {
+  return {
+    version: 2,
+    updated_at_ms: p.profile_updated_at_ms || Date.now(),
+    owner_display_name: p.owner_display_name,
+    owner_avatar_data_url: sanitizeRasterImageDataUrl(p.owner_avatar_data_url),
+    entity_aliases: p.entity_aliases,
+    entity_avatars: p.entity_avatars,
+    entity_notify_modes: p.entity_notify_modes,
+    pinned_entities: p.pinned_entities,
+    my_contact_ids: p.my_contact_ids,
+    removed_contact_ids: p.removed_contact_ids,
+    hidden_from_messages: p.hidden_from_messages,
+    custom_stickers: p.custom_stickers,
+    theme_mode: p.theme_mode,
+    theme_schedule: p.theme_schedule,
+    wallpaper_preset: p.wallpaper_preset,
+    chrome_opacity: p.chrome_opacity,
+    sidebar_opacity: p.sidebar_opacity,
+    bubble_opacity: p.bubble_opacity,
+    panel_opacity: p.panel_opacity,
+    glass_blur_px: p.glass_blur_px,
+    wallpaper_dim: p.wallpaper_dim,
+    font_scale: p.font_scale,
+    compact_bubbles: p.compact_bubbles,
+    global_notify_mode: p.global_notify_mode,
+    sound_enabled: p.sound_enabled,
+    send_on_enter: p.send_on_enter,
+    burst_merge_ms: p.burst_merge_ms,
+  };
+}
+
+function shouldFilterOutOfInbox(msg: CleanMessageView): boolean {
+  const convEnt =
+    typeof msg.meta?.conversation_entity === "string" ? msg.meta.conversation_entity : "";
+  if (convEnt && convEnt !== "owner:inbox" && (convEnt.startsWith("conv:") || convEnt.startsWith("board:"))) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeAvatarMap(raw: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const safe = sanitizeRasterImageDataUrl(v);
+    if (safe) out[k] = safe;
+  }
+  return out;
+}
+
+function sanitizeStickers(raw: CustomSticker[] | undefined): CustomSticker[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomSticker[] = [];
+  for (const s of raw) {
+    if (!s || typeof s.id !== "string" || typeof s.label !== "string") continue;
+    const safe = sanitizeRasterImageDataUrl(s.data_url);
+    if (safe) out.push({ ...s, data_url: safe });
+  }
+  return out;
+}
 
 export function App() {
   const [booted, setBooted] = useState(false);
@@ -41,7 +125,12 @@ export function App() {
   const [clockTick, setClockTick] = useState(() => Date.now());
 
   const [activeTab, setActiveTab] = useState<MainNavTab>("messages");
-  const [rightDrawerMode, setRightDrawerMode] = useState<"appearance" | "cloud">("appearance");
+  const [settingsSection, setSettingsSection] = useState<
+    "connection" | "notifications" | "general" | "profile" | "storage"
+  >("connection");
+  const [sectionNavNonce, setSectionNavNonce] = useState(0);
+  const [inAssistantView, setInAssistantView] = useState(false);
+  const [rightDrawerMode, setRightDrawerMode] = useState<"session" | "cloud">("session");
   const [connected, setConnected] = useState(false);
   const [connectionDetail, setConnectionDetail] = useState("初始化中...");
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusSnapshot | null>(null);
@@ -50,31 +139,56 @@ export function App() {
   const [mobileInChat, setMobileInChat] = useState(false);
 
   const [messagesByEntity, setMessagesByEntity] = useState<Record<string, CleanMessageView[]>>({});
+  const [presenceByEntity, setPresenceByEntity] = useState<Record<string, EntityPresenceState>>({});
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMoreByEntity, setHasMoreByEntity] = useState<Record<string, boolean>>({});
-  const [sending, setSending] = useState(false);
+  const [sendingCountByEntity, setSendingCountByEntity] = useState<Record<string, number>>({});
+  const [sendErrorByEntity, setSendErrorByEntity] = useState<Record<string, string | null>>({});
+  const [recoveredDraft, setRecoveredDraft] = useState<{
+    entityId: string;
+    text: string;
+    seq: number;
+  } | null>(null);
+  const [queuedBurstCountByEntity, setQueuedBurstCountByEntity] = useState<Record<string, number>>({});
   const [imageCacheBytes, setImageCacheBytes] = useState(0);
   const [backendStorage, setBackendStorage] = useState<BackendStorageStats | null>(null);
+  const [profileSyncStatus, setProfileSyncStatus] = useState<"synced" | "syncing" | "local_only" | "error">(
+    "local_only"
+  );
+  const [lastProfileSyncedAtMs, setLastProfileSyncedAtMs] = useState<number | null>(null);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
-  const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(36, 24 * 1024 * 1024));
+  const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 36 * 1024 * 1024));
+  const inFlightImagesRef = useRef<Map<string, Promise<string>>>(new Map());
   const saveUiTimerRef = useRef<number | null>(null);
+  const profileSyncTimerRef = useRef<number | null>(null);
   const bootstrapRetriedRef = useRef(false);
   const selectedEntityRef = useRef<string | null>(null);
   const connectionRef = useRef<ConnectionProfile>(connection);
+  const personalizationRef = useRef<UiPersonalization>(personalization);
+  const presenceRef = useRef<Record<string, EntityPresenceState>>(presenceByEntity);
+  const entitiesRef = useRef<DirectoryEntity[]>(entities);
+  const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null }>>(
+    new Map()
+  );
+
   selectedEntityRef.current = selectedEntityId;
   connectionRef.current = connection;
+  personalizationRef.current = personalization;
+  presenceRef.current = presenceByEntity;
+  entitiesRef.current = entities;
 
   const resolvedTheme = useMemo(
     () => resolveThemeBySchedule(personalization.theme_mode, personalization.theme_schedule, new Date(clockTick)),
     [personalization.theme_mode, personalization.theme_schedule, clockTick]
   );
 
-  // Sync theme tokens & independent transparency CSS variables to documentElement
+  // Sync theme tokens, spring motion toggle & independent transparency CSS variables
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute("data-theme", resolvedTheme);
     root.setAttribute("data-reduced-motion", personalization.reduced_motion ? "true" : "false");
+    root.setAttribute("data-spring-animations", personalization.spring_animations ? "true" : "false");
     root.style.setProperty("--chrome-alpha", String(personalization.chrome_opacity));
     root.style.setProperty("--sidebar-alpha", String(personalization.sidebar_opacity));
     root.style.setProperty("--bubble-alpha", String(personalization.bubble_opacity));
@@ -85,140 +199,380 @@ export function App() {
     syncSystemStatusBar(resolvedTheme);
   }, [resolvedTheme, personalization]);
 
-  // 60s Beijing clock check for automatic day/dusk/night transition
+  // 15s clock check & stale presence auto-idle guard (preserves header subtitle metadata)
   useEffect(() => {
-    const timer = window.setInterval(() => setClockTick(Date.now()), 60_000);
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setClockTick(now);
+      setPresenceByEntity((prev) => {
+        let changed = false;
+        const next: Record<string, EntityPresenceState> = {};
+        for (const [eid, st] of Object.entries(prev)) {
+          const age = now - st.updated_at_ms;
+          if ((st.phase === "queued" || st.phase === "thinking" || st.phase === "typing") && age > 95_000) {
+            changed = true;
+            // Clear custom text on timeout so header shows clean machine/host/workspace metadata
+            next[eid] = { phase: "idle", updated_at_ms: now };
+          } else if ((st.phase === "done_no_reply" || st.phase === "idle") && age > 180_000) {
+            changed = true;
+          } else {
+            next[eid] = st;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 15_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Load persisted config + Tauri automatic local gateway bootstrap on startup
+  // Load persisted config + Tauri automatic local gateway bootstrap (guaranteed booted)
   useEffect(() => {
     let alive = true;
     (async () => {
-      const stored = await loadStoredState();
-      let conn = stored.connection;
-      if (conn.endpoints.length === 0 || !conn.auth_token) {
-        const boot = await readLocalGatewayBootstrap();
-        if (boot.found && boot.gateway_url && boot.auth_token) {
-          conn = {
-            ...conn,
-            endpoints: [{ url: boot.gateway_url, label: boot.source_label || "本机网关" }],
-            auth_token: boot.auth_token,
-          };
+      try {
+        const stored = await loadStoredState();
+        let conn = stored.connection;
+        if (conn.endpoints.length === 0 || !conn.auth_token) {
+          const boot = await readLocalGatewayBootstrap();
+          if (boot.found && boot.gateway_url && boot.auth_token) {
+            conn = {
+              ...conn,
+              endpoints: [{ url: boot.gateway_url, label: boot.source_label || "本机网关" }],
+              auth_token: boot.auth_token,
+            };
+          }
         }
+        if (!alive) return;
+        const isNarrowInit = typeof window !== "undefined" && window.innerWidth < 1024;
+        setConnection(conn);
+        setPersonalization({
+          ...stored.personalization,
+          show_right_drawer: isNarrowInit ? false : stored.personalization.show_right_drawer,
+        });
+      } catch {
+        // fallback cleanly to defaults rather than hanging on boot
+      } finally {
+        if (alive) setBooted(true);
       }
-      if (!alive) return;
-      // On mobile or narrow desktop (< 1024px), never auto-popup the overlay drawer on cold start
-      const isNarrowInit = typeof window !== "undefined" && window.innerWidth < 1024;
-      setConnection(conn);
-      setPersonalization({
-        ...stored.personalization,
-        show_right_drawer: isNarrowInit ? false : stored.personalization.show_right_drawer,
-      });
-      setBooted(true);
     })();
     return () => {
       alive = false;
     };
   }, []);
 
-  // Debounced persistence (250ms) so dragging sliders never spams disk/IPC with full wallpaper JSON
+  const pushProfileSyncNow = useCallback(async (prefs: UiPersonalization) => {
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    setProfileSyncStatus("syncing");
+    const res = await client.pushOwnerProfileSync(buildOwnerProfileSyncPayload(prefs));
+    if (!res.supported) {
+      setProfileSyncStatus("local_only");
+    } else if (res.synced) {
+      setProfileSyncStatus("synced");
+      setLastProfileSyncedAtMs(Date.now());
+    } else {
+      setProfileSyncStatus("error");
+    }
+  }, []);
+
   const updatePersonalization = useCallback(
-    (patch: Partial<UiPersonalization>) => {
+    (patch: Partial<UiPersonalization>, opts?: { skipCloudSync?: boolean }) => {
       setPersonalization((prev) => {
-        const next = { ...prev, ...patch };
+        const nextUpdatedAt =
+          patch.profile_updated_at_ms !== undefined
+            ? patch.profile_updated_at_ms
+            : opts?.skipCloudSync
+              ? prev.profile_updated_at_ms
+              : Date.now();
+        const next: UiPersonalization = {
+          ...prev,
+          ...patch,
+          profile_updated_at_ms: nextUpdatedAt,
+        };
         if (saveUiTimerRef.current !== null) {
           window.clearTimeout(saveUiTimerRef.current);
         }
         saveUiTimerRef.current = window.setTimeout(() => {
           saveUiTimerRef.current = null;
           void saveStoredState({ connection: connectionRef.current, personalization: next });
-        }, 250);
+        }, 220);
+
+        if (opts?.skipCloudSync) {
+          if (patch.profile_updated_at_ms !== undefined && profileSyncTimerRef.current !== null) {
+            window.clearTimeout(profileSyncTimerRef.current);
+            profileSyncTimerRef.current = null;
+          }
+        } else {
+          if (profileSyncTimerRef.current !== null) {
+            window.clearTimeout(profileSyncTimerRef.current);
+          }
+          profileSyncTimerRef.current = window.setTimeout(() => {
+            profileSyncTimerRef.current = null;
+            void pushProfileSyncNow(next);
+          }, 900);
+        }
         return next;
       });
     },
-    []
+    [pushProfileSyncNow]
   );
 
   useEffect(() => {
     return () => {
-      if (saveUiTimerRef.current !== null) {
-        window.clearTimeout(saveUiTimerRef.current);
+      if (saveUiTimerRef.current !== null) window.clearTimeout(saveUiTimerRef.current);
+      if (profileSyncTimerRef.current !== null) window.clearTimeout(profileSyncTimerRef.current);
+      for (const q of burstQueuesRef.current.values()) {
+        if (q.timer !== null) window.clearTimeout(q.timer);
       }
     };
   }, []);
+
+  const clearAllCaches = useCallback(async () => {
+    imageCacheRef.current.clear();
+    inFlightImagesRef.current.clear();
+    setImageCacheBytes(0);
+    if (clientRef.current?.hasCredentials()) {
+      await clientRef.current.clearBackendCache();
+      const nextStats = await clientRef.current.fetchStorageStats();
+      if (nextStats) setBackendStorage(nextStats);
+    }
+  }, []);
+
+  // Listen to enhanced Windows system tray menu actions (StrictMode safe)
+  useEffect(() => {
+    let cancelled = false;
+    let cleanup = () => {};
+    void listenDesktopTrayActions((action) => {
+      if (cancelled) return;
+      const cur = personalizationRef.current;
+      if (action === "toggle_dnd") {
+        updatePersonalization({
+          global_notify_mode: cur.global_notify_mode === "dnd" ? "normal" : "dnd",
+        });
+      } else if (action === "toggle_sound") {
+        updatePersonalization({ sound_enabled: !cur.sound_enabled });
+      } else if (action === "cycle_theme") {
+        const order: ThemeMode[] = ["auto", "light", "warm_dark", "midnight_blue"];
+        const idx = order.indexOf(cur.theme_mode);
+        updatePersonalization({ theme_mode: order[(idx + 1) % order.length] });
+      } else if (action === "open_appearance") {
+        setActiveTab("appearance");
+      } else if (action === "open_pairing" || action === "open_settings") {
+        setSettingsSection("connection");
+        setSectionNavNonce((n) => n + 1);
+        setActiveTab("settings");
+      } else if (action === "clear_cache") {
+        void clearAllCaches().then(() => {
+          void pushDesktopNotification("猫猫连线", "已清理图片与临时附件缓存");
+        });
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, [clearAllCaches, updatePersonalization]);
 
   const loadCachedImageUrl = useCallback(async (rawUrl: string): Promise<string> => {
     if (!rawUrl) return "";
     const existing = imageCacheRef.current.get(rawUrl);
     if (existing) return existing;
-    try {
-      const resp = await fetch(rawUrl);
-      if (!resp.ok) return rawUrl;
-      const blob = await resp.blob();
-      const objUrl = imageCacheRef.current.put(rawUrl, blob);
-      setImageCacheBytes(imageCacheRef.current.stats().approxBytes);
-      return objUrl;
-    } catch {
-      return rawUrl;
-    }
+    const inflight = inFlightImagesRef.current.get(rawUrl);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      try {
+        const resp = await fetch(rawUrl);
+        if (!resp.ok) return rawUrl;
+        const blob = await resp.blob();
+        const objUrl = imageCacheRef.current.put(rawUrl, blob);
+        setImageCacheBytes(imageCacheRef.current.stats().approxBytes);
+        return objUrl;
+      } catch {
+        return rawUrl;
+      } finally {
+        inFlightImagesRef.current.delete(rawUrl);
+      }
+    })();
+    inFlightImagesRef.current.set(rawUrl, promise);
+    return promise;
   }, []);
 
-  const handleSaveConnection = useCallback(
-    async (next: ConnectionProfile) => {
-      setConnection(next);
-      await saveStoredState({ connection: next, personalization });
-      clientRef.current?.updateProfile(next);
+  const handleSaveConnection = useCallback(async (next: ConnectionProfile) => {
+    setConnection(next);
+    await saveStoredState({ connection: next, personalization: personalizationRef.current });
+    clientRef.current?.updateProfile(next);
+  }, []);
+
+  const applyRemoteProfile = useCallback(
+    (remote: OwnerProfileSyncPayload) => {
+      const cur = personalizationRef.current;
+      const remoteTs = Number(remote.updated_at_ms || 0);
+      const localTs = Number(cur.profile_updated_at_ms || 0);
+      if (remoteTs <= localTs) return;
+
+      const safeRemoteAvatars = sanitizeAvatarMap(remote.entity_avatars);
+      const safeRemoteOwnerAvatar = sanitizeRasterImageDataUrl(remote.owner_avatar_data_url);
+      const safeRemoteStickers = sanitizeStickers(remote.custom_stickers);
+
+      // If migrating from unversioned v0.1 with existing local edits, union once and push back
+      const hasLocalMigrationData =
+        localTs === 0 &&
+        (Object.keys(cur.entity_aliases).length > 0 ||
+          Object.keys(cur.entity_avatars).length > 0 ||
+          cur.my_contact_ids.length > 0 ||
+          cur.custom_stickers.length > 0);
+
+      if (hasLocalMigrationData) {
+        updatePersonalization({
+          owner_display_name: cur.owner_display_name || remote.owner_display_name,
+          owner_avatar_data_url: sanitizeRasterImageDataUrl(cur.owner_avatar_data_url) ?? safeRemoteOwnerAvatar,
+          entity_aliases: { ...(remote.entity_aliases || {}), ...cur.entity_aliases },
+          entity_avatars: { ...safeRemoteAvatars, ...sanitizeAvatarMap(cur.entity_avatars) },
+          entity_notify_modes: { ...(remote.entity_notify_modes || {}), ...cur.entity_notify_modes },
+          pinned_entities: Array.from(new Set([...(remote.pinned_entities || []), ...cur.pinned_entities])),
+          my_contact_ids: Array.from(new Set([...(remote.my_contact_ids || []), ...cur.my_contact_ids])),
+          removed_contact_ids: Array.from(new Set([...(remote.removed_contact_ids || []), ...cur.removed_contact_ids])),
+          hidden_from_messages: Array.from(new Set([...(remote.hidden_from_messages || []), ...cur.hidden_from_messages])),
+          custom_stickers: [...sanitizeStickers(cur.custom_stickers), ...safeRemoteStickers].slice(0, 60),
+        });
+        return;
+      }
+
+      // Authoritative remote snapshot replacement prevents deleted aliases/avatars from resurrecting
+      updatePersonalization(
+        {
+          owner_display_name: remote.owner_display_name ?? cur.owner_display_name,
+          owner_avatar_data_url: safeRemoteOwnerAvatar,
+          entity_aliases: remote.entity_aliases && typeof remote.entity_aliases === "object" ? remote.entity_aliases : {},
+          entity_avatars: safeRemoteAvatars,
+          entity_notify_modes:
+            remote.entity_notify_modes && typeof remote.entity_notify_modes === "object"
+              ? remote.entity_notify_modes
+              : {},
+          pinned_entities: Array.isArray(remote.pinned_entities) ? remote.pinned_entities : [],
+          my_contact_ids: Array.isArray(remote.my_contact_ids) ? remote.my_contact_ids : [],
+          removed_contact_ids: Array.isArray(remote.removed_contact_ids) ? remote.removed_contact_ids : [],
+          hidden_from_messages: Array.isArray(remote.hidden_from_messages) ? remote.hidden_from_messages : [],
+          custom_stickers: safeRemoteStickers,
+          theme_mode: remote.theme_mode ?? cur.theme_mode,
+          theme_schedule: remote.theme_schedule ?? cur.theme_schedule,
+          wallpaper_preset: remote.wallpaper_preset ?? cur.wallpaper_preset,
+          chrome_opacity: remote.chrome_opacity ?? cur.chrome_opacity,
+          sidebar_opacity: remote.sidebar_opacity ?? cur.sidebar_opacity,
+          bubble_opacity: remote.bubble_opacity ?? cur.bubble_opacity,
+          panel_opacity: remote.panel_opacity ?? cur.panel_opacity,
+          glass_blur_px: remote.glass_blur_px ?? cur.glass_blur_px,
+          wallpaper_dim: remote.wallpaper_dim ?? cur.wallpaper_dim,
+          font_scale: remote.font_scale ?? cur.font_scale,
+          compact_bubbles: remote.compact_bubbles ?? cur.compact_bubbles,
+          global_notify_mode: remote.global_notify_mode ?? cur.global_notify_mode,
+          sound_enabled: remote.sound_enabled ?? cur.sound_enabled,
+          send_on_enter: remote.send_on_enter ?? cur.send_on_enter,
+          burst_merge_ms: remote.burst_merge_ms ?? cur.burst_merge_ms,
+          profile_updated_at_ms: remoteTs,
+        },
+        { skipCloudSync: true }
+      );
+      setLastProfileSyncedAtMs(remoteTs);
     },
-    [personalization]
+    [updatePersonalization]
   );
 
-  const refreshDirectoryAndStatus = useCallback(async (client: CatLinkGatewayClient) => {
-    if (!client.hasCredentials()) return;
-    try {
-      const [st, dir, storage] = await Promise.all([
-        client.fetchStatus().catch(async (err) => {
-          if (
-            detectPlatform() === "tauri" &&
-            !bootstrapRetriedRef.current &&
-            err instanceof Error &&
-            /401|UNAUTH/i.test(err.message)
-          ) {
-            bootstrapRetriedRef.current = true;
-            const boot = await readLocalGatewayBootstrap();
-            if (boot.found && boot.gateway_url && boot.auth_token && boot.auth_token !== connectionRef.current.auth_token) {
-              const refreshedConn: ConnectionProfile = {
-                ...connectionRef.current,
-                endpoints: [{ url: boot.gateway_url, label: "本机网关" }],
-                auth_token: boot.auth_token,
-              };
-              setConnection(refreshedConn);
-              void saveStoredState({ connection: refreshedConn, personalization });
+  const refreshDirectoryAndStatus = useCallback(
+    async (client: CatLinkGatewayClient, forceDirRefresh = false) => {
+      if (!client.hasCredentials()) return;
+      try {
+        const [st, dir, storage, syncRes] = await Promise.all([
+          client.fetchStatus().catch(async (err) => {
+            if (
+              detectPlatform() === "tauri" &&
+              !bootstrapRetriedRef.current &&
+              err instanceof Error &&
+              /401|UNAUTH/i.test(err.message)
+            ) {
+              bootstrapRetriedRef.current = true;
+              const boot = await readLocalGatewayBootstrap();
+              if (
+                boot.found &&
+                boot.gateway_url &&
+                boot.auth_token &&
+                boot.auth_token !== connectionRef.current.auth_token
+              ) {
+                const refreshedConn: ConnectionProfile = {
+                  ...connectionRef.current,
+                  endpoints: [{ url: boot.gateway_url, label: "本机网关" }],
+                  auth_token: boot.auth_token,
+                };
+                setConnection(refreshedConn);
+                void saveStoredState({
+                  connection: refreshedConn,
+                  personalization: personalizationRef.current,
+                });
+              }
+            }
+            return null;
+          }),
+          client.fetchDirectory(forceDirRefresh).catch(() => []),
+          client.fetchStorageStats().catch(() => null),
+          client.fetchOwnerProfileSync().catch(() => ({ supported: false, profile: null })),
+        ]);
+        if (st) setGatewayStatus(st);
+        if (storage) setBackendStorage(storage);
+        if (syncRes.supported) {
+          setProfileSyncStatus("synced");
+          if (syncRes.profile) {
+            applyRemoteProfile(syncRes.profile);
+            if (!lastProfileSyncedAtMs && syncRes.profile.updated_at_ms) {
+              setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
             }
           }
-          return null;
-        }),
-        client.fetchDirectory().catch(() => []),
-        client.fetchStorageStats().catch(() => null),
-      ]);
-      if (st) setGatewayStatus(st);
-      if (storage) setBackendStorage(storage);
-      if (dir.length > 0) {
-        setEntities((prev) => {
-          const prevUnread = new Map(prev.map((e) => [e.entity_id, e.unread_count ?? 0]));
-          return dir.map((item) => ({
-            ...item,
-            unread_count: item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
-          }));
-        });
-        if (!selectedEntityRef.current && dir[0]) {
-          setSelectedEntityId(dir[0].entity_id);
+        } else {
+          setProfileSyncStatus("local_only");
         }
+        if (dir.length > 0) {
+          setEntities((prev) => {
+            const prevUnread = new Map(prev.map((e) => [e.entity_id, e.unread_count ?? 0]));
+            return dir.map((item) => ({
+              ...item,
+              unread_count: item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
+            }));
+          });
+          if (!selectedEntityRef.current && dir[0]) {
+            setSelectedEntityId(dir[0].entity_id);
+          }
+        }
+      } catch {
+        // ignore transient error
       }
-    } catch {
-      // ignore transient error
-    }
-  }, []);
+    },
+    [applyRemoteProfile, lastProfileSyncedAtMs]
+  );
+
+  const cacheResolvedTitleFromMessage = useCallback(
+    (eid: string, msg: CleanMessageView) => {
+      if (!eid.startsWith("conv:")) return;
+      const isSelf =
+        msg.origin_kind === "human_owner" || msg.from_peer === connectionRef.current.owner_peer_id;
+      if (isSelf) return;
+      const candidate = msg.sender_display?.title?.trim();
+      if (!candidate || candidate === "主人" || looksLikeRawConversationId(candidate)) return;
+      const prev = personalizationRef.current.resolved_titles?.[eid];
+      if (prev !== candidate) {
+        updatePersonalization(
+          { resolved_titles: { ...personalizationRef.current.resolved_titles, [eid]: candidate } },
+          { skipCloudSync: true }
+        );
+      }
+    },
+    [updatePersonalization]
+  );
 
   const loadMessagesForEntity = useCallback(
     async (entityId: string, beforeCursor?: number) => {
@@ -226,33 +580,38 @@ export function App() {
       if (!client || !client.hasCredentials()) return;
       if (beforeCursor !== undefined) setLoadingMore(true);
       try {
-        // Direct board posts endpoint when entity is a communication-core board
         const boardMatch = /^board:([^:]+):(.+)$/.exec(entityId);
         if (boardMatch && beforeCursor === undefined) {
           try {
             const res = await client.fetchBoardPosts(boardMatch[1], boardMatch[2], 0, 50);
             const rawPosts = res.posts || res.items || [];
             if (rawPosts.length > 0) {
-              const converted: CleanMessageView[] = rawPosts.map((p, idx) => ({
-                msg_id: p.post_id || `board_${boardMatch[2]}_${p.seq ?? p.floor ?? idx}`,
-                target_entity: entityId,
-                from_peer: p.author_title || "成员",
-                from_machine: p.author_machine || boardMatch[1],
-                origin_kind: "agent_peer",
-                created_at_ms: p.created_at_ms || (p.created_at ? Date.parse(p.created_at) : Date.now()),
-                local_cursor_seq: p.seq ?? p.floor ?? idx + 1,
-                op: "board_post",
-                recipients: [entityId],
-                floor_number: p.floor ?? p.seq ?? idx + 1,
-                body: p.body || "",
-                meta: p.attachments ? { attachments: p.attachments } : {},
-                sender_display: {
-                  title: p.author_title || "协作板成员",
-                  host: p.author_host || "board",
-                  machine_id: p.author_machine || boardMatch[1],
-                },
-                states: [],
-              }));
+              const converted: CleanMessageView[] = rawPosts.map((p, idx) => {
+                const rawMeta = (p as unknown as { meta?: Record<string, unknown> }).meta;
+                return {
+                  msg_id: p.post_id || `board_${boardMatch[2]}_${p.seq ?? p.floor ?? idx}`,
+                  target_entity: entityId,
+                  from_peer: p.author_title || "成员",
+                  from_machine: p.author_machine || boardMatch[1],
+                  origin_kind: "agent_peer",
+                  created_at_ms: p.created_at_ms || (p.created_at ? Date.parse(p.created_at) : Date.now()),
+                  local_cursor_seq: p.seq ?? p.floor ?? idx + 1,
+                  op: "board_post",
+                  recipients: [entityId],
+                  floor_number: p.floor ?? p.seq ?? idx + 1,
+                  body: p.body || "",
+                  meta: {
+                    ...(rawMeta && typeof rawMeta === "object" ? rawMeta : {}),
+                    ...(p.attachments ? { attachments: p.attachments } : {}),
+                  },
+                  sender_display: {
+                    title: p.author_title || "协作板成员",
+                    host: p.author_host || "board",
+                    machine_id: p.author_machine || boardMatch[1],
+                  },
+                  states: [],
+                };
+              });
               setMessagesByEntity((prev) => ({ ...prev, [entityId]: converted }));
               setHasMoreByEntity((prev) => ({ ...prev, [entityId]: false }));
               return;
@@ -269,10 +628,18 @@ export function App() {
           limit: 50,
           order: "asc",
         });
-        const fetched = res.messages || [];
+        const rawFetched = res.messages || [];
+        const fetched =
+          entityId === "owner:inbox"
+            ? rawFetched.filter((m) => !shouldFilterOutOfInbox(m))
+            : rawFetched;
+        for (const m of fetched) {
+          cacheResolvedTitleFromMessage(entityId, m);
+        }
+
         setHasMoreByEntity((prev) => ({
           ...prev,
-          [entityId]: res.has_more !== undefined ? Boolean(res.has_more) : fetched.length >= 50,
+          [entityId]: res.has_more !== undefined ? Boolean(res.has_more) : rawFetched.length >= 50,
         }));
         setMessagesByEntity((prev) => {
           const existing = prev[entityId] || [];
@@ -285,7 +652,7 @@ export function App() {
           );
           return { ...prev, [entityId]: sorted };
         });
-        const maxCursor = fetched.reduce(
+        const maxCursor = rawFetched.reduce(
           (acc, m) => Math.max(acc, m.local_cursor_seq ?? 0),
           res.newest_cursor || res.next_cursor || 0
         );
@@ -296,7 +663,7 @@ export function App() {
         if (beforeCursor !== undefined) setLoadingMore(false);
       }
     },
-    []
+    [cacheResolvedTitleFromMessage]
   );
 
   // Manage gateway client lifecycle & realtime WebSocket events
@@ -319,19 +686,70 @@ export function App() {
         void refreshDirectoryAndStatus(client);
       } else if ((ev.type === "message" || ev.type === "owner_notification") && ev.data) {
         const msg = ev.data as CleanMessageView;
-        const eid = ev.type === "owner_notification" ? "owner:inbox" : msg.target_entity;
+        const convMeta =
+          typeof msg.meta?.conversation_entity === "string" ? msg.meta.conversation_entity : "";
+        if (
+          ev.type === "owner_notification" &&
+          convMeta &&
+          (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))
+        ) {
+          return;
+        }
+        let eid =
+          ev.type === "owner_notification"
+            ? "owner:inbox"
+            : convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))
+              ? convMeta
+              : msg.target_entity;
+        if (eid === "P_owner") {
+          eid = "owner:inbox";
+        }
+
+        cacheResolvedTitleFromMessage(eid, msg);
+
+        let duplicateMsg = false;
         setMessagesByEntity((prev) => {
           const list = prev[eid] || [];
-          if (list.some((m) => m.msg_id === msg.msg_id)) return prev;
+          if (list.some((m) => m.msg_id === msg.msg_id)) {
+            duplicateMsg = true;
+            return prev;
+          }
           return {
             ...prev,
             [eid]: [...list, msg].sort((a, b) => a.created_at_ms - b.created_at_ms),
           };
         });
+        if (duplicateMsg) return;
 
         const isSelf =
           msg.origin_kind === "human_owner" || msg.from_peer === connectionRef.current.owner_peer_id;
+        if (!isSelf) {
+          setPresenceByEntity((prev) => {
+            if (!prev[eid]) return prev;
+            const copy = { ...prev };
+            delete copy[eid];
+            return copy;
+          });
+        }
+
+        if (!isSelf && personalizationRef.current.hidden_from_messages.includes(eid)) {
+          updatePersonalization(
+            {
+              hidden_from_messages: personalizationRef.current.hidden_from_messages.filter(
+                (id) => id !== eid
+              ),
+            },
+            { skipCloudSync: true }
+          );
+        }
+
         const isViewing = selectedEntityRef.current === eid && document.visibilityState === "visible";
+        const notifyMode = getEffectiveNotifyMode(
+          eid,
+          personalizationRef.current,
+          new Set(connectionRef.current.muted_entities)
+        );
+        const shouldCountUnread = !isSelf && !isViewing && notifyMode !== "mute";
 
         setEntities((prev) => {
           const exists = prev.some((e) => e.entity_id === eid);
@@ -339,12 +757,17 @@ export function App() {
             return [
               {
                 entity_id: eid,
-                title: msg.sender_display?.title || eid,
-                kind: eid.startsWith("L_board") ? "board" : "conversation",
+                title: eid === "owner:inbox" ? "主人通知收件箱" : msg.sender_display?.title || eid,
+                kind:
+                  eid === "owner:inbox"
+                    ? "inbox"
+                    : eid.startsWith("L_board") || eid.startsWith("board:")
+                      ? "board"
+                      : "conversation",
                 machine_id: msg.sender_display?.machine_id || msg.from_machine,
                 host: msg.sender_display?.host,
                 online: true,
-                unread_count: isSelf || isViewing ? 0 : 1,
+                unread_count: shouldCountUnread ? 1 : 0,
                 last_preview: msg.body || "[附件]",
                 last_activity_ms: msg.created_at_ms,
               },
@@ -357,32 +780,125 @@ export function App() {
                   ...e,
                   last_preview: msg.body || "[附件]",
                   last_activity_ms: msg.created_at_ms,
-                  unread_count: isSelf || isViewing ? 0 : (e.unread_count ?? 0) + 1,
+                  unread_count: shouldCountUnread ? (e.unread_count ?? 0) + 1 : isViewing ? 0 : e.unread_count ?? 0,
                 }
               : e
           );
         });
 
-        if (!isSelf && !isViewing && connectionRef.current.notifications_enabled) {
-          const muted = connectionRef.current.muted_entities.includes(eid);
-          if (!muted) {
-            const title = msg.sender_display?.title || msg.from_peer;
-            void pushDesktopNotification(title, msg.body || "收到一条新附件消息");
+        if (
+          !isSelf &&
+          !isViewing &&
+          connectionRef.current.notifications_enabled &&
+          personalizationRef.current.global_notify_mode !== "dnd" &&
+          notifyMode === "notify"
+        ) {
+          const title =
+            personalizationRef.current.entity_aliases?.[eid] ||
+            msg.sender_display?.title ||
+            msg.from_peer;
+          const bodyText = personalizationRef.current.show_notif_preview
+            ? msg.body || "收到一条新附件消息"
+            : "收到一条新消息";
+          if (personalizationRef.current.sound_enabled) {
+            playSoftNotificationChime();
           }
+          void pushDesktopNotification(title, bodyText);
         }
       } else if (ev.type === "state_update" && ev.data) {
         const st = ev.data as StateTrackEntry;
+        const targetEid = st.target_entity === "P_owner" ? "owner:inbox" : st.target_entity;
         setMessagesByEntity((prev) => {
-          const list = prev[st.target_entity];
+          const list = prev[targetEid];
           if (!list) return prev;
           const updated = mergeMessageStateUpdate(list, st);
-          return updated === list ? prev : { ...prev, [st.target_entity]: updated };
+          return updated === list ? prev : { ...prev, [targetEid]: updated };
         });
+        if (targetEid) {
+          const now = Date.now();
+          setPresenceByEntity((prev) => {
+            const cur = prev[targetEid];
+            // Prevent a late state_update from an older message overwriting a newer message's active presence
+            if (cur?.last_msg_id && st.msg_id && cur.last_msg_id !== st.msg_id && st.stage >= 5) {
+              return prev;
+            }
+            if (st.stage === 4) {
+              return {
+                ...prev,
+                [targetEid]: {
+                  phase: "thinking",
+                  text: st.note || "已送达对话，正在查看消息...",
+                  updated_at_ms: now,
+                  last_msg_id: st.msg_id,
+                },
+              };
+            }
+            if (st.stage === 5 && st.result === "processing") {
+              return {
+                ...prev,
+                [targetEid]: {
+                  phase: "typing",
+                  text: st.note || "对方正在思考并准备回复...",
+                  updated_at_ms: now,
+                  last_msg_id: st.msg_id,
+                },
+              };
+            }
+            if (st.stage === 5 && st.result === "done") {
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [targetEid]: {
+                  phase: "done_no_reply",
+                  text: st.note || "已阅并处理完成",
+                  updated_at_ms: now,
+                  last_msg_id: st.msg_id,
+                },
+              };
+            }
+            if (st.stage === 5 && st.result === "failed") {
+              return {
+                ...prev,
+                [targetEid]: {
+                  phase: "offline",
+                  text: st.note || "目标处理异常或暂不可达",
+                  updated_at_ms: now,
+                  last_msg_id: st.msg_id,
+                },
+              };
+            }
+            return prev;
+          });
+        }
+      } else if (ev.type === "presence_update" && ev.data) {
+        const d = ev.data as {
+          entity_id?: string;
+          phase?: EntityPresenceState["phase"];
+          text?: string;
+          updated_at_ms?: number;
+        };
+        if (d.entity_id && d.phase) {
+          setPresenceByEntity((prev) => ({
+            ...prev,
+            [d.entity_id!]: {
+              phase: d.phase!,
+              text: d.text,
+              updated_at_ms: d.updated_at_ms || Date.now(),
+            },
+          }));
+        }
+      } else if (ev.type === "profile_sync" && ev.data) {
+        const raw = ev.data as { profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>;
+        const payload = raw.profile || (raw as OwnerProfileSyncPayload);
+        if (payload && typeof payload === "object") {
+          applyRemoteProfile(payload);
+        }
       } else if (ev.type === "read_sync" && ev.data) {
         const d = ev.data as { entity_id?: string };
-        if (d.entity_id) {
+        const eid = d.entity_id === "P_owner" ? "owner:inbox" : d.entity_id;
+        if (eid) {
           setEntities((prev) =>
-            prev.map((e) => (e.entity_id === d.entity_id ? { ...e, unread_count: 0 } : e))
+            prev.map((e) => (e.entity_id === eid ? { ...e, unread_count: 0 } : e))
           );
         }
       } else if (ev.type === "conversation_pref_updated" && ev.data) {
@@ -403,22 +919,36 @@ export function App() {
               : cur.muted_entities.filter((id) => id !== eid);
             const nextConn = { ...cur, muted_entities: nextMuted };
             setConnection(nextConn);
-            void saveStoredState({ connection: nextConn, personalization });
+            void saveStoredState({ connection: nextConn, personalization: personalizationRef.current });
+            const curMode = personalizationRef.current.entity_notify_modes?.[eid];
+            if (!d.muted && (curMode === "quiet" || curMode === "mute")) {
+              updatePersonalization(
+                { entity_notify_modes: { ...personalizationRef.current.entity_notify_modes, [eid]: "notify" } },
+                { skipCloudSync: true }
+              );
+            } else if (d.muted && (!curMode || curMode === "notify")) {
+              updatePersonalization(
+                { entity_notify_modes: { ...personalizationRef.current.entity_notify_modes, [eid]: "quiet" } },
+                { skipCloudSync: true }
+              );
+            }
           }
         }
-      } else if (ev.type === "directory_updated") {
-        void refreshDirectoryAndStatus(client);
-      } else if (ev.type === "topology_updated" || ev.type === "drain_notice" || ev.type === "peer_presence") {
+      } else if (
+        ev.type === "directory_updated" ||
+        ev.type === "topology_updated" ||
+        ev.type === "drain_notice" ||
+        ev.type === "peer_presence" ||
+        ev.type === "bridge_ready"
+      ) {
         void refreshDirectoryAndStatus(client);
       } else if (ev.type === "open_entity" && ev.data) {
         const d = ev.data as { entity_id?: string };
         if (d.entity_id) {
           setActiveTab("messages");
-          setSelectedEntityId(d.entity_id);
+          setSelectedEntityId(d.entity_id === "P_owner" ? "owner:inbox" : d.entity_id);
           setMobileInChat(true);
         }
-      } else if (ev.type === "bridge_ready") {
-        void refreshDirectoryAndStatus(client);
       } else if (ev.type === "open_pairing_uri" && ev.data) {
         const d = ev.data as { uri?: string };
         if (d.uri) {
@@ -426,10 +956,12 @@ export function App() {
             const parsed = parseCatLinkPairingInput(d.uri);
             const nextConn = mergePairingIntoConnection(connectionRef.current, parsed);
             setConnection(nextConn);
-            void saveStoredState({ connection: nextConn, personalization });
+            void saveStoredState({ connection: nextConn, personalization: personalizationRef.current });
             client.updateProfile(nextConn);
             setActiveTab("messages");
           } catch {
+            setSettingsSection("connection");
+            setSectionNavNonce((n) => n + 1);
             setActiveTab("settings");
           }
         }
@@ -450,7 +982,15 @@ export function App() {
       client.dispose();
       clientRef.current = null;
     };
-  }, [booted, connection.endpoints, connection.auth_token, refreshDirectoryAndStatus]);
+  }, [
+    booted,
+    connection.endpoints,
+    connection.auth_token,
+    refreshDirectoryAndStatus,
+    cacheResolvedTitleFromMessage,
+    applyRemoteProfile,
+    updatePersonalization,
+  ]);
 
   // Load messages whenever selected entity changes
   useEffect(() => {
@@ -469,6 +1009,10 @@ export function App() {
         setMobileInChat(false);
         return true;
       }
+      if (inAssistantView) {
+        setInAssistantView(false);
+        return true;
+      }
       if (activeTab !== "messages") {
         setActiveTab("messages");
         return true;
@@ -478,102 +1022,321 @@ export function App() {
     return () => {
       delete window.__catlinkHandleBack;
     };
-  }, [mobileInChat, activeTab]);
+  }, [mobileInChat, inAssistantView, activeTab]);
 
-  // Sync desktop tray icon status & unread count
+  const mutedSet = useMemo(() => new Set(connection.muted_entities), [connection.muted_entities]);
+
+  const chattedEntityIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const [eid, list] of Object.entries(messagesByEntity)) {
+      if (list.length > 0) set.add(eid);
+    }
+    return set;
+  }, [messagesByEntity]);
+
+  // Only "notify" tier drives loud red badges & tray unread counter (quiet/assistant/mute stay calm)
   const { unreadMessages, unreadBoards } = useMemo(() => {
     let msgs = 0;
     let boards = 0;
     for (const e of entities) {
+      const mode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
+      if (mode !== "notify") continue;
       const c = e.unread_count ?? 0;
       if (e.kind === "board") boards += c;
       else msgs += c;
     }
     return { unreadMessages: msgs, unreadBoards: boards };
-  }, [entities]);
+  }, [entities, personalization, mutedSet]);
 
   useEffect(() => {
     const trayStatus = connected ? "online" : connection.endpoints.length > 0 ? "degraded" : "offline";
-    void syncTrayStatus(trayStatus, unreadMessages + unreadBoards);
-  }, [connected, connection.endpoints.length, unreadMessages, unreadBoards]);
+    void syncTrayStatus(trayStatus, unreadMessages + unreadBoards, {
+      dnd: personalization.global_notify_mode === "dnd",
+      soundEnabled: personalization.sound_enabled,
+      themeMode: personalization.theme_mode,
+    });
+  }, [
+    connected,
+    connection.endpoints.length,
+    unreadMessages,
+    unreadBoards,
+    personalization.global_notify_mode,
+    personalization.sound_enabled,
+    personalization.theme_mode,
+  ]);
 
-  // Dispose LRU object URLs cleanly on unmount
   useEffect(() => {
     const cache = imageCacheRef.current;
     return () => cache.clear();
   }, []);
 
-  const mutedSet = useMemo(() => new Set(connection.muted_entities), [connection.muted_entities]);
   const selectedEntity = useMemo(
     () => entities.find((e) => e.entity_id === selectedEntityId) || null,
     [entities, selectedEntityId]
   );
   const currentMessages = selectedEntityId ? messagesByEntity[selectedEntityId] || [] : [];
 
-  const handleToggleMuteSelected = async () => {
-    if (!selectedEntityId) return;
-    const willMute = !mutedSet.has(selectedEntityId);
-    const nextMuted = willMute
-      ? [...connection.muted_entities, selectedEntityId]
-      : connection.muted_entities.filter((id) => id !== selectedEntityId);
-    await handleSaveConnection({ ...connection, muted_entities: nextMuted });
-    await clientRef.current?.updateConversationPref(selectedEntityId, { muted: willMute });
-  };
+  const handleChangeNotifyMode = useCallback(
+    async (eid: string, mode: NotifyMode) => {
+      const nextModes = { ...personalizationRef.current.entity_notify_modes, [eid]: mode };
+      updatePersonalization({ entity_notify_modes: nextModes });
+      const willMute = mode === "mute" || mode === "quiet" || mode === "assistant";
+      const cur = connectionRef.current;
+      const nextMuted = willMute
+        ? Array.from(new Set([...cur.muted_entities, eid]))
+        : cur.muted_entities.filter((id) => id !== eid);
+      await handleSaveConnection({ ...cur, muted_entities: nextMuted });
+      await clientRef.current?.updateConversationPref(eid, { muted: willMute });
+    },
+    [handleSaveConnection, updatePersonalization]
+  );
 
-  const handleSendMessage = async (payload: {
-    body: string;
-    in_reply_to: string | null;
-    file_ids: string[];
-    bundle_ref: BundleRef | null;
-  }) => {
-    if (!selectedEntityId || !clientRef.current) return;
-    setSending(true);
-    try {
-      const boardMatch = /^board:([^:]+):(.+)$/.exec(selectedEntityId);
-      if (boardMatch) {
-        await clientRef.current.postBoardMessage(boardMatch[1], boardMatch[2], {
-          body: payload.body,
-          file_ids: payload.file_ids,
-          client_post_id: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+  const handleTogglePin = useCallback(
+    (eid: string) => {
+      const cur = personalizationRef.current.pinned_entities;
+      const exists = cur.includes(eid);
+      const next = exists ? cur.filter((id) => id !== eid) : [eid, ...cur];
+      updatePersonalization({ pinned_entities: next });
+      void clientRef.current?.updateConversationPref(eid, { pinned: !exists });
+    },
+    [updatePersonalization]
+  );
+
+  const handleRenameAlias = useCallback(
+    (eid: string, alias: string) => {
+      const trimmed = alias.trim();
+      const nextMap = { ...personalizationRef.current.entity_aliases };
+      if (trimmed) nextMap[eid] = trimmed;
+      else delete nextMap[eid];
+      updatePersonalization({ entity_aliases: nextMap });
+    },
+    [updatePersonalization]
+  );
+
+  const handleToggleMyContact = useCallback(
+    (eid: string, add: boolean) => {
+      const curMy = personalizationRef.current.my_contact_ids;
+      const curRemoved = personalizationRef.current.removed_contact_ids;
+      if (add) {
+        updatePersonalization({
+          my_contact_ids: Array.from(new Set([...curMy, eid])),
+          removed_contact_ids: curRemoved.filter((id) => id !== eid),
         });
-        await loadMessagesForEntity(selectedEntityId);
+      } else {
+        updatePersonalization({
+          my_contact_ids: curMy.filter((id) => id !== eid),
+          removed_contact_ids: Array.from(new Set([...curRemoved, eid])),
+        });
+      }
+    },
+    [updatePersonalization]
+  );
+
+  const handleHideFromMessages = useCallback(
+    (eid: string) => {
+      const nextHidden = Array.from(new Set([...personalizationRef.current.hidden_from_messages, eid]));
+      updatePersonalization({ hidden_from_messages: nextHidden });
+      if (selectedEntityRef.current === eid) {
+        setMobileInChat(false);
+        const fallback = entitiesRef.current.find(
+          (e) => e.entity_id !== eid && !nextHidden.includes(e.entity_id)
+        );
+        setSelectedEntityId(fallback ? fallback.entity_id : null);
+      }
+    },
+    [updatePersonalization]
+  );
+
+  const dispatchSendBatch = useCallback(
+    async (entityId: string, items: QueuedBurstItem[], recoverOnError = false) => {
+      const client = clientRef.current;
+      if (!client || items.length === 0) return;
+      const mergedBody = items
+        .map((i) => i.body.trim())
+        .filter(Boolean)
+        .join("\n");
+      setSendingCountByEntity((prev) => ({ ...prev, [entityId]: (prev[entityId] || 0) + 1 }));
+      setSendErrorByEntity((prev) => ({ ...prev, [entityId]: null }));
+      try {
+        const boardMatch = /^board:([^:]+):(.+)$/.exec(entityId);
+        const mergedFileIds = items.flatMap((i) => i.file_ids);
+        const firstReply = items.find((i) => i.in_reply_to)?.in_reply_to ?? null;
+        const firstBundleRef = items.find((i) => i.bundle_ref)?.bundle_ref ?? null;
+        const mergedMeta: Record<string, unknown> = {};
+        for (const it of items) {
+          if (it.meta) Object.assign(mergedMeta, it.meta);
+        }
+        if (items.length > 1) {
+          mergedMeta.burst_merged_count = items.length;
+        }
+        const activePresence = presenceRef.current[entityId];
+        if (
+          activePresence &&
+          (activePresence.phase === "thinking" || activePresence.phase === "typing")
+        ) {
+          mergedMeta.interrupted_mid_turn = true;
+        }
+
+        if (boardMatch) {
+          await client.postBoardMessage(boardMatch[1], boardMatch[2], {
+            body: mergedBody || "（附件消息）",
+            file_ids: mergedFileIds,
+            client_post_id: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
+          });
+          await loadMessagesForEntity(entityId);
+          return;
+        }
+
+        const res = await client.sendMessage({
+          target_entity: entityId === "owner:inbox" ? "P_owner" : entityId,
+          body: mergedBody,
+          in_reply_to: firstReply,
+          file_ids: mergedFileIds,
+          bundle_ref: firstBundleRef,
+          meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
+          dedupe_key: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        });
+        if (res.message) {
+          const finalMsg: CleanMessageView = {
+            ...res.message,
+            meta: { ...(res.message.meta || {}), ...mergedMeta },
+          };
+          setMessagesByEntity((prev) => {
+            const list = prev[entityId] || [];
+            if (list.some((m) => m.msg_id === finalMsg.msg_id)) return prev;
+            return { ...prev, [entityId]: [...list, finalMsg] };
+          });
+          setEntities((prev) =>
+            prev.map((e) =>
+              e.entity_id === entityId
+                ? {
+                    ...e,
+                    last_preview: finalMsg.body || "[附件]",
+                    last_activity_ms: finalMsg.created_at_ms,
+                  }
+                : e
+            )
+          );
+          if (entityId.startsWith("conv:")) {
+            setPresenceByEntity((prev) => {
+              const cur = prev[entityId];
+              if (
+                cur &&
+                cur.last_msg_id === finalMsg.msg_id &&
+                (cur.phase === "thinking" || cur.phase === "typing" || cur.phase === "done_no_reply")
+              ) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [entityId]: {
+                  phase: "queued",
+                  text: mergedMeta.interrupted_mid_turn
+                    ? "已中途插队投递，模型将在当前步骤边界看到..."
+                    : "已送达交流核心，等待对方查收...",
+                  updated_at_ms: Date.now(),
+                  last_msg_id: finalMsg.msg_id,
+                },
+              };
+            });
+          }
+          if (
+            entityId.startsWith("conv:") &&
+            !personalizationRef.current.removed_contact_ids.includes(entityId) &&
+            !personalizationRef.current.my_contact_ids.includes(entityId)
+          ) {
+            updatePersonalization(
+              { my_contact_ids: [...personalizationRef.current.my_contact_ids, entityId] },
+              { skipCloudSync: true }
+            );
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "消息发送失败，请检查网络连接";
+        setSendErrorByEntity((prev) => ({ ...prev, [entityId]: `发送失败：${msg}` }));
+        if (recoverOnError && mergedBody) {
+          setRecoveredDraft({ entityId, text: mergedBody, seq: Date.now() });
+        }
+        if (!recoverOnError) {
+          throw err;
+        }
+      } finally {
+        setSendingCountByEntity((prev) => ({
+          ...prev,
+          [entityId]: Math.max(0, (prev[entityId] || 1) - 1),
+        }));
+      }
+    },
+    [loadMessagesForEntity, updatePersonalization]
+  );
+
+  const handleSendMessage = useCallback(
+    async (payload: QueuedBurstItem) => {
+      const eid = payload.target_entity_id || selectedEntityRef.current;
+      if (!eid || !clientRef.current) return;
+      const mergeMs = personalizationRef.current.burst_merge_ms;
+      const hasImmediateMedia =
+        payload.file_ids.length > 0 ||
+        Boolean(payload.meta?.sticker) ||
+        Boolean(payload.meta?.voice) ||
+        eid.startsWith("board:");
+
+      if (mergeMs <= 0 || hasImmediateMedia) {
+        const existingQueue = burstQueuesRef.current.get(eid);
+        if (existingQueue && existingQueue.items.length > 0) {
+          if (existingQueue.timer !== null) window.clearTimeout(existingQueue.timer);
+          const flushed = [...existingQueue.items, payload];
+          burstQueuesRef.current.delete(eid);
+          setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+          await dispatchSendBatch(eid, flushed, false);
+        } else {
+          await dispatchSendBatch(eid, [payload], false);
+        }
         return;
       }
 
-      const res = await clientRef.current.sendMessage({
-        target_entity: selectedEntityId === "owner:inbox" ? "P_owner" : selectedEntityId,
-        body: payload.body,
-        in_reply_to: payload.in_reply_to,
-        file_ids: payload.file_ids,
-        bundle_ref: payload.bundle_ref,
-        dedupe_key: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      });
-      if (res.message) {
-        setMessagesByEntity((prev) => {
-          const list = prev[selectedEntityId] || [];
-          if (list.some((m) => m.msg_id === res.message.msg_id)) return prev;
-          return { ...prev, [selectedEntityId]: [...list, res.message] };
-        });
-      }
-    } finally {
-      setSending(false);
-    }
-  };
+      const q = burstQueuesRef.current.get(eid) || { items: [], timer: null };
+      q.items.push(payload);
+      if (q.timer !== null) window.clearTimeout(q.timer);
+      const batchCount = q.items.length;
+      setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: batchCount }));
+      q.timer = window.setTimeout(() => {
+        const curQ = burstQueuesRef.current.get(eid);
+        burstQueuesRef.current.delete(eid);
+        setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+        if (curQ && curQ.items.length > 0) {
+          void dispatchSendBatch(eid, curQ.items, true);
+        }
+      }, mergeMs);
+      burstQueuesRef.current.set(eid, q);
+    },
+    [dispatchSendBatch]
+  );
 
+  const safeGlobalWallpaper = sanitizeRasterImageDataUrl(personalization.custom_wallpaper_data_url);
   const wallpaperClass =
-    personalization.wallpaper_preset === "custom" && personalization.custom_wallpaper_data_url
+    personalization.wallpaper_preset === "custom" && safeGlobalWallpaper
       ? ""
       : `catlink-wp-${personalization.wallpaper_preset === "custom" ? "sky-mist" : personalization.wallpaper_preset}`;
 
-  const isChatMode = activeTab === "messages" || activeTab === "boards" || activeTab === "contacts";
+  const isChatMode = activeTab === "messages" || activeTab === "boards";
+
+  const selectedDisplayTitle = selectedEntity
+    ? getDisplayTitle(selectedEntity, personalization)
+    : "";
+
+  const isSelectedSending = selectedEntityId
+    ? (sendingCountByEntity[selectedEntityId] || 0) > 0
+    : false;
 
   return (
     <div className={`relative w-full h-full flex flex-col overflow-hidden ${wallpaperClass}`}>
-      {/* Full-Bleed Edge-to-Edge Custom Wallpaper Layer (ZERO top/bottom white slab cut!) */}
-      {personalization.wallpaper_preset === "custom" && personalization.custom_wallpaper_data_url && (
+      {/* Full-Bleed Edge-to-Edge Custom Wallpaper Layer */}
+      {personalization.wallpaper_preset === "custom" && safeGlobalWallpaper && (
         <div
           className="absolute inset-0 bg-cover bg-center pointer-events-none"
-          style={{ backgroundImage: `url(${personalization.custom_wallpaper_data_url})` }}
+          style={{ backgroundImage: `url("${safeGlobalWallpaper}")` }}
         />
       )}
 
@@ -589,21 +1352,26 @@ export function App() {
           connected={connected}
           status={gatewayStatus}
           resolvedTheme={resolvedTheme}
+          isDnd={personalization.global_notify_mode === "dnd"}
+          onToggleDnd={() =>
+            updatePersonalization({
+              global_notify_mode: personalization.global_notify_mode === "dnd" ? "normal" : "dnd",
+            })
+          }
           onToggleCloudDrawer={() => {
+            if (!isChatMode) {
+              setActiveTab("messages");
+            }
             if (personalization.show_right_drawer && rightDrawerMode === "cloud") {
-              updatePersonalization({ show_right_drawer: false });
+              updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true });
             } else {
               setRightDrawerMode("cloud");
-              updatePersonalization({ show_right_drawer: true });
+              updatePersonalization({ show_right_drawer: true }, { skipCloudSync: true });
             }
           }}
-          onToggleAppearanceDrawer={() => {
-            if (personalization.show_right_drawer && rightDrawerMode === "appearance") {
-              updatePersonalization({ show_right_drawer: false });
-            } else {
-              setRightDrawerMode("appearance");
-              updatePersonalization({ show_right_drawer: true });
-            }
+          onOpenAppearancePage={() => {
+            setActiveTab("appearance");
+            setMobileInChat(false);
           }}
         />
 
@@ -626,38 +1394,77 @@ export function App() {
                   entities={entities}
                   selectedEntityId={selectedEntityId}
                   mutedSet={mutedSet}
-                  entityAvatars={personalization.entity_avatars || {}}
+                  personalization={personalization}
+                  chattedEntityIds={chattedEntityIds}
+                  presenceByEntity={presenceByEntity}
                   defaultFilter={activeTab === "boards" ? "board" : "all"}
-                  listWallpaperDataUrl={personalization.list_wallpaper_data_url}
                   connected={connected}
+                  inAssistantView={inAssistantView}
+                  onChangeAssistantView={setInAssistantView}
                   onSelectEntity={(eid) => {
                     setSelectedEntityId(eid);
                     setMobileInChat(true);
                   }}
+                  onOpenContacts={() => {
+                    setActiveTab("contacts");
+                    setMobileInChat(false);
+                  }}
                   onOpenSettings={() => {
+                    setSettingsSection("connection");
+                    setSectionNavNonce((n) => n + 1);
                     setActiveTab("settings");
                     setMobileInChat(false);
                   }}
+                  onTogglePin={handleTogglePin}
+                  onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
+                  onRenameAlias={handleRenameAlias}
+                  onHideFromMessages={handleHideFromMessages}
                 />
               </div>
 
               <div className={`${mobileInChat ? "flex" : "hidden md:flex"} flex-1 min-w-0 min-h-0`}>
                 <ChatView
                   entity={selectedEntity}
+                  displayTitle={selectedDisplayTitle}
                   messages={currentMessages}
                   ownerPeerId={connection.owner_peer_id}
+                  ownerDisplayName={personalization.owner_display_name || "主人"}
                   compactBubbles={personalization.compact_bubbles}
-                  muted={selectedEntityId ? mutedSet.has(selectedEntityId) : false}
+                  autoDownloadMedia={personalization.auto_download_media}
+                  voiceToTextEnabled={personalization.voice_to_text_enabled}
+                  notifyMode={
+                    selectedEntityId
+                      ? getEffectiveNotifyMode(selectedEntityId, personalization, mutedSet)
+                      : "notify"
+                  }
+                  sendOnEnter={personalization.send_on_enter}
+                  burstMergeMs={personalization.burst_merge_ms}
+                  queuedBurstCount={
+                    selectedEntityId ? queuedBurstCountByEntity[selectedEntityId] || 0 : 0
+                  }
+                  presence={selectedEntityId ? presenceByEntity[selectedEntityId] || null : null}
+                  customStickers={personalization.custom_stickers || []}
                   loadingMore={loadingMore}
                   hasMoreHistory={selectedEntityId ? Boolean(hasMoreByEntity[selectedEntityId]) : false}
-                  sending={sending}
+                  sending={isSelectedSending}
+                  sendError={selectedEntityId ? sendErrorByEntity[selectedEntityId] || null : null}
+                  recoveredDraft={recoveredDraft}
+                  onClearSendError={() => {
+                    if (selectedEntityId) {
+                      setSendErrorByEntity((prev) => ({ ...prev, [selectedEntityId]: null }));
+                    }
+                  }}
                   entityWallpaperDataUrl={
-                    selectedEntityId ? personalization.entity_wallpapers[selectedEntityId] || null : null
+                    selectedEntityId
+                      ? sanitizeRasterImageDataUrl(personalization.entity_wallpapers[selectedEntityId])
+                      : null
                   }
                   entityAvatarDataUrl={
-                    selectedEntityId ? personalization.entity_avatars?.[selectedEntityId] || null : null
+                    selectedEntityId
+                      ? sanitizeRasterImageDataUrl(personalization.entity_avatars?.[selectedEntityId])
+                      : null
                   }
-                  ownerAvatarDataUrl={personalization.owner_avatar_data_url || null}
+                  ownerAvatarDataUrl={sanitizeRasterImageDataUrl(personalization.owner_avatar_data_url)}
                   buildFileUrl={(fid) =>
                     clientRef.current ? clientRef.current.buildFileUrl(fid) : ""
                   }
@@ -667,15 +1474,37 @@ export function App() {
                   loadCachedImageUrl={loadCachedImageUrl}
                   onUpdateEntityAvatar={(eid, dataUrl) => {
                     const nextMap = { ...(personalization.entity_avatars || {}) };
-                    if (dataUrl) nextMap[eid] = dataUrl;
+                    const safe = sanitizeRasterImageDataUrl(dataUrl);
+                    if (safe) nextMap[eid] = safe;
                     else delete nextMap[eid];
                     updatePersonalization({ entity_avatars: nextMap });
                   }}
+                  onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
+                  onAddCustomSticker={(sticker: CustomSticker) => {
+                    const safe = sanitizeRasterImageDataUrl(sticker.data_url);
+                    if (!safe) return;
+                    updatePersonalization({
+                      custom_stickers: [
+                        { ...sticker, data_url: safe },
+                        ...(personalization.custom_stickers || []),
+                      ].slice(0, 60),
+                    });
+                  }}
+                  onRemoveCustomSticker={(stickerId: string) => {
+                    updatePersonalization({
+                      custom_stickers: (personalization.custom_stickers || []).filter(
+                        (s) => s.id !== stickerId
+                      ),
+                    });
+                  }}
                   onBackMobile={() => setMobileInChat(false)}
-                  onToggleMute={() => void handleToggleMuteSelected()}
-                  onToggleRightDrawer={() =>
-                    updatePersonalization({ show_right_drawer: !personalization.show_right_drawer })
-                  }
+                  onToggleRightDrawer={() => {
+                    setRightDrawerMode("session");
+                    updatePersonalization(
+                      { show_right_drawer: !personalization.show_right_drawer },
+                      { skipCloudSync: true }
+                    );
+                  }}
                   onLoadMore={() => {
                     if (!selectedEntityId) return;
                     const oldest = currentMessages[0]?.local_cursor_seq ?? undefined;
@@ -683,9 +1512,9 @@ export function App() {
                       void loadMessagesForEntity(selectedEntityId, oldest);
                     }
                   }}
-                  onUploadFile={async (file) => {
+                  onUploadFile={async (file, explicitName) => {
                     if (!clientRef.current) throw new Error("网关未初始化");
-                    return clientRef.current.uploadFile(file);
+                    return clientRef.current.uploadFile(file, explicitName);
                   }}
                   onSendMessage={handleSendMessage}
                 />
@@ -694,39 +1523,94 @@ export function App() {
               {personalization.show_right_drawer && (
                 <RightDrawer
                   mode={rightDrawerMode}
+                  entity={selectedEntity}
+                  displayTitle={selectedDisplayTitle}
                   personalization={personalization}
+                  notifyMode={
+                    selectedEntityId
+                      ? getEffectiveNotifyMode(selectedEntityId, personalization, mutedSet)
+                      : "notify"
+                  }
+                  isPinned={
+                    selectedEntityId
+                      ? personalization.pinned_entities.includes(selectedEntityId) || Boolean(selectedEntity?.pinned)
+                      : false
+                  }
+                  isInMyContacts={
+                    selectedEntity
+                      ? isEntityInMyContacts(selectedEntity, personalization, chattedEntityIds)
+                      : false
+                  }
+                  messages={currentMessages}
                   status={gatewayStatus}
-                  activeEntityId={selectedEntityId}
-                  activeEntityTitle={selectedEntity?.title || null}
                   imageCacheBytes={imageCacheBytes}
                   backendStorage={backendStorage}
                   onChangeMode={setRightDrawerMode}
                   onUpdatePersonalization={updatePersonalization}
+                  onRenameAlias={handleRenameAlias}
+                  onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
+                  onTogglePin={handleTogglePin}
+                  onToggleMyContact={handleToggleMyContact}
+                  onHideFromMessages={handleHideFromMessages}
+                  onOpenGlobalAppearance={() => {
+                    setActiveTab("appearance");
+                    setMobileInChat(false);
+                  }}
                   onTriggerSync={async () => {
                     if (clientRef.current) {
                       await clientRef.current.triggerSync();
-                      await refreshDirectoryAndStatus(clientRef.current);
+                      await refreshDirectoryAndStatus(clientRef.current, true);
                     }
                   }}
                   onDrainNode={async (nodeId) => {
                     if (clientRef.current) {
                       await clientRef.current.drainNode(nodeId);
-                      await refreshDirectoryAndStatus(clientRef.current);
+                      await refreshDirectoryAndStatus(clientRef.current, true);
                     }
                   }}
-                  onClearMemoryCache={async () => {
-                    imageCacheRef.current.clear();
-                    setImageCacheBytes(0);
-                    if (clientRef.current?.hasCredentials()) {
-                      await clientRef.current.clearBackendCache();
-                      const nextStats = await clientRef.current.fetchStorageStats();
-                      if (nextStats) setBackendStorage(nextStats);
-                    }
-                  }}
-                  onClose={() => updatePersonalization({ show_right_drawer: false })}
+                  onClearMemoryCache={clearAllCaches}
+                  onClose={() => updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true })}
                 />
               )}
             </>
+          )}
+
+          {activeTab === "contacts" && (
+            <ContactsView
+              entities={entities}
+              personalization={personalization}
+              chattedEntityIds={chattedEntityIds}
+              mutedSet={mutedSet}
+              onOpenConversation={(eid, tempEntity) => {
+                if (tempEntity) {
+                  setEntities((prev) =>
+                    prev.some((e) => e.entity_id === eid) ? prev : [tempEntity, ...prev]
+                  );
+                }
+                if (personalizationRef.current.hidden_from_messages.includes(eid)) {
+                  updatePersonalization({
+                    hidden_from_messages: personalizationRef.current.hidden_from_messages.filter(
+                      (id) => id !== eid
+                    ),
+                  });
+                }
+                setSelectedEntityId(eid);
+                setActiveTab("messages");
+                setMobileInChat(true);
+              }}
+              onAddToMyContacts={(eid) => handleToggleMyContact(eid, true)}
+              onRemoveFromMyContacts={(eid) => handleToggleMyContact(eid, false)}
+              onRenameAlias={handleRenameAlias}
+              onSearchRemote={async (params) => {
+                if (!clientRef.current?.hasCredentials()) return { supported: false, hits: [] };
+                return clientRef.current.searchConversations(params);
+              }}
+              onRefreshDirectory={async () => {
+                if (clientRef.current) {
+                  await refreshDirectoryAndStatus(clientRef.current, true);
+                }
+              }}
+            />
           )}
 
           {activeTab === "devices" && (
@@ -736,7 +1620,7 @@ export function App() {
               onSyncNow={async () => {
                 if (clientRef.current) {
                   await clientRef.current.triggerSync();
-                  await refreshDirectoryAndStatus(clientRef.current);
+                  await refreshDirectoryAndStatus(clientRef.current, true);
                 }
               }}
             />
@@ -745,28 +1629,37 @@ export function App() {
           {activeTab === "appearance" && (
             <AppearancePage
               personalization={personalization}
+              resolvedTheme={resolvedTheme}
               entities={entities}
               imageCacheBytes={imageCacheBytes}
               backendStorage={backendStorage}
               onUpdate={updatePersonalization}
-              onClearMemoryCache={async () => {
-                imageCacheRef.current.clear();
-                setImageCacheBytes(0);
-                if (clientRef.current?.hasCredentials()) {
-                  await clientRef.current.clearBackendCache();
-                  const nextStats = await clientRef.current.fetchStorageStats();
-                  if (nextStats) setBackendStorage(nextStats);
-                }
-              }}
+              onClearMemoryCache={clearAllCaches}
             />
           )}
 
           {activeTab === "settings" && (
             <SettingsPage
               connection={connection}
+              personalization={personalization}
+              resolvedTheme={resolvedTheme}
               connected={connected}
               connectionDetail={`${connectionDetail}${detectPlatform() === "tauri" ? " · 桌面版" : ""}`}
+              imageCacheBytes={imageCacheBytes}
+              backendStorage={backendStorage}
+              profileSyncStatus={profileSyncStatus}
+              lastProfileSyncedAtMs={lastProfileSyncedAtMs}
+              initialSection={settingsSection}
+              sectionNavNonce={sectionNavNonce}
               onSaveConnection={handleSaveConnection}
+              onUpdatePersonalization={updatePersonalization}
+              onTriggerProfileSync={async () => {
+                await pushProfileSyncNow(personalizationRef.current);
+              }}
+              onClearMemoryCache={clearAllCaches}
+              onClearAllLocalMessages={() => {
+                setMessagesByEntity({});
+              }}
               onFetchPairingQr={async () => {
                 if (!clientRef.current || !clientRef.current.hasCredentials()) return null;
                 try {

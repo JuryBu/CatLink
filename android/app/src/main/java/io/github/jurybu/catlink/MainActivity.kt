@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -33,6 +34,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var store: RelayConfigStore
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingAudioPermRequest: PermissionRequest? = null
     private var pendingTargetEntity: String? = null
     private var pendingPairingUri: String? = null
     private var safeTopDp: Int = 0
@@ -48,6 +50,23 @@ class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val audioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val req = pendingAudioPermRequest
+        pendingAudioPermRequest = null
+        if (req != null) {
+            try {
+                if (granted) {
+                    req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                } else {
+                    req.deny()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -131,6 +150,36 @@ class MainActivity : ComponentActivity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    val req = request ?: return
+                    val wantsAudio = req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                    if (!wantsAudio) {
+                        try { req.deny() } catch (_: Exception) {}
+                        return
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) {
+                            try { req.deny() } catch (_: Exception) {}
+                            return@runOnUiThread
+                        }
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            try { req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) } catch (_: Exception) {}
+                        } else {
+                            try { pendingAudioPermRequest?.deny() } catch (_: Exception) {}
+                            pendingAudioPermRequest = req
+                            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                    if (request != null && pendingAudioPermRequest === request) {
+                        pendingAudioPermRequest = null
+                    }
+                }
+
                 override fun onShowFileChooser(
                     webView: WebView?,
                     callback: ValueCallback<Array<Uri>>?,
@@ -212,14 +261,21 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        try { pendingAudioPermRequest?.deny() } catch (_: Exception) {}
+        pendingAudioPermRequest = null
+        try { filePathCallback?.onReceiveValue(null) } catch (_: Exception) {}
+        filePathCallback = null
         RelayPushService.onRealtimeEvent = null
         webView.destroy()
         super.onDestroy()
     }
 
     private fun ensureForegroundService() {
-        val intent = Intent(this, RelayPushService::class.java)
-        ContextCompat.startForegroundService(this, intent)
+        try {
+            val intent = Intent(this, RelayPushService::class.java)
+            ContextCompat.startForegroundService(this, intent)
+        } catch (_: Exception) {
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -257,10 +313,13 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun saveConnectionConfig(json: String): String {
             val saved = store.saveConnectionConfig(json)
-            val reload = Intent(this@MainActivity, RelayPushService::class.java).apply {
-                action = RelayPushService.ACTION_RELOAD_CONFIG
+            try {
+                val reload = Intent(this@MainActivity, RelayPushService::class.java).apply {
+                    action = RelayPushService.ACTION_RELOAD_CONFIG
+                }
+                ContextCompat.startForegroundService(this@MainActivity, reload)
+            } catch (_: Exception) {
             }
-            ContextCompat.startForegroundService(this@MainActivity, reload)
             return saved.toJsonString()
         }
 
@@ -301,7 +360,10 @@ class MainActivity : ComponentActivity() {
                     }
                     startActivity(intent)
                 } catch (_: Exception) {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }

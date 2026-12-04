@@ -1,4 +1,4 @@
-import { Minus, Palette, Radio, Square, X } from "lucide-react";
+import { BellOff, Minus, Palette, Radio, Square, X } from "lucide-react";
 import { detectPlatform, getDesktopWindowApi } from "../api/platform";
 import type { GatewayStatusSnapshot, ResolvedTheme } from "../api/types";
 
@@ -6,8 +6,10 @@ interface TitleBarProps {
   connected: boolean;
   status: GatewayStatusSnapshot | null;
   resolvedTheme: ResolvedTheme;
+  isDnd: boolean;
+  onToggleDnd: () => void;
   onToggleCloudDrawer: () => void;
-  onToggleAppearanceDrawer: () => void;
+  onOpenAppearancePage: () => void;
 }
 
 function getBestLinkSummary(connected: boolean, status: GatewayStatusSnapshot | null): {
@@ -42,18 +44,20 @@ export function TitleBar({
   connected,
   status,
   resolvedTheme,
+  isDnd,
+  onToggleDnd,
   onToggleCloudDrawer,
-  onToggleAppearanceDrawer,
+  onOpenAppearancePage,
 }: TitleBarProps) {
   const isTauri = detectPlatform() === "tauri";
   const link = getBestLinkSummary(connected, status);
 
   const themeBadge =
     resolvedTheme === "light"
-      ? "清透日间 · 壁纸"
+      ? "清透日间"
       : resolvedTheme === "warm-dark"
-        ? "暖夜微光 · 壁纸"
-        : "深夜星蓝 · 壁纸";
+        ? "暖夜微光"
+        : "深夜星蓝";
 
   const handleMinimize = async () => {
     const win = await getDesktopWindowApi();
@@ -79,17 +83,17 @@ export function TitleBar({
       {/* Left floating brand capsule */}
       <div
         data-tauri-drag-region
-        className="glass-chrome flex items-center gap-2.5 px-3.5 py-1.5 rounded-full"
+        className="glass-chrome flex items-center gap-2.5 px-3.5 py-1.5 rounded-full shrink-0"
       >
         <svg viewBox="0 0 36 36" className="w-5 h-5 shrink-0 pointer-events-none" aria-hidden="true">
           <path
             d="M7 13L9.5 5.5L15 10.2C16.8 9.6 19.2 9.6 21 10.2L26.5 5.5L29 13C30.8 15.2 32 18 32 21C32 27.6 25.8 32 18 32C10.2 32 4 27.6 4 21C4 18 5.2 15.2 7 13Z"
-            fill="var(--accent-soft)"
+            fill="rgba(24, 34, 54, 0.88)"
             stroke="var(--accent)"
-            strokeWidth="2"
+            strokeWidth="1.6"
           />
-          <circle cx="14" cy="21" r="3.4" fill="none" stroke="var(--accent)" strokeWidth="2.2" />
-          <circle cx="22" cy="21" r="3.4" fill="none" stroke="var(--accent-strong)" strokeWidth="2.2" />
+          <circle cx="14.2" cy="21" r="3.6" fill="none" stroke="#f8be6e" strokeWidth="2.3" />
+          <circle cx="21.8" cy="21" r="3.6" fill="none" stroke="#66d6ff" strokeWidth="2.3" />
         </svg>
         <span className="font-semibold tracking-tight text-[13.5px] pointer-events-none">猫猫连线</span>
         <span className="text-[11.5px] opacity-65 font-medium pointer-events-none">CatLink</span>
@@ -97,6 +101,19 @@ export function TitleBar({
 
       {/* Right floating status & appearance capsules + window controls */}
       <div className="flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
+        {isDnd && (
+          <button
+            type="button"
+            onClick={onToggleDnd}
+            className="glass-chrome spring-btn flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer shrink-0"
+            style={{ color: "#c4b5fd" }}
+            title="全局勿扰中，点击恢复正常提醒"
+          >
+            <BellOff className="w-3.5 h-3.5 shrink-0" />
+            <span>勿扰中</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleCloudDrawer}
@@ -121,16 +138,16 @@ export function TitleBar({
 
         <button
           type="button"
-          onClick={onToggleAppearanceDrawer}
+          onClick={onOpenAppearancePage}
           className="glass-chrome spring-btn flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-full text-[11.5px] lg:text-[12px] font-medium cursor-pointer shrink-0"
-          title="调节全区域透明度、毛玻璃与壁纸"
+          title="打开全局外观、壁纸与实时预览实验室"
         >
           <Palette className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
           <span className="hidden sm:inline">{themeBadge}</span>
         </button>
 
         {isTauri && (
-          <div className="glass-chrome flex items-center rounded-full px-1 py-0.5 ml-0.5">
+          <div className="glass-chrome flex items-center rounded-full px-1 py-0.5 ml-0.5 shrink-0">
             <button
               type="button"
               onClick={handleMinimize}
