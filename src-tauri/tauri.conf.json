@@ -16,8 +16,8 @@
         "title": "猫猫连线 · CatLink",
         "width": 1220,
         "height": 780,
-        "minWidth": 900,
-        "minHeight": 600,
+        "minWidth": 760,
+        "minHeight": 520,
         "center": true,
         "resizable": true,
         "decorations": false

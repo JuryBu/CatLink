@@ -77,8 +77,20 @@ jobs:
       - name: Cargo check and test
         run: cargo test --workspace
 
-      - name: Build Windows Release binary
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+      - name: Build Windows Release binary (embedded frontend)
+        run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: Verify embedded frontend assets in release executable
+        shell: pwsh
+        run: |
+          $js = (Get-ChildItem ui/dist/assets/index-*.js | Select-Object -First 1).Name
+          if (-not $js) { throw "Missing ui/dist/assets/index-*.js" }
+          $bytes = [System.IO.File]::ReadAllBytes("target/release/catlink-desktop.exe")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains($js)) {
+            throw "Release binary does not embed expected frontend bundle: $js"
+          }
+          Write-Host "Verified embedded frontend asset in catlink-desktop.exe: $js ($($bytes.Length) bytes)"
 
       - name: Upload Windows desktop executable
         uses: actions/upload-artifact@v4
