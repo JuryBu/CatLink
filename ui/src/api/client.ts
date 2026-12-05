@@ -1,11 +1,18 @@
 import { detectPlatform, getAndroidLocalBridgeUrl } from "./platform";
-import { hostFilterToApiValue, looksLikeRawConversationId as isRawId } from "../utils/entityHelpers";
+import {
+  TRANSFER_ENTITY_ID,
+  hostFilterToApiValue,
+  looksLikeRawConversationId as isRawId,
+  parseEntityCoordinates,
+} from "../utils/entityHelpers";
 import type {
   BackendStorageStats,
+  BoardMemberInfo,
   BoardPostItem,
   BundleRef,
   CleanMessageView,
   ConnectionProfile,
+  ContextReference,
   ConversationSearchHit,
   DirectoryEntity,
   DirectorySourceKind,
@@ -13,6 +20,7 @@ import type {
   OwnerProfileSyncPayload,
   PairingQrPayload,
   StateTrackEntry,
+  TransferItem,
 } from "./types";
 
 export interface GatewayEnvelope<T> {
@@ -52,6 +60,7 @@ interface RawDirectoryResponse {
   local_machine_id?: string;
   sections?: {
     inbox?: Array<Record<string, unknown>>;
+    transfer?: Array<Record<string, unknown>>;
     boards?: Array<Record<string, unknown>>;
     conversations?: Array<Record<string, unknown>>;
     recent?: Array<Record<string, unknown>>;
@@ -75,11 +84,13 @@ function inferSourceKind(
     explicit === "recent_live" ||
     explicit === "binding" ||
     explicit === "board" ||
-    explicit === "inbox"
+    explicit === "inbox" ||
+    explicit === "transfer"
   ) {
     return explicit;
   }
   if (fallbackKind === "inbox") return "inbox";
+  if (fallbackKind === "transfer") return "transfer";
   if (fallbackKind === "board") return "board";
   if (raw.alias || raw.group || raw.note) return "shared_contact";
   if (raw.running === true || raw.online === true || raw.workspace) return "recent_live";
@@ -99,7 +110,14 @@ function normalizeDirectoryItem(
     raw.entity_id ??
       (raw.board_id ? `board:${raw.machine_id ?? "development"}:${raw.board_id}` : raw.conversation_id ?? "")
   );
-  const convId = raw.conversation_id ? String(raw.conversation_id) : undefined;
+  const parsedCoords = parseEntityCoordinates({
+    entity_id: entityId,
+    machine_id: raw.machine_id ? String(raw.machine_id) : undefined,
+    host: raw.host ? String(raw.host) : undefined,
+    conversation_id: raw.conversation_id ? String(raw.conversation_id) : undefined,
+    board_id: raw.board_id ? String(raw.board_id) : undefined,
+  });
+  const convId = parsedCoords.conversation_id;
   let title = String(raw.title ?? raw.name ?? entityId);
   if (
     looksLikeRawConversationId(title, convId) &&
@@ -114,11 +132,11 @@ function normalizeDirectoryItem(
     entity_id: entityId,
     title,
     kind: (raw.kind as DirectoryEntity["kind"]) || fallbackKind,
-    machine_id: raw.machine_id ? String(raw.machine_id) : undefined,
-    host: raw.host ? String(raw.host) : undefined,
+    machine_id: parsedCoords.machine_id,
+    host: parsedCoords.host,
     surface: raw.surface ? String(raw.surface) : undefined,
     conversation_id: convId,
-    board_id: raw.board_id ? String(raw.board_id) : undefined,
+    board_id: parsedCoords.board_id,
     workspace: raw.workspace
       ? String(raw.workspace)
       : raw.project_name
@@ -435,10 +453,15 @@ export class CatLinkGatewayClient {
         };
         for (const item of dir.sections?.inbox || []) {
           const norm = normalizeDirectoryItem(item, "inbox");
-          // Keep system inbox title stable and clear of direct-chat duplicates
+          // Keep system inbox title stable and clear of direct-chat / transfer duplicates
           const lastMsg = item.last_message as { meta?: Record<string, unknown> } | null | undefined;
           const convMeta = typeof lastMsg?.meta?.conversation_entity === "string" ? lastMsg.meta.conversation_entity : "";
-          const isDuplicatedDirect = Boolean(convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:")));
+          const logicalMeta = typeof lastMsg?.meta?.logical_entity === "string" ? lastMsg.meta.logical_entity : "";
+          const isDuplicatedDirect = Boolean(
+            convMeta === TRANSFER_ENTITY_ID ||
+              logicalMeta === TRANSFER_ENTITY_ID ||
+              (convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:")))
+          );
           upsert({
             ...norm,
             entity_id: "owner:inbox",
@@ -447,8 +470,31 @@ export class CatLinkGatewayClient {
             unread_count: isDuplicatedDirect ? 0 : norm.unread_count,
           });
         }
+        for (const item of dir.sections?.transfer || []) {
+          const norm = normalizeDirectoryItem(item, "transfer");
+          upsert({
+            ...norm,
+            entity_id: TRANSFER_ENTITY_ID,
+            title: "文件传输助手",
+            kind: "transfer",
+            source_kind: "transfer",
+            unread_count: 0,
+          });
+        }
+        if (!byId.has(TRANSFER_ENTITY_ID)) {
+          upsert({
+            entity_id: TRANSFER_ENTITY_ID,
+            title: "文件传输助手",
+            kind: "transfer",
+            source_kind: "transfer",
+            unread_count: 0,
+            note: "手机↔电脑双向极速互传文件、图片与备忘，512 MiB 独立空间",
+          });
+        }
         for (const item of dir.sections?.boards || []) {
-          upsert(normalizeDirectoryItem(item, "board"));
+          const norm = normalizeDirectoryItem(item, "board");
+          const rawMembers = Array.isArray(item.members) ? (item.members as BoardMemberInfo[]) : undefined;
+          upsert(rawMembers ? { ...norm, members: rawMembers } : norm);
         }
         for (const item of dir.sections?.conversations || []) {
           upsert(normalizeDirectoryItem(item, "conversation"));
@@ -467,10 +513,28 @@ export class CatLinkGatewayClient {
             sender_display?: { title?: string; host?: string; machine_id?: string };
           } | null | undefined;
 
-          // Normalize P_owner into owner:inbox and skip mirrored direct/board chat previews
+          if (rawEid === TRANSFER_ENTITY_ID) {
+            upsert({
+              entity_id: TRANSFER_ENTITY_ID,
+              title: "文件传输助手",
+              kind: "transfer",
+              source_kind: "transfer",
+              unread_count: 0,
+              last_preview: typeof lastMsg?.body === "string" ? lastMsg.body : undefined,
+              last_activity_ms: typeof lastMsg?.created_at_ms === "number" ? lastMsg.created_at_ms : undefined,
+            });
+            continue;
+          }
+
+          // Normalize P_owner into owner:inbox and skip mirrored direct/board/transfer previews
           if (rawEid === "P_owner" || rawEid === "owner:inbox") {
             const convMeta = typeof lastMsg?.meta?.conversation_entity === "string" ? lastMsg.meta.conversation_entity : "";
-            if (convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))) {
+            const logicalMeta = typeof lastMsg?.meta?.logical_entity === "string" ? lastMsg.meta.logical_entity : "";
+            if (
+              convMeta === TRANSFER_ENTITY_ID ||
+              logicalMeta === TRANSFER_ENTITY_ID ||
+              (convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:")))
+            ) {
               continue;
             }
             if (!byId.has("owner:inbox")) {
@@ -648,6 +712,59 @@ export class CatLinkGatewayClient {
     );
   }
 
+  async fetchBoardMembers(
+    machineId: string,
+    boardId: string
+  ): Promise<BoardMemberInfo[]> {
+    try {
+      const data = await this.requestJson<{ members?: BoardMemberInfo[]; items?: BoardMemberInfo[] }>(
+        `/api/v1/boards/${encodeURIComponent(machineId)}/${encodeURIComponent(boardId)}/members`,
+        { timeoutMs: 6000 }
+      );
+      return Array.isArray(data.members)
+        ? data.members
+        : Array.isArray(data.items)
+          ? data.items
+          : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async fetchTransferItemsResult(limit = 50): Promise<{ supported: boolean; items: TransferItem[] }> {
+    try {
+      const data = await this.requestJson<{ items?: TransferItem[]; files?: TransferItem[] }>(
+        `/api/v1/transfer/items?limit=${Math.max(1, Math.min(200, limit))}`,
+        { timeoutMs: 8000 }
+      );
+      const items = Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.files)
+          ? data.files
+          : [];
+      return { supported: true, items };
+    } catch {
+      return { supported: false, items: [] };
+    }
+  }
+
+  async fetchTransferItems(limit = 50): Promise<TransferItem[]> {
+    const res = await this.fetchTransferItemsResult(limit);
+    return res.items;
+  }
+
+  async deleteTransferFile(fileId: string): Promise<boolean> {
+    try {
+      await this.requestJson(`/api/v1/transfer/files/${encodeURIComponent(fileId)}`, {
+        method: "DELETE",
+        timeoutMs: 8000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async postBoardMessage(
     machineId: string,
     boardId: string,
@@ -655,6 +772,7 @@ export class CatLinkGatewayClient {
       body: string;
       mentions?: string[];
       file_ids?: string[];
+      context_refs?: ContextReference[];
       client_post_id?: string;
       meta?: Record<string, unknown>;
     }
@@ -667,22 +785,32 @@ export class CatLinkGatewayClient {
 
   async uploadFile(
     file: File | Blob,
-    explicitName?: string
-  ): Promise<{ file_id: string; name: string; mime_type?: string; bytes: number; preview_url?: string }> {
+    explicitName?: string,
+    options?: { scope?: "uploads" | "transfer" }
+  ): Promise<{ file_id: string; name: string; mime_type?: string; bytes: number; preview_url?: string; sha256?: string }> {
     const base = this.getEffectiveBaseUrl();
     if (!base) throw new Error("尚未配置猫猫连线网关地址");
+    const token = this.profile.auth_token.trim();
+    if (!token) throw new Error("尚未配置访问令牌，请先完成网关配对");
     const fileName = explicitName || (file instanceof File ? file.name : `upload-${Date.now()}.bin`);
+    const scope = options?.scope === "transfer" ? "transfer" : "uploads";
+    const dynamicTimeoutMs = Math.min(
+      300_000,
+      90_000 + Math.ceil(Math.max(0, file.size) / (10 * 1024 * 1024)) * 30_000
+    );
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 60000);
+    const timer = window.setTimeout(() => controller.abort(), dynamicTimeoutMs);
     try {
+      const scopeQuery = scope === "transfer" ? "&scope=transfer" : "";
       const resp = await fetch(
-        `${base}/api/v1/files/upload?filename=${encodeURIComponent(fileName)}`,
+        `${base}/api/v1/files/upload?filename=${encodeURIComponent(fileName)}${scopeQuery}`,
         {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${this.profile.auth_token.trim()}`,
+            Authorization: `Bearer ${token}`,
             "Content-Type": file.type || "application/octet-stream",
             "X-Filename": encodeURIComponent(fileName),
+            ...(scope === "transfer" ? { "X-CatLink-Scope": "transfer" } : {}),
           },
           body: file,
           signal: controller.signal,
@@ -695,6 +823,7 @@ export class CatLinkGatewayClient {
         mime_type?: string;
         bytes: number;
         preview_url?: string;
+        sha256?: string;
       }> | null = null;
       try {
         json = rawText ? JSON.parse(rawText) : null;
@@ -729,6 +858,7 @@ export class CatLinkGatewayClient {
     in_reply_to?: string | null;
     dedupe_key?: string;
     file_ids?: string[];
+    context_refs?: ContextReference[];
     bundle_ref?: BundleRef | null;
     meta?: Record<string, unknown>;
   }): Promise<{ message: CleanMessageView; node_id?: string }> {

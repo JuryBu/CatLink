@@ -80,14 +80,63 @@ export interface CleanMessageView {
   states: StateTrackEntry[];
 }
 
-export type EntityKind = "inbox" | "board" | "conversation" | "peer" | "event";
+export type EntityKind = "inbox" | "transfer" | "board" | "conversation" | "peer" | "event";
 
 export type DirectorySourceKind =
   | "shared_contact"
   | "recent_live"
   | "binding"
   | "board"
-  | "inbox";
+  | "inbox"
+  | "transfer";
+
+export interface ContextReference {
+  id?: string;
+  kind: "transfer" | "conversation";
+  /** Target entity id (owner:transfer or conv:...) */
+  entity_id?: string;
+  /** File ids referenced from File Transfer Assistant */
+  file_ids?: string[];
+  /** Specific message ids referenced from Transfer Assistant or another conversation */
+  message_ids?: string[];
+  /** For conversation refs: 0 = identity/addressing card only, 1..5 = recent clean rounds */
+  recent_rounds?: number;
+  /** Structured addressing coordinates so target Agents can inspect or contact across machines */
+  machine_id?: string;
+  host?: string;
+  conversation_id?: string;
+  workspace?: string;
+  title?: string;
+  /** Human-readable display chip label */
+  label?: string;
+  /** Optional preview snippet shown in UI bubble */
+  preview?: string;
+}
+
+export interface TransferItem {
+  item_id: string;
+  msg_id?: string;
+  file_id?: string;
+  kind: "file" | "image" | "voice" | "text";
+  name: string;
+  bytes?: number;
+  mime_type?: string;
+  sha256?: string;
+  body_preview?: string;
+  created_at_ms: number;
+  from_machine?: string;
+}
+
+export interface BoardMemberInfo {
+  member_id?: string;
+  alias?: string;
+  title: string;
+  machine_id?: string;
+  host?: string;
+  conversation_id?: string;
+  role?: string;
+  online?: boolean;
+}
 
 export interface SafeAttachmentMeta {
   file_id: string;
@@ -128,6 +177,12 @@ export interface BackendStorageStats {
     budget_bytes: number;
     tracked_items: number;
   };
+  transfer_store?: {
+    bytes: number;
+    files?: number;
+    budget_bytes: number;
+    tracked_items?: number;
+  };
 }
 
 export interface BoardPostItem {
@@ -164,6 +219,7 @@ export interface DirectoryEntity {
   unread_count?: number;
   read_cursor_seq?: number;
   member_count?: number;
+  members?: BoardMemberInfo[];
   latest_floor?: number;
   last_preview?: string;
   last_activity_ms?: number;

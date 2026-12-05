@@ -19,6 +19,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -28,8 +29,8 @@ class RelayPushService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientCache = ConcurrentHashMap<String, OkHttpClient>()
     private var localBridge: LocalHttpProxyBridge? = null
-    private var activeWs: WebSocket? = null
-    private var cloud5gTransport: CloudRelay5gTransport? = null
+    @Volatile private var activeWs: WebSocket? = null
+    @Volatile private var cloud5gTransport: CloudRelay5gTransport? = null
     @Volatile private var lanWsConnected = false
     @Volatile private var cloud5gConnected = false
     private var activeEndpointIndex = 0
@@ -39,14 +40,17 @@ class RelayPushService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        val startupCutoffMs = System.currentTimeMillis()
+        cleanupOrphanedTempFilesAsync(startupCutoffMs)
         store = RelayConfigStore(this)
         ensureChannels()
 
         localBridge = LocalHttpProxyBridge(
-            endpointProvider = { currentHttpEndpoint() ?: currentEndpoint() },
+            endpointProvider = { resolveBridgeEndpoint() },
             tokenProvider = { store.loadConnectionConfig().authToken },
             clientProvider = { ep -> getOrCreateClient(ep) },
-            rpcFallbackProvider = { cloud5gTransport }
+            rpcFallbackProvider = { cloud5gTransport },
+            tempDirProvider = { applicationContext.cacheDir },
         ).also {
             localBridgePort = it.start()
             dispatchEventToUi("""{"type":"bridge_ready","data":{"port":$localBridgePort}}""")
@@ -87,6 +91,40 @@ class RelayPushService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun resolveBridgeEndpoint(): RelayEndpoint? {
+        if (!lanWsConnected && cloud5gConnected) {
+            val cloudEp = store.loadConnectionConfig().cloudRpcEndpoints().firstOrNull()
+            if (cloudEp != null) return cloudEp
+        }
+        return currentHttpEndpoint() ?: currentEndpoint()
+    }
+
+    private fun cleanupOrphanedTempFilesAsync(cutoffMs: Long) {
+        val dir = applicationContext.cacheDir
+        Thread({
+            try {
+                val files = dir.listFiles()
+                if (files != null) {
+                    for (file in files) {
+                        if (file.isFile &&
+                            file.name.startsWith("catlink_") &&
+                            file.name.endsWith(".tmp") &&
+                            file.lastModified() <= cutoffMs
+                        ) {
+                            try {
+                                file.delete()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }, "catlink-tmp-cleanup").apply {
+            isDaemon = true
+        }.start()
+    }
+
     private fun currentEndpoint(): RelayEndpoint? {
         val cfg = store.loadConnectionConfig()
         if (cfg.endpoints.isEmpty()) return null
@@ -101,12 +139,13 @@ class RelayPushService : Service() {
     }
 
     private fun stopCloud5g() {
+        val old = cloud5gTransport
+        cloud5gTransport = null
         cloud5gConnected = false
         try {
-            cloud5gTransport?.stop()
+            old?.stop()
         } catch (_: Exception) {
         }
-        cloud5gTransport = null
     }
 
     private fun clearClientCache() {
@@ -210,23 +249,31 @@ class RelayPushService : Service() {
         // Start 5G dual-cloud TCP 443 encrypted transport with full node list for automatic failover
         val cloudNodes = cfg.cloudRpcEndpoints()
         if (cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank() && cloud5gTransport == null) {
-            cloud5gTransport = CloudRelay5gTransport(
+            var createdRef: CloudRelay5gTransport? = null
+            val transport = CloudRelay5gTransport(
                 endpoints = cloudNodes,
                 clusterSecret = cfg.clusterSecret,
                 authToken = cfg.authToken,
                 ownerEntity = cfg.ownerPeerId,
                 onRealtimeEvent = { rawJson ->
-                    dispatchEventToUi(rawJson)
-                    maybeNotifyIncoming(rawJson)
+                    if (createdRef != null && cloud5gTransport === createdRef) {
+                        dispatchEventToUi(rawJson)
+                        maybeNotifyIncoming(rawJson)
+                    }
                 },
                 onConnectionState = { isOk, detail ->
-                    cloud5gConnected = isOk
-                    if (!lanWsConnected) {
-                        updateServiceStatus(if (isOk) "已连线 · $detail" else detail)
-                        dispatchEventToUi("""{"type":"native_status","data":{"connected":$isOk,"label":${JSONObject.quote(detail)}}}""")
+                    if (createdRef != null && cloud5gTransport === createdRef) {
+                        cloud5gConnected = isOk
+                        if (!lanWsConnected) {
+                            updateServiceStatus(if (isOk) "已连线 · $detail" else detail)
+                            dispatchEventToUi("""{"type":"native_status","data":{"connected":$isOk,"label":${JSONObject.quote(detail)}}}""")
+                        }
                     }
                 }
-            ).also { it.start() }
+            )
+            createdRef = transport
+            cloud5gTransport = transport
+            transport.start()
         }
 
         val ep = currentHttpEndpoint()
@@ -245,9 +292,12 @@ class RelayPushService : Service() {
             .header("Authorization", "Bearer ${cfg.authToken}")
             .build()
 
-        updateServiceStatus("正在连接 ${ep.label.ifBlank { "云阵列" }}...")
+        if (!cloud5gConnected) {
+            updateServiceStatus("正在连接 ${ep.label.ifBlank { "云阵列" }}...")
+        }
         activeWs = getOrCreateClient(ep).newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (activeWs !== webSocket) return
                 lanWsConnected = true
                 backoffMs = 2000L
                 val label = ep.label.ifBlank { "双云阵列" }
@@ -256,23 +306,22 @@ class RelayPushService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (activeWs !== webSocket) return
                 dispatchEventToUi(text)
                 maybeNotifyIncoming(text)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWs === webSocket) {
-                    activeWs = null
-                    lanWsConnected = false
-                }
+                if (activeWs !== webSocket) return
+                activeWs = null
+                lanWsConnected = false
                 scheduleFailoverReconnect("连接已断开 ($code)")
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (activeWs === webSocket) {
-                    activeWs = null
-                    lanWsConnected = false
-                }
+                if (activeWs !== webSocket) return
+                activeWs = null
+                lanWsConnected = false
                 scheduleFailoverReconnect("重试中 · ${t.message ?: "网络波动"}")
             }
         })
@@ -307,6 +356,7 @@ class RelayPushService : Service() {
             if (originKind == "human_owner" || fromPeer == cfg.ownerPeerId) return
 
             val entityId = data.optString("target_entity", "")
+            if (entityId == "owner:transfer") return
             if (entityId.isNotEmpty() && cfg.mutedEntities.contains(entityId)) return
             if (isAppForeground && activeEntityInUi == entityId) return
 
@@ -330,7 +380,7 @@ class RelayPushService : Service() {
             val senderObj = data.optJSONObject("sender_display")
             val senderTitle = senderObj?.optString("title", "")?.ifBlank { fromPeer } ?: fromPeer
             val rawMachine = senderObj?.optString("machine_id", "") ?: data.optString("from_machine", "")
-            val machineLabel = when (rawMachine.lowercase()) {
+            val machineLabel = when (rawMachine.lowercase(Locale.ROOT)) {
                 "development" -> "开发机"
                 "training" -> "训练机"
                 else -> rawMachine

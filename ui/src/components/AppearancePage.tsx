@@ -1112,6 +1112,7 @@ export function AppearancePage({
                   {backendStorage
                     ? ` · 网关缓存 ${formatBytes(backendCacheBytes)}（7 天环库 ${formatBytes(ringBytes)}）`
                     : "（全部受 LRU 封顶自动回收）"}
+                  {" · 传输助手独立空间已保护，一键清缓存绝不误删"}
                 </div>
               </div>
               <button
@@ -1121,7 +1122,7 @@ export function AppearancePage({
                   setClearingCache(true);
                   try {
                     await onClearMemoryCache();
-                    setTip("已同步释放前后端图片与临时附件缓存");
+                    setTip("已同步释放前后端图片与临时附件缓存（传输助手独立空间已保护）");
                   } finally {
                     setClearingCache(false);
                   }

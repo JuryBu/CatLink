@@ -1,6 +1,7 @@
 import {
   Archive,
   ArrowLeft,
+  ArrowLeftRight,
   Bell,
   BellOff,
   BookUser,
@@ -29,7 +30,9 @@ import type {
   UiPersonalization,
 } from "../api/types";
 import {
+  INBOX_ENTITY_ID,
   NOTIFY_MODE_META,
+  TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
   formatRelativeTimeShort,
@@ -70,6 +73,14 @@ const FILTER_TABS: Array<{ id: ListFilterKind; label: string }> = [
 
 const HOST_FILTER_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
 const NOTIFY_MODE_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"];
+
+function isTransferEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind">): boolean {
+  return entity.kind === "transfer" || entity.entity_id === TRANSFER_ENTITY_ID;
+}
+
+function isInboxEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind">): boolean {
+  return entity.kind === "inbox" || entity.entity_id === INBOX_ENTITY_ID;
+}
 
 function normalizeMachineKey(machineId?: string): string {
   if (!machineId) return "";
@@ -244,6 +255,10 @@ export function ConversationList({
       }
       if (!q) return true;
       const readable = getReadableEntityTitle(e, personalization).title.toLowerCase();
+      if (isTransferEntity(e)) {
+        const transferKeywords = "文件传输助手 手机 电脑 互传 备忘 transfer file";
+        if (transferKeywords.includes(q)) return true;
+      }
       return (
         readable.includes(q) ||
         e.title.toLowerCase().includes(q) ||
@@ -260,11 +275,16 @@ export function ConversationList({
 
   const sortEntities = useMemo(() => {
     const pinnedSet = new Set(personalization.pinned_entities || []);
+    const getTier = (entity: DirectoryEntity): number => {
+      const isPinned = pinnedSet.has(entity.entity_id);
+      if (isTransferEntity(entity)) return isPinned ? 0 : 1;
+      if (isInboxEntity(entity)) return isPinned ? 2 : 4;
+      return isPinned ? 3 : 5;
+    };
     return (list: DirectoryEntity[]) =>
       [...list].sort((a, b) => {
-        const aPinned = pinnedSet.has(a.entity_id) || Boolean(a.pinned);
-        const bPinned = pinnedSet.has(b.entity_id) || Boolean(b.pinned);
-        if (aPinned !== bPinned) return aPinned ? -1 : 1;
+        const tierDiff = getTier(a) - getTier(b);
+        if (tierDiff !== 0) return tierDiff;
         const tDiff = (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
         if (tDiff !== 0) return tDiff;
         const aTitle = getDisplayTitle(a, personalization);
@@ -281,7 +301,10 @@ export function ConversationList({
     let hiddenCount = 0;
 
     for (const e of entities) {
-      const notifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
+      const rawNotifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
+      // Built-in File Transfer Assistant is protected from being folded into Message Assistant
+      const notifyMode: NotifyMode =
+        isTransferEntity(e) && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
 
       // Inside Message Assistant folder, never silently stack hidden main-list search/dimension filters
       if (inAssistantView) {
@@ -329,8 +352,17 @@ export function ConversationList({
         continue;
       }
 
-      if (filter === "inbox" && e.kind !== "inbox" && e.kind !== "event") continue;
-      if (filter === "direct" && e.kind !== "conversation" && e.kind !== "peer") continue;
+      if (filter === "inbox" && (!isInboxEntity(e) && e.kind !== "event" || isTransferEntity(e))) {
+        continue;
+      }
+      if (
+        filter === "direct" &&
+        e.kind !== "conversation" &&
+        e.kind !== "peer" &&
+        !isTransferEntity(e)
+      ) {
+        continue;
+      }
 
       if (matchesSearchAndDims(e)) {
         mainItems.push(e);
@@ -811,14 +843,18 @@ export function ConversationList({
         ) : (
           visibleItems.map((item) => {
             const selected = item.entity_id === selectedEntityId;
-            const notifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
-            const isPinned = pinnedSet.has(item.entity_id) || Boolean(item.pinned);
+            const transfer = isTransferEntity(item);
+            const inbox = isInboxEntity(item);
+            const rawNotifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
+            const notifyMode: NotifyMode =
+              transfer && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
+            const isPinned = pinnedSet.has(item.entity_id);
             const mTag = item.machine_id ? formatMachineName(item.machine_id) : null;
             const hTag = formatHostName(item.host);
             const unread = item.unread_count ?? 0;
             const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[item.entity_id]);
             const { title: displayTitle } = getReadableEntityTitle(item, personalization);
-            const presenceInfo = getPresenceDisplay(presenceByEntity[item.entity_id]);
+            const presenceInfo = transfer ? null : getPresenceDisplay(presenceByEntity[item.entity_id]);
 
             return (
               <div
@@ -840,27 +876,49 @@ export function ConversationList({
                 style={{
                   background: selected
                     ? "rgba(var(--surface-rgb), calc(var(--bubble-alpha) * 0.92))"
-                    : isPinned
-                      ? "rgba(var(--surface-rgb), 0.24)"
-                      : "transparent",
-                  border: selected ? "1px solid var(--border-color)" : "1px solid transparent",
-                  boxShadow: selected ? "0 4px 14px rgba(10, 20, 40, 0.08)" : "none",
+                    : transfer
+                      ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
+                      : isPinned
+                        ? "rgba(var(--surface-rgb), 0.24)"
+                        : "transparent",
+                  border: selected
+                    ? transfer
+                      ? "1px solid rgba(20, 184, 166, 0.52)"
+                      : "1px solid var(--border-color)"
+                    : transfer
+                      ? "1px solid rgba(20, 184, 166, 0.24)"
+                      : "1px solid transparent",
+                  boxShadow: selected
+                    ? transfer
+                      ? "0 4px 16px rgba(16, 185, 129, 0.14)"
+                      : "0 4px 14px rgba(10, 20, 40, 0.08)"
+                    : "none",
                 }}
               >
                 {/* Avatar circle (matches AvatarCropModal live preview) */}
                 <div
                   className={`relative w-10 h-10 shrink-0 flex items-center justify-center font-semibold text-[14px] ${
-                    item.kind === "board" || item.kind === "inbox" ? "rounded-[14px]" : "rounded-full"
+                    item.kind === "board" || inbox || transfer ? "rounded-[14px]" : "rounded-full"
                   }`}
                   style={{
                     background: customAvatar
                       ? "transparent"
+                      : transfer
+                        ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
+                        : item.kind === "board"
+                          ? "rgba(16, 185, 129, 0.18)"
+                          : inbox
+                            ? "rgba(245, 158, 11, 0.20)"
+                            : "var(--accent-soft)",
+                    color: transfer
+                      ? "#ffffff"
                       : item.kind === "board"
-                        ? "rgba(16, 185, 129, 0.18)"
-                        : item.kind === "inbox"
-                          ? "rgba(245, 158, 11, 0.20)"
-                          : "var(--accent-soft)",
-                    color: item.kind === "board" ? "var(--ok)" : "var(--accent-strong)",
+                        ? "var(--ok)"
+                        : "var(--accent-strong)",
+                    boxShadow:
+                      !customAvatar && transfer
+                        ? "0 4px 12px rgba(16, 185, 129, 0.26)"
+                        : undefined,
                   }}
                 >
                   {customAvatar ? (
@@ -868,12 +926,14 @@ export function ConversationList({
                       src={customAvatar}
                       alt={displayTitle}
                       className={`w-10 h-10 object-cover ${
-                        item.kind === "board" || item.kind === "inbox" ? "rounded-[14px]" : "rounded-full"
+                        item.kind === "board" || inbox || transfer ? "rounded-[14px]" : "rounded-full"
                       }`}
                     />
+                  ) : transfer ? (
+                    <ArrowLeftRight className="w-[18px] h-[18px]" strokeWidth={2.2} />
                   ) : item.kind === "board" ? (
                     <Hash className="w-4 h-4" />
-                  ) : item.kind === "inbox" ? (
+                  ) : inbox ? (
                     <Inbox className="w-4 h-4" />
                   ) : (
                     displayTitle.slice(0, 1).toUpperCase()
@@ -935,6 +995,19 @@ export function ConversationList({
 
                   {/* Micro badges + prominent notify mode indicator */}
                   <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+                    {transfer && (
+                      <span
+                        className="px-1.5 py-[1px] rounded-md text-[10px] font-semibold"
+                        style={{
+                          background:
+                            "linear-gradient(135deg, rgba(6, 182, 212, 0.18), rgba(16, 185, 129, 0.18))",
+                          color: "var(--ok)",
+                          border: "1px solid rgba(20, 184, 166, 0.24)",
+                        }}
+                      >
+                        手机↔电脑
+                      </span>
+                    )}
                     {item.kind === "board" && (
                       <span
                         className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
@@ -1013,7 +1086,8 @@ export function ConversationList({
                         className="catlink-scaled-preview truncate"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        {item.last_preview || "点击进入纯净聊天流"}
+                        {item.last_preview ||
+                          (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
                       </p>
                     )}
 
@@ -1105,7 +1179,7 @@ export function ConversationList({
             }}
             className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-black/8 text-left cursor-pointer"
           >
-            {pinnedSet.has(activeMenuEntity.entity_id) || activeMenuEntity.pinned ? (
+            {pinnedSet.has(activeMenuEntity.entity_id) ? (
               <>
                 <PinOff className="w-3.5 h-3.5 opacity-80" />
                 <span>取消置顶</span>
@@ -1124,21 +1198,34 @@ export function ConversationList({
           </div>
 
           {NOTIFY_MODE_ORDER.map((mode) => {
-            const currentMode = getEffectiveNotifyMode(
+            const isTransferTarget = isTransferEntity(activeMenuEntity);
+            const disabledForTransfer = isTransferTarget && mode === "assistant";
+            const rawCurrentMode = getEffectiveNotifyMode(
               activeMenuEntity.entity_id,
               personalization,
               mutedSet
             );
-            const selectedMode = currentMode === mode;
+            const effectiveCurrentMode: NotifyMode =
+              isTransferTarget && rawCurrentMode === "assistant" ? "notify" : rawCurrentMode;
+            const selectedMode = effectiveCurrentMode === mode && !disabledForTransfer;
             return (
               <button
                 key={mode}
                 type="button"
+                disabled={disabledForTransfer}
                 onClick={() => {
+                  if (disabledForTransfer) return;
                   onChangeNotifyMode(activeMenuEntity.entity_id, mode);
                   setMenuState(null);
                 }}
-                className="spring-btn w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                title={
+                  disabledForTransfer
+                    ? "文件传输助手为内置常驻入口，不可折叠收纳"
+                    : NOTIFY_MODE_META[mode].description
+                }
+                className={`spring-btn w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left ${
+                  disabledForTransfer ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
+                }`}
                 style={{
                   background: selectedMode ? "var(--accent-soft)" : "transparent",
                   color: selectedMode ? "var(--accent-strong)" : "var(--text-primary)",
@@ -1148,12 +1235,16 @@ export function ConversationList({
                   {renderNotifyModeIcon(mode, "w-3.5 h-3.5 shrink-0")}
                   <span className="truncate">{NOTIFY_MODE_META[mode].label}</span>
                 </span>
-                {selectedMode && <Check className="w-3.5 h-3.5 shrink-0" />}
+                {disabledForTransfer ? (
+                  <span className="text-[9.5px] opacity-75 shrink-0">不可收纳</span>
+                ) : selectedMode ? (
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                ) : null}
               </button>
             );
           })}
 
-          {activeMenuEntity.kind !== "inbox" && (
+          {!isInboxEntity(activeMenuEntity) && !isTransferEntity(activeMenuEntity) && (
             <>
               <div className="my-1 border-t border-[var(--border-subtle)]" />
               <button

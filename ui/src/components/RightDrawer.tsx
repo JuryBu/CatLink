@@ -1,5 +1,6 @@
 import {
   Archive,
+  ArrowLeftRight,
   Bell,
   BellOff,
   Camera,
@@ -8,6 +9,7 @@ import {
   Cloud,
   Database,
   EyeOff,
+  HardDrive,
   Hash,
   Image as ImageIcon,
   Inbox,
@@ -15,6 +17,7 @@ import {
   Pin,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   UserMinus,
@@ -34,7 +37,9 @@ import type {
   UiPersonalization,
 } from "../api/types";
 import {
+  INBOX_ENTITY_ID,
   NOTIFY_MODE_META,
+  TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
   getFriendlyDisplayTitle,
@@ -85,7 +90,22 @@ const NOTIFY_GRID_ITEMS: Array<{
   { mode: "mute", title: "完全静音", hint: "静默收存不计未读", Icon: VolumeX },
 ];
 
+const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024;
+
+function formatBudgetMiB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 1024 && Math.abs(mib / 1024 - Math.round(mib / 1024)) < 0.01) {
+    return `${Math.round(mib / 1024)} GiB`;
+  }
+  if (Math.abs(mib - Math.round(mib)) < 0.01) {
+    return `${Math.round(mib)} MiB`;
+  }
+  return `${mib.toFixed(1)} MiB`;
+}
+
 function formatSourceKindLabel(sourceKind?: DirectorySourceKind, kind?: DirectoryEntity["kind"]): string {
+  if (kind === "transfer" || sourceKind === "transfer") return "内置双向传输";
   if (kind === "board" || sourceKind === "board") return "协作交流板";
   if (kind === "inbox" || sourceKind === "inbox") return "系统收件箱";
   switch (sourceKind) {
@@ -151,6 +171,35 @@ export function RightDrawer({
   const backendCacheBytes =
     (backendStorage?.uploads_cache?.bytes ?? 0) +
     (backendStorage?.bundle_preview_cache?.bytes ?? 0);
+
+  const isTransfer = Boolean(
+    entity && (entity.kind === "transfer" || entity.entity_id === TRANSFER_ENTITY_ID)
+  );
+  const isInbox = Boolean(
+    entity && (entity.kind === "inbox" || entity.entity_id === INBOX_ENTITY_ID)
+  );
+
+  const transferUsedBytes = Math.max(0, backendStorage?.transfer_store?.bytes ?? 0);
+  const rawTransferBudget = backendStorage?.transfer_store?.budget_bytes ?? 0;
+  const transferBudgetBytes =
+    rawTransferBudget > 0 ? rawTransferBudget : DEFAULT_TRANSFER_BUDGET_BYTES;
+  const effectiveNotifyMode: NotifyMode =
+    isTransfer && notifyMode === "assistant" ? "notify" : notifyMode;
+  const effectiveIsPinned = entityId
+    ? (personalization.pinned_entities || []).includes(entityId)
+    : isPinned;
+  const transferFilesCount =
+    backendStorage?.transfer_store?.files ?? backendStorage?.transfer_store?.tracked_items;
+  const transferPctRaw = (transferUsedBytes / transferBudgetBytes) * 100;
+  const transferPctClamped = Math.min(100, Math.max(0, transferPctRaw));
+  const transferPctLabel =
+    transferPctRaw > 0 && transferPctRaw < 1 ? "<1%" : `${Math.round(transferPctClamped)}%`;
+  const transferBarColor =
+    transferPctClamped >= 95
+      ? "var(--danger)"
+      : transferPctClamped >= 80
+        ? "var(--warn)"
+        : "linear-gradient(90deg, #06b6d4 0%, #10b981 100%)";
 
   const resolvedDisplayTitle = entity
     ? getFriendlyDisplayTitle(entity, personalization)
@@ -338,6 +387,85 @@ export function RightDrawer({
               </div>
             ) : (
               <>
+                {/* Dedicated File Transfer Assistant Info & 512 MiB Independent Storage Progress Card */}
+                {isTransfer && (
+                  <div
+                    className="p-3 rounded-2xl space-y-2.5"
+                    style={{
+                      background:
+                        "linear-gradient(135deg, rgba(6, 182, 212, 0.14) 0%, rgba(16, 185, 129, 0.11) 100%)",
+                      border: "1px solid rgba(20, 184, 166, 0.34)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                      <span className="font-semibold text-[12px] flex items-center gap-1.5">
+                        <HardDrive className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                        <span>文件传输助手独立空间</span>
+                      </span>
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                        style={{
+                          background: "rgba(16, 185, 129, 0.16)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        <span>清缓存保护</span>
+                      </span>
+                    </div>
+
+                    <p
+                      className="text-[11px] leading-relaxed break-words"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {formatBudgetMiB(transferBudgetBytes)} 独立存储空间 · 不随一键清缓存误删 · 在任意
+                      Agent 窗口输入{" "}
+                      <code
+                        className="px-1 rounded font-mono text-[10.5px] font-semibold"
+                        style={{ background: "rgba(20, 184, 166, 0.16)", color: "var(--ok)" }}
+                      >
+                        @
+                      </code>{" "}
+                      或{" "}
+                      <code
+                        className="px-1 rounded font-mono text-[10.5px] font-semibold"
+                        style={{ background: "rgba(20, 184, 166, 0.16)", color: "var(--ok)" }}
+                      >
+                        #
+                      </code>{" "}
+                      即可引用这里的文件
+                    </p>
+
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                        <span className="opacity-80">已用空间</span>
+                        <span className="font-semibold">
+                          {formatBytes(transferUsedBytes)} / {formatBudgetMiB(transferBudgetBytes)}
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-black/12 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${transferUsedBytes > 0 ? Math.max(3, transferPctClamped) : 0}%`,
+                            background: transferBarColor,
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[10px] opacity-75 tabular-nums flex-wrap">
+                        <span>已占 {transferPctLabel}</span>
+                        <span>
+                          {backendStorage?.transfer_store
+                            ? transferFilesCount !== undefined
+                              ? `已存 ${transferFilesCount} 项文件`
+                              : "实时统计已同步"
+                            : "连接网关后同步实时用量"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* 1. Top Session Identity Card: Circular Avatar + Remark Editor + Metadata Badges */}
                 <div
                   className="p-3 rounded-2xl space-y-3"
@@ -359,19 +487,27 @@ export function RightDrawer({
                         <div
                           className="w-14 h-14 rounded-full flex items-center justify-center font-bold text-[18px]"
                           style={{
-                            background:
-                              entity.kind === "board"
+                            background: isTransfer
+                              ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
+                              : entity.kind === "board"
                                 ? "rgba(16, 185, 129, 0.18)"
-                                : entity.kind === "inbox"
+                                : isInbox
                                   ? "rgba(245, 158, 11, 0.2)"
                                   : "var(--accent-soft)",
-                            color: entity.kind === "board" ? "var(--ok)" : "var(--accent-strong)",
+                            color: isTransfer
+                              ? "#ffffff"
+                              : entity.kind === "board"
+                                ? "var(--ok)"
+                                : "var(--accent-strong)",
                             border: "2px solid var(--border-color)",
+                            boxShadow: isTransfer ? "0 6px 16px rgba(16, 185, 129, 0.26)" : undefined,
                           }}
                         >
-                          {entity.kind === "board" ? (
+                          {isTransfer ? (
+                            <ArrowLeftRight className="w-6 h-6" strokeWidth={2.2} />
+                          ) : entity.kind === "board" ? (
                             <Hash className="w-5 h-5" />
-                          ) : entity.kind === "inbox" ? (
+                          ) : isInbox ? (
                             <Inbox className="w-5 h-5" />
                           ) : (
                             resolvedDisplayTitle.slice(0, 1).toUpperCase()
@@ -503,16 +639,26 @@ export function RightDrawer({
                   <div className="font-semibold text-[12px] opacity-90">消息提醒策略</div>
                   <div className="grid grid-cols-2 gap-1.5">
                     {NOTIFY_GRID_ITEMS.map(({ mode: itemMode, title, hint, Icon }) => {
-                      const active = notifyMode === itemMode;
+                      const disabledForTransfer = isTransfer && itemMode === "assistant";
+                      const active = effectiveNotifyMode === itemMode && !disabledForTransfer;
                       return (
                         <button
                           key={itemMode}
                           type="button"
+                          disabled={disabledForTransfer}
                           onClick={() => {
+                            if (disabledForTransfer) return;
                             onChangeNotifyMode(entity.entity_id, itemMode);
                             setNotice(`已切换为「${NOTIFY_MODE_META[itemMode].label}」`);
                           }}
-                          className="spring-btn relative p-2.5 rounded-2xl text-left space-y-1 cursor-pointer"
+                          title={
+                            disabledForTransfer
+                              ? "文件传输助手为内置常驻入口，不可折叠进消息助手"
+                              : NOTIFY_MODE_META[itemMode].description
+                          }
+                          className={`spring-btn relative p-2.5 rounded-2xl text-left space-y-1 ${
+                            disabledForTransfer ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
+                          }`}
                           style={{
                             background: active
                               ? "var(--accent-soft)"
@@ -532,7 +678,7 @@ export function RightDrawer({
                             className="text-[10px] leading-snug opacity-75"
                             style={{ color: active ? "var(--accent-strong)" : "var(--text-secondary)" }}
                           >
-                            {hint}
+                            {disabledForTransfer ? "内置助手不可折叠" : hint}
                           </div>
                         </button>
                       );
@@ -545,7 +691,7 @@ export function RightDrawer({
                       color: "var(--text-secondary)",
                     }}
                   >
-                    当前：{NOTIFY_MODE_META[notifyMode].description}
+                    当前：{NOTIFY_MODE_META[effectiveNotifyMode].description}
                   </div>
                 </div>
 
@@ -565,19 +711,23 @@ export function RightDrawer({
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={isPinned}
+                      aria-checked={effectiveIsPinned}
                       onClick={() => onTogglePin(entity.entity_id)}
                       className="spring-btn w-9 h-5 rounded-full p-0.5 transition-colors cursor-pointer"
-                      style={{ background: isPinned ? "var(--accent)" : "rgba(128,148,178,0.38)" }}
+                      style={{
+                        background: effectiveIsPinned ? "var(--accent)" : "rgba(128,148,178,0.38)",
+                      }}
                     >
                       <span
                         className="block w-4 h-4 rounded-full bg-white shadow transition-transform"
-                        style={{ transform: isPinned ? "translateX(16px)" : "translateX(0px)" }}
+                        style={{
+                          transform: effectiveIsPinned ? "translateX(16px)" : "translateX(0px)",
+                        }}
                       />
                     </button>
                   </div>
 
-                  {entity.kind !== "inbox" && entity.kind !== "board" && (
+                  {!isInbox && !isTransfer && entity.kind !== "board" && (
                     <button
                       type="button"
                       onClick={() => {
@@ -604,7 +754,7 @@ export function RightDrawer({
                     </button>
                   )}
 
-                  {entity.kind !== "inbox" && (
+                  {!isInbox && !isTransfer && (
                     <button
                       type="button"
                       onClick={() => {
@@ -710,7 +860,11 @@ export function RightDrawer({
                       type="button"
                       onClick={async () => {
                         await onClearMemoryCache();
-                        setNotice("已清理前后端图片与附件缓存");
+                        setNotice(
+                          isTransfer
+                            ? "已清理临时预览缓存（传输助手独立空间已保护）"
+                            : "已清理前后端图片与附件缓存"
+                        );
                       }}
                       title="一键清理缓存"
                       className="spring-btn px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
@@ -721,8 +875,9 @@ export function RightDrawer({
                     </button>
                   </div>
                   <div className="text-[10.5px] opacity-65 tabular-nums">
-                    本地配置 {formatBytes(storageBytes)} · 媒体缓存{" "}
+                    本地配置 {formatBytes(storageBytes)} · 临时缓存{" "}
                     {formatBytes(imageCacheBytes + backendCacheBytes)}
+                    {isTransfer ? "（不删传输助手文件）" : ""}
                   </div>
                 </div>
               </>
@@ -889,17 +1044,23 @@ export function RightDrawer({
                   <div className="text-[11px] opacity-65">暂未收到环库统计数据</div>
                 )}
                 <div className="flex items-center justify-between text-[10.5px] opacity-70 pt-1">
-                  <span>后端附件缓存：{formatBytes(backendCacheBytes)}</span>
+                  <span>后端临时缓存：{formatBytes(backendCacheBytes)}</span>
                   <button
                     type="button"
                     onClick={async () => {
                       await onClearMemoryCache();
-                      setNotice("已清理前后端缓存");
+                      setNotice("已清理前后端临时缓存（传输助手独立空间已保护）");
                     }}
                     className="underline hover:opacity-100 cursor-pointer"
                   >
                     清理
                   </button>
+                </div>
+                <div className="flex items-center justify-between text-[10.5px] opacity-75 tabular-nums">
+                  <span>传输助手独立空间：</span>
+                  <span style={{ color: "var(--ok)" }}>
+                    {formatBytes(transferUsedBytes)} / {formatBudgetMiB(transferBudgetBytes)}
+                  </span>
                 </div>
               </div>
             </div>

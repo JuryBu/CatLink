@@ -155,6 +155,8 @@ export function getAndroidLocalBridgeUrl(): string {
   return "";
 }
 
+let lastSavedAndroidConnJson: string | null = null;
+
 export async function loadStoredState(): Promise<StoredAppState> {
   const platform = detectPlatform();
   let connection: ConnectionProfile = { ...DEFAULT_CONNECTION_PROFILE };
@@ -163,7 +165,10 @@ export async function loadStoredState(): Promise<StoredAppState> {
   if (platform === "android" && window.CatLinkAndroid) {
     try {
       const connRaw = window.CatLinkAndroid.getConnectionConfig();
-      if (connRaw) connection = hydrateConnection(JSON.parse(connRaw));
+      if (connRaw) {
+        connection = hydrateConnection(JSON.parse(connRaw));
+        lastSavedAndroidConnJson = JSON.stringify(connection);
+      }
     } catch {
       // ignore malformed
     }
@@ -213,7 +218,11 @@ export async function saveStoredState(state: StoredAppState): Promise<void> {
 
   if (platform === "android" && window.CatLinkAndroid) {
     try {
-      window.CatLinkAndroid.saveConnectionConfig(JSON.stringify(state.connection));
+      const nextConnJson = JSON.stringify(state.connection);
+      if (nextConnJson !== lastSavedAndroidConnJson) {
+        window.CatLinkAndroid.saveConnectionConfig(nextConnJson);
+        lastSavedAndroidConnJson = nextConnJson;
+      }
       window.CatLinkAndroid.saveUiPrefs(JSON.stringify(state.personalization));
     } catch {
       // ignore

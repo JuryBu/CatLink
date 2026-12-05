@@ -1,0 +1,1200 @@
+import {
+  AtSign,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  FolderSync,
+  Hash,
+  Image as ImageIcon,
+  Loader2,
+  MessageSquare,
+  Mic,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Users,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import type {
+  BoardMemberInfo,
+  CleanMessageView,
+  ContextReference,
+  DirectoryEntity,
+  TransferItem,
+  UiPersonalization,
+} from "../api/types";
+import {
+  INBOX_ENTITY_ID,
+  TRANSFER_ENTITY_ID,
+  formatHostName,
+  formatMachineName,
+  formatRelativeTimeShort,
+  getFriendlyDisplayTitle,
+  parseEntityCoordinates,
+} from "../utils/entityHelpers";
+import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
+import { formatBytes } from "../utils/themeSchedule";
+
+export interface MentionContextPickerProps {
+  open: boolean;
+  triggerChar: "@" | "#";
+  query: string;
+  isBoard: boolean;
+  activeEntityId?: string | null;
+  boardMembers?: BoardMemberInfo[];
+  loadingBoardMembers?: boolean;
+  allEntities?: DirectoryEntity[];
+  personalization?: Pick<UiPersonalization, "entity_aliases" | "resolved_titles" | "entity_avatars">;
+  transferItems?: TransferItem[];
+  loadingTransfer?: boolean;
+  onRefreshTransferItems?: () => void;
+  onFetchConversationMessages?: (entityId: string) => Promise<CleanMessageView[]>;
+  onAddMention: (alias: string, label: string) => void;
+  onAddContextRef: (ref: ContextReference) => void;
+  onClose: () => void;
+}
+
+const EMPTY_PERSONALIZATION: Pick<
+  UiPersonalization,
+  "entity_aliases" | "resolved_titles" | "entity_avatars"
+> = {
+  entity_aliases: {},
+  resolved_titles: {},
+  entity_avatars: {},
+};
+
+const MAX_PICKED_MESSAGES = 3;
+
+function makeRefId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function renderTransferKindIcon(kind: TransferItem["kind"]): JSX.Element {
+  switch (kind) {
+    case "image":
+      return <ImageIcon className="w-3.5 h-3.5 shrink-0" style={{ color: "#06b6d4" }} />;
+    case "voice":
+      return <Mic className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />;
+    case "text":
+      return <MessageSquare className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warn)" }} />;
+    case "file":
+    default:
+      return <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "#0ea5e9" }} />;
+  }
+}
+
+export function MentionContextPicker({
+  open,
+  triggerChar,
+  query,
+  isBoard,
+  activeEntityId = null,
+  boardMembers = [],
+  loadingBoardMembers = false,
+  allEntities = [],
+  personalization,
+  transferItems = [],
+  loadingTransfer = false,
+  onRefreshTransferItems,
+  onFetchConversationMessages,
+  onAddMention,
+  onAddContextRef,
+  onClose,
+}: MentionContextPickerProps): JSX.Element | null {
+  const safePersonalization = personalization || EMPTY_PERSONALIZATION;
+  const showBoardMentionSection = isBoard && triggerChar === "@";
+
+  const [localQuery, setLocalQuery] = useState(query);
+  const [manualAliasInput, setManualAliasInput] = useState("");
+  const [transferExpanded, setTransferExpanded] = useState(false);
+  const [selectedTransferIds, setSelectedTransferIds] = useState<string[]>([]);
+
+  // Selected conversation for 2nd-level depth picker
+  const [expandedEntityId, setExpandedEntityId] = useState<string | null>(null);
+  const [pickingMsgsEntityId, setPickingMsgsEntityId] = useState<string | null>(null);
+  const [convMessagesByEntity, setConvMessagesByEntity] = useState<Record<string, CleanMessageView[]>>({});
+  const [loadingConvMsgsId, setLoadingConvMsgsId] = useState<string | null>(null);
+  const [convMsgsError, setConvMsgsError] = useState<string | null>(null);
+  const [selectedConvMsgIds, setSelectedConvMsgIds] = useState<string[]>([]);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const convFetchSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Sync external inline query whenever opened or query changes
+  useEffect(() => {
+    if (open) {
+      setLocalQuery(query);
+    }
+  }, [open, query]);
+
+  // Clear cached conversation messages & transient selection whenever picker re-opens or closes
+  useEffect(() => {
+    convFetchSeqRef.current += 1;
+    setConvMessagesByEntity({});
+    setLoadingConvMsgsId(null);
+    setConvMsgsError(null);
+    if (!open) {
+      setExpandedEntityId(null);
+      setPickingMsgsEntityId(null);
+      setSelectedConvMsgIds([]);
+      setSelectedTransferIds([]);
+      setManualAliasInput("");
+      setTransferExpanded(false);
+    }
+  }, [open]);
+
+  // Esc closes the picker cleanly
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
+
+  const effectiveQuery = localQuery.trim().toLowerCase();
+
+  // Active board members with graceful fallback to directory entities if backend returns none
+  const { resolvedBoardMembers, usingFallbackMembers } = useMemo(() => {
+    if (boardMembers.length > 0) {
+      return { resolvedBoardMembers: boardMembers, usingFallbackMembers: false };
+    }
+    const fallback: BoardMemberInfo[] = [];
+    const seen = new Set<string>();
+    const candidates = allEntities
+      .filter(
+        (e) =>
+          e.kind !== "inbox" &&
+          e.kind !== "transfer" &&
+          e.kind !== "board" &&
+          e.entity_id !== INBOX_ENTITY_ID &&
+          e.entity_id !== TRANSFER_ENTITY_ID &&
+          e.entity_id !== activeEntityId
+      )
+      .sort((a, b) => {
+        const aScore = (a.source_kind === "shared_contact" ? 2 : 0) + (a.online ? 1 : 0);
+        const bScore = (b.source_kind === "shared_contact" ? 2 : 0) + (b.online ? 1 : 0);
+        if (bScore !== aScore) return bScore - aScore;
+        return (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+      });
+
+    for (const ent of candidates) {
+      const coords = parseEntityCoordinates(ent);
+      const title = getFriendlyDisplayTitle(ent, safePersonalization);
+      const alias =
+        ent.alias?.trim() ||
+        safePersonalization.entity_aliases?.[ent.entity_id]?.trim() ||
+        title;
+      const key = `${alias.toLowerCase()}|${coords.machine_id || ""}|${coords.host || ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fallback.push({
+        member_id: coords.conversation_id || ent.entity_id,
+        alias,
+        title,
+        machine_id: coords.machine_id,
+        host: coords.host,
+        conversation_id: coords.conversation_id,
+        role: ent.source_kind === "shared_contact" ? "共享维护" : ent.workspace || undefined,
+        online: ent.online,
+      });
+      if (fallback.length >= 12) break;
+    }
+    return { resolvedBoardMembers: fallback, usingFallbackMembers: true };
+  }, [activeEntityId, allEntities, boardMembers, safePersonalization]);
+
+  const filteredBoardMembers = useMemo(() => {
+    if (!effectiveQuery) return resolvedBoardMembers;
+    return resolvedBoardMembers.filter((m) => {
+      const hay = [
+        m.title,
+        m.alias,
+        m.member_id,
+        m.role,
+        m.machine_id,
+        formatMachineName(m.machine_id),
+        m.host,
+        formatHostName(m.host),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(effectiveQuery);
+    });
+  }, [effectiveQuery, resolvedBoardMembers]);
+
+  // Filterable transfer items
+  const filteredTransferItems = useMemo(() => {
+    if (!effectiveQuery) return transferItems;
+    return transferItems.filter((item) => {
+      const hay = [item.name, item.body_preview, item.kind, formatMachineName(item.from_machine)]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(effectiveQuery);
+    });
+  }, [effectiveQuery, transferItems]);
+
+  // Filterable conversation entities (strictly excluding inbox & transfer)
+  const filteredEntities = useMemo(() => {
+    const base = allEntities.filter(
+      (ent) =>
+        ent.kind !== "inbox" &&
+        ent.kind !== "transfer" &&
+        ent.entity_id !== INBOX_ENTITY_ID &&
+        ent.entity_id !== TRANSFER_ENTITY_ID &&
+        ent.entity_id !== activeEntityId
+    );
+
+    const matched = effectiveQuery
+      ? base.filter((ent) => {
+          const friendly = getFriendlyDisplayTitle(ent, safePersonalization);
+          const customAlias = safePersonalization.entity_aliases?.[ent.entity_id] || "";
+          const hay = [
+            friendly,
+            ent.title,
+            ent.alias,
+            customAlias,
+            ent.note,
+            ent.machine_id,
+            formatMachineName(ent.machine_id),
+            ent.host,
+            formatHostName(ent.host),
+            ent.workspace,
+            ent.group,
+            ent.conversation_id,
+            ent.entity_id,
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(effectiveQuery);
+        })
+      : base;
+
+    return [...matched].sort((a, b) => {
+      const onlineDiff = Number(Boolean(b.online)) - Number(Boolean(a.online));
+      if (onlineDiff !== 0) return onlineDiff;
+      return (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+    });
+  }, [activeEntityId, allEntities, effectiveQuery, safePersonalization]);
+
+  if (!open) return null;
+
+  const toggleTransferSelection = (itemId: string) => {
+    setSelectedTransferIds((prev) =>
+      prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [...prev, itemId]
+    );
+  };
+
+  const buildTransferRefFromItems = (items: TransferItem[]): ContextReference => {
+    const fileIds = items.map((i) => i.file_id).filter((v): v is string => Boolean(v));
+    const msgIds = items.map((i) => i.msg_id).filter((v): v is string => Boolean(v));
+    if (items.length === 1) {
+      const only = items[0];
+      const title = only.name || only.body_preview?.slice(0, 28) || "传输助手条目";
+      return {
+        id: makeRefId("ref_tr"),
+        kind: "transfer",
+        entity_id: TRANSFER_ENTITY_ID,
+        ...(fileIds.length > 0 ? { file_ids: fileIds } : {}),
+        ...(msgIds.length > 0 ? { message_ids: msgIds } : {}),
+        title,
+        label: title,
+        preview:
+          only.body_preview?.trim().slice(0, 80) ||
+          (only.bytes ? formatBytes(only.bytes) : undefined),
+      };
+    }
+    const first = items[0];
+    const firstName = first.name || first.body_preview?.slice(0, 18) || "文件";
+    const summaryLabel = `${firstName} 等 ${items.length} 项`;
+    return {
+      id: makeRefId("ref_tr"),
+      kind: "transfer",
+      entity_id: TRANSFER_ENTITY_ID,
+      ...(fileIds.length > 0 ? { file_ids: fileIds } : {}),
+      ...(msgIds.length > 0 ? { message_ids: msgIds } : {}),
+      title: "文件传输助手",
+      label: summaryLabel,
+      preview: items
+        .map((i) => i.name || i.body_preview?.slice(0, 20) || "条目")
+        .slice(0, 4)
+        .join("、"),
+    };
+  };
+
+  const handleConfirmSelectedTransferItems = () => {
+    const picked = transferItems.filter((item) => selectedTransferIds.includes(item.item_id));
+    if (picked.length === 0) return;
+    onAddContextRef(buildTransferRefFromItems(picked));
+    setSelectedTransferIds([]);
+    onClose();
+  };
+
+  const handleQuickAddSingleTransferItem = (item: TransferItem) => {
+    onAddContextRef(buildTransferRefFromItems([item]));
+    onClose();
+  };
+
+  const handleAddConversationRef = (ent: DirectoryEntity, rounds: number) => {
+    const coords = parseEntityCoordinates(ent);
+    const friendlyTitle = getFriendlyDisplayTitle(ent, safePersonalization);
+    const depthTag = rounds === 0 ? "坐标名片" : `近 ${rounds} 轮`;
+    const resolvedConvId = coords.conversation_id || coords.board_id;
+    const ref: ContextReference = {
+      id: makeRefId("ref_conv"),
+      kind: "conversation",
+      entity_id: ent.entity_id,
+      ...(coords.machine_id ? { machine_id: coords.machine_id } : {}),
+      ...(coords.host ? { host: coords.host } : {}),
+      ...(resolvedConvId ? { conversation_id: resolvedConvId } : {}),
+      ...(ent.workspace ? { workspace: ent.workspace } : {}),
+      title: friendlyTitle,
+      recent_rounds: rounds,
+      label: `${friendlyTitle} · ${depthTag}`,
+    };
+    onAddContextRef(ref);
+    onClose();
+  };
+
+  const fetchSpecificMessages = async (ent: DirectoryEntity, forceRefresh = false) => {
+    setConvMsgsError(null);
+    if (!onFetchConversationMessages) {
+      setConvMsgsError("当前暂未接通消息拉取接口，可直接按轮数引用");
+      return;
+    }
+    if (!forceRefresh && (convMessagesByEntity[ent.entity_id]?.length || 0) > 0) {
+      return;
+    }
+
+    const reqSeq = ++convFetchSeqRef.current;
+    setLoadingConvMsgsId(ent.entity_id);
+    try {
+      const msgs = await onFetchConversationMessages(ent.entity_id);
+      if (!mountedRef.current || reqSeq !== convFetchSeqRef.current) return;
+      const latest15 = Array.isArray(msgs) ? msgs.slice(-15).reverse() : [];
+      // Cache only non-empty results so empty/stale snapshots are never pinned across retries
+      setConvMessagesByEntity((prev) => {
+        if (latest15.length === 0) {
+          if (!(ent.entity_id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[ent.entity_id];
+          return copy;
+        }
+        return { ...prev, [ent.entity_id]: latest15 };
+      });
+    } catch (err) {
+      if (mountedRef.current && reqSeq === convFetchSeqRef.current) {
+        const msg = err instanceof Error && err.message.trim() ? err.message.trim() : "拉取对话消息失败";
+        setConvMsgsError(msg);
+      }
+    } finally {
+      if (mountedRef.current && reqSeq === convFetchSeqRef.current) {
+        setLoadingConvMsgsId((prev) => (prev === ent.entity_id ? null : prev));
+      }
+    }
+  };
+
+  const handleOpenSpecificMessages = async (ent: DirectoryEntity) => {
+    if (pickingMsgsEntityId === ent.entity_id) {
+      setPickingMsgsEntityId(null);
+      setSelectedConvMsgIds([]);
+      setConvMsgsError(null);
+      return;
+    }
+    setPickingMsgsEntityId(ent.entity_id);
+    setSelectedConvMsgIds([]);
+    await fetchSpecificMessages(ent, false);
+  };
+
+  const togglePickedConvMsg = (msgId: string) => {
+    setSelectedConvMsgIds((prev) => {
+      if (prev.includes(msgId)) return prev.filter((id) => id !== msgId);
+      if (prev.length >= MAX_PICKED_MESSAGES) return prev;
+      return [...prev, msgId];
+    });
+  };
+
+  const handleConfirmPickedMessages = (ent: DirectoryEntity) => {
+    if (selectedConvMsgIds.length === 0) return;
+    const coords = parseEntityCoordinates(ent);
+    const resolvedConvId = coords.conversation_id || coords.board_id;
+    const friendlyTitle = getFriendlyDisplayTitle(ent, safePersonalization);
+    const allMsgs = convMessagesByEntity[ent.entity_id] || [];
+    const chosenMsgs = allMsgs.filter((m) => selectedConvMsgIds.includes(m.msg_id));
+    const snippet = chosenMsgs
+      .map((m) => (m.body || "[附件]").replace(/\s+/g, " ").trim().slice(0, 36))
+      .filter(Boolean)
+      .join(" | ");
+
+    onAddContextRef({
+      id: makeRefId("ref_conv_msg"),
+      kind: "conversation",
+      entity_id: ent.entity_id,
+      ...(coords.machine_id ? { machine_id: coords.machine_id } : {}),
+      ...(coords.host ? { host: coords.host } : {}),
+      ...(resolvedConvId ? { conversation_id: resolvedConvId } : {}),
+      ...(ent.workspace ? { workspace: ent.workspace } : {}),
+      title: friendlyTitle,
+      message_ids: [...selectedConvMsgIds],
+      label: `${friendlyTitle} · 指定 ${selectedConvMsgIds.length} 条消息`,
+      preview: snippet || undefined,
+    });
+    setSelectedConvMsgIds([]);
+    setPickingMsgsEntityId(null);
+    onClose();
+  };
+
+  const handleSubmitManualAlias = (rawAlias: string) => {
+    const clean = rawAlias.trim().replace(/^@+/, "");
+    if (!clean) return;
+    onAddMention(clean, clean);
+    setManualAliasInput("");
+    onClose();
+  };
+
+  return (
+    <>
+      {/* Transparent click-away backdrop */}
+      <div
+        className="fixed inset-0 z-30 bg-transparent"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+
+      {/* Floating liquid-glass picker card anchored cleanly above composer */}
+      <div
+        role="dialog"
+        aria-label={showBoardMentionSection ? "唤醒成员与引用上下文" : "引用文件传输助手或其它对话"}
+        onClick={(e) => e.stopPropagation()}
+        className="anim-pop glass-panel relative z-40 w-full max-w-[460px] rounded-[22px] p-2.5 sm:p-3 shadow-2xl flex flex-col gap-2 min-w-0 max-h-[min(64vh,460px)] overflow-hidden box-border"
+        style={{ background: "rgba(var(--surface-elevated-rgb), 0.985)" }}
+      >
+        {/* Top bar: mode badge + live search + close */}
+        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+          <div
+            className="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full"
+            style={{
+              background: "rgba(var(--surface-muted-rgb), 0.78)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={localQuery}
+              onChange={(e) => setLocalQuery(e.target.value)}
+              placeholder={
+                showBoardMentionSection
+                  ? "筛选成员、传输助手或其它对话..."
+                  : "按标题 / 备注 / 机器 / 宿主 / 工作区筛选..."
+              }
+              className="flex-1 min-w-0 bg-transparent outline-none text-[12px] placeholder:opacity-55"
+              style={{ color: "var(--text-primary)" }}
+            />
+            {localQuery && (
+              <button
+                type="button"
+                onClick={() => setLocalQuery("")}
+                aria-label="清空筛选"
+                className="p-0.5 rounded-full opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭引用选择器"
+            title="关闭 (Esc)"
+            className="spring-btn w-7 h-7 rounded-full flex items-center justify-center opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+            style={{ background: "rgba(var(--surface-muted-rgb), 0.65)" }}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Scrollable body */}
+        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden space-y-2.5 pr-0.5">
+          {/* SECTION 1 (Board + @ only): Wake board members with @ penetration */}
+          {showBoardMentionSection && (
+            <section className="space-y-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-2 px-1 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Users className="w-3.5 h-3.5 shrink-0" style={{ color: "#0ea5e9" }} />
+                  <span className="text-[11.5px] font-semibold truncate">
+                    唤醒本板成员
+                  </span>
+                  <span
+                    className="text-[10px] px-1.5 py-[1px] rounded-full shrink-0"
+                    style={{
+                      background: "rgba(14, 165, 233, 0.16)",
+                      color: "var(--accent-strong)",
+                    }}
+                  >
+                    精准 @ 穿透静音
+                  </span>
+                </div>
+                {loadingBoardMembers && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin opacity-65 shrink-0" />
+                )}
+              </div>
+
+              {!loadingBoardMembers && usingFallbackMembers && resolvedBoardMembers.length > 0 && (
+                <div className="px-1 text-[10.5px] opacity-65">
+                  暂未拉到本板显式成员列表，已自动列出活跃共享对话，也可手动输入别名：
+                </div>
+              )}
+
+              {filteredBoardMembers.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {filteredBoardMembers.map((member, idx) => {
+                    const alias = (member.alias || member.member_id || member.title).trim();
+                    const label = (member.title || alias).trim();
+                    const metaBits = [
+                      formatMachineName(member.machine_id),
+                      formatHostName(member.host),
+                      member.role,
+                    ].filter(Boolean);
+                    return (
+                      <button
+                        key={`${alias}_${idx}`}
+                        type="button"
+                        onClick={() => {
+                          onAddMention(alias, label);
+                          onClose();
+                        }}
+                        title={`精准唤醒 @${alias}${metaBits.length ? ` (${metaBits.join(" · ")})` : ""}`}
+                        className="spring-btn max-w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-left cursor-pointer"
+                        style={{
+                          background: "rgba(14, 165, 233, 0.13)",
+                          border: "1px solid rgba(14, 165, 233, 0.30)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <AtSign
+                          className="w-3 h-3 shrink-0"
+                          style={{ color: "var(--accent-strong)" }}
+                        />
+                        <span className="text-[12px] font-medium truncate max-w-[140px]">
+                          {label}
+                        </span>
+                        {member.online && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ background: "var(--ok)" }}
+                          />
+                        )}
+                        {metaBits.length > 0 && (
+                          <span className="text-[10px] opacity-65 truncate max-w-[100px]">
+                            {metaBits.slice(0, 2).join("·")}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="px-2 py-1.5 text-[11px] opacity-65">
+                  未匹配到预设成员，可直接手动输入别名唤醒
+                </div>
+              )}
+
+              {/* Quick manual alias entry (wraps cleanly on 360px narrow viewports) */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 min-w-0">
+                {effectiveQuery && (
+                  <button
+                    type="button"
+                    onClick={() => handleSubmitManualAlias(localQuery)}
+                    className="spring-btn min-w-0 max-w-full px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent-strong)",
+                    }}
+                  >
+                    <AtSign className="w-3 h-3 shrink-0" />
+                    <span className="truncate min-w-0">直接唤醒 @{localQuery.trim()}</span>
+                  </button>
+                )}
+                <div
+                  className="flex-1 basis-[156px] min-w-0 max-w-full flex items-center gap-1 px-2 py-1 rounded-full"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.60)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={manualAliasInput}
+                    onChange={(e) => setManualAliasInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleSubmitManualAlias(manualAliasInput);
+                      }
+                    }}
+                    placeholder="手动输入成员别名..."
+                    className="flex-1 min-w-0 bg-transparent outline-none text-[11px] placeholder:opacity-55"
+                    style={{ color: "var(--text-primary)" }}
+                  />
+                  <button
+                    type="button"
+                    disabled={!manualAliasInput.trim()}
+                    onClick={() => handleSubmitManualAlias(manualAliasInput)}
+                    className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    @唤醒
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* SECTION 2: Highlighted File Transfer Assistant card (expandable multi-select) */}
+          <section
+            className="rounded-[18px] overflow-hidden min-w-0"
+            style={{
+              background:
+                "linear-gradient(135deg, rgba(6, 182, 212, 0.14), rgba(59, 130, 246, 0.10))",
+              border: "1px solid rgba(6, 182, 212, 0.34)",
+            }}
+          >
+            <div className="flex items-center gap-2 px-2.5 py-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setTransferExpanded((v) => !v)}
+                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+              >
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 shadow-xs"
+                  style={{
+                    background: "rgba(6, 182, 212, 0.22)",
+                    color: "#06b6d4",
+                  }}
+                >
+                  <FolderSync className="w-4 h-4" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[12.5px] font-semibold truncate">
+                      {showBoardMentionSection ? "引用文件传输助手" : "文件传输助手"}
+                    </span>
+                    <span
+                      className="text-[10px] px-1.5 py-[1px] rounded-full font-medium shrink-0"
+                      style={{
+                        background: "rgba(6, 182, 212, 0.18)",
+                        color: "#0ea5e9",
+                      }}
+                    >
+                      {loadingTransfer ? "加载中..." : `${transferItems.length} 项`}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] opacity-75 truncate">
+                    点此展开勾选手机↔电脑互传的图片、文档或剪贴板文字
+                  </div>
+                </div>
+                {transferExpanded ? (
+                  <ChevronDown className="w-4 h-4 opacity-70 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 opacity-70 shrink-0" />
+                )}
+              </button>
+
+              {onRefreshTransferItems && (
+                <button
+                  type="button"
+                  onClick={onRefreshTransferItems}
+                  disabled={loadingTransfer}
+                  title="刷新传输助手文件列表"
+                  aria-label="刷新传输助手"
+                  className="spring-btn p-1.5 rounded-full opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingTransfer ? "animate-spin" : ""}`} />
+                </button>
+              )}
+            </div>
+
+            {transferExpanded && (
+              <div
+                className="px-2 pb-2 pt-1.5 space-y-1.5 border-t min-w-0"
+                style={{ borderColor: "rgba(6, 182, 212, 0.22)" }}
+              >
+                {loadingTransfer && filteredTransferItems.length === 0 ? (
+                  <div className="py-3 flex items-center justify-center gap-1.5 text-[11.5px] opacity-70">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>正在读取文件传输助手...</span>
+                  </div>
+                ) : filteredTransferItems.length === 0 ? (
+                  <div className="py-2.5 px-2 text-center text-[11px] opacity-75 space-y-1.5">
+                    <div>
+                      {effectiveQuery
+                        ? "未在传输助手中搜到匹配文件或文本"
+                        : "传输助手里还没有内容，先去传几张图或文档吧～"}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="max-h-[168px] overflow-y-auto space-y-1 pr-0.5">
+                      {filteredTransferItems.map((item) => {
+                        const checked = selectedTransferIds.includes(item.item_id);
+                        const primaryLabel =
+                          item.kind === "text"
+                            ? item.body_preview?.trim() || item.name || "文本片段"
+                            : item.name || "未命名文件";
+                        return (
+                          <div
+                            key={item.item_id}
+                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-xl min-w-0 transition-colors"
+                            style={{
+                              background: checked
+                                ? "rgba(6, 182, 212, 0.18)"
+                                : "rgba(var(--surface-rgb), 0.56)",
+                              border: `1px solid ${
+                                checked ? "rgba(6, 182, 212, 0.45)" : "var(--border-subtle)"
+                              }`,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleTransferSelection(item.item_id)}
+                              className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                            >
+                              <span
+                                className="w-4 h-4 rounded-md flex items-center justify-center shrink-0 border"
+                                style={
+                                  checked
+                                    ? {
+                                        background: "#06b6d4",
+                                        borderColor: "#06b6d4",
+                                        color: "#ffffff",
+                                      }
+                                    : {
+                                        borderColor: "var(--border-subtle)",
+                                        background: "rgba(var(--surface-rgb), 0.7)",
+                                      }
+                                }
+                              >
+                                {checked && <Check className="w-3 h-3" />}
+                              </span>
+                              {renderTransferKindIcon(item.kind)}
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11.5px] font-medium truncate">
+                                  {primaryLabel}
+                                </div>
+                                <div className="text-[10px] opacity-65 truncate">
+                                  {[
+                                    item.bytes ? formatBytes(item.bytes) : null,
+                                    item.from_machine ? formatMachineName(item.from_machine) : null,
+                                    formatRelativeTimeShort(item.created_at_ms),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </div>
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleQuickAddSingleTransferItem(item)}
+                              title="直接引用这一项"
+                              className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium flex items-center gap-0.5 cursor-pointer shrink-0"
+                              style={{
+                                background: "rgba(6, 182, 212, 0.18)",
+                                color: "#0ea5e9",
+                              }}
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>引用</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {selectedTransferIds.length > 0 && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] opacity-75">
+                          已勾选 {selectedTransferIds.length} 项
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleConfirmSelectedTransferItems}
+                          className="spring-btn px-3 py-1 rounded-full text-[11.5px] font-semibold cursor-pointer"
+                          style={{ background: "#0ea5e9", color: "#ffffff" }}
+                        >
+                          附带已选 ({selectedTransferIds.length})
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* SECTION 3: Cross-conversation references with 2nd-level depth picker */}
+          <section className="space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-2 px-1 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MessageSquare className="w-3.5 h-3.5 shrink-0" style={{ color: "#8b5cf6" }} />
+                <span className="text-[11.5px] font-semibold truncate">
+                  引用其它对话窗口
+                </span>
+              </div>
+              <span className="text-[10.5px] opacity-60 shrink-0">
+                {filteredEntities.length} 个可选
+              </span>
+            </div>
+
+            {filteredEntities.length === 0 ? (
+              <div className="py-4 text-center text-[11.5px] opacity-65">
+                {effectiveQuery
+                  ? `未找到匹配「${localQuery.trim()}」的对话窗口`
+                  : "暂无可引用的其它对话窗口"}
+              </div>
+            ) : (
+              <div className="space-y-1.5 min-w-0">
+                {filteredEntities.slice(0, 30).map((ent) => {
+                  const friendlyTitle = getFriendlyDisplayTitle(ent, safePersonalization);
+                  const avatarUrl = sanitizeRasterImageDataUrl(
+                    safePersonalization.entity_avatars?.[ent.entity_id]
+                  );
+                  const isExpanded = expandedEntityId === ent.entity_id;
+                  const isPickingMsgs = pickingMsgsEntityId === ent.entity_id;
+                  const convMsgs = convMessagesByEntity[ent.entity_id] || [];
+                  const isLoadingMsgs = loadingConvMsgsId === ent.entity_id;
+
+                  const parsedCoords = parseEntityCoordinates(ent);
+                  const metaBits = [
+                    parsedCoords.machine_id ? formatMachineName(parsedCoords.machine_id) : "",
+                    formatHostName(parsedCoords.host),
+                    ent.workspace,
+                  ].filter(Boolean);
+
+                  return (
+                    <div
+                      key={ent.entity_id}
+                      className="rounded-2xl overflow-hidden transition-colors min-w-0"
+                      style={{
+                        background: isExpanded
+                          ? "rgba(139, 92, 246, 0.11)"
+                          : "rgba(var(--surface-rgb), 0.56)",
+                        border: `1px solid ${
+                          isExpanded ? "rgba(139, 92, 246, 0.36)" : "var(--border-subtle)"
+                        }`,
+                      }}
+                    >
+                      {/* Conversation row */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isExpanded) {
+                            setExpandedEntityId(null);
+                            setPickingMsgsEntityId(null);
+                            setSelectedConvMsgIds([]);
+                          } else {
+                            setExpandedEntityId(ent.entity_id);
+                            setPickingMsgsEntityId(null);
+                            setSelectedConvMsgIds([]);
+                            setConvMsgsError(null);
+                          }
+                        }}
+                        className="w-full px-2.5 py-2 flex items-center gap-2 text-left cursor-pointer min-w-0"
+                      >
+                        <span
+                          className="w-7 h-7 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[11px] font-semibold"
+                          style={{
+                            background: avatarUrl
+                              ? "transparent"
+                              : ent.kind === "board"
+                                ? "rgba(16, 185, 129, 0.20)"
+                                : "var(--accent-soft)",
+                            color: ent.kind === "board" ? "var(--ok)" : "var(--accent-strong)",
+                          }}
+                        >
+                          {avatarUrl ? (
+                            <img
+                              src={avatarUrl}
+                              alt={friendlyTitle}
+                              className="w-7 h-7 object-cover"
+                            />
+                          ) : ent.kind === "board" ? (
+                            <Hash className="w-3.5 h-3.5" />
+                          ) : (
+                            friendlyTitle.slice(0, 1).toUpperCase()
+                          )}
+                        </span>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[12px] font-semibold truncate">
+                              {friendlyTitle}
+                            </span>
+                            {ent.online && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ background: "var(--ok)" }}
+                              />
+                            )}
+                          </div>
+                          <div className="text-[10.5px] opacity-70 truncate">
+                            {metaBits.length > 0 ? metaBits.join(" · ") : ent.entity_id}
+                          </div>
+                        </div>
+
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                        )}
+                      </button>
+
+                      {/* 2nd-level depth action bar */}
+                      {isExpanded && (
+                        <div
+                          className="anim-pop px-2.5 pb-2.5 pt-1.5 border-t space-y-2 min-w-0"
+                          style={{ borderColor: "rgba(139, 92, 246, 0.20)" }}
+                        >
+                          <div className="text-[10.5px] opacity-75">
+                            选择引用深度（均附机器、宿主、ID 与工作区坐标）：
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleAddConversationRef(ent, 0)}
+                              className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={{
+                                background: "rgba(var(--surface-rgb), 0.78)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              仅附坐标名片 (0 轮)
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleAddConversationRef(ent, 1)}
+                              className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={{
+                                background: "rgba(var(--surface-rgb), 0.78)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              最近 1 轮
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleAddConversationRef(ent, 3)}
+                              className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                              style={{
+                                background: "var(--accent)",
+                                color: "var(--accent-text)",
+                              }}
+                            >
+                              <Sparkles className="w-3 h-3 shrink-0" />
+                              <span>最近 3 轮 (推荐)</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleAddConversationRef(ent, 5)}
+                              className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={{
+                                background: "rgba(var(--surface-rgb), 0.78)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              最近 5 轮
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenSpecificMessages(ent)}
+                              className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={{
+                                background: isPickingMsgs
+                                  ? "rgba(139, 92, 246, 0.24)"
+                                  : "rgba(139, 92, 246, 0.14)",
+                                border: "1px solid rgba(139, 92, 246, 0.36)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              挑具体消息
+                            </button>
+                          </div>
+
+                          {/* Specific message selector (latest 15 clean messages, pick 1~3) */}
+                          {isPickingMsgs && (
+                            <div
+                              className="rounded-xl p-2 space-y-1.5 min-w-0"
+                              style={{
+                                background: "rgba(var(--surface-rgb), 0.65)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[10.5px] opacity-75">
+                                <span className="truncate">
+                                  最近 15 条纯净消息（勾选 1~{MAX_PICKED_MESSAGES} 条）
+                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span>
+                                    已选 {selectedConvMsgIds.length}/{MAX_PICKED_MESSAGES}
+                                  </span>
+                                  {onFetchConversationMessages && (
+                                    <button
+                                      type="button"
+                                      disabled={isLoadingMsgs}
+                                      onClick={() => void fetchSpecificMessages(ent, true)}
+                                      title="刷新最近消息"
+                                      aria-label="刷新最近消息"
+                                      className="p-0.5 rounded-full hover:bg-black/10 cursor-pointer disabled:opacity-40"
+                                    >
+                                      <RefreshCw
+                                        className={`w-3 h-3 ${isLoadingMsgs ? "animate-spin" : ""}`}
+                                      />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {isLoadingMsgs ? (
+                                <div className="py-3 flex items-center justify-center gap-1.5 text-[11px] opacity-70">
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>正在读取该对话最近消息...</span>
+                                </div>
+                              ) : convMsgsError ? (
+                                <div className="py-2 text-[11px] text-center space-y-1.5">
+                                  <div style={{ color: "var(--danger)" }}>{convMsgsError}</div>
+                                  {onFetchConversationMessages && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void fetchSpecificMessages(ent, true)}
+                                      className="spring-btn px-2.5 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                                      style={{
+                                        background: "var(--accent-soft)",
+                                        color: "var(--accent-strong)",
+                                      }}
+                                    >
+                                      重新拉取
+                                    </button>
+                                  )}
+                                </div>
+                              ) : convMsgs.length === 0 ? (
+                                <div className="py-2 text-[11px] opacity-65 text-center">
+                                  该对话暂无可挑选的纯净消息记录
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="max-h-[160px] overflow-y-auto space-y-1 pr-0.5">
+                                    {convMsgs.map((m) => {
+                                      const picked = selectedConvMsgIds.includes(m.msg_id);
+                                      const disabled =
+                                        !picked && selectedConvMsgIds.length >= MAX_PICKED_MESSAGES;
+                                      const who =
+                                        m.origin_kind === "human_owner"
+                                          ? "主人"
+                                          : m.sender_display?.title || m.from_peer;
+                                      const snippet =
+                                        (m.body || "").replace(/\s+/g, " ").trim() || "[附件消息]";
+                                      return (
+                                        <button
+                                          key={m.msg_id}
+                                          type="button"
+                                          disabled={disabled}
+                                          onClick={() => togglePickedConvMsg(m.msg_id)}
+                                          className="w-full px-2 py-1.5 rounded-lg flex items-start gap-2 text-left cursor-pointer disabled:opacity-45 min-w-0"
+                                          style={{
+                                            background: picked
+                                              ? "rgba(139, 92, 246, 0.18)"
+                                              : "rgba(var(--surface-muted-rgb), 0.45)",
+                                            border: `1px solid ${
+                                              picked
+                                                ? "rgba(139, 92, 246, 0.42)"
+                                                : "transparent"
+                                            }`,
+                                          }}
+                                        >
+                                          <span
+                                            className="w-3.5 h-3.5 mt-0.5 rounded flex items-center justify-center shrink-0 border"
+                                            style={
+                                              picked
+                                                ? {
+                                                    background: "#8b5cf6",
+                                                    borderColor: "#8b5cf6",
+                                                    color: "#ffffff",
+                                                  }
+                                                : { borderColor: "var(--border-subtle)" }
+                                            }
+                                          >
+                                            {picked && <Check className="w-2.5 h-2.5" />}
+                                          </span>
+                                          <div className="min-w-0 flex-1">
+                                            <div className="flex items-center justify-between gap-1 text-[10px] opacity-70">
+                                              <span className="font-semibold truncate">{who}</span>
+                                              <span className="shrink-0">
+                                                {formatRelativeTimeShort(m.created_at_ms)}
+                                              </span>
+                                            </div>
+                                            <div className="text-[11px] truncate mt-0.5">
+                                              {snippet}
+                                            </div>
+                                          </div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+
+                                  <div className="flex justify-end pt-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={selectedConvMsgIds.length === 0}
+                                      onClick={() => handleConfirmPickedMessages(ent)}
+                                      className="spring-btn px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                                      style={{ background: "#8b5cf6", color: "#ffffff" }}
+                                    >
+                                      确认引用 ({selectedConvMsgIds.length})
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </>
+  );
+}

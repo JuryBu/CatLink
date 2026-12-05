@@ -22,6 +22,7 @@ import {
   QrCode,
   RefreshCw,
   Shield,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Timer,
@@ -187,6 +188,21 @@ const PREVIEW_THEME_VARS: Record<ResolvedTheme, Record<string, string>> = {
     "--border-subtle": "rgba(186, 226, 255, 0.11)",
   },
 };
+
+const DEFAULT_TEMP_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
+const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024;
+
+function formatBudgetMiB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 1024 && Math.abs(mib / 1024 - Math.round(mib / 1024)) < 0.01) {
+    return `${Math.round(mib / 1024)} GiB`;
+  }
+  if (Math.abs(mib - Math.round(mib)) < 0.01) {
+    return `${Math.round(mib)} MiB`;
+  }
+  return `${mib.toFixed(1)} MiB`;
+}
 
 function formatSyncTimestamp(tsMs: number | null | undefined): string {
   if (!tsMs || tsMs <= 0) return "";
@@ -405,7 +421,7 @@ export function SettingsPage({
     setClearingCache(true);
     try {
       await onClearMemoryCache();
-      setTip("已释放内存图片 LRU 缓存与网关临时附件预览缓存");
+      setTip("已释放内存图片 LRU 与网关临时预览缓存（文件传输助手独立空间已自动保护）");
     } finally {
       setClearingCache(false);
     }
@@ -419,22 +435,56 @@ export function SettingsPage({
     const uploadBytes = Math.max(0, backendStorage?.uploads_cache?.bytes ?? 0);
     const bundleBytes = Math.max(0, backendStorage?.bundle_preview_cache?.bytes ?? 0);
     const gatewayCacheBytes = uploadBytes + bundleBytes;
-    const totalBytes = localConfigBytes + memImgBytes + ringBytes + gatewayCacheBytes;
+    const rawTempBudget =
+      (backendStorage?.uploads_cache?.budget_bytes ?? 0) +
+      (backendStorage?.bundle_preview_cache?.budget_bytes ?? 0);
+    const tempCacheBudgetBytes =
+      rawTempBudget > 0 ? rawTempBudget : DEFAULT_TEMP_CACHE_BUDGET_BYTES;
 
-    const segments = [
+    const transferBytes = Math.max(0, backendStorage?.transfer_store?.bytes ?? 0);
+    const rawTransferBudget = backendStorage?.transfer_store?.budget_bytes ?? 0;
+    const transferBudgetBytes =
+      rawTransferBudget > 0 ? rawTransferBudget : DEFAULT_TRANSFER_BUDGET_BYTES;
+    const transferFiles =
+      backendStorage?.transfer_store?.files ?? backendStorage?.transfer_store?.tracked_items;
+
+    const totalBytes =
+      localConfigBytes + memImgBytes + ringBytes + gatewayCacheBytes + transferBytes;
+
+    type StorageSegment = {
+      id: string;
+      label: string;
+      bytes: number;
+      color: string;
+      detail: string;
+      budgetBytes?: number;
+      protectedBadge?: string;
+      quotaBadge?: string;
+    };
+
+    const segments: StorageSegment[] = [
       {
-        id: "local",
-        label: "本机配置与壁纸头像",
-        bytes: localConfigBytes,
-        color: "#2f9bf4",
-        detail: "本地设置、自定义壁纸与裁剪头像（均自动压缩）",
+        id: "transfer_store",
+        label: "文件传输助手独立空间",
+        bytes: transferBytes,
+        color: "#10b981",
+        budgetBytes: transferBudgetBytes,
+        protectedBadge: "清缓存自动保护",
+        detail: `已用 ${formatBytes(transferBytes)} / ${formatBudgetMiB(transferBudgetBytes)}${
+          transferFiles !== undefined ? `（${transferFiles} 项）` : ""
+        } · 清理临时缓存时自动保护，绝不误删`,
       },
       {
-        id: "memory",
-        label: "内存图片 LRU 缓存",
-        bytes: memImgBytes,
-        color: "#14b8a6",
-        detail: "上限 24 MB / 36 张自动淘汰，退出即释放",
+        id: "gateway_cache",
+        label: "网关临时附件与预览缓存",
+        bytes: gatewayCacheBytes,
+        color: "#8b5cf6",
+        budgetBytes: tempCacheBudgetBytes,
+        quotaBadge: `临时上限 ${formatBudgetMiB(tempCacheBudgetBytes)} · 可清理`,
+        detail:
+          backendStorage?.uploads_cache || backendStorage?.bundle_preview_cache
+            ? `上传 ${formatBytes(uploadBytes)} + 预览 ${formatBytes(bundleBytes)} · 临时缓存按 ${formatBudgetMiB(tempCacheBudgetBytes)} 自动轮换回收`
+            : `临时文件按 ${formatBudgetMiB(tempCacheBudgetBytes)} 上限自动轮换回收，随时可一键清理`,
       },
       {
         id: "ring",
@@ -446,18 +496,28 @@ export function SettingsPage({
           : "连接网关后显示 7 天滚动环库大小",
       },
       {
-        id: "gateway_cache",
-        label: "网关附件与预览缓存",
-        bytes: gatewayCacheBytes,
-        color: "#8b5cf6",
-        detail:
-          backendStorage?.uploads_cache || backendStorage?.bundle_preview_cache
-            ? `上传 ${formatBytes(uploadBytes)} + 预览 ${formatBytes(bundleBytes)}（按预算自动封顶）`
-            : "临时文件按上限自动轮换回收",
+        id: "memory",
+        label: "内存图片 LRU 缓存",
+        bytes: memImgBytes,
+        color: "#06b6d4",
+        detail: "双层 LRU 自动淘汰（气泡缩略图 64 张 / 24 MB + 灯箱原图 6 张 / 48 MB），退出即释放",
+      },
+      {
+        id: "local",
+        label: "本机配置与壁纸头像",
+        bytes: localConfigBytes,
+        color: "#2f9bf4",
+        detail: "本地设置、自定义壁纸与裁剪头像（均自动压缩）",
       },
     ];
 
-    return { totalBytes, segments };
+    return {
+      totalBytes,
+      tempCacheBudgetBytes,
+      transferBytes,
+      transferBudgetBytes,
+      segments,
+    };
   }, [imageCacheBytes, backendStorage]);
 
   const fontScalePct = Math.round(personalization.font_scale * 100);
@@ -1658,7 +1718,7 @@ export function SettingsPage({
                   </div>
 
                   {/* QQ-Style SVG Donut Storage Dashboard */}
-                  <div className="flex flex-col sm:flex-row items-center gap-5 sm:gap-6">
+                  <div className="flex flex-col sm:flex-row items-center gap-5 sm:gap-6 min-w-0">
                     <StorageDonutGauge
                       totalBytes={storageSummary.totalBytes}
                       segments={storageSummary.segments}
@@ -1667,72 +1727,142 @@ export function SettingsPage({
                     {/* Breakdown Legend Cards */}
                     <div className="flex-1 w-full min-w-0 grid grid-cols-1 gap-2.5">
                       {storageSummary.segments.map((seg) => {
-                        const pct =
+                        const isTransferSeg = seg.id === "transfer_store";
+                        const hasBudget = Boolean(seg.budgetBytes && seg.budgetBytes > 0);
+                        const sharePct =
                           storageSummary.totalBytes > 0
                             ? Math.round((seg.bytes / storageSummary.totalBytes) * 100)
                             : 0;
+                        const quotaPctRaw = hasBudget
+                          ? (seg.bytes / seg.budgetBytes!) * 100
+                          : sharePct;
+                        const barPct = Math.min(100, Math.max(0, quotaPctRaw));
+                        const quotaPctLabel =
+                          quotaPctRaw > 0 && quotaPctRaw < 1 ? "<1%" : `${Math.round(barPct)}%`;
+                        const displayPctText = hasBudget
+                          ? `占配额 ${quotaPctLabel}`
+                          : `占当前占用 ${sharePct}%`;
+
                         return (
                           <div
                             key={seg.id}
                             className="p-3 rounded-2xl space-y-1.5 min-w-0"
                             style={{
-                              background: "rgba(var(--surface-rgb), 0.44)",
-                              border: "1px solid var(--border-subtle)",
+                              background: isTransferSeg
+                                ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
+                                : "rgba(var(--surface-rgb), 0.44)",
+                              border: isTransferSeg
+                                ? "1px solid rgba(20, 184, 166, 0.34)"
+                                : "1px solid var(--border-subtle)",
                             }}
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
+                            <div className="flex items-center justify-between gap-x-2 gap-y-1 flex-wrap">
+                              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                 <span
                                   className="w-2.5 h-2.5 rounded-full shrink-0"
                                   style={{ background: seg.color }}
                                 />
-                                <span className="text-[12.5px] font-semibold truncate">{seg.label}</span>
+                                <span className="text-[12.5px] font-semibold break-words">
+                                  {seg.label}
+                                </span>
+                                {seg.protectedBadge && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0"
+                                    style={{
+                                      background: "rgba(16, 185, 129, 0.16)",
+                                      color: "var(--ok)",
+                                    }}
+                                  >
+                                    <ShieldCheck className="w-2.5 h-2.5" />
+                                    <span>{seg.protectedBadge}</span>
+                                  </span>
+                                )}
+                                {seg.quotaBadge && (
+                                  <span
+                                    className="inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-medium shrink-0"
+                                    style={{
+                                      background: "rgba(139, 92, 246, 0.14)",
+                                      color: "var(--text-secondary)",
+                                    }}
+                                  >
+                                    {seg.quotaBadge}
+                                  </span>
+                                )}
                               </div>
                               <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
-                                <span className="text-[12.5px] font-bold">{formatBytes(seg.bytes)}</span>
-                                <span className="text-[10.5px] opacity-65">({pct}%)</span>
+                                <span className="text-[12px] sm:text-[12.5px] font-bold">
+                                  {seg.budgetBytes
+                                    ? `${formatBytes(seg.bytes)} / ${formatBudgetMiB(seg.budgetBytes)}`
+                                    : formatBytes(seg.bytes)}
+                                </span>
+                                <span className="text-[10.5px] opacity-65">({displayPctText})</span>
                               </div>
                             </div>
                             <div className="h-1.5 rounded-full bg-black/10 overflow-hidden">
                               <div
                                 className="h-full rounded-full transition-all duration-300"
                                 style={{
-                                  width: `${seg.bytes > 0 ? Math.max(4, pct) : 0}%`,
-                                  background: seg.color,
+                                  width: `${seg.bytes > 0 ? Math.max(4, barPct) : 0}%`,
+                                  background: isTransferSeg
+                                    ? "linear-gradient(90deg, #06b6d4 0%, #10b981 100%)"
+                                    : seg.color,
                                 }}
                               />
                             </div>
-                            <div className="text-[11px] opacity-70 truncate">{seg.detail}</div>
+                            <div className="text-[11px] opacity-75 leading-relaxed break-words">
+                              {seg.detail}
+                            </div>
                           </div>
                         );
                       })}
                     </div>
                   </div>
 
+                  {/* Storage Boundary Notice: Temp Cache (128 MiB) vs Transfer Assistant (512 MiB) */}
+                  <div
+                    className="p-3 rounded-2xl flex items-start gap-2 text-[11.5px] leading-relaxed min-w-0"
+                    style={{
+                      background: "rgba(16, 185, 129, 0.10)",
+                      border: "1px solid rgba(20, 184, 166, 0.26)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <ShieldCheck
+                      className="w-4 h-4 shrink-0 mt-0.5"
+                      style={{ color: "var(--ok)" }}
+                    />
+                    <span className="min-w-0 break-words">
+                      <strong style={{ color: "var(--text-primary)" }}>清晰存储边界：</strong>
+                      临时附件缓存（上限 {formatBudgetMiB(storageSummary.tempCacheBudgetBytes)}）支持随时一键清理；文件传输助手独立空间（{formatBudgetMiB(storageSummary.transferBudgetBytes)}）隔离存储，清理临时缓存时自动保护，绝不误删。
+                    </span>
+                  </div>
+
                   {/* Action Controls */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--border-subtle)]">
                     <div
-                      className="p-3.5 rounded-2xl flex flex-col justify-between gap-3"
+                      className="p-3.5 rounded-2xl flex flex-col justify-between gap-3 min-w-0"
                       style={{
                         background: "rgba(var(--surface-rgb), 0.42)",
                         border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      <div>
-                        <div className="text-[13px] font-semibold">清理图片与附件预览缓存</div>
-                        <p className="text-[11.5px] mt-1 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                          立刻释放前端内存图片 LRU 与网关临时预览缓存，不影响个人设置、壁纸头像与聊天记录。
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-semibold">清理图片与临时附件预览缓存</div>
+                        <p className="text-[11.5px] mt-1 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+                          立刻释放前端内存图片 LRU 与网关临时预览缓存（上限{" "}
+                          {formatBudgetMiB(storageSummary.tempCacheBudgetBytes)}），自动保护个人设置、聊天记录及{" "}
+                          {formatBudgetMiB(storageSummary.transferBudgetBytes)} 文件传输助手独立空间。
                         </p>
                       </div>
                       <button
                         type="button"
                         disabled={clearingCache}
                         onClick={() => void handleClearCache()}
-                        className="spring-btn self-start px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        className="spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                         style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>{clearingCache ? "正在清理…" : "一键清理缓存"}</span>
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{clearingCache ? "正在清理…" : "一键清理临时缓存"}</span>
                       </button>
                     </div>
 

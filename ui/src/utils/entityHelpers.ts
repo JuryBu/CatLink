@@ -1,5 +1,49 @@
 import type { DirectoryEntity, NotifyMode, UiPersonalization } from "../api/types.ts";
 
+export const TRANSFER_ENTITY_ID = "owner:transfer";
+export const INBOX_ENTITY_ID = "owner:inbox";
+
+export interface ParsedEntityCoordinates {
+  machine_id?: string;
+  host?: string;
+  conversation_id?: string;
+  board_id?: string;
+}
+
+/**
+ * Extracts structured coordinates from explicit entity fields or canonical entity_id formats
+ * (`conv:<machine>:<host>:<convId>` / `board:<machine>:<boardId>`), ensuring cross-window
+ * references always carry complete addressing metadata for multi-machine agent lookup.
+ */
+export function parseEntityCoordinates(
+  entity: Partial<Pick<DirectoryEntity, "entity_id" | "machine_id" | "host" | "conversation_id" | "board_id">>
+): ParsedEntityCoordinates {
+  let machine_id = entity.machine_id?.trim() || undefined;
+  let host = entity.host?.trim() || undefined;
+  let conversation_id = entity.conversation_id?.trim() || undefined;
+  let board_id = entity.board_id?.trim() || undefined;
+  const rawId = entity.entity_id?.trim() || "";
+
+  if (rawId.startsWith("conv:")) {
+    const parts = rawId.split(":");
+    if (parts.length >= 4) {
+      if (!machine_id && parts[1]) machine_id = parts[1];
+      if (!host && parts[2]) host = parts[2];
+      const tail = parts.slice(3).join(":");
+      if (!conversation_id && tail) conversation_id = tail;
+    }
+  } else if (rawId.startsWith("board:")) {
+    const parts = rawId.split(":");
+    if (parts.length >= 3) {
+      if (!machine_id && parts[1]) machine_id = parts[1];
+      const tail = parts.slice(2).join(":");
+      if (!board_id && tail) board_id = tail;
+      if (!conversation_id && tail) conversation_id = tail;
+    }
+  }
+  return { machine_id, host, conversation_id, board_id };
+}
+
 export function looksLikeRawConversationId(title: string, convId?: string): boolean {
   const t = title.trim();
   if (!t) return true;
@@ -117,7 +161,8 @@ export function isEntityInMyContacts(
   personalization: Pick<UiPersonalization, "my_contact_ids" | "removed_contact_ids">,
   chattedEntityIds: Set<string>
 ): boolean {
-  if (entity.kind === "inbox" || entity.kind === "board") return false;
+  if (entity.kind === "inbox" || entity.kind === "board" || entity.kind === "transfer") return false;
+  if (entity.entity_id === TRANSFER_ENTITY_ID || entity.entity_id === INBOX_ENTITY_ID) return false;
   if (personalization.removed_contact_ids.includes(entity.entity_id)) return false;
   if (personalization.my_contact_ids.includes(entity.entity_id)) return true;
   if (entity.source_kind === "shared_contact") return true;
@@ -134,7 +179,9 @@ export function shouldShowInMainMessages(
   chattedEntityIds: Set<string>,
   mutedSet: Set<string>
 ): boolean {
-  if (entity.kind === "inbox") return true;
+  if (entity.kind === "inbox" || entity.kind === "transfer" || entity.entity_id === TRANSFER_ENTITY_ID) {
+    return true;
+  }
   const mode = getEffectiveNotifyMode(entity.entity_id, personalization, mutedSet);
   if (mode === "assistant") return false;
   if (personalization.hidden_from_messages.includes(entity.entity_id) && (entity.unread_count ?? 0) === 0) {

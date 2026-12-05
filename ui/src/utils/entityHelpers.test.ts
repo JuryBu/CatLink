@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_PERSONALIZATION, type DirectoryEntity } from "../api/types.ts";
 import {
+  TRANSFER_ENTITY_ID,
   getDisplayTitle,
   getEffectiveNotifyMode,
   hostFilterToApiValue,
   isEntityInMyContacts,
   looksLikeRawConversationId,
+  parseEntityCoordinates,
   shouldShowInMainMessages,
 } from "./entityHelpers.ts";
 
@@ -94,4 +96,34 @@ test("isEntityInMyContacts respects shared_contact, chatted auto-join and explic
     ),
     false
   );
+});
+
+test("owner:transfer stays pinned in main messages and excluded from regular contacts", () => {
+  const transfer: DirectoryEntity = {
+    entity_id: TRANSFER_ENTITY_ID,
+    title: "文件传输助手",
+    kind: "transfer",
+    source_kind: "transfer",
+    pinned: true,
+  };
+  const muted = new Set<string>();
+  const chatted = new Set<string>();
+  assert.equal(shouldShowInMainMessages(transfer, DEFAULT_PERSONALIZATION, chatted, muted), true);
+  assert.equal(isEntityInMyContacts(transfer, DEFAULT_PERSONALIZATION, chatted), false);
+});
+
+test("parseEntityCoordinates extracts missing machine/host/conversation_id from canonical entity_id", () => {
+  const fromConv = parseEntityCoordinates({
+    entity_id: "conv:training:codex:019f9173-ac3f-7b53-b838-abcdef123456",
+  });
+  assert.equal(fromConv.machine_id, "training");
+  assert.equal(fromConv.host, "codex");
+  assert.equal(fromConv.conversation_id, "019f9173-ac3f-7b53-b838-abcdef123456");
+
+  const fromBoard = parseEntityCoordinates({
+    entity_id: "board:development:b-2c5314f6a39d4792",
+  });
+  assert.equal(fromBoard.machine_id, "development");
+  assert.equal(fromBoard.board_id, "b-2c5314f6a39d4792");
+  assert.equal(fromBoard.conversation_id, "b-2c5314f6a39d4792");
 });

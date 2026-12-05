@@ -1,5 +1,7 @@
 import {
   AlertCircle,
+  ArrowUpRight,
+  AtSign,
   Check,
   CheckCheck,
   ChevronDown,
@@ -7,8 +9,10 @@ import {
   Copy,
   Download,
   FileText,
+  FolderSync,
   Image as ImageIcon,
   Loader2,
+  MessageSquare,
   Pause,
   Play,
   Reply,
@@ -16,8 +20,19 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type JSX } from "react";
-import type { CleanMessageView, DeliveryStage, SafeAttachmentMeta, StateTrackEntry } from "../api/types";
-import { formatMachineName } from "../utils/entityHelpers";
+import type {
+  CleanMessageView,
+  ContextReference,
+  DeliveryStage,
+  SafeAttachmentMeta,
+  StateTrackEntry,
+} from "../api/types";
+import {
+  TRANSFER_ENTITY_ID,
+  formatHostName,
+  formatMachineName,
+  parseEntityCoordinates,
+} from "../utils/entityHelpers";
 import { parseMessageBlocks } from "../utils/markdownLite";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import {
@@ -50,6 +65,7 @@ export interface MessageBubbleProps {
   onToggleExpandTrack: (msgId: string) => void;
   onCopyCode: (key: string, text: string) => void;
   onOpenLightbox: (images: LightboxImageItem[], initialIndex: number) => void;
+  onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
 }
 
 interface UnifiedAttachment {
@@ -116,6 +132,86 @@ function extractVoiceMeta(meta: Record<string, unknown> | undefined): VoiceMeta 
   };
 }
 
+function extractMentions(meta: Record<string, unknown> | undefined): string[] {
+  if (!meta || typeof meta !== "object") return [];
+  const raw = meta.mentions;
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().replace(/^@+/, "");
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function extractContextRefs(meta: Record<string, unknown> | undefined): ContextReference[] {
+  if (!meta || typeof meta !== "object") return [];
+  const raw = Array.isArray(meta.context_refs)
+    ? meta.context_refs
+    : Array.isArray(meta.context_refs_preview)
+      ? meta.context_refs_preview
+      : null;
+  if (!raw) return [];
+  const out: ContextReference[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const kind = rec.kind === "transfer" ? "transfer" : rec.kind === "conversation" ? "conversation" : null;
+    if (!kind) continue;
+    const fileIds = Array.isArray(rec.file_ids)
+      ? rec.file_ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      : undefined;
+    const messageIds = Array.isArray(rec.message_ids)
+      ? rec.message_ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      : undefined;
+    const rawEntityId = typeof rec.entity_id === "string" ? rec.entity_id : undefined;
+    const rawMachineId = typeof rec.machine_id === "string" ? rec.machine_id : undefined;
+    const rawHost = typeof rec.host === "string" ? rec.host : undefined;
+    const rawConvId = typeof rec.conversation_id === "string" ? rec.conversation_id : undefined;
+    const parsedCoords =
+      kind === "conversation"
+        ? parseEntityCoordinates({
+            entity_id: rawEntityId,
+            machine_id: rawMachineId,
+            host: rawHost,
+            conversation_id: rawConvId,
+          })
+        : {};
+    out.push({
+      id: typeof rec.id === "string" ? rec.id : undefined,
+      kind,
+      entity_id: rawEntityId,
+      file_ids: fileIds && fileIds.length > 0 ? fileIds : undefined,
+      message_ids: messageIds && messageIds.length > 0 ? messageIds : undefined,
+      recent_rounds: typeof rec.recent_rounds === "number" ? rec.recent_rounds : undefined,
+      machine_id: parsedCoords.machine_id ?? rawMachineId,
+      host: parsedCoords.host ?? rawHost,
+      conversation_id: parsedCoords.conversation_id ?? rawConvId,
+      workspace: typeof rec.workspace === "string" ? rec.workspace : undefined,
+      title: typeof rec.title === "string" ? rec.title : undefined,
+      label: typeof rec.label === "string" ? rec.label : undefined,
+      preview: typeof rec.preview === "string" ? rec.preview : undefined,
+    });
+  }
+  return out;
+}
+
+function formatContextRefDepth(ref: ContextReference): string {
+  if (ref.message_ids && ref.message_ids.length > 0) {
+    return `指定 ${ref.message_ids.length} 条`;
+  }
+  if (typeof ref.recent_rounds === "number" && ref.recent_rounds > 0) {
+    return `近 ${ref.recent_rounds} 轮`;
+  }
+  return "0 轮坐标";
+}
+
 function isAudioItem(item: UnifiedAttachment, voiceFileId?: string): boolean {
   if (item.kind === "voice") return true;
   if (voiceFileId && item.fileId && item.fileId === voiceFileId) return true;
@@ -163,10 +259,18 @@ export function MessageBubble({
   onToggleExpandTrack,
   onCopyCode,
   onOpenLightbox,
+  onJumpToEntity,
 }: MessageBubbleProps): JSX.Element {
   const stageSummary = useMemo(() => summarizeMessageStage(message), [message]);
   const sticker = useMemo(() => extractStickerMeta(message.meta), [message.meta]);
   const voiceMeta = useMemo(() => extractVoiceMeta(message.meta), [message.meta]);
+  const mentions = useMemo(() => extractMentions(message.meta), [message.meta]);
+  const contextRefs = useMemo(() => extractContextRefs(message.meta), [message.meta]);
+
+  const isTransferMessage =
+    message.target_entity === TRANSFER_ENTITY_ID ||
+    message.meta?.logical_entity === TRANSFER_ENTITY_ID ||
+    message.meta?.conversation_entity === TRANSFER_ENTITY_ID;
 
   const isInterruptedMidTurn = useMemo(() => {
     if (Boolean(message.meta?.interrupted_mid_turn)) return true;
@@ -294,9 +398,15 @@ export function MessageBubble({
 
   const blocks = useMemo(() => parseMessageBlocks(effectiveBody), [effectiveBody]);
 
-  // Pure sticker mode: borderless clean sticker presentation when there is no extra body/attachments
+  // Pure sticker mode: borderless clean sticker presentation when there is no extra body/attachments/refs
   const isPureSticker =
-    Boolean(sticker) && !effectiveBody && images.length === 0 && voices.length === 0 && files.length === 0;
+    Boolean(sticker) &&
+    !effectiveBody &&
+    images.length === 0 &&
+    voices.length === 0 &&
+    files.length === 0 &&
+    mentions.length === 0 &&
+    contextRefs.length === 0;
 
   // Map latest StateTrackEntry per delivery stage for rich hover notes
   const stateByStage = useMemo(() => {
@@ -421,9 +531,192 @@ export function MessageBubble({
               }}
             >
               <div className="font-semibold text-[0.92em] truncate" style={{ color: "var(--accent-strong)" }}>
-                {repliedMessage.sender_display?.title || repliedMessage.from_peer}
+                {repliedMessage.origin_kind === "human_owner" ||
+                (repliedMessage.sender_display?.title || "").includes("catlink_bridge") ||
+                repliedMessage.from_peer.includes("catlink_bridge")
+                  ? ownerDisplayName
+                  : repliedMessage.sender_display?.title || repliedMessage.from_peer}
               </div>
               <div className="truncate opacity-80">{repliedMessage.body || "[附件]"}</div>
+            </div>
+          )}
+
+          {/* @Mention wake tags */}
+          {mentions.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-1 max-w-full">
+              {mentions.map((alias) => (
+                <span
+                  key={alias}
+                  title={`精准唤醒 @${alias}`}
+                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
+                  style={{
+                    background: "rgba(14, 165, 233, 0.16)",
+                    border: "1px solid rgba(14, 165, 233, 0.34)",
+                    color: "var(--accent-strong)",
+                  }}
+                >
+                  <AtSign className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{alias}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Structured cross-window / transfer context reference chips */}
+          {contextRefs.length > 0 && (
+            <div className="mb-1.5 space-y-1.5 max-w-full min-w-0">
+              {contextRefs.map((ref, idx) => {
+                const key = ref.id || `${ref.kind}_${ref.entity_id || idx}_${idx}`;
+                if (ref.kind === "transfer") {
+                  const targetTransferId = ref.entity_id || TRANSFER_ENTITY_ID;
+                  const canJump = Boolean(onJumpToEntity && targetTransferId);
+                  const fileCount = ref.file_ids?.length || 0;
+                  const titleText = ref.label || ref.title || "文件传输助手引用";
+                  const inner = (
+                    <>
+                      <span
+                        className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                        style={{
+                          background: "rgba(245, 158, 11, 0.18)",
+                          color: "var(--warn)",
+                        }}
+                      >
+                        <FolderSync className="w-3.5 h-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1 text-left">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-[11.5px] font-semibold truncate">{titleText}</span>
+                          <span
+                            className="text-[10px] px-1.5 py-[0.5px] rounded-full shrink-0"
+                            style={{
+                              background: "rgba(245, 158, 11, 0.16)",
+                              color: "var(--warn)",
+                            }}
+                          >
+                            {fileCount > 1 ? `传输助手 · ${fileCount} 文件` : "传输助手"}
+                          </span>
+                        </div>
+                        {ref.preview && (
+                          <div className="text-[10.5px] opacity-75 truncate mt-0.5">{ref.preview}</div>
+                        )}
+                      </div>
+                      {canJump && (
+                        <ArrowUpRight className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                      )}
+                    </>
+                  );
+
+                  return canJump ? (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => onJumpToEntity?.(targetTransferId, ref)}
+                      title="点击打开文件传输助手"
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer max-w-full min-w-0"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.50)",
+                        border: "1px solid rgba(245, 158, 11, 0.34)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {inner}
+                    </button>
+                  ) : (
+                    <div
+                      key={key}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl max-w-full min-w-0"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.50)",
+                        border: "1px solid rgba(245, 158, 11, 0.34)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {inner}
+                    </div>
+                  );
+                }
+
+                const convTitle =
+                  ref.title || ref.label || ref.conversation_id || ref.entity_id || "引用对话";
+                const depthLabel = formatContextRefDepth(ref);
+                const coords = [
+                  ref.machine_id ? formatMachineName(ref.machine_id) : null,
+                  ref.host ? formatHostName(ref.host) : null,
+                  ref.workspace || null,
+                ].filter(Boolean);
+                const coordText =
+                  coords.length > 0
+                    ? coords.join(" · ")
+                    : ref.conversation_id
+                      ? `ID ${ref.conversation_id.slice(0, 12)}`
+                      : "";
+                const canJump = Boolean(onJumpToEntity && ref.entity_id);
+                const inner = (
+                  <>
+                    <span
+                      className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                      style={{
+                        background: "rgba(139, 92, 246, 0.18)",
+                        color: "#8b5cf6",
+                      }}
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                    </span>
+                    <div className="min-w-0 flex-1 text-left">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[11.5px] font-semibold truncate">{convTitle}</span>
+                        <span
+                          className="text-[10px] px-1.5 py-[0.5px] rounded-full shrink-0 font-medium"
+                          style={{
+                            background: "rgba(139, 92, 246, 0.18)",
+                            color: "var(--accent-strong)",
+                          }}
+                        >
+                          {depthLabel}
+                        </span>
+                      </div>
+                      {coordText && (
+                        <div className="text-[10.5px] opacity-75 truncate mt-0.5">{coordText}</div>
+                      )}
+                      {ref.preview && (
+                        <div className="text-[10px] opacity-65 truncate mt-0.5">{ref.preview}</div>
+                      )}
+                    </div>
+                    {canJump && (
+                      <ArrowUpRight className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                    )}
+                  </>
+                );
+
+                return canJump ? (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => onJumpToEntity?.(ref.entity_id!, ref)}
+                    title={`点击跳转到对话「${convTitle}」`}
+                    className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer max-w-full min-w-0"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.50)",
+                      border: "1px solid rgba(139, 92, 246, 0.34)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div
+                    key={key}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl max-w-full min-w-0"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.50)",
+                      border: "1px solid rgba(139, 92, 246, 0.34)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {inner}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -605,35 +898,58 @@ export function MessageBubble({
 
             <span className="opacity-80 text-[0.92em]">{formatShortTime(message.created_at_ms)}</span>
 
-            {isOut && (
-              <button
-                type="button"
-                onClick={() => onToggleExpandTrack(message.msg_id)}
-                className="spring-btn inline-flex items-center gap-1 cursor-pointer font-medium text-[0.92em]"
-                title={stageTooltipText}
-                style={{
-                  color:
-                    stageSummary.tone === "success"
-                      ? "var(--ok)"
-                      : stageSummary.tone === "danger"
-                        ? "var(--danger)"
-                        : stageSummary.tone === "working" || stageSummary.tone === "info"
-                          ? "var(--accent-strong)"
-                          : undefined,
-                }}
-              >
-                <StageTickIcon summary={stageSummary} />
-                <span>
-                  {stageSummary.label}
-                  {stageSummary.latencyMs != null ? ` ${stageSummary.latencyMs}ms` : ""}
+            {isOut &&
+              (isTransferMessage ? (
+                <span
+                  className="inline-flex items-center gap-0.5 font-medium text-[0.92em]"
+                  title={
+                    stageSummary.tone === "danger"
+                      ? stageSummary.note || "传输同步异常"
+                      : "已同步至文件传输助手独立空间"
+                  }
+                  style={{ color: stageSummary.tone === "danger" ? "var(--danger)" : "var(--ok)" }}
+                >
+                  {stageSummary.tone === "danger" ? (
+                    <>
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>同步异常</span>
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>已同步</span>
+                    </>
+                  )}
                 </span>
-              </button>
-            )}
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onToggleExpandTrack(message.msg_id)}
+                  className="spring-btn inline-flex items-center gap-1 cursor-pointer font-medium text-[0.92em]"
+                  title={stageTooltipText}
+                  style={{
+                    color:
+                      stageSummary.tone === "success"
+                        ? "var(--ok)"
+                        : stageSummary.tone === "danger"
+                          ? "var(--danger)"
+                          : stageSummary.tone === "working" || stageSummary.tone === "info"
+                            ? "var(--accent-strong)"
+                            : undefined,
+                  }}
+                >
+                  <StageTickIcon summary={stageSummary} />
+                  <span>
+                    {stageSummary.label}
+                    {stageSummary.latencyMs != null ? ` ${stageSummary.latencyMs}ms` : ""}
+                  </span>
+                </button>
+              ))}
           </div>
         </div>
 
         {/* Expandable 5-stage progress pill with per-stage hover notes */}
-        {isOut && expandedTrack && (
+        {isOut && !isTransferMessage && expandedTrack && (
           <div className="anim-pop mt-1 glass-panel px-3 py-1.5 rounded-2xl flex flex-col gap-1 catlink-scaled-preview max-w-full">
             <div className="flex items-center gap-1 flex-wrap justify-end">
               {([1, 2, 3, 4, 5] as const).map((step, i) => {
@@ -737,8 +1053,10 @@ function AdaptiveImageGrid({
   const [resolvedMap, setResolvedMap] = useState<Record<string, string>>({});
   const [manualLoadedMap, setManualLoadedMap] = useState<Record<string, boolean>>({});
   const [fallbackRawMap, setFallbackRawMap] = useState<Record<string, boolean>>({});
+  const [loadFailedMap, setLoadFailedMap] = useState<Record<string, boolean>>({});
   const mountedRef = useRef<boolean>(true);
   const requestedKeysRef = useRef<Set<string>>(new Set());
+  const thumbRetryCountRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     mountedRef.current = true;
@@ -749,17 +1067,34 @@ function AdaptiveImageGrid({
 
   useEffect(() => {
     for (const img of images) {
+      const rawUrl = (img.rawUrl || img.url || "").trim();
+      if (!rawUrl) continue;
       if (!autoDownloadMedia && !manualLoadedMap[img.key]) continue;
-      const reqSig = `${img.key}|${img.url}`;
+      const reqSig = `${img.key}|${rawUrl}`;
       if (requestedKeysRef.current.has(reqSig)) continue;
       requestedKeysRef.current.add(reqSig);
-      void loadCachedImageUrl(img.url)
+      void loadCachedImageUrl(rawUrl)
         .then((resolved) => {
-          if (!mountedRef.current || !resolved) return;
-          setResolvedMap((prev) => (prev[img.key] === resolved ? prev : { ...prev, [img.key]: resolved }));
+          if (!mountedRef.current) return;
+          if (resolved) {
+            setResolvedMap((prev) =>
+              prev[img.key] === resolved ? prev : { ...prev, [img.key]: resolved }
+            );
+            setLoadFailedMap((prev) => {
+              if (!prev[img.key]) return prev;
+              const copy = { ...prev };
+              delete copy[img.key];
+              return copy;
+            });
+          } else {
+            setFallbackRawMap((prev) => (prev[img.key] ? prev : { ...prev, [img.key]: true }));
+          }
         })
         .catch(() => {
           requestedKeysRef.current.delete(reqSig);
+          if (mountedRef.current) {
+            setFallbackRawMap((prev) => (prev[img.key] ? prev : { ...prev, [img.key]: true }));
+          }
         });
     }
   }, [autoDownloadMedia, images, loadCachedImageUrl, manualLoadedMap]);
@@ -768,34 +1103,146 @@ function AdaptiveImageGrid({
     setManualLoadedMap((prev) => (prev[img.key] ? prev : { ...prev, [img.key]: true }));
   };
 
-  const resolveImgSrc = (item: UnifiedAttachment): string => {
-    const rawFallback = item.rawUrl || item.url;
-    if (fallbackRawMap[item.key]) return rawFallback;
-    return resolvedMap[item.key] || rawFallback;
+  const handleRetryFailedImg = (item: UnifiedAttachment) => {
+    const rawUrl = (item.rawUrl || item.url || "").trim();
+    if (!rawUrl) return;
+    thumbRetryCountRef.current[item.key] = 0;
+    requestedKeysRef.current.delete(`${item.key}|${rawUrl}`);
+    setLoadFailedMap((prev) => {
+      const copy = { ...prev };
+      delete copy[item.key];
+      return copy;
+    });
+    setFallbackRawMap((prev) => {
+      const copy = { ...prev };
+      delete copy[item.key];
+      return copy;
+    });
+    setResolvedMap((prev) => {
+      const copy = { ...prev };
+      delete copy[item.key];
+      return copy;
+    });
+    void loadCachedImageUrl(rawUrl)
+      .then((resolved) => {
+        if (!mountedRef.current) return;
+        if (resolved) {
+          setResolvedMap((prev) => ({ ...prev, [item.key]: resolved }));
+        } else {
+          setFallbackRawMap((prev) => ({ ...prev, [item.key]: true }));
+        }
+      })
+      .catch(() => {
+        if (mountedRef.current) {
+          setFallbackRawMap((prev) => ({ ...prev, [item.key]: true }));
+        }
+      });
   };
 
-  const handleImgError = (item: UnifiedAttachment, el: HTMLImageElement) => {
-    const rawFallback = item.rawUrl || item.url;
-    if (rawFallback && !fallbackRawMap[item.key]) {
-      setFallbackRawMap((prev) => ({ ...prev, [item.key]: true }));
-      if (el.src !== rawFallback) {
-        el.src = rawFallback;
-      }
+  const resolveImgSrc = (item: UnifiedAttachment): string | null => {
+    const rawFallback = (item.rawUrl || item.url || "").trim();
+    if (!rawFallback) return null;
+    if (fallbackRawMap[item.key]) return rawFallback;
+    return resolvedMap[item.key] || null;
+  };
+
+  const handleImgError = (item: UnifiedAttachment) => {
+    const rawFallback = (item.rawUrl || item.url || "").trim();
+    if (!rawFallback) {
+      setLoadFailedMap((prev) => ({ ...prev, [item.key]: true }));
+      return;
     }
+
+    const prevCachedUrl = resolvedMap[item.key];
+    // If a cached thumbnail blob: URL failed (e.g. LRU-evicted), try re-fetching a fresh thumbnail once
+    // before falling back to full rawUrl so thumbnail memory optimization stays intact.
+    if (!fallbackRawMap[item.key] && (thumbRetryCountRef.current[item.key] || 0) === 0) {
+      thumbRetryCountRef.current[item.key] = 1;
+      requestedKeysRef.current.delete(`${item.key}|${rawFallback}`);
+      setResolvedMap((prev) => {
+        if (!(item.key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[item.key];
+        return copy;
+      });
+      void loadCachedImageUrl(rawFallback)
+        .then((refreshed) => {
+          if (!mountedRef.current) return;
+          if (refreshed && refreshed !== prevCachedUrl) {
+            setResolvedMap((prev) => ({ ...prev, [item.key]: refreshed }));
+          } else {
+            setFallbackRawMap((prev) => ({ ...prev, [item.key]: true }));
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current) {
+            setFallbackRawMap((prev) => ({ ...prev, [item.key]: true }));
+          }
+        });
+      return;
+    }
+
+    if (!fallbackRawMap[item.key]) {
+      setFallbackRawMap((prev) => ({ ...prev, [item.key]: true }));
+      return;
+    }
+
+    setLoadFailedMap((prev) => ({ ...prev, [item.key]: true }));
   };
 
   const handleOpen = (idx: number) => {
-    const items: LightboxImageItem[] = images.map((img) => ({
-      url: resolveImgSrc(img),
-      rawUrl: img.rawUrl || img.url,
-      name: img.name,
-    }));
-    onOpenLightbox(items, idx);
+    const validImages = images.filter((img) => Boolean((img.rawUrl || img.url || "").trim()));
+    if (validImages.length === 0) return;
+    const targetKey = images[idx]?.key;
+    const nextIdx = Math.max(
+      0,
+      validImages.findIndex((img) => img.key === targetKey)
+    );
+    const items: LightboxImageItem[] = validImages.map((img) => {
+      const originalRawUrl = (img.rawUrl || img.url || "").trim();
+      const cachedThumbUrl = resolvedMap[img.key] || originalRawUrl;
+      return {
+        url: cachedThumbUrl,
+        rawUrl: originalRawUrl,
+        name: img.name,
+      };
+    });
+    onOpenLightbox(items, nextIdx);
   };
 
   // 1 image: natural aspect ratio with clean max height
   if (images.length === 1) {
     const item = images[0];
+    const rawUrl = (item.rawUrl || item.url || "").trim();
+    if (!rawUrl) {
+      return (
+        <div className={hasTopGap ? "mt-2" : ""}>
+          <div
+            className="flex items-center gap-2.5 px-3.5 py-3 rounded-2xl max-w-[260px]"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.42)",
+              border: "1px dashed var(--border-color)",
+              color: "var(--text-secondary)",
+            }}
+            title={`图片未连接网关：${item.name}`}
+          >
+            <span
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 opacity-80"
+              style={{ background: "rgba(var(--surface-muted-rgb), 0.72)" }}
+            >
+              <ImageIcon className="w-4 h-4" />
+            </span>
+            <div className="min-w-0 flex-1 catlink-scaled-preview">
+              <div className="font-medium truncate">网关未连接 · 图片离线</div>
+              <div className="text-[0.86em] opacity-70 truncate">
+                {item.name}
+                {item.bytes > 0 ? ` · ${formatBytes(item.bytes)}` : ""}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
     const shouldRenderImg = autoDownloadMedia || Boolean(manualLoadedMap[item.key]);
     if (!shouldRenderImg) {
       return (
@@ -829,7 +1276,52 @@ function AdaptiveImageGrid({
       );
     }
 
+    if (loadFailedMap[item.key]) {
+      return (
+        <div className={hasTopGap ? "mt-2" : ""}>
+          <button
+            type="button"
+            onClick={() => handleRetryFailedImg(item)}
+            className="spring-btn flex items-center gap-2.5 px-3.5 py-3 rounded-2xl cursor-pointer max-w-[260px] text-left"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.42)",
+              border: "1px dashed var(--border-color)",
+              color: "var(--text-secondary)",
+            }}
+            title={`图片加载失败，点击重试：${item.name}`}
+          >
+            <span
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+              style={{ background: "rgba(229, 72, 77, 0.14)", color: "var(--danger)" }}
+            >
+              <ImageIcon className="w-4 h-4" />
+            </span>
+            <div className="min-w-0 flex-1 catlink-scaled-preview">
+              <div className="font-medium truncate">图片加载失败 · 点击重试</div>
+              <div className="text-[0.86em] opacity-70 truncate">{item.name}</div>
+            </div>
+          </button>
+        </div>
+      );
+    }
+
     const src = resolveImgSrc(item);
+    if (!src) {
+      return (
+        <div className={hasTopGap ? "mt-2" : ""}>
+          <div
+            className="w-[220px] max-w-full h-[140px] rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] opacity-70"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.42)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Loader2 className="w-4 h-4 animate-spin" style={{ color: "var(--accent-strong)" }} />
+            <span className="truncate max-w-[180px]">{item.name}</span>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className={hasTopGap ? "mt-2" : ""}>
         <button
@@ -842,7 +1334,7 @@ function AdaptiveImageGrid({
             src={src}
             alt={item.name}
             loading="lazy"
-            onError={(e) => handleImgError(item, e.currentTarget)}
+            onError={() => handleImgError(item)}
             className="max-h-[300px] max-w-[260px] sm:max-w-[320px] w-auto h-auto object-contain rounded-2xl"
           />
         </button>
@@ -862,6 +1354,25 @@ function AdaptiveImageGrid({
   return (
     <div className={`${hasTopGap ? "mt-2" : ""} grid ${colClass} gap-1.5 ${widthClass} max-w-full`}>
       {images.map((item, idx) => {
+        const rawUrl = (item.rawUrl || item.url || "").trim();
+        if (!rawUrl) {
+          return (
+            <div
+              key={item.key}
+              title={`网关未连接，暂无法查看：${item.name}`}
+              className="relative aspect-square rounded-xl overflow-hidden flex flex-col items-center justify-center gap-1 p-1.5 text-center"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.42)",
+                border: "1px dashed var(--border-color)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <ImageIcon className="w-4 h-4 shrink-0 opacity-65" />
+              <span className="text-[10px] leading-tight opacity-75">图片离线</span>
+            </div>
+          );
+        }
+
         const shouldRenderImg = autoDownloadMedia || Boolean(manualLoadedMap[item.key]);
         if (!shouldRenderImg) {
           return (
@@ -883,7 +1394,41 @@ function AdaptiveImageGrid({
           );
         }
 
+        if (loadFailedMap[item.key]) {
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => handleRetryFailedImg(item)}
+              title={`图片加载失败，点击重试：${item.name}`}
+              className="spring-btn relative aspect-square rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.42)",
+                border: "1px dashed var(--border-color)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <ImageIcon className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
+              <span className="text-[10px] leading-tight">点此重试</span>
+            </button>
+          );
+        }
+
         const src = resolveImgSrc(item);
+        if (!src) {
+          return (
+            <div
+              key={item.key}
+              className="relative aspect-square rounded-xl overflow-hidden flex items-center justify-center"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.42)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <Loader2 className="w-4 h-4 animate-spin opacity-65" />
+            </div>
+          );
+        }
         return (
           <button
             key={item.key}
@@ -896,7 +1441,7 @@ function AdaptiveImageGrid({
               src={src}
               alt={item.name}
               loading="lazy"
-              onError={(e) => handleImgError(item, e.currentTarget)}
+              onError={() => handleImgError(item)}
               className="w-full h-full object-cover transition-transform duration-200 group-hover/img:scale-[1.04]"
             />
           </button>

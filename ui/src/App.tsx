@@ -16,17 +16,21 @@ import {
   DEFAULT_CONNECTION_PROFILE,
   DEFAULT_PERSONALIZATION,
   type BackendStorageStats,
+  type BoardMemberInfo,
   type BundleRef,
   type CleanMessageView,
   type ConnectionProfile,
+  type ContextReference,
   type CustomSticker,
   type DirectoryEntity,
   type EntityPresenceState,
   type GatewayStatusSnapshot,
   type NotifyMode,
   type OwnerProfileSyncPayload,
+  type SafeAttachmentMeta,
   type StateTrackEntry,
   type ThemeMode,
+  type TransferItem,
   type UiPersonalization,
 } from "./api/types";
 import { AppearancePage } from "./components/AppearancePage";
@@ -39,12 +43,18 @@ import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage } from "./components/SettingsPage";
 import { TitleBar } from "./components/TitleBar";
 import {
+  TRANSFER_ENTITY_ID,
   getDisplayTitle,
   getEffectiveNotifyMode,
   isEntityInMyContacts,
+  parseEntityCoordinates,
 } from "./utils/entityHelpers";
 import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pairing";
-import { BoundedObjectUrlCache, sanitizeRasterImageDataUrl } from "./utils/storageBudget";
+import {
+  BoundedObjectUrlCache,
+  createBubbleThumbnailBlob,
+  sanitizeRasterImageDataUrl,
+} from "./utils/storageBudget";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
 
 interface QueuedBurstItem {
@@ -53,6 +63,8 @@ interface QueuedBurstItem {
   in_reply_to: string | null;
   file_ids: string[];
   bundle_ref: BundleRef | null;
+  context_refs?: ContextReference[];
+  mentions?: string[];
   meta?: Record<string, unknown>;
 }
 
@@ -91,6 +103,15 @@ function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPay
 function shouldFilterOutOfInbox(msg: CleanMessageView): boolean {
   const convEnt =
     typeof msg.meta?.conversation_entity === "string" ? msg.meta.conversation_entity : "";
+  const logicalEnt =
+    typeof msg.meta?.logical_entity === "string" ? msg.meta.logical_entity : "";
+  if (
+    convEnt === TRANSFER_ENTITY_ID ||
+    logicalEnt === TRANSFER_ENTITY_ID ||
+    msg.target_entity === TRANSFER_ENTITY_ID
+  ) {
+    return true;
+  }
   if (convEnt && convEnt !== "owner:inbox" && (convEnt.startsWith("conv:") || convEnt.startsWith("board:"))) {
     return true;
   }
@@ -158,8 +179,12 @@ export function App() {
   const [lastProfileSyncedAtMs, setLastProfileSyncedAtMs] = useState<number | null>(null);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
-  const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 36 * 1024 * 1024));
+  const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 24 * 1024 * 1024));
+  const origImageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(6, 48 * 1024 * 1024));
+  const unscaledImageUrlsRef = useRef<Set<string>>(new Set());
+  const imageAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const inFlightImagesRef = useRef<Map<string, Promise<string>>>(new Map());
+  const inFlightOrigImagesRef = useRef<Map<string, Promise<string>>>(new Map());
   const saveUiTimerRef = useRef<number | null>(null);
   const profileSyncTimerRef = useRef<number | null>(null);
   const bootstrapRetriedRef = useRef(false);
@@ -168,6 +193,8 @@ export function App() {
   const personalizationRef = useRef<UiPersonalization>(personalization);
   const presenceRef = useRef<Record<string, EntityPresenceState>>(presenceByEntity);
   const entitiesRef = useRef<DirectoryEntity[]>(entities);
+  const messagesByEntityRef = useRef<Record<string, CleanMessageView[]>>(messagesByEntity);
+  const lastProfileSyncedAtRef = useRef<number | null>(lastProfileSyncedAtMs);
   const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null }>>(
     new Map()
   );
@@ -177,6 +204,8 @@ export function App() {
   personalizationRef.current = personalization;
   presenceRef.current = presenceByEntity;
   entitiesRef.current = entities;
+  messagesByEntityRef.current = messagesByEntity;
+  lastProfileSyncedAtRef.current = lastProfileSyncedAtMs;
 
   const resolvedTheme = useMemo(
     () => resolveThemeBySchedule(personalization.theme_mode, personalization.theme_schedule, new Date(clockTick)),
@@ -328,8 +357,19 @@ export function App() {
   }, []);
 
   const clearAllCaches = useCallback(async () => {
+    for (const ctrl of imageAbortControllersRef.current) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore abort error
+      }
+    }
+    imageAbortControllersRef.current.clear();
     imageCacheRef.current.clear();
+    origImageCacheRef.current.clear();
+    unscaledImageUrlsRef.current.clear();
     inFlightImagesRef.current.clear();
+    inFlightOrigImagesRef.current.clear();
     setImageCacheBytes(0);
     if (clientRef.current?.hasCredentials()) {
       await clientRef.current.clearBackendCache();
@@ -387,20 +427,69 @@ export function App() {
     if (inflight) return inflight;
 
     const promise = (async () => {
+      const controller = new AbortController();
+      imageAbortControllersRef.current.add(controller);
+      const timer = window.setTimeout(() => controller.abort(), 60_000);
       try {
-        const resp = await fetch(rawUrl);
-        if (!resp.ok) return rawUrl;
-        const blob = await resp.blob();
-        const objUrl = imageCacheRef.current.put(rawUrl, blob);
-        setImageCacheBytes(imageCacheRef.current.stats().approxBytes);
+        const resp = await fetch(rawUrl, { signal: controller.signal });
+        if (!resp.ok) return "";
+        const origBlob = await resp.blob();
+        const { blob: thumbBlob, downscaled } = await createBubbleThumbnailBlob(origBlob, 960, 0.88);
+        const objUrl = imageCacheRef.current.put(rawUrl, thumbBlob);
+        if (!downscaled) {
+          unscaledImageUrlsRef.current.add(rawUrl);
+        } else {
+          unscaledImageUrlsRef.current.delete(rawUrl);
+        }
+        setImageCacheBytes(
+          imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
+        );
         return objUrl;
       } catch {
-        return rawUrl;
+        return "";
       } finally {
+        window.clearTimeout(timer);
+        imageAbortControllersRef.current.delete(controller);
         inFlightImagesRef.current.delete(rawUrl);
       }
     })();
     inFlightImagesRef.current.set(rawUrl, promise);
+    return promise;
+  }, []);
+
+  const loadOriginalImageUrl = useCallback(async (rawUrl: string): Promise<string> => {
+    if (!rawUrl) return "";
+    const existing = origImageCacheRef.current.get(rawUrl);
+    if (existing) return existing;
+    if (unscaledImageUrlsRef.current.has(rawUrl)) {
+      const cachedFull = imageCacheRef.current.get(rawUrl);
+      if (cachedFull) return cachedFull;
+    }
+    const inflight = inFlightOrigImagesRef.current.get(rawUrl);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      const controller = new AbortController();
+      imageAbortControllersRef.current.add(controller);
+      const timer = window.setTimeout(() => controller.abort(), 90_000);
+      try {
+        const resp = await fetch(rawUrl, { signal: controller.signal });
+        if (!resp.ok) return "";
+        const origBlob = await resp.blob();
+        const objUrl = origImageCacheRef.current.put(rawUrl, origBlob);
+        setImageCacheBytes(
+          imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
+        );
+        return objUrl;
+      } catch {
+        return "";
+      } finally {
+        window.clearTimeout(timer);
+        imageAbortControllersRef.current.delete(controller);
+        inFlightOrigImagesRef.current.delete(rawUrl);
+      }
+    })();
+    inFlightOrigImagesRef.current.set(rawUrl, promise);
     return promise;
   }, []);
 
@@ -529,7 +618,7 @@ export function App() {
           setProfileSyncStatus("synced");
           if (syncRes.profile) {
             applyRemoteProfile(syncRes.profile);
-            if (!lastProfileSyncedAtMs && syncRes.profile.updated_at_ms) {
+            if (!lastProfileSyncedAtRef.current && syncRes.profile.updated_at_ms) {
               setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
             }
           }
@@ -541,7 +630,10 @@ export function App() {
             const prevUnread = new Map(prev.map((e) => [e.entity_id, e.unread_count ?? 0]));
             return dir.map((item) => ({
               ...item,
-              unread_count: item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
+              unread_count:
+                item.entity_id === TRANSFER_ENTITY_ID
+                  ? 0
+                  : item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
             }));
           });
           if (!selectedEntityRef.current && dir[0]) {
@@ -552,7 +644,7 @@ export function App() {
         // ignore transient error
       }
     },
-    [applyRemoteProfile, lastProfileSyncedAtMs]
+    [applyRemoteProfile]
   );
 
   const cacheResolvedTitleFromMessage = useCallback(
@@ -587,13 +679,35 @@ export function App() {
             const rawPosts = res.posts || res.items || [];
             if (rawPosts.length > 0) {
               const converted: CleanMessageView[] = rawPosts.map((p, idx) => {
-                const rawMeta = (p as unknown as { meta?: Record<string, unknown> }).meta;
+                const rawPost = p as unknown as Record<string, unknown>;
+                const rawMeta =
+                  rawPost.meta && typeof rawPost.meta === "object"
+                    ? (rawPost.meta as Record<string, unknown>)
+                    : undefined;
+                const ownerPeer = connectionRef.current.owner_peer_id;
+                const ownerName = (personalizationRef.current.owner_display_name || "主人").trim();
+                const authorRole = String(
+                  rawPost.origin_kind || rawPost.author_role || rawPost.author_kind || ""
+                ).toLowerCase();
+                const authorPeer = String(
+                  rawPost.author_peer || rawPost.from_peer || rawPost.author_id || ""
+                );
+                const isSelfPost =
+                  authorRole === "human_owner" ||
+                  authorRole === "owner" ||
+                  (Boolean(ownerPeer) && authorPeer === ownerPeer) ||
+                  p.author_title === "主人" ||
+                  (Boolean(ownerName) && p.author_title === ownerName);
+                const topMentions = Array.isArray(rawPost.mentions) ? rawPost.mentions : undefined;
+                const topContextRefs = Array.isArray(rawPost.context_refs)
+                  ? rawPost.context_refs
+                  : undefined;
                 return {
                   msg_id: p.post_id || `board_${boardMatch[2]}_${p.seq ?? p.floor ?? idx}`,
                   target_entity: entityId,
-                  from_peer: p.author_title || "成员",
+                  from_peer: isSelfPost ? ownerPeer || "P_owner" : p.author_title || "成员",
                   from_machine: p.author_machine || boardMatch[1],
-                  origin_kind: "agent_peer",
+                  origin_kind: isSelfPost ? "human_owner" : "agent_peer",
                   created_at_ms: p.created_at_ms || (p.created_at ? Date.parse(p.created_at) : Date.now()),
                   local_cursor_seq: p.seq ?? p.floor ?? idx + 1,
                   op: "board_post",
@@ -601,12 +715,16 @@ export function App() {
                   floor_number: p.floor ?? p.seq ?? idx + 1,
                   body: p.body || "",
                   meta: {
-                    ...(rawMeta && typeof rawMeta === "object" ? rawMeta : {}),
+                    ...(rawMeta || {}),
                     ...(p.attachments ? { attachments: p.attachments } : {}),
+                    ...(topMentions && !rawMeta?.mentions ? { mentions: topMentions } : {}),
+                    ...(topContextRefs && !rawMeta?.context_refs
+                      ? { context_refs: topContextRefs }
+                      : {}),
                   },
                   sender_display: {
-                    title: p.author_title || "协作板成员",
-                    host: p.author_host || "board",
+                    title: isSelfPost ? ownerName || "主人" : p.author_title || "协作板成员",
+                    host: p.author_host || (isSelfPost ? "owner" : "board"),
                     machine_id: p.author_machine || boardMatch[1],
                   },
                   states: [],
@@ -688,15 +806,21 @@ export function App() {
         const msg = ev.data as CleanMessageView;
         const convMeta =
           typeof msg.meta?.conversation_entity === "string" ? msg.meta.conversation_entity : "";
+        const logicalMeta =
+          typeof msg.meta?.logical_entity === "string" ? msg.meta.logical_entity : "";
+        const isTransferMsg =
+          convMeta === TRANSFER_ENTITY_ID ||
+          logicalMeta === TRANSFER_ENTITY_ID ||
+          msg.target_entity === TRANSFER_ENTITY_ID;
         if (
           ev.type === "owner_notification" &&
-          convMeta &&
-          (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))
+          (isTransferMsg || (convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))))
         ) {
           return;
         }
-        let eid =
-          ev.type === "owner_notification"
+        let eid = isTransferMsg
+          ? TRANSFER_ENTITY_ID
+          : ev.type === "owner_notification"
             ? "owner:inbox"
             : convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))
               ? convMeta
@@ -749,23 +873,38 @@ export function App() {
           personalizationRef.current,
           new Set(connectionRef.current.muted_entities)
         );
-        const shouldCountUnread = !isSelf && !isViewing && notifyMode !== "mute";
+        const shouldCountUnread =
+          eid !== TRANSFER_ENTITY_ID && !isSelf && !isViewing && notifyMode !== "mute";
 
         setEntities((prev) => {
           const exists = prev.some((e) => e.entity_id === eid);
           if (!exists) {
+            const coords = parseEntityCoordinates({
+              entity_id: eid,
+              machine_id: msg.sender_display?.machine_id || msg.from_machine,
+              host: msg.sender_display?.host,
+            });
             return [
               {
                 entity_id: eid,
-                title: eid === "owner:inbox" ? "主人通知收件箱" : msg.sender_display?.title || eid,
+                title:
+                  eid === TRANSFER_ENTITY_ID
+                    ? "文件传输助手"
+                    : eid === "owner:inbox"
+                      ? "主人通知收件箱"
+                      : msg.sender_display?.title || eid,
                 kind:
-                  eid === "owner:inbox"
-                    ? "inbox"
-                    : eid.startsWith("L_board") || eid.startsWith("board:")
-                      ? "board"
-                      : "conversation",
-                machine_id: msg.sender_display?.machine_id || msg.from_machine,
-                host: msg.sender_display?.host,
+                  eid === TRANSFER_ENTITY_ID
+                    ? "transfer"
+                    : eid === "owner:inbox"
+                      ? "inbox"
+                      : eid.startsWith("L_board") || eid.startsWith("board:")
+                        ? "board"
+                        : "conversation",
+                machine_id: coords.machine_id,
+                host: coords.host,
+                conversation_id: coords.conversation_id,
+                board_id: coords.board_id,
                 online: true,
                 unread_count: shouldCountUnread ? 1 : 0,
                 last_preview: msg.body || "[附件]",
@@ -780,7 +919,14 @@ export function App() {
                   ...e,
                   last_preview: msg.body || "[附件]",
                   last_activity_ms: msg.created_at_ms,
-                  unread_count: shouldCountUnread ? (e.unread_count ?? 0) + 1 : isViewing ? 0 : e.unread_count ?? 0,
+                  unread_count:
+                    eid === TRANSFER_ENTITY_ID
+                      ? 0
+                      : shouldCountUnread
+                        ? (e.unread_count ?? 0) + 1
+                        : isViewing
+                          ? 0
+                          : e.unread_count ?? 0,
                 }
               : e
           );
@@ -814,7 +960,7 @@ export function App() {
           const updated = mergeMessageStateUpdate(list, st);
           return updated === list ? prev : { ...prev, [targetEid]: updated };
         });
-        if (targetEid) {
+        if (targetEid && targetEid !== TRANSFER_ENTITY_ID) {
           const now = Date.now();
           setPresenceByEntity((prev) => {
             const cur = prev[targetEid];
@@ -877,7 +1023,7 @@ export function App() {
           text?: string;
           updated_at_ms?: number;
         };
-        if (d.entity_id && d.phase) {
+        if (d.entity_id && d.entity_id !== TRANSFER_ENTITY_ID && d.phase) {
           setPresenceByEntity((prev) => ({
             ...prev,
             [d.entity_id!]: {
@@ -1002,6 +1148,16 @@ export function App() {
     void loadMessagesForEntity(selectedEntityId);
   }, [selectedEntityId, loadMessagesForEntity]);
 
+  // Refresh live backend storage stats when opening Settings or Appearance so transfer/cache quotas are always up-to-date
+  useEffect(() => {
+    if (activeTab !== "settings" && activeTab !== "appearance") return;
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    void client.fetchStorageStats().then((st) => {
+      if (st) setBackendStorage(st);
+    });
+  }, [activeTab]);
+
   // Android hardware/gesture back button handling
   useEffect(() => {
     window.__catlinkHandleBack = () => {
@@ -1039,6 +1195,7 @@ export function App() {
     let msgs = 0;
     let boards = 0;
     for (const e of entities) {
+      if (e.entity_id === TRANSFER_ENTITY_ID || e.kind === "transfer") continue;
       const mode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
       if (mode !== "notify") continue;
       const c = e.unread_count ?? 0;
@@ -1067,7 +1224,22 @@ export function App() {
 
   useEffect(() => {
     const cache = imageCacheRef.current;
-    return () => cache.clear();
+    const origCache = origImageCacheRef.current;
+    const controllers = imageAbortControllersRef.current;
+    const unscaled = unscaledImageUrlsRef.current;
+    return () => {
+      for (const ctrl of controllers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      controllers.clear();
+      unscaled.clear();
+      cache.clear();
+      origCache.clear();
+    };
   }, []);
 
   const selectedEntity = useMemo(
@@ -1160,11 +1332,23 @@ export function App() {
       try {
         const boardMatch = /^board:([^:]+):(.+)$/.exec(entityId);
         const mergedFileIds = items.flatMap((i) => i.file_ids);
+        const mergedContextRefs = items.flatMap((i) => i.context_refs || []);
+        const mergedMentions = Array.from(new Set(items.flatMap((i) => i.mentions || [])));
         const firstReply = items.find((i) => i.in_reply_to)?.in_reply_to ?? null;
         const firstBundleRef = items.find((i) => i.bundle_ref)?.bundle_ref ?? null;
         const mergedMeta: Record<string, unknown> = {};
         for (const it of items) {
           if (it.meta) Object.assign(mergedMeta, it.meta);
+        }
+        if (mergedContextRefs.length > 0) {
+          mergedMeta.context_refs = mergedContextRefs;
+        }
+        if (mergedMentions.length > 0) {
+          mergedMeta.mentions = mergedMentions;
+        }
+        if (entityId === TRANSFER_ENTITY_ID) {
+          mergedMeta.logical_entity = TRANSFER_ENTITY_ID;
+          mergedMeta.conversation_entity = TRANSFER_ENTITY_ID;
         }
         if (items.length > 1) {
           mergedMeta.burst_merged_count = items.length;
@@ -1178,9 +1362,18 @@ export function App() {
         }
 
         if (boardMatch) {
+          const fallbackBoardBody =
+            mergedBody ||
+            (mergedMentions.length > 0 && mergedFileIds.length === 0 && mergedContextRefs.length === 0
+              ? mergedMentions.map((m) => `@${m}`).join(" ")
+              : mergedContextRefs.length > 0 && mergedFileIds.length === 0
+                ? "（上下文引用）"
+                : "（附件消息）");
           await client.postBoardMessage(boardMatch[1], boardMatch[2], {
-            body: mergedBody || "（附件消息）",
+            body: fallbackBoardBody,
+            mentions: mergedMentions.length > 0 ? mergedMentions : undefined,
             file_ids: mergedFileIds,
+            context_refs: mergedContextRefs.length > 0 ? mergedContextRefs : undefined,
             client_post_id: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
             meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
           });
@@ -1193,10 +1386,16 @@ export function App() {
           body: mergedBody,
           in_reply_to: firstReply,
           file_ids: mergedFileIds,
+          context_refs: mergedContextRefs.length > 0 ? mergedContextRefs : undefined,
           bundle_ref: firstBundleRef,
           meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
           dedupe_key: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         });
+        if (entityId === TRANSFER_ENTITY_ID) {
+          void client.fetchStorageStats().then((st) => {
+            if (st) setBackendStorage(st);
+          });
+        }
         if (res.message) {
           const finalMsg: CleanMessageView = {
             ...res.message,
@@ -1278,8 +1477,11 @@ export function App() {
       const mergeMs = personalizationRef.current.burst_merge_ms;
       const hasImmediateMedia =
         payload.file_ids.length > 0 ||
+        Boolean(payload.context_refs && payload.context_refs.length > 0) ||
+        Boolean(payload.mentions && payload.mentions.length > 0) ||
         Boolean(payload.meta?.sticker) ||
         Boolean(payload.meta?.voice) ||
+        eid === TRANSFER_ENTITY_ID ||
         eid.startsWith("board:");
 
       if (mergeMs <= 0 || hasImmediateMedia) {
@@ -1313,6 +1515,196 @@ export function App() {
     },
     [dispatchSendBatch]
   );
+
+  const buildFileUrl = useCallback(
+    (fid: string) => (clientRef.current ? clientRef.current.buildFileUrl(fid) : ""),
+    []
+  );
+
+  const buildEntryUrl = useCallback(
+    (bid: string, name: string) =>
+      clientRef.current ? clientRef.current.buildBundleEntryUrl(bid, name) : "",
+    []
+  );
+
+  const handleFetchTransferItems = useCallback(async (): Promise<TransferItem[]> => {
+    const client = clientRef.current;
+    if (client && client.hasCredentials()) {
+      const res = await client.fetchTransferItemsResult(50);
+      if (res.supported) return res.items;
+    }
+    const localMsgs = messagesByEntityRef.current[TRANSFER_ENTITY_ID] || [];
+    const derived: TransferItem[] = [];
+    for (let i = localMsgs.length - 1; i >= 0; i--) {
+      const m = localMsgs[i];
+      const atts = Array.isArray((m.meta as { attachments?: SafeAttachmentMeta[] })?.attachments)
+        ? (m.meta as { attachments: SafeAttachmentMeta[] }).attachments
+        : [];
+      for (const a of atts) {
+        const mime = a.mime_type || "";
+        const isImg = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(a.name);
+        const isAudio = mime.startsWith("audio/") || /\.(webm|ogg|wav|mp3|m4a|opus|aac)$/i.test(a.name);
+        derived.push({
+          item_id: a.file_id || `${m.msg_id}_${a.name}`,
+          msg_id: m.msg_id,
+          file_id: a.file_id,
+          kind: isImg ? "image" : isAudio ? "voice" : "file",
+          name: a.name,
+          bytes: a.bytes,
+          mime_type: a.mime_type,
+          sha256: a.sha256,
+          created_at_ms: m.created_at_ms,
+          from_machine: m.from_machine,
+        });
+      }
+      if (m.body.trim()) {
+        derived.push({
+          item_id: `${m.msg_id}_text`,
+          msg_id: m.msg_id,
+          kind: "text",
+          name: m.body.trim().slice(0, 48),
+          body_preview: m.body.trim().slice(0, 160),
+          created_at_ms: m.created_at_ms,
+          from_machine: m.from_machine,
+        });
+      }
+    }
+    return derived.slice(0, 50);
+  }, []);
+
+  const handleFetchBoardMembers = useCallback(
+    async (machineId: string, boardId: string): Promise<BoardMemberInfo[]> => {
+      const existing = entitiesRef.current.find(
+        (e) => e.entity_id === `board:${machineId}:${boardId}`
+      );
+      if (existing?.members && existing.members.length > 0) {
+        return existing.members;
+      }
+      const client = clientRef.current;
+      if (client && client.hasCredentials()) {
+        const fetched = await client.fetchBoardMembers(machineId, boardId);
+        if (fetched.length > 0) return fetched;
+      }
+      return [];
+    },
+    []
+  );
+
+  const handleFetchConversationMessages = useCallback(
+    async (targetEid: string): Promise<CleanMessageView[]> => {
+      const cached = messagesByEntityRef.current[targetEid];
+      if (cached && cached.length > 0) return cached;
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) return [];
+      const boardMatch = /^board:([^:]+):(.+)$/.exec(targetEid);
+      if (boardMatch) {
+        const res = await client.fetchBoardPosts(boardMatch[1], boardMatch[2], 0, 20);
+        const rawPosts = res.posts || res.items || [];
+        return rawPosts.map((p, idx) => ({
+          msg_id: p.post_id || `board_${boardMatch[2]}_${p.seq ?? p.floor ?? idx}`,
+          target_entity: targetEid,
+          from_peer: p.author_title || "成员",
+          from_machine: p.author_machine || boardMatch[1],
+          origin_kind: p.author_title === "主人" ? "human_owner" : "agent_peer",
+          created_at_ms: p.created_at_ms || (p.created_at ? Date.parse(p.created_at) : Date.now()),
+          local_cursor_seq: p.seq ?? p.floor ?? idx + 1,
+          op: "board_post",
+          recipients: [targetEid],
+          floor_number: p.floor ?? p.seq ?? idx + 1,
+          body: p.body || "",
+          meta: p.attachments ? { attachments: p.attachments } : {},
+          sender_display: {
+            title: p.author_title || "协作板成员",
+            host: p.author_host || "board",
+            machine_id: p.author_machine || boardMatch[1],
+          },
+          states: [],
+        }));
+      }
+      const res = await client.fetchMessages({
+        target_entity: targetEid === "owner:inbox" ? "P_owner" : targetEid,
+        latest: true,
+        limit: 20,
+        order: "asc",
+      });
+      return res.messages || [];
+    },
+    []
+  );
+
+  const handleJumpToEntity = useCallback(
+    (targetEid: string, fallbackRef?: ContextReference) => {
+      if (!targetEid) return;
+      if (personalizationRef.current.hidden_from_messages.includes(targetEid)) {
+        updatePersonalization(
+          {
+            hidden_from_messages: personalizationRef.current.hidden_from_messages.filter(
+              (id) => id !== targetEid
+            ),
+          },
+          { skipCloudSync: true }
+        );
+      }
+      setInAssistantView(false);
+      if (!entitiesRef.current.some((e) => e.entity_id === targetEid)) {
+        const coords = parseEntityCoordinates({
+          entity_id: targetEid,
+          machine_id: fallbackRef?.machine_id,
+          host: fallbackRef?.host,
+          conversation_id: fallbackRef?.conversation_id,
+        });
+        const fallbackEntity: DirectoryEntity = {
+          entity_id: targetEid,
+          title:
+            targetEid === TRANSFER_ENTITY_ID
+              ? "文件传输助手"
+              : targetEid === "owner:inbox"
+                ? "主人通知收件箱"
+                : fallbackRef?.title || targetEid,
+          kind:
+            targetEid === TRANSFER_ENTITY_ID
+              ? "transfer"
+              : targetEid === "owner:inbox"
+                ? "inbox"
+                : targetEid.startsWith("board:") || targetEid.startsWith("L_board")
+                  ? "board"
+                  : "conversation",
+          machine_id: coords.machine_id,
+          host: coords.host,
+          conversation_id: coords.conversation_id,
+          board_id: coords.board_id,
+          workspace: fallbackRef?.workspace,
+          unread_count: 0,
+        };
+        setEntities((prev) =>
+          prev.some((e) => e.entity_id === targetEid) ? prev : [fallbackEntity, ...prev]
+        );
+      }
+      setActiveTab("messages");
+      setSelectedEntityId(targetEid);
+      setMobileInChat(true);
+    },
+    [updatePersonalization]
+  );
+
+  const handleUploadFile = useCallback(
+    async (
+      file: File | Blob,
+      explicitName?: string,
+      options?: { scope?: "uploads" | "transfer" }
+    ) => {
+      if (!clientRef.current) throw new Error("网关未初始化");
+      return clientRef.current.uploadFile(file, explicitName, options);
+    },
+    []
+  );
+
+  const handleClearSendError = useCallback(() => {
+    const eid = selectedEntityRef.current;
+    if (eid) {
+      setSendErrorByEntity((prev) => ({ ...prev, [eid]: null }));
+    }
+  }, []);
 
   const safeGlobalWallpaper = sanitizeRasterImageDataUrl(personalization.custom_wallpaper_data_url);
   const wallpaperClass =
@@ -1449,11 +1841,7 @@ export function App() {
                   sending={isSelectedSending}
                   sendError={selectedEntityId ? sendErrorByEntity[selectedEntityId] || null : null}
                   recoveredDraft={recoveredDraft}
-                  onClearSendError={() => {
-                    if (selectedEntityId) {
-                      setSendErrorByEntity((prev) => ({ ...prev, [selectedEntityId]: null }));
-                    }
-                  }}
+                  onClearSendError={handleClearSendError}
                   entityWallpaperDataUrl={
                     selectedEntityId
                       ? sanitizeRasterImageDataUrl(personalization.entity_wallpapers[selectedEntityId])
@@ -1465,13 +1853,16 @@ export function App() {
                       : null
                   }
                   ownerAvatarDataUrl={sanitizeRasterImageDataUrl(personalization.owner_avatar_data_url)}
-                  buildFileUrl={(fid) =>
-                    clientRef.current ? clientRef.current.buildFileUrl(fid) : ""
-                  }
-                  buildEntryUrl={(bid, name) =>
-                    clientRef.current ? clientRef.current.buildBundleEntryUrl(bid, name) : ""
-                  }
+                  buildFileUrl={buildFileUrl}
+                  buildEntryUrl={buildEntryUrl}
                   loadCachedImageUrl={loadCachedImageUrl}
+                  loadOriginalImageUrl={loadOriginalImageUrl}
+                  allEntities={entities}
+                  personalization={personalization}
+                  onFetchTransferItems={handleFetchTransferItems}
+                  onFetchBoardMembers={handleFetchBoardMembers}
+                  onFetchConversationMessages={handleFetchConversationMessages}
+                  onJumpToEntity={handleJumpToEntity}
                   onUpdateEntityAvatar={(eid, dataUrl) => {
                     const nextMap = { ...(personalization.entity_avatars || {}) };
                     const safe = sanitizeRasterImageDataUrl(dataUrl);
@@ -1512,10 +1903,7 @@ export function App() {
                       void loadMessagesForEntity(selectedEntityId, oldest);
                     }
                   }}
-                  onUploadFile={async (file, explicitName) => {
-                    if (!clientRef.current) throw new Error("网关未初始化");
-                    return clientRef.current.uploadFile(file, explicitName);
-                  }}
+                  onUploadFile={handleUploadFile}
                   onSendMessage={handleSendMessage}
                 />
               </div>
@@ -1594,6 +1982,7 @@ export function App() {
                     ),
                   });
                 }
+                setInAssistantView(false);
                 setSelectedEntityId(eid);
                 setActiveTab("messages");
                 setMobileInChat(true);

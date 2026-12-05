@@ -2,14 +2,80 @@ package io.github.jurybu.catlink
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.zip.GZIPInputStream
 import java.util.zip.Inflater
+import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+data class CbinHeader(
+    val flags: Int,
+    val chunkPlainSize: Int,
+    val plainTotalBytes: Long,
+    val baseNonce: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CbinHeader) return false
+        return flags == other.flags &&
+            chunkPlainSize == other.chunkPlainSize &&
+            plainTotalBytes == other.plainTotalBytes &&
+            baseNonce.contentEquals(other.baseNonce)
+    }
+
+    override fun hashCode(): Int {
+        var result = flags
+        result = 31 * result + chunkPlainSize
+        result = 31 * result + plainTotalBytes.hashCode()
+        result = 31 * result + baseNonce.contentHashCode()
+        return result
+    }
+}
+
+data class CbinEncryptStats(
+    val totalEncryptedBytes: Long,
+    val plainSha256: String,
+    val bundleSha256: String,
+    val plainTotalBytes: Long,
+    val chunkCount: Int,
+)
+
+data class CbinDecryptStats(
+    val plainTotalBytes: Long,
+    val plainSha256: String,
+    val totalEncryptedBytes: Long,
+    val chunkCount: Int,
+)
+
+data class HybridFramePayload(
+    val header: JSONObject,
+    val data: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HybridFramePayload) return false
+        return header.toString() == other.header.toString() && data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int {
+        var result = header.toString().hashCode()
+        result = 31 * result + data.contentHashCode()
+        return result
+    }
+}
 
 /**
  * Pure Kotlin wire & cryptography primitives matching mcps/cloud-relay (Node 24 + Rust cat-relay-server).
@@ -19,12 +85,60 @@ import javax.crypto.spec.SecretKeySpec
 object CatLinkRelayCrypto {
 
     val WIRE_PREFACE: ByteArray = byteArrayOf(0x43, 0x52, 0x4c, 0x59, 0x01) // "CRLY\x01"
+    val CBIN_MAGIC: ByteArray = byteArrayOf(0x43, 0x42, 0x49, 0x4e, 0x01) // "CBIN\x01"
+    const val CBIN_HEADER_BYTES: Int = 30
+    const val CBIN_DEFAULT_CHUNK_PLAIN_SIZE: Int = 262_144
+    const val CBIN_MIN_CHUNK_PLAIN_SIZE: Int = 4_096
+    const val CBIN_MAX_CHUNK_PLAIN_SIZE: Int = 1_048_576
+    const val CBIN_MAX_PLAIN_TOTAL_BYTES: Long = 64L * 1024L * 1024L
+    const val CBIN_TAG_BYTES: Int = 16
 
     private val P_1305: BigInteger = BigInteger.ONE.shiftLeft(130).subtract(BigInteger.valueOf(5))
+
+    private val useJcaChaCha20Poly1305: Boolean by lazy {
+        try {
+            val testKey = ByteArray(32) { it.toByte() }
+            val testNonce = ByteArray(12) { (it + 1).toByte() }
+            val testAad = "catlink-jca-selftest".toByteArray(Charsets.UTF_8)
+            val testPlain = "hello-chacha20-poly1305".toByteArray(Charsets.UTF_8)
+
+            val expected = chacha20Poly1305EncryptPure(testKey, testNonce, testPlain, testAad)
+            val actual = ByteArray(testPlain.size + CBIN_TAG_BYTES)
+            val encLen = jcaChaCha20Poly1305EncryptInto(testKey, testNonce, testPlain, 0, testPlain.size, testAad, actual)
+            if (encLen != expected.size || !expected.contentEquals(actual)) return@lazy false
+
+            val decOut = ByteArray(testPlain.size)
+            val decLen = jcaChaCha20Poly1305DecryptInto(testKey, testNonce, actual, 0, actual.size, testAad, decOut)
+            if (decLen != testPlain.size || !testPlain.contentEquals(decOut)) return@lazy false
+
+            val tampered = actual.copyOf()
+            tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 0x01).toByte()
+            val rejected = try {
+                jcaChaCha20Poly1305DecryptInto(testKey, testNonce, tampered, 0, tampered.size, testAad, ByteArray(testPlain.size))
+                false
+            } catch (_: SecurityException) {
+                true
+            }
+            rejected
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
 
     fun sha256Hex(data: ByteArray): String = toHex(sha256(data))
+
+    fun constantTimeHexEquals(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        val normA = a.trim().lowercase(Locale.ROOT)
+        val normB = b.trim().lowercase(Locale.ROOT)
+        if (normA.isEmpty() || normA.length != normB.length) return false
+        return MessageDigest.isEqual(
+            normA.toByteArray(Charsets.UTF_8),
+            normB.toByteArray(Charsets.UTF_8),
+        )
+    }
 
     fun hmacSha256Hex(secret: String, message: String): String {
         val mac = Mac.getInstance("HmacSHA256")
@@ -127,7 +241,7 @@ object CatLinkRelayCrypto {
                 '\t' -> sb.append("\\t")
                 else -> {
                     if (ch.code < 0x20) {
-                        sb.append(String.format("\\u%04x", ch.code))
+                        sb.append(String.format(Locale.ROOT, "\\u%04x", ch.code))
                     } else {
                         sb.append(ch)
                     }
@@ -156,12 +270,24 @@ object CatLinkRelayCrypto {
             )
         )
         val payloadDigest = sha256Hex(payloadCanonical.toByteArray(Charsets.UTF_8))
-        val material = "catlink-rpc-v2|$reqId|$tsMs|${method.uppercase()}|$path|$payloadDigest"
+        val material = "catlink-rpc-v2|$reqId|$tsMs|${method.uppercase(Locale.ROOT)}|$path|$payloadDigest"
         return hmacSha256Hex(authToken, material)
     }
 
     fun computeSyncProof(authToken: String, op: String, entityId: String, versionToken: String): String =
         hmacSha256Hex(authToken, "catlink-sync-v1|$op|$entityId|$versionToken")
+
+    fun computeSyncProofV2(
+        authToken: String,
+        op: String,
+        entityId: String,
+        versionToken: String,
+        payloadFields: Any? = emptyMap<String, Any?>(),
+    ): String {
+        val canonical = canonicalJson(payloadFields ?: emptyMap<String, Any?>())
+        val payloadDigest = sha256Hex(canonical.toByteArray(Charsets.UTF_8))
+        return hmacSha256Hex(authToken, "catlink-sync-v2|$op|$entityId|$versionToken|$payloadDigest")
+    }
 
     /**
      * Pure-Kotlin standard LZ4 block decoder with 4-byte little-endian uncompressed size prefix,
@@ -260,13 +386,33 @@ object CatLinkRelayCrypto {
         }
     }
 
+    fun gunzipBounded(src: ByteArray, maxOutputBytes: Int = 4 * 1024 * 1024): ByteArray {
+        GZIPInputStream(ByteArrayInputStream(src)).use { gzis ->
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = gzis.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    total += n
+                    if (total > maxOutputBytes) {
+                        throw SecurityException("Gunzipped payload exceeds ${maxOutputBytes}B cap")
+                    }
+                    baos.write(buf, 0, n)
+                }
+            }
+            return baos.toByteArray()
+        }
+    }
+
     fun decompressEnvelopePayload(
         decrypted: ByteArray,
         compression: String,
         expectedPlainSha256: String = "",
         maxOutputBytes: Int = 4 * 1024 * 1024,
     ): ByteArray {
-        val plain = when (compression.lowercase()) {
+        val plain = when (compression.lowercase(Locale.ROOT)) {
             "", "none" -> {
                 if (decrypted.size > maxOutputBytes) throw SecurityException("Payload exceeds limit")
                 decrypted
@@ -277,7 +423,7 @@ object CatLinkRelayCrypto {
         }
         if (expectedPlainSha256.length == 64) {
             val actual = sha256Hex(plain)
-            if (!MessageDigest.isEqual(actual.lowercase().toByteArray(), expectedPlainSha256.lowercase().toByteArray())) {
+            if (!constantTimeHexEquals(actual, expectedPlainSha256)) {
                 throw SecurityException("Envelope plain_sha256 mismatch")
             }
         }
@@ -308,7 +454,434 @@ object CatLinkRelayCrypto {
         return out
     }
 
+    /**
+     * Hybrid wire frame payload encoding matching cloud-relay protocol.rs / protocol.mjs:
+     * [2B UInt16BE headerJsonLen][headerJsonUtf8Bytes][rawBinarySlice]
+     */
+    fun encodeHybridFramePayload(
+        headerJson: JSONObject,
+        binaryData: ByteArray,
+        offset: Int = 0,
+        len: Int = binaryData.size,
+    ): ByteArray {
+        require(offset >= 0 && len >= 0 && offset <= binaryData.size && len <= binaryData.size - offset) {
+            "Invalid hybrid binary slice: offset=$offset len=$len size=${binaryData.size}"
+        }
+        val headerBytes = headerJson.toString().toByteArray(Charsets.UTF_8)
+        require(headerBytes.size <= 0xffff) {
+            "Hybrid frame header exceeds 65535 bytes: ${headerBytes.size}"
+        }
+        val out = ByteArray(2 + headerBytes.size + len)
+        out[0] = ((headerBytes.size ushr 8) and 0xff).toByte()
+        out[1] = (headerBytes.size and 0xff).toByte()
+        System.arraycopy(headerBytes, 0, out, 2, headerBytes.size)
+        if (len > 0) {
+            System.arraycopy(binaryData, offset, out, 2 + headerBytes.size, len)
+        }
+        return out
+    }
+
+    fun decodeHybridFramePayload(payload: ByteArray): HybridFramePayload {
+        if (payload.size < 2) {
+            throw IllegalArgumentException("Hybrid frame payload shorter than 2-byte header length")
+        }
+        val headerLen = ((payload[0].toInt() and 0xff) shl 8) or (payload[1].toInt() and 0xff)
+        if (2 + headerLen > payload.size) {
+            throw IllegalArgumentException(
+                "Hybrid frame header length ($headerLen) exceeds payload (${payload.size - 2})"
+            )
+        }
+        val header = JSONObject(String(payload, 2, headerLen, Charsets.UTF_8))
+        val data = payload.copyOfRange(2 + headerLen, payload.size)
+        return HybridFramePayload(header = header, data = data)
+    }
+
+    fun deriveChunkNonce(baseNonce: ByteArray, chunkIndex: Int): ByteArray {
+        require(baseNonce.size == 12) { "CBIN-V1 base_nonce must be 12 bytes" }
+        require(chunkIndex >= 0) { "CBIN-V1 chunkIndex must be >= 0" }
+        val out = baseNonce.copyOf()
+        val tail = ((out[8].toInt() and 0xff) shl 24) or
+            ((out[9].toInt() and 0xff) shl 16) or
+            ((out[10].toInt() and 0xff) shl 8) or
+            (out[11].toInt() and 0xff)
+        val xored = tail xor chunkIndex
+        out[8] = ((xored ushr 24) and 0xff).toByte()
+        out[9] = ((xored ushr 16) and 0xff).toByte()
+        out[10] = ((xored ushr 8) and 0xff).toByte()
+        out[11] = (xored and 0xff).toByte()
+        return out
+    }
+
+    fun buildCbinChunkAad(bundleId: String, chunkIndex: Int, isLast: Boolean): ByteArray =
+        "catlink-bin-v1|$bundleId|$chunkIndex|${if (isLast) "1" else "0"}".toByteArray(Charsets.UTF_8)
+
+    /**
+     * CBIN-V1 30-byte header:
+     * [0..4]   ASCII "CBIN\x01"
+     * [5]      flags = 0x00
+     * [6..9]   UInt32BE chunk_plain_size (4096..1048576)
+     * [10..17] UInt64BE plain_total_bytes (1..67108864)
+     * [18..29] 12B base_nonce
+     */
+    fun encodeCbinHeader(
+        chunkPlainSize: Int,
+        plainTotalBytes: Long,
+        baseNonce: ByteArray,
+    ): ByteArray {
+        require(chunkPlainSize in CBIN_MIN_CHUNK_PLAIN_SIZE..CBIN_MAX_CHUNK_PLAIN_SIZE) {
+            "CBIN-V1 chunk_plain_size out of range: $chunkPlainSize"
+        }
+        require(plainTotalBytes in 1L..CBIN_MAX_PLAIN_TOTAL_BYTES) {
+            "CBIN-V1 plain_total_bytes out of range: $plainTotalBytes"
+        }
+        require(baseNonce.size == 12) { "CBIN-V1 base_nonce must be 12 bytes" }
+
+        val out = ByteArray(CBIN_HEADER_BYTES)
+        System.arraycopy(CBIN_MAGIC, 0, out, 0, CBIN_MAGIC.size)
+        out[5] = 0x00
+        writeUInt32BE(out, 6, chunkPlainSize.toLong())
+        writeUInt64BE(out, 10, plainTotalBytes)
+        System.arraycopy(baseNonce, 0, out, 18, 12)
+        return out
+    }
+
+    fun decodeCbinHeader(header: ByteArray): CbinHeader {
+        if (header.size != CBIN_HEADER_BYTES) {
+            throw IllegalArgumentException("CBIN-V1 header must be $CBIN_HEADER_BYTES bytes, got ${header.size}")
+        }
+        for (i in CBIN_MAGIC.indices) {
+            if (header[i] != CBIN_MAGIC[i]) {
+                throw SecurityException("Invalid CBIN-V1 magic preamble")
+            }
+        }
+        val flags = header[5].toInt() and 0xff
+        if (flags != 0x00) {
+            throw IllegalArgumentException("Unsupported CBIN-V1 flags: 0x${String.format(Locale.ROOT, "%02x", flags)}")
+        }
+        val chunkPlainSizeLong = readUInt32BE(header, 6)
+        if (chunkPlainSizeLong < CBIN_MIN_CHUNK_PLAIN_SIZE.toLong() ||
+            chunkPlainSizeLong > CBIN_MAX_CHUNK_PLAIN_SIZE.toLong()
+        ) {
+            throw IllegalArgumentException("CBIN-V1 chunk_plain_size out of range: $chunkPlainSizeLong")
+        }
+        val plainTotalBytes = readUInt64BE(header, 10)
+        if (plainTotalBytes < 1L || plainTotalBytes > CBIN_MAX_PLAIN_TOTAL_BYTES) {
+            throw IllegalArgumentException("CBIN-V1 plain_total_bytes out of range: $plainTotalBytes")
+        }
+        val baseNonce = header.copyOfRange(18, 30)
+        return CbinHeader(
+            flags = flags,
+            chunkPlainSize = chunkPlainSizeLong.toInt(),
+            plainTotalBytes = plainTotalBytes,
+            baseNonce = baseNonce,
+        )
+    }
+
+    /**
+     * Streaming CBIN-V1 chunked ChaCha20-Poly1305 encryption.
+     * Constant bounded heap usage (single chunk buffer; never loads whole file into RAM).
+     */
+    fun encryptCbinStream(
+        input: InputStream,
+        output: OutputStream,
+        key: ByteArray,
+        bundleId: String,
+        plainTotalBytes: Long,
+        chunkPlainSize: Int = CBIN_DEFAULT_CHUNK_PLAIN_SIZE,
+        baseNonce: ByteArray = ByteArray(12).also { SecureRandom().nextBytes(it) },
+    ): CbinEncryptStats {
+        require(key.size == 32) { "CBIN-V1 key must be 32 bytes" }
+        require(bundleId.isNotBlank()) { "CBIN-V1 bundleId must not be blank" }
+        val header = encodeCbinHeader(chunkPlainSize, plainTotalBytes, baseNonce)
+
+        val plainDigest = MessageDigest.getInstance("SHA-256")
+        val bundleDigest = MessageDigest.getInstance("SHA-256")
+
+        output.write(header)
+        bundleDigest.update(header)
+        var totalEncryptedBytes = CBIN_HEADER_BYTES.toLong()
+
+        val chunkCount = ((plainTotalBytes + chunkPlainSize.toLong() - 1L) / chunkPlainSize.toLong()).toInt()
+        val plainBuf = ByteArray(chunkPlainSize)
+        val cipherBuf = if (useJcaChaCha20Poly1305) ByteArray(chunkPlainSize + CBIN_TAG_BYTES) else null
+        val lenPrefix = ByteArray(4)
+
+        var remaining = plainTotalBytes
+        var chunkIndex = 0
+        while (chunkIndex < chunkCount) {
+            val expectedPlainLen = minOf(chunkPlainSize.toLong(), remaining).toInt()
+            readFullyStrict(input, plainBuf, expectedPlainLen, "CBIN-V1 plaintext chunk $chunkIndex")
+            plainDigest.update(plainBuf, 0, expectedPlainLen)
+
+            val isLast = chunkIndex == chunkCount - 1
+            val chunkNonce = deriveChunkNonce(baseNonce, chunkIndex)
+            val chunkAad = buildCbinChunkAad(bundleId, chunkIndex, isLast)
+
+            val cipherLen = expectedPlainLen + CBIN_TAG_BYTES
+            writeUInt32BE(lenPrefix, 0, cipherLen.toLong())
+            output.write(lenPrefix)
+            bundleDigest.update(lenPrefix)
+
+            if (cipherBuf != null) {
+                val produced = jcaChaCha20Poly1305EncryptInto(
+                    key32 = key,
+                    nonce12 = chunkNonce,
+                    plain = plainBuf,
+                    plainOffset = 0,
+                    plainLen = expectedPlainLen,
+                    aad = chunkAad,
+                    out = cipherBuf,
+                )
+                if (produced != cipherLen) {
+                    throw IllegalStateException("Unexpected CBIN-V1 cipher length: $produced != $cipherLen")
+                }
+                output.write(cipherBuf, 0, cipherLen)
+                bundleDigest.update(cipherBuf, 0, cipherLen)
+            } else {
+                val slice = if (expectedPlainLen == plainBuf.size) plainBuf else plainBuf.copyOf(expectedPlainLen)
+                val encrypted = chacha20Poly1305EncryptPure(key, chunkNonce, slice, chunkAad)
+                if (encrypted.size != cipherLen) {
+                    throw IllegalStateException("Unexpected CBIN-V1 cipher length: ${encrypted.size} != $cipherLen")
+                }
+                output.write(encrypted)
+                bundleDigest.update(encrypted)
+            }
+
+            totalEncryptedBytes += 4L + cipherLen.toLong()
+            remaining -= expectedPlainLen.toLong()
+            chunkIndex++
+        }
+
+        output.flush()
+        return CbinEncryptStats(
+            totalEncryptedBytes = totalEncryptedBytes,
+            plainSha256 = toHex(plainDigest.digest()),
+            bundleSha256 = toHex(bundleDigest.digest()),
+            plainTotalBytes = plainTotalBytes,
+            chunkCount = chunkCount,
+        )
+    }
+
+    /**
+     * Streaming CBIN-V1 chunked ChaCha20-Poly1305 decryption with strict framing,
+     * truncation, trailing-byte, AEAD tag, and optional plain_sha256 verification.
+     */
+    fun decryptCbinStream(
+        input: InputStream,
+        output: OutputStream,
+        key: ByteArray,
+        bundleId: String,
+        expectedPlainSha256: String? = null,
+    ): CbinDecryptStats {
+        require(key.size == 32) { "CBIN-V1 key must be 32 bytes" }
+        require(bundleId.isNotBlank()) { "CBIN-V1 bundleId must not be blank" }
+
+        val headerBytes = ByteArray(CBIN_HEADER_BYTES)
+        readFullyStrict(input, headerBytes, CBIN_HEADER_BYTES, "CBIN-V1 header")
+        val header = decodeCbinHeader(headerBytes)
+
+        val chunkCount = ((header.plainTotalBytes + header.chunkPlainSize.toLong() - 1L) / header.chunkPlainSize.toLong()).toInt()
+        val plainDigest = MessageDigest.getInstance("SHA-256")
+        val lenPrefix = ByteArray(4)
+        val cipherBuf = ByteArray(header.chunkPlainSize + CBIN_TAG_BYTES)
+        val plainBuf = if (useJcaChaCha20Poly1305) ByteArray(header.chunkPlainSize) else null
+
+        var remaining = header.plainTotalBytes
+        var totalEncryptedBytes = CBIN_HEADER_BYTES.toLong()
+        var chunkIndex = 0
+        while (chunkIndex < chunkCount) {
+            readFullyStrict(input, lenPrefix, 4, "CBIN-V1 chunk $chunkIndex length")
+            val declaredCipherLen = readUInt32BE(lenPrefix, 0)
+            val expectedPlainLen = minOf(header.chunkPlainSize.toLong(), remaining).toInt()
+            val expectedCipherLen = expectedPlainLen + CBIN_TAG_BYTES
+            if (declaredCipherLen != expectedCipherLen.toLong()) {
+                throw SecurityException(
+                    "CBIN-V1 chunk $chunkIndex length mismatch: declared=$declaredCipherLen expected=$expectedCipherLen"
+                )
+            }
+            readFullyStrict(input, cipherBuf, expectedCipherLen, "CBIN-V1 ciphertext chunk $chunkIndex")
+
+            val isLast = chunkIndex == chunkCount - 1
+            val chunkNonce = deriveChunkNonce(header.baseNonce, chunkIndex)
+            val chunkAad = buildCbinChunkAad(bundleId, chunkIndex, isLast)
+
+            if (plainBuf != null) {
+                val produced = jcaChaCha20Poly1305DecryptInto(
+                    key32 = key,
+                    nonce12 = chunkNonce,
+                    combined = cipherBuf,
+                    combinedOffset = 0,
+                    combinedLen = expectedCipherLen,
+                    aad = chunkAad,
+                    out = plainBuf,
+                )
+                if (produced != expectedPlainLen) {
+                    throw SecurityException("CBIN-V1 decrypted chunk $chunkIndex size mismatch")
+                }
+                output.write(plainBuf, 0, expectedPlainLen)
+                plainDigest.update(plainBuf, 0, expectedPlainLen)
+            } else {
+                val slice = if (expectedCipherLen == cipherBuf.size) cipherBuf else cipherBuf.copyOf(expectedCipherLen)
+                val decrypted = chacha20Poly1305DecryptPure(key, chunkNonce, slice, chunkAad)
+                if (decrypted.size != expectedPlainLen) {
+                    throw SecurityException("CBIN-V1 decrypted chunk $chunkIndex size mismatch")
+                }
+                output.write(decrypted)
+                plainDigest.update(decrypted)
+            }
+
+            totalEncryptedBytes += 4L + expectedCipherLen.toLong()
+            remaining -= expectedPlainLen.toLong()
+            chunkIndex++
+        }
+
+        val trailingByte = input.read()
+        if (trailingByte != -1) {
+            throw SecurityException("Unexpected trailing bytes after final CBIN-V1 chunk")
+        }
+
+        output.flush()
+        val actualPlainSha256 = toHex(plainDigest.digest())
+        val expectedNorm = expectedPlainSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (expectedNorm.length == 64) {
+            if (!constantTimeHexEquals(actualPlainSha256, expectedNorm)) {
+                throw SecurityException("CBIN-V1 plain_sha256 mismatch: expected=$expectedNorm actual=$actualPlainSha256")
+            }
+        }
+
+        return CbinDecryptStats(
+            plainTotalBytes = header.plainTotalBytes,
+            plainSha256 = actualPlainSha256,
+            totalEncryptedBytes = totalEncryptedBytes,
+            chunkCount = chunkCount,
+        )
+    }
+
+    private fun readFullyStrict(input: InputStream, dest: ByteArray, len: Int, label: String) {
+        var offset = 0
+        while (offset < len) {
+            val n = input.read(dest, offset, len - offset)
+            if (n < 0) {
+                throw EOFException("Unexpected EOF while reading $label (read $offset of $len bytes)")
+            }
+            offset += n
+        }
+    }
+
+    private fun writeUInt32BE(dest: ByteArray, offset: Int, value: Long) {
+        dest[offset] = ((value ushr 24) and 0xffL).toByte()
+        dest[offset + 1] = ((value ushr 16) and 0xffL).toByte()
+        dest[offset + 2] = ((value ushr 8) and 0xffL).toByte()
+        dest[offset + 3] = (value and 0xffL).toByte()
+    }
+
+    private fun readUInt32BE(src: ByteArray, offset: Int): Long =
+        ((src[offset].toLong() and 0xffL) shl 24) or
+            ((src[offset + 1].toLong() and 0xffL) shl 16) or
+            ((src[offset + 2].toLong() and 0xffL) shl 8) or
+            (src[offset + 3].toLong() and 0xffL)
+
+    private fun writeUInt64BE(dest: ByteArray, offset: Int, value: Long) {
+        dest[offset] = ((value ushr 56) and 0xffL).toByte()
+        dest[offset + 1] = ((value ushr 48) and 0xffL).toByte()
+        dest[offset + 2] = ((value ushr 40) and 0xffL).toByte()
+        dest[offset + 3] = ((value ushr 32) and 0xffL).toByte()
+        dest[offset + 4] = ((value ushr 24) and 0xffL).toByte()
+        dest[offset + 5] = ((value ushr 16) and 0xffL).toByte()
+        dest[offset + 6] = ((value ushr 8) and 0xffL).toByte()
+        dest[offset + 7] = (value and 0xffL).toByte()
+    }
+
+    private fun readUInt64BE(src: ByteArray, offset: Int): Long =
+        ((src[offset].toLong() and 0xffL) shl 56) or
+            ((src[offset + 1].toLong() and 0xffL) shl 48) or
+            ((src[offset + 2].toLong() and 0xffL) shl 40) or
+            ((src[offset + 3].toLong() and 0xffL) shl 32) or
+            ((src[offset + 4].toLong() and 0xffL) shl 24) or
+            ((src[offset + 5].toLong() and 0xffL) shl 16) or
+            ((src[offset + 6].toLong() and 0xffL) shl 8) or
+            (src[offset + 7].toLong() and 0xffL)
+
+    private fun jcaChaCha20Poly1305EncryptInto(
+        key32: ByteArray,
+        nonce12: ByteArray,
+        plain: ByteArray,
+        plainOffset: Int,
+        plainLen: Int,
+        aad: ByteArray,
+        out: ByteArray,
+    ): Int {
+        val cipher = Cipher.getInstance("ChaCha20-Poly1305")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key32, "ChaCha20"), IvParameterSpec(nonce12))
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
+        return cipher.doFinal(plain, plainOffset, plainLen, out, 0)
+    }
+
+    private fun jcaChaCha20Poly1305DecryptInto(
+        key32: ByteArray,
+        nonce12: ByteArray,
+        combined: ByteArray,
+        combinedOffset: Int,
+        combinedLen: Int,
+        aad: ByteArray,
+        out: ByteArray,
+    ): Int {
+        val cipher = Cipher.getInstance("ChaCha20-Poly1305")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key32, "ChaCha20"), IvParameterSpec(nonce12))
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
+        return try {
+            cipher.doFinal(combined, combinedOffset, combinedLen, out, 0)
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("ChaCha20-Poly1305 authentication tag mismatch", e)
+        }
+    }
+
     fun chacha20Poly1305Encrypt(
+        key32: ByteArray,
+        nonce12: ByteArray,
+        plaintext: ByteArray,
+        aad: ByteArray,
+    ): ByteArray {
+        require(key32.size == 32) { "ChaCha20 key must be 32 bytes" }
+        require(nonce12.size == 12) { "ChaCha20 nonce must be 12 bytes" }
+        if (useJcaChaCha20Poly1305) {
+            val out = ByteArray(plaintext.size + CBIN_TAG_BYTES)
+            jcaChaCha20Poly1305EncryptInto(key32, nonce12, plaintext, 0, plaintext.size, aad, out)
+            return out
+        }
+        return chacha20Poly1305EncryptPure(key32, nonce12, plaintext, aad)
+    }
+
+    fun chacha20Poly1305Decrypt(
+        key32: ByteArray,
+        nonce12: ByteArray,
+        combinedCiphertextAndTag: ByteArray,
+        aad: ByteArray,
+    ): ByteArray {
+        require(key32.size == 32) { "ChaCha20 key must be 32 bytes" }
+        require(nonce12.size == 12) { "ChaCha20 nonce must be 12 bytes" }
+        require(combinedCiphertextAndTag.size >= 16) { "Ciphertext shorter than 16-byte tag" }
+        if (useJcaChaCha20Poly1305) {
+            val out = ByteArray(combinedCiphertextAndTag.size - CBIN_TAG_BYTES)
+            jcaChaCha20Poly1305DecryptInto(
+                key32,
+                nonce12,
+                combinedCiphertextAndTag,
+                0,
+                combinedCiphertextAndTag.size,
+                aad,
+                out,
+            )
+            return out
+        }
+        return chacha20Poly1305DecryptPure(key32, nonce12, combinedCiphertextAndTag, aad)
+    }
+
+    internal fun chacha20Poly1305EncryptPure(
         key32: ByteArray,
         nonce12: ByteArray,
         plaintext: ByteArray,
@@ -323,7 +896,7 @@ object CatLinkRelayCrypto {
         return ciphertext + tag
     }
 
-    fun chacha20Poly1305Decrypt(
+    internal fun chacha20Poly1305DecryptPure(
         key32: ByteArray,
         nonce12: ByteArray,
         combinedCiphertextAndTag: ByteArray,
@@ -476,7 +1049,7 @@ object CatLinkRelayCrypto {
     fun toHex(bytes: ByteArray): String {
         val sb = StringBuilder(bytes.size * 2)
         for (b in bytes) {
-            sb.append(String.format("%02x", b))
+            sb.append(String.format(Locale.ROOT, "%02x", b))
         }
         return sb.toString()
     }

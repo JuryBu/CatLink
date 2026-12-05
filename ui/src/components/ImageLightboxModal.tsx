@@ -2,7 +2,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Loader2,
   RotateCcw,
+  Sparkles,
   X,
   ZoomIn,
   ZoomOut,
@@ -19,6 +21,7 @@ export interface LightboxImageItem {
 export interface ImageLightboxModalProps {
   images: LightboxImageItem[];
   initialIndex: number;
+  loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
   onClose: () => void;
 }
 
@@ -43,6 +46,7 @@ function triggerDirectDownload(href: string, filename: string): void {
 export function ImageLightboxModal({
   images,
   initialIndex,
+  loadOriginalImageUrl,
   onClose,
 }: ImageLightboxModalProps): JSX.Element {
   const safeCount = images.length;
@@ -60,9 +64,15 @@ export function ImageLightboxModal({
   const [gesturing, setGesturing] = useState<boolean>(false);
   const [downloading, setDownloading] = useState<boolean>(false);
   const [fallbackRawKeys, setFallbackRawKeys] = useState<Record<number, boolean>>({});
+  const [originalUrlByRaw, setOriginalUrlByRaw] = useState<Record<string, string>>({});
+  const [failedOriginalRaws, setFailedOriginalRaws] = useState<Record<string, boolean>>({});
+  const [loadingOriginalRaw, setLoadingOriginalRaw] = useState<string | null>(null);
+  const [imgBrokenIdx, setImgBrokenIdx] = useState<number | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const brokenBlobUrlsRef = useRef<Set<string>>(new Set());
+  const retriedOriginalRawRef = useRef<Set<string>>(new Set());
   const transformRef = useRef(transform);
   transformRef.current = transform;
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -114,6 +124,10 @@ export function ImageLightboxModal({
       setIndex(clamp(initialIndex, 0, safeCount - 1));
       setTransform({ scale: 1, pan: { x: 0, y: 0 } });
       setFallbackRawKeys({});
+      setFailedOriginalRaws({});
+      setImgBrokenIdx(null);
+      brokenBlobUrlsRef.current.clear();
+      retriedOriginalRawRef.current.clear();
       clearPointers();
     }
   }, [clearPointers, initialIndex, safeCount]);
@@ -137,12 +151,14 @@ export function ImageLightboxModal({
 
   const goPrev = useCallback(() => {
     if (safeCount <= 1) return;
+    setImgBrokenIdx(null);
     setIndex((prev) => (prev - 1 + safeCount) % safeCount);
     resetTransform();
   }, [resetTransform, safeCount]);
 
   const goNext = useCallback(() => {
     if (safeCount <= 1) return;
+    setImgBrokenIdx(null);
     setIndex((prev) => (prev + 1) % safeCount);
     resetTransform();
   }, [resetTransform, safeCount]);
@@ -205,28 +221,129 @@ export function ImageLightboxModal({
 
   const safeIdx = safeCount > 0 ? clamp(index, 0, safeCount - 1) : 0;
   const current = safeCount > 0 ? images[safeIdx] : null;
+  const currentRawUrl = current?.rawUrl || "";
+  const needsOriginalUpgrade = Boolean(
+    current && currentRawUrl && currentRawUrl !== current.url && loadOriginalImageUrl
+  );
+  const resolvedOriginalUrl = currentRawUrl ? originalUrlByRaw[currentRawUrl] || null : null;
+  const isOriginalLoading = Boolean(
+    needsOriginalUpgrade && !resolvedOriginalUrl && loadingOriginalRaw === currentRawUrl
+  );
+  const isShowingOriginal = Boolean(
+    current &&
+      (resolvedOriginalUrl ||
+        !currentRawUrl ||
+        currentRawUrl === current.url ||
+        Boolean(fallbackRawKeys[safeIdx]))
+  );
+
+  // Silently upgrade thumbnail preview -> 100% original resolution in background without blank flash
+  useEffect(() => {
+    if (!current || !currentRawUrl || !loadOriginalImageUrl || currentRawUrl === current.url) {
+      return;
+    }
+    if (originalUrlByRaw[currentRawUrl] || failedOriginalRaws[currentRawUrl]) return;
+
+    let cancelled = false;
+    setLoadingOriginalRaw(currentRawUrl);
+
+    void loadOriginalImageUrl(currentRawUrl)
+      .then((origUrl) => {
+        if (cancelled) return;
+        if (!origUrl || brokenBlobUrlsRef.current.has(origUrl)) {
+          // Stale or empty blob URL — fall back cleanly to safe rawUrl instead of looping
+          setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+          return;
+        }
+        // Pre-decode full-res image offscreen before swapping src to guarantee 0ms flicker-free transition
+        const preloader = new Image();
+        preloader.onload = () => {
+          if (cancelled) return;
+          setOriginalUrlByRaw((prev) =>
+            prev[currentRawUrl] === origUrl ? prev : { ...prev, [currentRawUrl]: origUrl }
+          );
+          setImgBrokenIdx((prev) => (prev === safeIdx ? null : prev));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+        };
+        preloader.onerror = () => {
+          if (cancelled) return;
+          if (origUrl.startsWith("blob:")) {
+            brokenBlobUrlsRef.current.add(origUrl);
+          }
+          setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+        };
+        preloader.src = origUrl;
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+    };
+  }, [current, currentRawUrl, failedOriginalRaws, loadOriginalImageUrl, originalUrlByRaw, safeIdx]);
+
   const displayUrl = current
-    ? fallbackRawKeys[safeIdx] && current.rawUrl
-      ? current.rawUrl
-      : current.url
+    ? resolvedOriginalUrl ||
+      (fallbackRawKeys[safeIdx] && current.rawUrl ? current.rawUrl : current.url)
     : "";
 
   const handleDownload = async () => {
     if (!current || downloading) return;
     const filename = current.name || `image-${safeIdx + 1}.png`;
-    const fallbackHref = current.rawUrl || current.url;
+    // Always target 100% original image URL (never downscaled bubble thumbnail)
+    const originalHref = current.rawUrl || current.url;
+    const candidateBlobUrl =
+      resolvedOriginalUrl && !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
+        ? resolvedOriginalUrl
+        : null;
 
     // Android WebView cannot open/download synthetic blob: URLs reliably
     if (detectPlatform() === "android") {
-      triggerDirectDownload(fallbackHref, filename);
+      triggerDirectDownload(originalHref, filename);
       return;
     }
 
     setDownloading(true);
     try {
-      const resp = await fetch(displayUrl || current.url);
-      if (resp.ok) {
-        const blob = await resp.blob();
+      let blob: Blob | null = null;
+      if (candidateBlobUrl) {
+        try {
+          const resp = await fetch(candidateBlobUrl);
+          if (resp.ok) {
+            const b = await resp.blob();
+            if (b.size > 0) blob = b;
+          }
+        } catch {
+          // Cached blob: URL was evicted/revoked — evict stale entry and fall back to original rawUrl
+          brokenBlobUrlsRef.current.add(candidateBlobUrl);
+          if (currentRawUrl) {
+            setOriginalUrlByRaw((prev) => {
+              if (prev[currentRawUrl] !== candidateBlobUrl) return prev;
+              const copy = { ...prev };
+              delete copy[currentRawUrl];
+              return copy;
+            });
+          }
+        }
+      }
+      if (!blob && originalHref && originalHref !== candidateBlobUrl) {
+        const rawResp = await fetch(originalHref);
+        if (rawResp.ok) {
+          const b = await rawResp.blob();
+          if (b.size > 0) blob = b;
+        }
+      }
+      if (blob) {
         const tmpUrl = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = tmpUrl;
@@ -243,7 +360,7 @@ export function ImageLightboxModal({
       setDownloading(false);
     }
 
-    triggerDirectDownload(fallbackHref, filename);
+    triggerDirectDownload(originalHref, filename);
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -465,37 +582,95 @@ export function ImageLightboxModal({
           </button>
         )}
 
-        <img
-          ref={imgRef}
-          src={displayUrl}
-          alt={current.name || "原图预览"}
-          draggable={false}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (suppressCloseClickRef.current) {
-              suppressCloseClickRef.current = false;
-            }
-          }}
-          onDoubleClick={(e) => {
-            e.stopPropagation();
-            if (scale > 1.05) {
-              resetTransform();
-            } else {
-              setTransform({ scale: 2, pan: clampPan(0, 0, 2) });
-            }
-          }}
-          onError={() => {
-            if (current.rawUrl && !fallbackRawKeys[safeIdx] && current.rawUrl !== current.url) {
-              setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
-            }
-          }}
-          className="max-w-full max-h-full rounded-xl shadow-2xl object-contain touch-none"
-          style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-            transition: gesturing ? "none" : "transform 160ms var(--smooth-ease)",
-            cursor: scale > 1 ? (gesturing ? "grabbing" : "grab") : "zoom-in",
-          }}
-        />
+        {imgBrokenIdx === safeIdx ? (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="px-5 py-4 rounded-2xl bg-white/10 border border-white/15 backdrop-blur-md text-white text-center space-y-2 max-w-[300px]"
+          >
+            <div className="text-[13px] font-medium">原图加载失败</div>
+            <div className="text-[11px] opacity-75 break-all">{current.name || "图片资源不可用"}</div>
+            <button
+              type="button"
+              onClick={() => {
+                setImgBrokenIdx(null);
+                if (currentRawUrl) {
+                  retriedOriginalRawRef.current.delete(currentRawUrl);
+                  setFailedOriginalRaws((prev) => {
+                    const copy = { ...prev };
+                    delete copy[currentRawUrl];
+                    return copy;
+                  });
+                  setOriginalUrlByRaw((prev) => {
+                    const copy = { ...prev };
+                    delete copy[currentRawUrl];
+                    return copy;
+                  });
+                }
+                setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+              }}
+              className="spring-btn px-3.5 py-1 rounded-full text-[11.5px] font-medium bg-white/20 hover:bg-white/30 cursor-pointer"
+            >
+              重新加载
+            </button>
+          </div>
+        ) : (
+          <img
+            key={`${safeIdx}:${displayUrl}`}
+            ref={imgRef}
+            src={displayUrl}
+            alt={current.name || "原图预览"}
+            draggable={false}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (suppressCloseClickRef.current) {
+                suppressCloseClickRef.current = false;
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (scale > 1.05) {
+                resetTransform();
+              } else {
+                setTransform({ scale: 2, pan: clampPan(0, 0, 2) });
+              }
+            }}
+            onError={() => {
+              // Case 1: LRU-evicted cached original blob: URL failed — evict stale entry and retry once, then fall back to rawUrl
+              if (resolvedOriginalUrl && displayUrl === resolvedOriginalUrl && currentRawUrl) {
+                if (resolvedOriginalUrl.startsWith("blob:")) {
+                  brokenBlobUrlsRef.current.add(resolvedOriginalUrl);
+                }
+                setOriginalUrlByRaw((prev) => {
+                  if (!prev[currentRawUrl]) return prev;
+                  const copy = { ...prev };
+                  delete copy[currentRawUrl];
+                  return copy;
+                });
+                if (!retriedOriginalRawRef.current.has(currentRawUrl) && loadOriginalImageUrl) {
+                  retriedOriginalRawRef.current.add(currentRawUrl);
+                  // Clearing originalUrlByRaw re-triggers the upgrade effect to fetch a fresh original ObjectURL
+                  return;
+                }
+                setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+                setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+                return;
+              }
+              // Case 2: Initial thumbnail blob: URL failed — fall back directly to safe rawUrl
+              if (current.rawUrl && !fallbackRawKeys[safeIdx] && displayUrl !== current.rawUrl) {
+                setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+                return;
+              }
+              // Case 3: Safe rawUrl itself failed to load
+              setImgBrokenIdx(safeIdx);
+            }}
+            className="max-w-full max-h-full rounded-xl shadow-2xl object-contain touch-none"
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+              transition: gesturing ? "none" : "transform 160ms var(--smooth-ease)",
+              cursor: scale > 1 ? (gesturing ? "grabbing" : "grab") : "zoom-in",
+            }}
+          />
+        )}
 
         {safeCount > 1 && (
           <button
@@ -525,6 +700,17 @@ export function ImageLightboxModal({
           <span className="font-mono font-semibold shrink-0 px-2 py-0.5 rounded-full bg-white/15 text-[11px]">
             {index + 1} / {safeCount}
           </span>
+          {isOriginalLoading ? (
+            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-400/20 border border-sky-300/35 text-sky-200 text-[10.5px]">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              <span>加载原图</span>
+            </span>
+          ) : isShowingOriginal ? (
+            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400/20 border border-emerald-300/35 text-emerald-200 text-[10.5px] font-medium">
+              <Sparkles className="w-2.5 h-2.5" />
+              <span>原图</span>
+            </span>
+          ) : null}
           <span className="truncate opacity-90">{current.name || "未命名图片"}</span>
         </div>
       </div>

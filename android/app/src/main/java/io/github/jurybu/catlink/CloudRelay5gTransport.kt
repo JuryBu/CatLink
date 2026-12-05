@@ -4,21 +4,33 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.URI
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.Inflater
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -30,9 +42,28 @@ data class RpcHttpResponse(
     val bodyJson: String,
 )
 
+data class DownloadedFileResult(
+    val status: Int,
+    val contentType: String,
+    val fileName: String,
+    val contentLength: Long,
+    val inlineBytes: ByteArray? = null,
+    val tempFile: File? = null,
+    val errorBodyJson: String? = null,
+) : Closeable {
+    override fun close() {
+        val f = tempFile ?: return
+        try {
+            if (f.exists()) f.delete()
+        } catch (_: Exception) {
+        }
+    }
+}
+
 /**
- * Native 5G / off-LAN dual-cloud TCP 443 encrypted transport (CRLY\x01 + ChaCha20-Poly1305 + catlink_rpc).
- * Shares one low-power TLS connection for both RPC requests and real-time P_owner push notifications.
+ * Native 5G / off-LAN dual-cloud TCP 443 encrypted transport (CRLY\x01 + ChaCha20-Poly1305 + catlink_rpc + 0x20..0x25 bundles).
+ * Shares one low-power TLS connection for RPC requests, real-time P_owner push notifications,
+ * and streaming CBIN-V1 binary attachment upload/download up to 64 MiB.
  */
 class CloudRelay5gTransport(
     private val endpoints: List<RelayEndpoint>,
@@ -45,10 +76,66 @@ class CloudRelay5gTransport(
     private val onRealtimeEvent: (String) -> Unit,
     private val onConnectionState: (Boolean, String) -> Unit,
 ) {
+    private sealed class DownloadChunkEvent {
+        class Chunk(val header: JSONObject, val data: ByteArray) : DownloadChunkEvent()
+        class Failure(val error: Throwable) : DownloadChunkEvent()
+    }
+
+    private class BundleDownloadSession(
+        val reqId: String,
+        val bundleId: String,
+    ) {
+        val queue = LinkedBlockingQueue<DownloadChunkEvent>(64)
+        private val closed = AtomicBoolean(false)
+
+        fun enqueueChunk(header: JSONObject, data: ByteArray) {
+            val ev = DownloadChunkEvent.Chunk(header, data)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DOWNLOAD_QUEUE_ENQUEUE_TIMEOUT_MS)
+            while (!closed.get()) {
+                val remainNs = deadlineNs - System.nanoTime()
+                if (remainNs <= 0L) {
+                    fail(
+                        TimeoutException(
+                            "下载分片队列背压超时 (${DOWNLOAD_QUEUE_ENQUEUE_TIMEOUT_MS}ms)，已中止单次下载以保护 5G 通道"
+                        )
+                    )
+                    return
+                }
+                try {
+                    val waitNs = minOf(remainNs, TimeUnit.MILLISECONDS.toNanos(200L))
+                    if (queue.offer(ev, waitNs, TimeUnit.NANOSECONDS)) return
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    fail(InterruptedException("5G 读循环被中断"))
+                    return
+                }
+            }
+        }
+
+        fun fail(err: Throwable) {
+            if (!closed.compareAndSet(false, true)) return
+            queue.clear()
+            queue.offer(DownloadChunkEvent.Failure(err))
+        }
+
+        fun close() {
+            closed.set(true)
+            queue.clear()
+        }
+    }
+
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
     private val writeLock = Any()
     private val pendingRpcs = ConcurrentHashMap<String, CompletableFuture<RpcHttpResponse>>()
+    private val pendingBundleOps = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
+    private val pendingBundleOpsByBundleId = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
+    private val pendingDownloads = ConcurrentHashMap<String, BundleDownloadSession>()
+    private val activeUploadChunkAborts = ConcurrentHashMap<String, AtomicReference<Throwable?>>()
+    private val endpointNodeIds = ConcurrentHashMap<String, String>()
+    private val bundleTransferSemaphore = Semaphore(MAX_CONCURRENT_BUNDLE_TRANSFERS, true)
+    private val pingSeq = AtomicLong(0)
+    private val lastPongAtMs = AtomicLong(0L)
     private val random = SecureRandom()
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val pingExecutor = Executors.newSingleThreadScheduledExecutor()
@@ -60,7 +147,20 @@ class CloudRelay5gTransport(
     @Volatile
     private var outStream: OutputStream? = null
 
+    @Volatile
+    private var currentNodeId: String = ""
+
+    @Volatile
+    private var currentEndpointUrl: String = ""
+
+    @Volatile
+    private var gatewayPeerId: String = DEFAULT_GATEWAY_PEER_ID
+
     fun isConnected(): Boolean = connected.get()
+
+    fun currentNodeId(): String = currentNodeId
+
+    fun gatewayPeerId(): String = gatewayPeerId
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -68,8 +168,11 @@ class CloudRelay5gTransport(
         pingExecutor.scheduleAtFixedRate({
             if (connected.get()) {
                 try {
-                    val ping = JSONObject().put("ts_ms", System.currentTimeMillis()).toString()
-                    sendFrame(0x06, ping.toByteArray(Charsets.UTF_8))
+                    val ping = JSONObject()
+                        .put("seq", pingSeq.incrementAndGet())
+                        .put("client_ts_ms", System.currentTimeMillis())
+                        .toString()
+                    sendFrame(FRAME_PING, ping.toByteArray(Charsets.UTF_8))
                 } catch (_: Exception) {
                 }
             }
@@ -79,18 +182,43 @@ class CloudRelay5gTransport(
     fun stop() {
         running.set(false)
         connected.set(false)
+        currentNodeId = ""
+        currentEndpointUrl = ""
         try {
             socket?.close()
         } catch (_: Exception) {
         }
         socket = null
         outStream = null
-        for ((_, fut) in pendingRpcs) {
-            fut.completeExceptionally(IllegalStateException("5G cloud transport closed"))
-        }
-        pendingRpcs.clear()
+        failAllInflight(IllegalStateException("5G cloud transport closed"))
         pingExecutor.shutdownNow()
         ioExecutor.shutdownNow()
+    }
+
+    private fun failAllInflight(err: Throwable) {
+        for ((_, fut) in pendingRpcs) {
+            fut.completeExceptionally(err)
+        }
+        pendingRpcs.clear()
+
+        for ((_, fut) in pendingBundleOps) {
+            fut.completeExceptionally(err)
+        }
+        pendingBundleOps.clear()
+
+        for ((_, fut) in pendingBundleOpsByBundleId) {
+            fut.completeExceptionally(err)
+        }
+        pendingBundleOpsByBundleId.clear()
+
+        for ((_, dl) in pendingDownloads) {
+            dl.fail(err)
+        }
+        pendingDownloads.clear()
+
+        for ((_, abortRef) in activeUploadChunkAborts) {
+            abortRef.compareAndSet(null, err)
+        }
     }
 
     fun dispatchRpc(
@@ -105,7 +233,7 @@ class CloudRelay5gTransport(
         }
         val nowMs = System.currentTimeMillis()
         val reqId = "rpc_${nowMs}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-        val upperMethod = method.uppercase()
+        val upperMethod = method.uppercase(Locale.ROOT)
         val parsedBody: Any? = if (!bodyJson.isNullOrBlank()) {
             val trimmed = bodyJson.trim()
             try {
@@ -175,11 +303,832 @@ class CloudRelay5gTransport(
                 .put("ciphertext_b64", Base64.encodeToString(encrypted, Base64.NO_WRAP))
                 .put("plain_sha256", CatLinkRelayCrypto.sha256Hex(rawPlain))
 
-            sendFrame(0x10, env.toString().toByteArray(Charsets.UTF_8))
-            return future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            sendFrame(FRAME_RELAY_ENVELOPE, env.toString().toByteArray(Charsets.UTF_8))
+            val resp = awaitFuture(future, timeoutMs, "5G RPC $upperMethod $path")
+            if (path == "/api/v1/status" && resp.status in 200..299) {
+                maybeUpdateGatewayPeerIdFromStatus(resp.bodyJson)
+            }
+            return resp
         } finally {
-            pendingRpcs.remove(reqId)
+            pendingRpcs.remove(reqId, future)
         }
+    }
+
+    /**
+     * Streaming 5G attachment upload using CBIN-V1 chunked ChaCha20-Poly1305 + native 0x20..0x22 bundle frames,
+     * followed by /api/v1/files/import-bundle RPC so the home gateway pulls and verifies the bundle.
+     * Peak heap usage stays bounded (< 512 KiB per AEAD chunk) even for 64 MiB files.
+     */
+    fun uploadFileOver5g(
+        input: InputStream,
+        contentLength: Long,
+        fileName: String,
+        mimeType: String,
+        scope: String,
+        tempDir: File,
+    ): RpcHttpResponse {
+        if (!connected.get()) {
+            throw IllegalStateException("双云 443 加密通道尚未就绪")
+        }
+        if (contentLength <= 0L) {
+            throw IllegalArgumentException("上传文件不能为空")
+        }
+        if (contentLength > CatLinkRelayCrypto.CBIN_MAX_PLAIN_TOTAL_BYTES) {
+            throw IllegalArgumentException("5G 单文件大小不能超过 64 MiB")
+        }
+
+        val acquired = try {
+            bundleTransferSemaphore.tryAcquire(BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("等待 5G 传输通道时被中断", e)
+        }
+        if (!acquired) {
+            throw IllegalStateException("当前并发大文件传输过多，请稍后重试")
+        }
+
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val bundleId = "cb_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val tempEncFile = File(tempDir, "catlink_up_${bundleId}.cbin.tmp")
+        val dynamicTimeoutMs = computeBundleTimeoutMs(contentLength)
+
+        try {
+            // 1. Stream-encrypt plaintext into temporary CBIN-V1 file while computing plain_sha256 & bundle_sha256
+            val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+            val baseNonce = ByteArray(12).also { random.nextBytes(it) }
+            val stats = BufferedOutputStream(FileOutputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                CatLinkRelayCrypto.encryptCbinStream(
+                    input = input,
+                    output = fos,
+                    key = aeadKey,
+                    bundleId = bundleId,
+                    plainTotalBytes = contentLength,
+                    chunkPlainSize = CatLinkRelayCrypto.CBIN_DEFAULT_CHUNK_PLAIN_SIZE,
+                    baseNonce = baseNonce,
+                )
+            }
+
+            val targetNodeId = currentNodeId
+            if (!connected.get() || targetNodeId.isBlank()) {
+                throw IllegalStateException("双云 443 通道在加密期间已断开，请重试")
+            }
+
+            // 2. Send 0x20 BUNDLE_UPLOAD_INIT and await cloud readiness
+            val initReqId = "binit_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+            val initObj = JSONObject()
+                .put("req_id", initReqId)
+                .put("bundle_id", bundleId)
+                .put("bundle_sha256", stats.bundleSha256)
+                .put("total_bytes", stats.totalEncryptedBytes)
+                .put("target_entity", ownerEntity)
+                .put("expected_receivers", JSONArray().put(gatewayPeerId))
+                .put("ttl_sec", DEFAULT_BUNDLE_TTL_SEC)
+
+            val initRes = sendBundleOpAndAwait(
+                frameType = FRAME_BUNDLE_UPLOAD_INIT,
+                reqId = initReqId,
+                bundleId = bundleId,
+                payloadObj = initObj,
+                timeoutMs = 30_000L,
+                label = "0x20 BUNDLE_UPLOAD_INIT",
+            )
+            val initStatus = initRes.optString("status", "")
+            when (initStatus) {
+                "ALREADY_EXISTS" -> {
+                    // Identical encrypted bundle is already stored on this cloud node.
+                }
+                "READY_TO_STREAM" -> {
+                    // 3. Stream 64 KiB chunks via 0x21 BUNDLE_CHUNK hybrid frames
+                    val abortRef = AtomicReference<Throwable?>(null)
+                    activeUploadChunkAborts[bundleId] = abortRef
+                    try {
+                        val chunkBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
+                        var offset = 0L
+                        BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fis ->
+                            while (offset < stats.totalEncryptedBytes) {
+                                abortRef.get()?.let { throw it }
+                                if (!connected.get()) {
+                                    throw IllegalStateException("上传分片过程中 5G 连接已断开")
+                                }
+                                val toRead = minOf(chunkBuf.size.toLong(), stats.totalEncryptedBytes - offset).toInt()
+                                val n = fis.read(chunkBuf, 0, toRead)
+                                if (n <= 0) {
+                                    throw IllegalStateException("读取临时加密包意外结束 (offset=$offset/${stats.totalEncryptedBytes})")
+                                }
+                                val hdr = JSONObject()
+                                    .put("bundle_id", bundleId)
+                                    .put("offset", offset)
+                                val hybridPayload = CatLinkRelayCrypto.encodeHybridFramePayload(hdr, chunkBuf, 0, n)
+                                sendFrame(FRAME_BUNDLE_CHUNK, hybridPayload)
+                                offset += n.toLong()
+                            }
+                        }
+                        abortRef.get()?.let { throw it }
+                    } finally {
+                        activeUploadChunkAborts.remove(bundleId, abortRef)
+                    }
+
+                    // 4. Send 0x22 BUNDLE_COMPLETE and await cloud SHA-256 verification
+                    val finReqId = "bfin_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                    val finObj = JSONObject()
+                        .put("req_id", finReqId)
+                        .put("bundle_id", bundleId)
+                        .put("finish", true)
+                    val finRes = sendBundleOpAndAwait(
+                        frameType = FRAME_BUNDLE_COMPLETE,
+                        reqId = finReqId,
+                        bundleId = bundleId,
+                        payloadObj = finObj,
+                        timeoutMs = maxOf(60_000L, dynamicTimeoutMs / 2L),
+                        label = "0x22 BUNDLE_COMPLETE",
+                    )
+                    val finStatus = finRes.optString("status", "")
+                    if (finStatus != "STORED" && finStatus != "ALREADY_EXISTS") {
+                        val code = finRes.optString("error_code", "BUNDLE_FINALIZE_FAILED")
+                        val msg = finRes.optString("error_message", "云节点校验加密分片包失败 ($finStatus)")
+                        throw IllegalStateException("[$code] $msg")
+                    }
+                }
+                else -> {
+                    val code = initRes.optString("error_code", "BUNDLE_INIT_REJECTED")
+                    val msg = initRes.optString("error_message", "云节点拒绝分片包上传 ($initStatus)")
+                    throw IllegalStateException("[$code] $msg")
+                }
+            }
+
+            // Reclaim temp encrypted file immediately before waiting on gateway import RPC
+            try {
+                if (tempEncFile.exists()) tempEncFile.delete()
+            } catch (_: Exception) {
+            }
+
+            // 5. Notify gateway via RPC to pull, verify, decrypt and delete cloud bundle via 0x25
+            val normalizedScope = if (scope.equals("transfer", ignoreCase = true)) "transfer" else "uploads"
+            val importBody = JSONObject()
+                .put("bundle_id", bundleId)
+                .put("node_id", targetNodeId)
+                .put("name", fileName.ifBlank { "upload.bin" })
+                .put("mime", mimeType.ifBlank { "application/octet-stream" })
+                .put("scope", normalizedScope)
+                .put("total_bytes", stats.totalEncryptedBytes)
+                .put("bundle_sha256", stats.bundleSha256)
+                .put("sha256", stats.bundleSha256)
+                .put("plain_sha256", stats.plainSha256)
+
+            return dispatchRpc(
+                method = "POST",
+                path = "/api/v1/files/import-bundle",
+                query = emptyMap(),
+                bodyJson = importBody.toString(),
+                timeoutMs = dynamicTimeoutMs,
+            )
+        } finally {
+            try {
+                if (tempEncFile.exists()) tempEncFile.delete()
+            } catch (_: Exception) {
+            }
+            bundleTransferSemaphore.release()
+        }
+    }
+
+    /**
+     * Streaming 5G attachment download via /api/v1/files/:id/export-bundle.
+     * - Small files/thumbnails (mode=inline) decode directly in memory for <100ms preview.
+     * - Large files (mode=bundle) stream via 0x23/0x24 into tempDir, decrypt via CBIN-V1,
+     *   immediately emit 0x25 BUNDLE_RELEASE_ACK for zero-residue cloud deletion,
+     *   and return a Closeable result whose temp file is deleted upon close().
+     */
+    fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+    ): DownloadedFileResult {
+        if (!connected.get()) {
+            throw IllegalStateException("双云 443 加密通道尚未就绪")
+        }
+        val targetNodeId = currentNodeId
+        val reqBody = JSONObject()
+            .put("node_id", targetNodeId)
+            .put("receiver_peer", peerId)
+            .put("inline_max_bytes", INLINE_MAX_BYTES)
+
+        val rpcResp = dispatchRpc(
+            method = "POST",
+            path = "/api/v1/files/$fileId/export-bundle",
+            query = emptyMap(),
+            bodyJson = reqBody.toString(),
+            timeoutMs = 120_000L,
+        )
+        if (rpcResp.status !in 200..299) {
+            val errBytes = rpcResp.bodyJson.toByteArray(Charsets.UTF_8)
+            return DownloadedFileResult(
+                status = rpcResp.status,
+                contentType = "application/json; charset=utf-8",
+                fileName = "",
+                contentLength = errBytes.size.toLong(),
+                errorBodyJson = rpcResp.bodyJson,
+            )
+        }
+
+        val root = JSONObject(rpcResp.bodyJson)
+        if (!root.optBoolean("ok", true)) {
+            val errBytes = rpcResp.bodyJson.toByteArray(Charsets.UTF_8)
+            return DownloadedFileResult(
+                status = if (rpcResp.status in 200..299) 400 else rpcResp.status,
+                contentType = "application/json; charset=utf-8",
+                fileName = "",
+                contentLength = errBytes.size.toLong(),
+                errorBodyJson = rpcResp.bodyJson,
+            )
+        }
+
+        val data = root.optJSONObject("data") ?: root
+        val mode = data.optString("mode", "").trim().lowercase(Locale.ROOT)
+        val fileName = data.optString("name", "")
+            .ifBlank { data.optString("filename", "download.bin") }
+        val contentType = data.optString("mime_type", "")
+            .ifBlank { data.optString("mime", "application/octet-stream") }
+        val expectedPlainSha256 = data.optString("plain_sha256", "")
+            .ifBlank { data.optString("sha256", "") }
+            .trim()
+            .lowercase(Locale.ROOT)
+
+        if (mode == "inline") {
+            val dataB64 = data.optString("data_b64", "")
+            val decoded = if (dataB64.isNotEmpty()) Base64.decode(dataB64, Base64.DEFAULT) else ByteArray(0)
+            val encoding = data.optString("encoding", "raw").trim().lowercase(Locale.ROOT)
+            val plainBytes = when (encoding) {
+                "", "raw", "none", "identity", "base64" -> decoded
+                "gzip" -> CatLinkRelayCrypto.gunzipBounded(decoded, maxOutputBytes = MAX_INLINE_DECODED_BYTES)
+                "deflate" -> CatLinkRelayCrypto.inflateBounded(decoded, nowrap = false, maxOutputBytes = MAX_INLINE_DECODED_BYTES)
+                else -> throw IllegalArgumentException("Unsupported inline encoding: $encoding")
+            }
+            if (expectedPlainSha256.length == 64) {
+                val actual = CatLinkRelayCrypto.sha256Hex(plainBytes)
+                if (!CatLinkRelayCrypto.constantTimeHexEquals(actual, expectedPlainSha256)) {
+                    throw SecurityException("Inline file plain_sha256 mismatch")
+                }
+            }
+            return DownloadedFileResult(
+                status = 200,
+                contentType = contentType,
+                fileName = fileName,
+                contentLength = plainBytes.size.toLong(),
+                inlineBytes = plainBytes,
+            )
+        }
+
+        if (mode != "bundle") {
+            throw IllegalStateException("Unsupported export-bundle mode: $mode")
+        }
+
+        val bundleId = data.optString("bundle_id", "").trim()
+        if (bundleId.isEmpty()) {
+            throw IllegalStateException("export-bundle 响应缺少 bundle_id")
+        }
+        val bundleNodeId = data.optString("node_id", "").trim()
+        val expectedBundleSha256 = data.optString("bundle_sha256", "").trim().lowercase(Locale.ROOT)
+        val declaredTotalBytes = data.optLong("total_bytes", -1L)
+        if (declaredTotalBytes > MAX_CBIN_BUNDLE_BYTES) {
+            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${MAX_CBIN_BUNDLE_BYTES}B cap")
+        }
+
+        val acquired = try {
+            bundleTransferSemaphore.tryAcquire(BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("等待 5G 下载通道时被中断", e)
+        }
+        if (!acquired) {
+            throw IllegalStateException("当前并发大文件传输过多，请稍后重试")
+        }
+
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
+        val tempEncFile = File(tempDir, "catlink_dl_enc_${suffix}.cbin.tmp")
+        val tempPlainFile = File(tempDir, "catlink_dl_plain_${suffix}.bin.tmp")
+        var handedOffPlainFile = false
+
+        try {
+            val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+            val decryptToPlain: () -> CbinDecryptStats = {
+                BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { encIn ->
+                    BufferedOutputStream(FileOutputStream(tempPlainFile), BUNDLE_WIRE_CHUNK_BYTES).use { plainOut ->
+                        CatLinkRelayCrypto.decryptCbinStream(
+                            input = encIn,
+                            output = plainOut,
+                            key = aeadKey,
+                            bundleId = bundleId,
+                            expectedPlainSha256 = expectedPlainSha256.ifBlank { null },
+                        )
+                    }
+                }
+            }
+
+            val decStats = if (bundleNodeId.isNotEmpty() && bundleNodeId != currentNodeId) {
+                // Cross-cloud-node download via authenticated short-lived TLS socket
+                downloadBundleFromRemoteNodeAndDecrypt(
+                    targetNodeId = bundleNodeId,
+                    bundleId = bundleId,
+                    destEncFile = tempEncFile,
+                    expectedBundleSha256 = expectedBundleSha256.ifBlank { null },
+                    declaredTotalBytes = declaredTotalBytes,
+                    idleTimeoutMs = 45_000L,
+                    decryptBlock = decryptToPlain,
+                )
+            } else {
+                // 1. Stream 0x23/0x24 encrypted chunks to tempEncFile and verify bundle_sha256
+                downloadBundleToFile(
+                    bundleId = bundleId,
+                    destFile = tempEncFile,
+                    expectedBundleSha256 = expectedBundleSha256.ifBlank { null },
+                    declaredTotalBytes = declaredTotalBytes,
+                    idleTimeoutMs = 45_000L,
+                )
+                // 2. Stream-decrypt CBIN-V1 to tempPlainFile and verify plain_sha256
+                val stats = decryptToPlain()
+                // 3. Immediately acknowledge release (0x25) so cloud relay physically deletes encrypted bundle
+                sendBundleReleaseAckBestEffort(bundleId)
+                stats
+            }
+
+            handedOffPlainFile = true
+            return DownloadedFileResult(
+                status = 200,
+                contentType = contentType,
+                fileName = fileName,
+                contentLength = decStats.plainTotalBytes,
+                tempFile = tempPlainFile,
+            )
+        } finally {
+            try {
+                if (tempEncFile.exists()) tempEncFile.delete()
+            } catch (_: Exception) {
+            }
+            if (!handedOffPlainFile) {
+                try {
+                    if (tempPlainFile.exists()) tempPlainFile.delete()
+                } catch (_: Exception) {
+                }
+            }
+            bundleTransferSemaphore.release()
+        }
+    }
+
+    private fun computeBundleTimeoutMs(plainBytes: Long): Long {
+        val steps = plainBytes.coerceAtLeast(0L) / (10L * 1024L * 1024L)
+        return (90_000L + steps * 30_000L).coerceAtMost(240_000L)
+    }
+
+    private fun resolveCandidateEndpointsForNode(targetNodeId: String): List<RelayEndpoint> {
+        val exactCached = mutableListOf<RelayEndpoint>()
+        val labelExact = mutableListOf<RelayEndpoint>()
+        val labelToken = mutableListOf<RelayEndpoint>()
+        val hostMatch = mutableListOf<RelayEndpoint>()
+        val fallbackOther = mutableListOf<RelayEndpoint>()
+        val tokenRegex = Regex(
+            "(?:^|[^A-Za-z0-9_-])${Regex.escape(targetNodeId)}(?:$|[^A-Za-z0-9_-])",
+            RegexOption.IGNORE_CASE,
+        )
+
+        for (ep in endpoints) {
+            val cachedId = endpointNodeIds[ep.url]
+            if (cachedId != null) {
+                if (cachedId == targetNodeId) {
+                    exactCached.add(ep)
+                }
+                continue
+            }
+            val lbl = ep.label.trim()
+            if (lbl.equals(targetNodeId, ignoreCase = true)) {
+                labelExact.add(ep)
+                continue
+            }
+            if (lbl.isNotEmpty() && tokenRegex.containsMatchIn(lbl)) {
+                labelToken.add(ep)
+                continue
+            }
+            val uriMatched = try {
+                val uri = URI(ep.url)
+                val h = uri.host.orEmpty()
+                val p = if (uri.port > 0) uri.port else 443
+                h.equals(targetNodeId, ignoreCase = true) || "$h:$p".equals(targetNodeId, ignoreCase = true)
+            } catch (_: Exception) {
+                false
+            }
+            if (uriMatched) {
+                hostMatch.add(ep)
+                continue
+            }
+            if (ep.url != currentEndpointUrl) {
+                fallbackOther.add(ep)
+            }
+        }
+        return exactCached + labelExact + labelToken + hostMatch + fallbackOther
+    }
+
+    private fun downloadBundleFromRemoteNodeAndDecrypt(
+        targetNodeId: String,
+        bundleId: String,
+        destEncFile: File,
+        expectedBundleSha256: String?,
+        declaredTotalBytes: Long,
+        idleTimeoutMs: Long,
+        decryptBlock: () -> CbinDecryptStats,
+    ): CbinDecryptStats {
+        if (declaredTotalBytes > MAX_CBIN_BUNDLE_BYTES) {
+            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${MAX_CBIN_BUNDLE_BYTES}B cap")
+        }
+        val candidates = resolveCandidateEndpointsForNode(targetNodeId)
+        if (candidates.isEmpty()) {
+            throw IllegalStateException("未找到云节点 $targetNodeId 对应的配置端点")
+        }
+
+        var lastError: Throwable? = null
+        for (ep in candidates) {
+            var tempSock: SSLSocket? = null
+            try {
+                val uri = URI(ep.url)
+                val host = uri.host ?: throw IllegalArgumentException("Invalid endpoint host: ${ep.url}")
+                val port = if (uri.port > 0) uri.port else 443
+                tempSock = openPinnedSocket(ep, host, port)
+                val input = DataInputStream(BufferedInputStream(tempSock.inputStream, BUNDLE_WIRE_CHUNK_BYTES))
+                val output = tempSock.outputStream
+
+                val negotiatedNodeId = performClientAuthHandshake(
+                    input = input,
+                    output = output,
+                    ep = ep,
+                    host = host,
+                    port = port,
+                    subscribedEntities = emptyList(),
+                )
+                if (negotiatedNodeId.isNotEmpty()) {
+                    endpointNodeIds[ep.url] = negotiatedNodeId
+                }
+                if (negotiatedNodeId.isNotEmpty() && negotiatedNodeId != targetNodeId) {
+                    lastError = IllegalStateException("端点 ${ep.label.ifBlank { ep.url }} 属于节点 $negotiatedNodeId，非目标节点 $targetNodeId")
+                    continue
+                }
+
+                tempSock.soTimeout = idleTimeoutMs.toInt().coerceAtLeast(15_000)
+                val reqId = "bdl_x_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                val reqObj = JSONObject()
+                    .put("req_id", reqId)
+                    .put("bundle_id", bundleId)
+                    .put("offset", 0L)
+                writeFrameDirect(output, FRAME_BUNDLE_DOWNLOAD_REQ, reqObj.toString().toByteArray(Charsets.UTF_8))
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                var expectedOffset = 0L
+                var knownTotalBytes = declaredTotalBytes
+
+                BufferedOutputStream(FileOutputStream(destEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                    while (true) {
+                        val (fType, fPayload) = readFrame(input)
+                        when (fType) {
+                            FRAME_PING -> {
+                                try {
+                                    val ping = JSONObject(String(fPayload, Charsets.UTF_8))
+                                    val pong = JSONObject()
+                                        .put("seq", ping.optLong("seq", 0L))
+                                        .put("client_ts_ms", ping.optLong("client_ts_ms", 0L))
+                                        .put("server_ts_ms", System.currentTimeMillis())
+                                        .put("node_state", "ACTIVE")
+                                        .put("free_bytes", 0L)
+                                    writeFrameDirect(output, FRAME_PONG, pong.toString().toByteArray(Charsets.UTF_8))
+                                } catch (_: Exception) {
+                                }
+                            }
+                            FRAME_PONG -> {
+                                // ignore heartbeat ack
+                            }
+                            FRAME_ERROR_FRAME -> {
+                                val errObj = JSONObject(String(fPayload, Charsets.UTF_8))
+                                val code = errObj.optString("code", "REMOTE_ERROR").ifBlank { "REMOTE_ERROR" }
+                                val message = errObj.optString("message", "Cloud relay error").ifBlank { "Cloud relay error" }
+                                throw IllegalStateException("[$code] $message")
+                            }
+                            FRAME_BUNDLE_DOWNLOAD_RES -> {
+                                val decoded = CatLinkRelayCrypto.decodeHybridFramePayload(fPayload)
+                                val hdr = decoded.header
+                                val respReqId = hdr.optString("req_id", "").trim()
+                                val respBundleId = hdr.optString("bundle_id", "").trim()
+                                if (respReqId.isNotEmpty() && respReqId != reqId) continue
+                                if (respBundleId.isNotEmpty() && respBundleId != bundleId) continue
+
+                                val chunkOffset = hdr.optLong("offset", -1L)
+                                if (chunkOffset != expectedOffset) {
+                                    throw IllegalStateException(
+                                        "跨节点分片偏移错位: expected=$expectedOffset got=$chunkOffset"
+                                    )
+                                }
+                                val frameTotal = hdr.optLong("total_bytes", -1L)
+                                if (frameTotal > MAX_CBIN_BUNDLE_BYTES) {
+                                    throw SecurityException("跨节点分片包大小 ($frameTotal) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限")
+                                }
+                                if (frameTotal >= 0L) {
+                                    knownTotalBytes = frameTotal
+                                }
+                                val nextOffset = expectedOffset + decoded.data.size.toLong()
+                                if (nextOffset > MAX_CBIN_BUNDLE_BYTES) {
+                                    throw SecurityException("跨节点分片流累计长度 ($nextOffset) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限")
+                                }
+                                if (decoded.data.isNotEmpty()) {
+                                    fos.write(decoded.data)
+                                    digest.update(decoded.data)
+                                    expectedOffset = nextOffset
+                                }
+                                val isDone = hdr.optBoolean("eof", false) ||
+                                    hdr.optBoolean("done", false) ||
+                                    (knownTotalBytes >= 0L && expectedOffset >= knownTotalBytes)
+                                if (isDone) {
+                                    if (knownTotalBytes >= 0L && expectedOffset != knownTotalBytes) {
+                                        throw IllegalStateException(
+                                            "跨节点下载分片包长度不符: received=$expectedOffset expected=$knownTotalBytes"
+                                        )
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    fos.flush()
+                }
+
+                if (expectedBundleSha256 != null && expectedBundleSha256.length == 64) {
+                    val actualSha = CatLinkRelayCrypto.toHex(digest.digest())
+                    if (!CatLinkRelayCrypto.constantTimeHexEquals(actualSha, expectedBundleSha256)) {
+                        throw SecurityException("Bundle SHA-256 mismatch: expected=$expectedBundleSha256 actual=$actualSha")
+                    }
+                }
+
+                val decStats = decryptBlock()
+
+                try {
+                    val ackObj = JSONObject()
+                        .put("bundle_id", bundleId)
+                        .put("receiver_peer", peerId)
+                    writeFrameDirect(output, FRAME_BUNDLE_RELEASE_ACK, ackObj.toString().toByteArray(Charsets.UTF_8))
+                } catch (_: Exception) {
+                }
+
+                return decStats
+            } catch (e: Exception) {
+                lastError = e
+                // If we already matched the right node and hit a security/protocol/storage error, fail fast
+                val knownId = endpointNodeIds[ep.url]
+                if (knownId != null && knownId == targetNodeId) {
+                    throw e
+                }
+            } finally {
+                try {
+                    tempSock?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        throw IllegalStateException(
+            "跨云节点 $targetNodeId 下载分片包失败: ${lastError?.message ?: "无可用目标节点"}",
+            lastError,
+        )
+    }
+
+    private fun downloadBundleToFile(
+        bundleId: String,
+        destFile: File,
+        expectedBundleSha256: String?,
+        declaredTotalBytes: Long,
+        idleTimeoutMs: Long,
+    ) {
+        if (declaredTotalBytes > MAX_CBIN_BUNDLE_BYTES) {
+            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${MAX_CBIN_BUNDLE_BYTES}B cap")
+        }
+        val reqId = "bdl_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val session = BundleDownloadSession(reqId = reqId, bundleId = bundleId)
+        pendingDownloads[reqId] = session
+
+        try {
+            val reqObj = JSONObject()
+                .put("req_id", reqId)
+                .put("bundle_id", bundleId)
+                .put("offset", 0L)
+            sendFrame(FRAME_BUNDLE_DOWNLOAD_REQ, reqObj.toString().toByteArray(Charsets.UTF_8))
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            var expectedOffset = 0L
+            var knownTotalBytes = declaredTotalBytes
+
+            BufferedOutputStream(FileOutputStream(destFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                while (true) {
+                    val event = session.queue.poll(idleTimeoutMs, TimeUnit.MILLISECONDS)
+                        ?: throw TimeoutException("下载分片包 $bundleId 超过 ${idleTimeoutMs}ms 无数据")
+                    when (event) {
+                        is DownloadChunkEvent.Failure -> throw event.error
+                        is DownloadChunkEvent.Chunk -> {
+                            val hdr = event.header
+                            val chunkOffset = hdr.optLong("offset", -1L)
+                            if (chunkOffset != expectedOffset) {
+                                throw IllegalStateException(
+                                    "分片偏移错位: expected=$expectedOffset got=$chunkOffset"
+                                )
+                            }
+                            val frameTotal = hdr.optLong("total_bytes", -1L)
+                            if (frameTotal > MAX_CBIN_BUNDLE_BYTES) {
+                                throw SecurityException(
+                                    "下载分片包大小 ($frameTotal) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限"
+                                )
+                            }
+                            if (frameTotal >= 0L) {
+                                knownTotalBytes = frameTotal
+                            }
+                            val nextOffset = expectedOffset + event.data.size.toLong()
+                            if (nextOffset > MAX_CBIN_BUNDLE_BYTES) {
+                                throw SecurityException(
+                                    "下载分片流累计长度 ($nextOffset) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限"
+                                )
+                            }
+                            if (event.data.isNotEmpty()) {
+                                fos.write(event.data)
+                                digest.update(event.data)
+                                expectedOffset = nextOffset
+                            }
+                            val isDone = hdr.optBoolean("eof", false) ||
+                                hdr.optBoolean("done", false) ||
+                                (knownTotalBytes >= 0L && expectedOffset >= knownTotalBytes)
+                            if (isDone) {
+                                if (knownTotalBytes >= 0L && expectedOffset != knownTotalBytes) {
+                                    throw IllegalStateException(
+                                        "下载分片包长度不符: received=$expectedOffset expected=$knownTotalBytes"
+                                    )
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                fos.flush()
+            }
+
+            if (expectedBundleSha256 != null && expectedBundleSha256.length == 64) {
+                val actualSha = CatLinkRelayCrypto.toHex(digest.digest())
+                if (!CatLinkRelayCrypto.constantTimeHexEquals(actualSha, expectedBundleSha256)) {
+                    throw SecurityException("Bundle SHA-256 mismatch: expected=$expectedBundleSha256 actual=$actualSha")
+                }
+            }
+        } finally {
+            session.close()
+            pendingDownloads.remove(reqId, session)
+        }
+    }
+
+    private fun sendBundleReleaseAckBestEffort(bundleId: String) {
+        try {
+            if (!connected.get()) return
+            val ackObj = JSONObject()
+                .put("bundle_id", bundleId)
+                .put("receiver_peer", peerId)
+            sendFrame(FRAME_BUNDLE_RELEASE_ACK, ackObj.toString().toByteArray(Charsets.UTF_8))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendBundleOpAndAwait(
+        frameType: Int,
+        reqId: String,
+        bundleId: String,
+        payloadObj: JSONObject,
+        timeoutMs: Long,
+        label: String,
+    ): JSONObject {
+        val future = CompletableFuture<JSONObject>()
+        pendingBundleOps[reqId] = future
+        pendingBundleOpsByBundleId[bundleId] = future
+        try {
+            sendFrame(frameType, payloadObj.toString().toByteArray(Charsets.UTF_8))
+            return awaitFuture(future, timeoutMs, label)
+        } finally {
+            pendingBundleOps.remove(reqId, future)
+            pendingBundleOpsByBundleId.remove(bundleId, future)
+        }
+    }
+
+    private fun <T> awaitFuture(future: CompletableFuture<T>, timeoutMs: Long, label: String): T {
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            when (cause) {
+                is Exception -> throw cause
+                is Error -> throw cause
+                else -> throw IllegalStateException("$label failed", e)
+            }
+        } catch (e: TimeoutException) {
+            throw IllegalStateException("$label 超时 (${timeoutMs}ms)", e)
+        }
+    }
+
+    private fun maybeUpdateGatewayPeerIdFromStatus(bodyJson: String) {
+        try {
+            val root = JSONObject(bodyJson)
+            val data = root.optJSONObject("data") ?: root
+            val peer = data.optString("peer_id", "").trim()
+            if (peer.isNotEmpty() && peer != peerId) {
+                gatewayPeerId = peer
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun performClientAuthHandshake(
+        input: DataInputStream,
+        output: OutputStream,
+        ep: RelayEndpoint,
+        host: String,
+        port: Int,
+        subscribedEntities: List<String>,
+        useWriteLock: Boolean = false,
+    ): String {
+        // 1. Send CRLY\x01 preface
+        if (useWriteLock) {
+            synchronized(writeLock) {
+                output.write(CatLinkRelayCrypto.WIRE_PREFACE)
+                output.flush()
+            }
+        } else {
+            output.write(CatLinkRelayCrypto.WIRE_PREFACE)
+            output.flush()
+        }
+
+        // 2. Read 0x01 SERVER_HELLO
+        val (helloType, helloBytes) = readFrame(input)
+        if (helloType != FRAME_SERVER_HELLO) throw IllegalStateException("Expected SERVER_HELLO, got $helloType")
+        val hello = JSONObject(String(helloBytes, Charsets.UTF_8))
+        val challenge = hello.getString("challenge")
+        val helloNodeId = hello.optString("node_id", "").trim()
+
+        // 3. Send 0x02 CLIENT_AUTH (exact fields matching relay-server protocol.rs ClientAuth)
+        val ts = System.currentTimeMillis()
+        val role = "owner_app"
+        val hmac = CatLinkRelayCrypto.computeAuthHmac(
+            clusterSecret = clusterSecret,
+            challenge = challenge,
+            peerId = peerId,
+            machineId = machineId,
+            role = role,
+            timestampMs = ts,
+        )
+        val subArr = JSONArray()
+        for (entity in subscribedEntities) {
+            subArr.put(entity)
+        }
+        val authObj = JSONObject()
+            .put("protocol", PROTOCOL_VERSION)
+            .put("peer_id", peerId)
+            .put("machine_id", machineId)
+            .put("role", role)
+            .put("timestamp_ms", ts)
+            .put("hmac", hmac)
+            .put("subscribed_entities", subArr)
+            .put("known_epoch", 0)
+        val authPayload = authObj.toString().toByteArray(Charsets.UTF_8)
+        if (useWriteLock) {
+            sendFrame(FRAME_CLIENT_AUTH, authPayload)
+        } else {
+            writeFrameDirect(output, FRAME_CLIENT_AUTH, authPayload)
+        }
+
+        // 4. Read 0x03 AUTH_OK
+        val (okType, okBytes) = readFrame(input)
+        if (okType != FRAME_AUTH_OK) {
+            throw SecurityException("Auth rejected (frame=$okType): ${String(okBytes, Charsets.UTF_8)}")
+        }
+        val authOk = JSONObject(String(okBytes, Charsets.UTF_8))
+        if (!authOk.optBoolean("ok", true)) {
+            throw SecurityException("Auth rejected: $authOk")
+        }
+        val authNodeId = authOk.optString("node_id", "").trim()
+        return authNodeId
+            .ifBlank { helloNodeId }
+            .ifBlank { ep.label.trim() }
+            .ifBlank { "$host:$port" }
+    }
+
+    private fun refreshGatewayPeerIdAsync() {
+        Thread({
+            try {
+                if (running.get() && connected.get()) {
+                    dispatchRpc("GET", "/api/v1/status", emptyMap(), null, timeoutMs = 10_000L)
+                }
+            } catch (_: Exception) {
+            }
+        }, "catlink-5g-status-probe").apply {
+            isDaemon = true
+        }.start()
     }
 
     private fun connectAndReadLoop() {
@@ -193,50 +1142,31 @@ class CloudRelay5gTransport(
                 val port = if (uri.port > 0) uri.port else 443
                 val sslSock = openPinnedSocket(currentEp, host, port)
                 socket = sslSock
-                val input = DataInputStream(BufferedInputStream(sslSock.inputStream))
+                val input = DataInputStream(BufferedInputStream(sslSock.inputStream, BUNDLE_WIRE_CHUNK_BYTES))
                 val output = sslSock.outputStream
                 outStream = output
 
-                // 1. Send CRLY\x01 preface
-                synchronized(writeLock) {
-                    output.write(CatLinkRelayCrypto.WIRE_PREFACE)
-                    output.flush()
-                }
-
-                // 2. Read 0x01 SERVER_HELLO
-                val (helloType, helloBytes) = readFrame(input)
-                if (helloType != 0x01) throw IllegalStateException("Expected SERVER_HELLO, got $helloType")
-                val hello = JSONObject(String(helloBytes, Charsets.UTF_8))
-                val challenge = hello.getString("challenge")
-
-                // 3. Send 0x02 CLIENT_AUTH
-                val ts = System.currentTimeMillis()
-                val hmac = CatLinkRelayCrypto.computeAuthHmac(
-                    clusterSecret = clusterSecret,
-                    challenge = challenge,
-                    peerId = peerId,
-                    machineId = machineId,
-                    role = "client",
-                    timestampMs = ts,
+                val negotiatedNodeId = performClientAuthHandshake(
+                    input = input,
+                    output = output,
+                    ep = currentEp,
+                    host = host,
+                    port = port,
+                    subscribedEntities = listOf(ownerEntity),
+                    useWriteLock = true,
                 )
-                val authObj = JSONObject()
-                    .put("peer_id", peerId)
-                    .put("machine_id", machineId)
-                    .put("role", "client")
-                    .put("timestamp_ms", ts)
-                    .put("auth_hmac", hmac)
-                    .put("subscribed_entities", JSONArray().put(ownerEntity))
-                sendFrame(0x02, authObj.toString().toByteArray(Charsets.UTF_8))
+                endpointNodeIds[currentEp.url] = negotiatedNodeId
+                currentEndpointUrl = currentEp.url
+                currentNodeId = negotiatedNodeId
 
-                // 4. Read 0x03 AUTH_OK
-                val (okType, okBytes) = readFrame(input)
-                if (okType != 0x03) {
-                    throw SecurityException("Auth rejected (frame=$okType): ${String(okBytes, Charsets.UTF_8)}")
-                }
+                // Enforce 65s read idle timeout paired with 25s PING/PONG so silent drops auto-failover
+                sslSock.soTimeout = READ_IDLE_TIMEOUT_MS
+                lastPongAtMs.set(System.currentTimeMillis())
 
                 connected.set(true)
                 backoffMs = 2000L
-                onConnectionState(true, "${currentEp.label.ifBlank { "双云443" }} 5G加密直连")
+                onConnectionState(true, "${currentEp.label.ifBlank { currentNodeId }} 5G加密直连")
+                refreshGatewayPeerIdAsync()
 
                 // 5. Frame dispatch loop
                 while (running.get()) {
@@ -245,12 +1175,15 @@ class CloudRelay5gTransport(
                 }
             } catch (e: Exception) {
                 connected.set(false)
+                currentNodeId = ""
+                currentEndpointUrl = ""
                 try {
                     socket?.close()
                 } catch (_: Exception) {
                 }
                 socket = null
                 outStream = null
+                failAllInflight(IllegalStateException("5G cloud connection interrupted: ${e.message ?: "disconnected"}", e))
                 if (!running.get()) break
                 if (endpoints.size > 1) {
                     endpointCursor = (endpointCursor + 1) % endpoints.size
@@ -267,118 +1200,281 @@ class CloudRelay5gTransport(
     }
 
     private fun handleIncomingFrame(frameType: Int, payloadBytes: ByteArray) {
-        if (frameType == 0x10) {
-            val env = JSONObject(String(payloadBytes, Charsets.UTF_8))
-            val msgId = env.optString("msg_id", "")
-            val fromPeer = env.optString("from_peer", "")
-            val targetEntity = env.optString("target_entity", ownerEntity)
-            val originKind = env.optString("origin_kind", "agent_peer")
-            val createdAt = env.optLong("created_at_ms", System.currentTimeMillis())
-            val nonceHex = env.optString("nonce_hex", "")
-            val ctB64 = env.optString("ciphertext_b64", "")
-            if (nonceHex.length != 24 || ctB64.isEmpty()) return
-
-            val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, targetEntity)
-            val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, fromPeer, targetEntity, originKind, createdAt)
-            val combined = Base64.decode(ctB64, Base64.DEFAULT)
-            val compression = env.optString("compression", "none")
-            val plainSha256 = env.optString("plain_sha256", "")
-            val decrypted = CatLinkRelayCrypto.chacha20Poly1305Decrypt(
-                key,
-                CatLinkRelayCrypto.fromHex(nonceHex),
-                combined,
-                aad
-            )
-            val plainBytes = CatLinkRelayCrypto.decompressEnvelopePayload(
-                decrypted = decrypted,
-                compression = compression,
-                expectedPlainSha256 = plainSha256,
-                maxOutputBytes = 4 * 1024 * 1024,
-            )
-            val payloadObj = JSONObject(String(plainBytes, Charsets.UTF_8))
-            val op = payloadObj.optString("op", "message")
-
-            if (op == "catlink_rpc_reply") {
-                val meta = payloadObj.optJSONObject("meta") ?: return
-                val reqId = meta.optString("req_id", "")
-                val status = meta.optInt("status", 200)
-                val encoding = meta.optString("encoding", "json")
-                var bodyStr = payloadObj.optString("body", "{}")
-                if (encoding == "deflate-base64") {
-                    bodyStr = inflateZlibBase64(bodyStr)
-                }
-                pendingRpcs.remove(reqId)?.complete(RpcHttpResponse(status, bodyStr))
-                return
-            }
-
-            if (op == "catlink_read_sync") {
-                val meta = payloadObj.optJSONObject("meta") ?: return
-                val eid = meta.optString("entity_id", "")
-                val ver = meta.optLong("read_cursor_seq", 0L).toString()
-                val expected = CatLinkRelayCrypto.computeSyncProof(authToken, op, eid, ver)
-                if (eid.isNotEmpty() && meta.optString("sync_proof", "").equals(expected, ignoreCase = true)) {
-                    onRealtimeEvent(JSONObject().put("type", "read_sync").put("data", meta).toString())
-                }
-                return
-            }
-
-            if (op == "catlink_pref_sync") {
-                val meta = payloadObj.optJSONObject("meta") ?: return
-                val eid = meta.optString("entity_id", "")
-                val ver = meta.optLong("updated_at_ms", 0L).toString()
-                val expected = CatLinkRelayCrypto.computeSyncProof(authToken, op, eid, ver)
-                if (eid.isNotEmpty() && meta.optString("sync_proof", "").equals(expected, ignoreCase = true)) {
-                    onRealtimeEvent(JSONObject().put("type", "conversation_pref_updated").put("data", meta).toString())
-                }
-                return
-            }
-
-            if (op == "catlink_profile_sync") {
-                val meta = payloadObj.optJSONObject("meta") ?: return
-                val bodyStr = payloadObj.optString("body", "")
-                val profileJson = try {
-                    if (bodyStr.isNotBlank()) JSONObject(bodyStr) else meta.optJSONObject("profile")
+        when (frameType) {
+            FRAME_PING -> {
+                try {
+                    val ping = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    val pong = JSONObject()
+                        .put("seq", ping.optLong("seq", 0L))
+                        .put("client_ts_ms", ping.optLong("client_ts_ms", 0L))
+                        .put("server_ts_ms", System.currentTimeMillis())
+                        .put("node_state", "ACTIVE")
+                        .put("free_bytes", 0L)
+                    sendFrame(FRAME_PONG, pong.toString().toByteArray(Charsets.UTF_8))
                 } catch (_: Exception) {
-                    null
                 }
-                if (profileJson != null) {
-                    onRealtimeEvent(JSONObject().put("type", "profile_sync").put("data", profileJson).toString())
-                }
-                return
             }
 
-            val logicalTarget = payloadObj.optJSONObject("meta")?.optString("conversation_entity", targetEntity)
-                ?.ifBlank { targetEntity } ?: targetEntity
-
-            val clean = JSONObject()
-                .put("msg_id", msgId)
-                .put("dedupe_key", env.optString("dedupe_key", msgId))
-                .put("target_entity", logicalTarget)
-                .put("from_peer", fromPeer)
-                .put("from_machine", env.optString("from_machine", ""))
-                .put("origin_kind", originKind)
-                .put("created_at_ms", createdAt)
-                .put("op", op)
-                .put("body", payloadObj.optString("body", ""))
-                .put("meta", payloadObj.optJSONObject("meta") ?: JSONObject())
-                .put("bundle_ref", payloadObj.opt("bundle_ref") ?: JSONObject.NULL)
-                .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
-                .put("states", JSONArray())
-
-            if (op == "owner_outbound" && (logicalTarget == "owner:inbox" || logicalTarget == "P_owner")) {
-                onRealtimeEvent(JSONObject().put("type", "owner_notification").put("data", clean).toString())
-            } else {
-                onRealtimeEvent(JSONObject().put("type", "message").put("data", clean).toString())
+            FRAME_PONG -> {
+                lastPongAtMs.set(System.currentTimeMillis())
             }
-        } else if (frameType == 0x12) {
-            val st = JSONObject(String(payloadBytes, Charsets.UTF_8))
-            onRealtimeEvent(JSONObject().put("type", "state_update").put("data", st).toString())
+
+            FRAME_BUNDLE_COMPLETE -> {
+                try {
+                    val msg = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    val reqId = msg.optString("req_id", "").trim()
+                    val bundleId = msg.optString("bundle_id", "").trim()
+                    val target = if (reqId.isNotEmpty()) {
+                        pendingBundleOps.remove(reqId)
+                    } else {
+                        null
+                    } ?: if (bundleId.isNotEmpty()) {
+                        pendingBundleOpsByBundleId.remove(bundleId)
+                    } else {
+                        null
+                    }
+                    if (target != null) {
+                        if (bundleId.isNotEmpty()) pendingBundleOpsByBundleId.remove(bundleId, target)
+                        if (reqId.isNotEmpty()) pendingBundleOps.remove(reqId, target)
+                        target.complete(msg)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            FRAME_BUNDLE_DOWNLOAD_RES -> {
+                try {
+                    val decoded = CatLinkRelayCrypto.decodeHybridFramePayload(payloadBytes)
+                    val reqId = decoded.header.optString("req_id", "").trim()
+                    val bundleId = decoded.header.optString("bundle_id", "").trim()
+                    val session = if (reqId.isNotEmpty()) {
+                        pendingDownloads[reqId]
+                    } else {
+                        pendingDownloads.values.firstOrNull { it.bundleId == bundleId }
+                    }
+                    session?.enqueueChunk(decoded.header, decoded.data)
+                } catch (_: Exception) {
+                }
+            }
+
+            FRAME_ERROR_FRAME -> {
+                try {
+                    val errObj = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    val reqId = errObj.optString("req_id", "").trim()
+                    val code = errObj.optString("code", "REMOTE_ERROR").ifBlank { "REMOTE_ERROR" }
+                    val message = errObj.optString("message", "Cloud relay error").ifBlank { "Cloud relay error" }
+                    val ex = IllegalStateException("[$code] $message")
+
+                    if (reqId.isNotEmpty()) {
+                        val bFut = pendingBundleOps.remove(reqId)
+                        if (bFut != null) {
+                            bFut.completeExceptionally(ex)
+                        }
+                        val dl = pendingDownloads[reqId]
+                        if (dl != null) {
+                            dl.fail(ex)
+                        }
+                        val rpcFut = pendingRpcs.remove(reqId)
+                        if (rpcFut != null) {
+                            rpcFut.completeExceptionally(ex)
+                        }
+                    } else if (code.startsWith("BUNDLE_")) {
+                        // Server emits req_id=null on 0x21 BUNDLE_CHUNK_ERROR; abort active upload immediately.
+                        for ((_, abortRef) in activeUploadChunkAborts) {
+                            abortRef.compareAndSet(null, ex)
+                        }
+                        for ((_, fut) in pendingBundleOps) {
+                            fut.completeExceptionally(ex)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            FRAME_RELAY_ENVELOPE -> {
+                try {
+                    val env = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    val msgId = env.optString("msg_id", "")
+                    val fromPeer = env.optString("from_peer", "")
+                    val targetEntity = env.optString("target_entity", ownerEntity)
+                    val originKind = env.optString("origin_kind", "agent_peer")
+                    val createdAt = env.optLong("created_at_ms", System.currentTimeMillis())
+                    val nonceHex = env.optString("nonce_hex", "")
+                    val ctB64 = env.optString("ciphertext_b64", "")
+                    if (nonceHex.length != 24 || ctB64.isEmpty()) return
+
+                    val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, targetEntity)
+                    val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, fromPeer, targetEntity, originKind, createdAt)
+                    val combined = Base64.decode(ctB64, Base64.DEFAULT)
+                    val compression = env.optString("compression", "none")
+                    val plainSha256 = env.optString("plain_sha256", "")
+                    val decrypted = CatLinkRelayCrypto.chacha20Poly1305Decrypt(
+                        key,
+                        CatLinkRelayCrypto.fromHex(nonceHex),
+                        combined,
+                        aad
+                    )
+                    val plainBytes = CatLinkRelayCrypto.decompressEnvelopePayload(
+                        decrypted = decrypted,
+                        compression = compression,
+                        expectedPlainSha256 = plainSha256,
+                        maxOutputBytes = 4 * 1024 * 1024,
+                    )
+                    val payloadObj = JSONObject(String(plainBytes, Charsets.UTF_8))
+                    val op = payloadObj.optString("op", "message")
+
+                    if (op == "catlink_rpc_reply") {
+                        if (fromPeer.isNotBlank() && fromPeer != peerId) {
+                            gatewayPeerId = fromPeer
+                        }
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val reqId = meta.optString("req_id", "")
+                        val status = meta.optInt("status", 200)
+                        val encoding = meta.optString("encoding", "json")
+                        var bodyStr = payloadObj.optString("body", "{}")
+                        if (encoding == "deflate-base64") {
+                            bodyStr = inflateZlibBase64(bodyStr)
+                        }
+                        pendingRpcs.remove(reqId)?.complete(RpcHttpResponse(status, bodyStr))
+                        return
+                    }
+
+                    if (op == "catlink_read_sync") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val eid = meta.optString("entity_id", "").trim()
+                        if (eid.isEmpty()) return
+                        val readCursorSeq = meta.optLong("read_cursor_seq", 0L)
+                        val ver = readCursorSeq.toString()
+                        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                            authToken = authToken,
+                            op = op,
+                            entityId = eid,
+                            versionToken = ver,
+                            payloadFields = mapOf("read_cursor_seq" to readCursorSeq),
+                        )
+                        val expectedV1 = CatLinkRelayCrypto.computeSyncProof(authToken, op, eid, ver)
+                        val proofV2Obj = meta.opt("sync_proof_v2")
+                        val proofValid = if (proofV2Obj is String) {
+                            CatLinkRelayCrypto.constantTimeHexEquals(proofV2Obj, expectedV2)
+                        } else {
+                            val legacy = meta.optString("sync_proof", "")
+                            CatLinkRelayCrypto.constantTimeHexEquals(legacy, expectedV2) ||
+                                CatLinkRelayCrypto.constantTimeHexEquals(legacy, expectedV1)
+                        }
+                        if (proofValid) {
+                            onRealtimeEvent(JSONObject().put("type", "read_sync").put("data", meta).toString())
+                        }
+                        return
+                    }
+
+                    if (op == "catlink_pref_sync") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val eid = meta.optString("entity_id", "").trim()
+                        if (eid.isEmpty()) return
+                        val updatedAtMs = meta.optLong("updated_at_ms", 0L)
+                        val ver = updatedAtMs.toString()
+                        val v2Fields = LinkedHashMap<String, Any?>()
+                        val mutedVal = meta.opt("muted")
+                        if (mutedVal is Boolean) v2Fields["muted"] = mutedVal
+                        val pinnedVal = meta.opt("pinned")
+                        if (pinnedVal is Boolean) v2Fields["pinned"] = pinnedVal
+                        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                            authToken = authToken,
+                            op = op,
+                            entityId = eid,
+                            versionToken = ver,
+                            payloadFields = v2Fields,
+                        )
+                        val expectedV1 = CatLinkRelayCrypto.computeSyncProof(authToken, op, eid, ver)
+                        val proofV2Obj = meta.opt("sync_proof_v2")
+                        val proofValid = if (proofV2Obj is String) {
+                            CatLinkRelayCrypto.constantTimeHexEquals(proofV2Obj, expectedV2)
+                        } else {
+                            val legacy = meta.optString("sync_proof", "")
+                            CatLinkRelayCrypto.constantTimeHexEquals(legacy, expectedV2) ||
+                                CatLinkRelayCrypto.constantTimeHexEquals(legacy, expectedV1)
+                        }
+                        if (proofValid) {
+                            onRealtimeEvent(JSONObject().put("type", "conversation_pref_updated").put("data", meta).toString())
+                        }
+                        return
+                    }
+
+                    if (op == "catlink_profile_sync") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val updatedAtMs = meta.optLong("updated_at_ms", 0L)
+                        if (updatedAtMs <= 0L) return
+                        val bodyStr = payloadObj.optString("body", "")
+                        val profileJson = meta.optJSONObject("profile") ?: try {
+                            if (bodyStr.isNotBlank()) JSONObject(bodyStr) else null
+                        } catch (_: Exception) {
+                            null
+                        } ?: return
+                        val replaceFlag = meta.optBoolean("replace", false)
+                        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                            authToken = authToken,
+                            op = op,
+                            entityId = "profile",
+                            versionToken = updatedAtMs.toString(),
+                            payloadFields = mapOf(
+                                "profile" to profileJson,
+                                "replace" to replaceFlag,
+                            ),
+                        )
+                        val proofV2Obj = meta.opt("sync_proof_v2")
+                        val proofProvided = if (proofV2Obj is String) {
+                            proofV2Obj
+                        } else {
+                            meta.optString("sync_proof", "")
+                        }
+                        if (!CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)) {
+                            return
+                        }
+                        onRealtimeEvent(JSONObject().put("type", "profile_sync").put("data", profileJson).toString())
+                        return
+                    }
+
+                    val logicalTarget = payloadObj.optJSONObject("meta")?.optString("conversation_entity", targetEntity)
+                        ?.ifBlank { targetEntity } ?: targetEntity
+
+                    val clean = JSONObject()
+                        .put("msg_id", msgId)
+                        .put("dedupe_key", env.optString("dedupe_key", msgId))
+                        .put("target_entity", logicalTarget)
+                        .put("from_peer", fromPeer)
+                        .put("from_machine", env.optString("from_machine", ""))
+                        .put("origin_kind", originKind)
+                        .put("created_at_ms", createdAt)
+                        .put("op", op)
+                        .put("body", payloadObj.optString("body", ""))
+                        .put("meta", payloadObj.optJSONObject("meta") ?: JSONObject())
+                        .put("bundle_ref", payloadObj.opt("bundle_ref") ?: JSONObject.NULL)
+                        .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
+                        .put("states", JSONArray())
+
+                    if (op == "owner_outbound" && (logicalTarget == "owner:inbox" || logicalTarget == "P_owner")) {
+                        onRealtimeEvent(JSONObject().put("type", "owner_notification").put("data", clean).toString())
+                    } else {
+                        onRealtimeEvent(JSONObject().put("type", "message").put("data", clean).toString())
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            FRAME_STATE_TRACK_UPDATE -> {
+                try {
+                    val st = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    onRealtimeEvent(JSONObject().put("type", "state_update").put("data", st).toString())
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     private fun openPinnedSocket(ep: RelayEndpoint, host: String, port: Int): SSLSocket {
         val expectedPin = ConnectionConfig.normalizeSha256(ep.certSha256)
-        val tm: X509TrustManager = if (expectedPin.length == 64) {
+        val isPinned = expectedPin.length == 64
+        val tm: X509TrustManager = if (isPinned) {
             object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
                 override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
@@ -396,15 +1492,29 @@ class CloudRelay5gTransport(
         ctx.init(null, arrayOf<TrustManager>(tm), random)
         val sock = ctx.socketFactory.createSocket() as SSLSocket
         val sni = ep.sni.trim()
+        val params = sock.sslParameters
+        var paramsModified = false
+        if (!isPinned) {
+            params.endpointIdentificationAlgorithm = "HTTPS"
+            paramsModified = true
+        }
         if (sni.isNotEmpty()) {
-            val params = sock.sslParameters
             params.serverNames = listOf(SNIHostName(sni))
+            paramsModified = true
+        }
+        if (paramsModified) {
             sock.sslParameters = params
         }
         sock.connect(InetSocketAddress(host, port), 8000)
-        sock.soTimeout = 0
+        sock.soTimeout = HANDSHAKE_TIMEOUT_MS
         sock.startHandshake()
         return sock
+    }
+
+    private fun writeFrameDirect(output: OutputStream, frameType: Int, payload: ByteArray) {
+        val encoded = CatLinkRelayCrypto.encodeWireFrame(frameType, payload)
+        output.write(encoded)
+        output.flush()
     }
 
     private fun sendFrame(frameType: Int, payload: ByteArray) {
@@ -431,5 +1541,35 @@ class CloudRelay5gTransport(
         val compressed = Base64.decode(b64, Base64.DEFAULT)
         val inflated = CatLinkRelayCrypto.inflateBounded(compressed, nowrap = false, maxOutputBytes = 2 * 1024 * 1024)
         return String(inflated, Charsets.UTF_8)
+    }
+
+    companion object {
+        private const val PROTOCOL_VERSION = "CAT-RELAY-V1"
+        private const val DEFAULT_GATEWAY_PEER_ID = "P_dev_catlink_bridge"
+        private const val DEFAULT_BUNDLE_TTL_SEC = 21_600
+        private const val INLINE_MAX_BYTES = 1_200_000
+        private const val MAX_INLINE_DECODED_BYTES = 4 * 1024 * 1024
+        private const val BUNDLE_WIRE_CHUNK_BYTES = 65_536
+        private const val MAX_CBIN_BUNDLE_BYTES = 66L * 1024L * 1024L
+        private const val MAX_CONCURRENT_BUNDLE_TRANSFERS = 3
+        private const val BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 30L
+        private const val DOWNLOAD_QUEUE_ENQUEUE_TIMEOUT_MS = 15_000L
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000
+        private const val READ_IDLE_TIMEOUT_MS = 65_000
+
+        private const val FRAME_SERVER_HELLO = 0x01
+        private const val FRAME_CLIENT_AUTH = 0x02
+        private const val FRAME_AUTH_OK = 0x03
+        private const val FRAME_PING = 0x06
+        private const val FRAME_PONG = 0x07
+        private const val FRAME_RELAY_ENVELOPE = 0x10
+        private const val FRAME_STATE_TRACK_UPDATE = 0x12
+        private const val FRAME_BUNDLE_UPLOAD_INIT = 0x20
+        private const val FRAME_BUNDLE_CHUNK = 0x21
+        private const val FRAME_BUNDLE_COMPLETE = 0x22
+        private const val FRAME_BUNDLE_DOWNLOAD_REQ = 0x23
+        private const val FRAME_BUNDLE_DOWNLOAD_RES = 0x24
+        private const val FRAME_BUNDLE_RELEASE_ACK = 0x25
+        private const val FRAME_ERROR_FRAME = 0x7f
     }
 }

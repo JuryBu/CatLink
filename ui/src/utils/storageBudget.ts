@@ -221,6 +221,122 @@ export async function compressStickerFileToDataUrl(
   }
 }
 
+/**
+ * Sniffs header bytes to detect animated WebP (ANIM chunk) or APNG (acTL chunk)
+ * so canvas downscaling never freezes animated stickers/images into a static frame.
+ */
+async function isAnimatedWebpOrApng(blob: Blob): Promise<boolean> {
+  try {
+    const head = new Uint8Array(await blob.slice(0, 4096).arrayBuffer());
+    const text = String.fromCharCode(...head);
+    const lower = blob.type.toLowerCase();
+    if (lower.includes("webp") && text.includes("ANIM")) return true;
+    if (lower.includes("png") && text.includes("acTL")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export interface BubbleThumbnailResult {
+  blob: Blob;
+  downscaled: boolean;
+}
+
+/**
+ * Generates a crisp, memory-light bubble preview thumbnail for oversized raster images
+ * while preserving tall screenshot legibility (pixel-area budget with short-edge floor),
+ * PNG transparency, and animated GIF/WebP/APNG motion.
+ */
+export async function createBubbleThumbnailBlob(
+  blob: Blob,
+  maxEdge = 960,
+  quality = 0.88
+): Promise<BubbleThumbnailResult> {
+  if (typeof document === "undefined" || !blob.type.startsWith("image/")) {
+    return { blob, downscaled: false };
+  }
+  const lowerType = blob.type.toLowerCase();
+  // Preserve animated GIFs, SVGs and already lightweight images untouched
+  if (lowerType.includes("gif") || lowerType.includes("svg") || blob.size <= 180 * 1024) {
+    return { blob, downscaled: false };
+  }
+  if (await isAnimatedWebpOrApng(blob)) {
+    return { blob, downscaled: false };
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("decode_failed"));
+      el.src = objectUrl;
+    });
+    const nw = img.naturalWidth || 0;
+    const nh = img.naturalHeight || 0;
+    if (nw <= 0 || nh <= 0) {
+      return { blob, downscaled: false };
+    }
+
+    // For normal aspect images, cap long edge at maxEdge (960px).
+    // For tall screenshots (aspect > 2.2), cap by pixel area (~1.1M px) with a crisp short-edge floor (>=560px)
+    // and hard long-edge guard (<=2400px) so text never turns blurry.
+    const longEdge = Math.max(nw, nh);
+    const shortEdge = Math.min(nw, nh);
+    const aspect = longEdge / Math.max(1, shortEdge);
+    let scale = 1;
+    if (aspect > 2.2) {
+      const targetPixels = 1_100_000;
+      const areaScale = Math.sqrt(targetPixels / Math.max(1, nw * nh));
+      const floorScale = Math.min(1, 560 / Math.max(1, shortEdge));
+      const hardCapScale = Math.min(1, 2400 / Math.max(1, longEdge));
+      scale = Math.min(1, Math.min(hardCapScale, Math.max(areaScale, floorScale)));
+    } else if (longEdge > maxEdge) {
+      scale = maxEdge / longEdge;
+    }
+
+    if (scale >= 0.96) {
+      return { blob, downscaled: false };
+    }
+
+    const width = Math.max(1, Math.round(nw * scale));
+    const height = Math.max(1, Math.round(nh * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { blob, downscaled: false };
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const preserveAlpha = lowerType.includes("png") || lowerType.includes("webp") || lowerType.includes("avif");
+    const fallbackMime = preserveAlpha ? "image/png" : "image/jpeg";
+    const outBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob(
+        (res) => {
+          if (res && res.size > 0) {
+            resolve(res);
+          } else {
+            canvas.toBlob((fb) => resolve(fb), fallbackMime, preserveAlpha ? undefined : quality);
+          }
+        },
+        "image/webp",
+        quality
+      );
+    });
+    if (outBlob && outBlob.size > 0 && outBlob.size < blob.size) {
+      return { blob: outBlob, downscaled: true };
+    }
+    return { blob, downscaled: false };
+  } catch {
+    return { blob, downscaled: false };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function estimateLocalStorageFootprintBytes(): number {
   if (typeof window === "undefined") return 0;
   let total = 0;

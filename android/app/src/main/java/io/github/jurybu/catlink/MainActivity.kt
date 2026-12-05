@@ -312,15 +312,33 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun saveConnectionConfig(json: String): String {
+            val previous = store.loadConnectionConfig()
             val saved = store.saveConnectionConfig(json)
-            try {
-                val reload = Intent(this@MainActivity, RelayPushService::class.java).apply {
-                    action = RelayPushService.ACTION_RELOAD_CONFIG
+            if (hasTransportConfigChanged(previous, saved)) {
+                try {
+                    val reload = Intent(this@MainActivity, RelayPushService::class.java).apply {
+                        action = RelayPushService.ACTION_RELOAD_CONFIG
+                    }
+                    ContextCompat.startForegroundService(this@MainActivity, reload)
+                } catch (_: Exception) {
                 }
-                ContextCompat.startForegroundService(this@MainActivity, reload)
-            } catch (_: Exception) {
             }
             return saved.toJsonString()
+        }
+
+        private fun hasTransportConfigChanged(prev: ConnectionConfig, next: ConnectionConfig): Boolean {
+            if (prev.authToken != next.authToken) return true
+            if (prev.clusterSecret != next.clusterSecret) return true
+            if (prev.ownerPeerId != next.ownerPeerId) return true
+            if (prev.endpoints.size != next.endpoints.size) return true
+            for (i in prev.endpoints.indices) {
+                val a = prev.endpoints[i]
+                val b = next.endpoints[i]
+                if (a.url != b.url || a.sni != b.sni || a.certSha256 != b.certSha256 || a.mode != b.mode) {
+                    return true
+                }
+            }
+            return false
         }
 
         @JavascriptInterface

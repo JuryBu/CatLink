@@ -1,5 +1,6 @@
 import {
   Archive,
+  ArrowLeftRight,
   BellOff,
   BookUser,
   ChevronDown,
@@ -28,6 +29,8 @@ import type {
   UiPersonalization,
 } from "../api/types";
 import {
+  INBOX_ENTITY_ID,
+  TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
   formatRelativeTimeShort,
@@ -114,10 +117,49 @@ export function ContactsView({
 
   const entityAvatars = personalization.entity_avatars || {};
 
-  const chatableEntities = useMemo(
-    () => entities.filter((e) => e.kind !== "inbox" && e.kind !== "board"),
+  const transferEntity = useMemo(
+    () =>
+      entities.find((e) => e.kind === "transfer" || e.entity_id === TRANSFER_ENTITY_ID) || null,
     [entities]
   );
+
+  const chatableEntities = useMemo(
+    () =>
+      entities.filter(
+        (e) =>
+          e.kind !== "inbox" &&
+          e.kind !== "board" &&
+          e.kind !== "transfer" &&
+          e.entity_id !== TRANSFER_ENTITY_ID &&
+          e.entity_id !== INBOX_ENTITY_ID
+      ),
+    [entities]
+  );
+
+  const visibleRemoteHits = useMemo(
+    () =>
+      remoteHits.filter(
+        (hit) => hit.entity_id !== TRANSFER_ENTITY_ID && hit.entity_id !== INBOX_ENTITY_ID
+      ),
+    [remoteHits]
+  );
+
+  const handleOpenTransferAssistant = () => {
+    if (transferEntity) {
+      onOpenConversation(transferEntity.entity_id, transferEntity);
+      return;
+    }
+    const fallbackEntity: DirectoryEntity = {
+      entity_id: TRANSFER_ENTITY_ID,
+      title: "文件传输助手",
+      kind: "transfer",
+      source_kind: "transfer",
+      last_preview: "手机↔电脑双向互传文件、图片与备忘",
+      online: true,
+      pinned: true,
+    };
+    onOpenConversation(TRANSFER_ENTITY_ID, fallbackEntity);
+  };
 
   const machineOptions = useMemo(() => {
     const set = new Set<string>(["development", "training"]);
@@ -534,7 +576,7 @@ export function ContactsView({
     {
       id: "history",
       label: "历史通信与检索",
-      count: remoteHits.length > 0 ? remoteHits.length : historyBindings.length,
+      count: visibleRemoteHits.length > 0 ? visibleRemoteHits.length : historyBindings.length,
       Icon: History,
     },
   ];
@@ -577,6 +619,104 @@ export function ContactsView({
             </button>
           </div>
         </div>
+
+        {/* Dedicated File Transfer Assistant Quick-Launch Banner */}
+        {(() => {
+          const transferTitle = transferEntity
+            ? getDisplayTitle(transferEntity, personalization)
+            : personalization.entity_aliases?.[TRANSFER_ENTITY_ID]?.trim() || "文件传输助手";
+          const transferAvatar = sanitizeRasterImageDataUrl(entityAvatars[TRANSFER_ENTITY_ID]);
+          return (
+            <button
+              type="button"
+              onClick={handleOpenTransferAssistant}
+              className="glass-panel spring-btn w-full text-left rounded-[22px] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer"
+              style={{
+                background:
+                  "linear-gradient(135deg, rgba(6, 182, 212, 0.14) 0%, rgba(16, 185, 129, 0.10) 52%, rgba(var(--surface-rgb), 0.48) 100%)",
+                border: "1px solid rgba(20, 184, 166, 0.34)",
+              }}
+            >
+              <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                <div
+                  className="relative w-11 h-11 rounded-[15px] shrink-0 flex items-center justify-center shadow-sm"
+                  style={{
+                    background: transferAvatar
+                      ? "transparent"
+                      : "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)",
+                    color: "#ffffff",
+                    boxShadow: transferAvatar ? undefined : "0 6px 16px rgba(16, 185, 129, 0.28)",
+                  }}
+                >
+                  {transferAvatar ? (
+                    <img
+                      src={transferAvatar}
+                      alt={transferTitle}
+                      className="w-11 h-11 rounded-[15px] object-cover"
+                    />
+                  ) : (
+                    <ArrowLeftRight className="w-5 h-5" strokeWidth={2.2} />
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-bold text-[14px] tracking-tight">{transferTitle}</span>
+                    <span
+                      className="px-2 py-[1px] rounded-full text-[10px] font-semibold"
+                      style={{
+                        background:
+                          "linear-gradient(135deg, rgba(6, 182, 212, 0.20), rgba(16, 185, 129, 0.20))",
+                        color: "var(--ok)",
+                        border: "1px solid rgba(20, 184, 166, 0.28)",
+                      }}
+                    >
+                      手机↔电脑
+                    </span>
+                    <span
+                      className="px-2 py-[1px] rounded-full text-[10px] font-medium"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.56)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      512 MiB 独立空间
+                    </span>
+                  </div>
+                  <p
+                    className="text-[11.5px] leading-relaxed break-words"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    手机↔电脑双向互传文件、图片与备忘 · 随时在其他对话输入{" "}
+                    <code
+                      className="px-1 py-[0.5px] rounded font-mono text-[11px] font-semibold"
+                      style={{
+                        background: "rgba(20, 184, 166, 0.16)",
+                        color: "var(--ok)",
+                      }}
+                    >
+                      @
+                    </code>{" "}
+                    喂给 Agent 读取
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                <span
+                  className="px-3.5 py-1.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1 shadow-sm"
+                  style={{
+                    background: "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)",
+                    color: "#ffffff",
+                  }}
+                >
+                  <span>进入传输助手</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </span>
+              </div>
+            </button>
+          );
+        })()}
 
         {/* Multi-dimensional filter & remote fuzzy search console */}
         <section className="glass-panel rounded-[24px] p-3.5 sm:p-4 space-y-3">
@@ -966,7 +1106,7 @@ export function ContactsView({
                       className="text-[11px] font-medium px-2.5 py-0.5 rounded-full tabular-nums"
                       style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                     >
-                      命中 {remoteHits.length} 条对话
+                      命中 {visibleRemoteHits.length} 条对话
                     </span>
                   )}
                 </div>
@@ -982,13 +1122,13 @@ export function ContactsView({
                   >
                     后端全文检索升级中，当前已为你精准筛选本机已同步对话（详见下方匹配列表）。
                   </div>
-                ) : remoteHits.length === 0 ? (
+                ) : visibleRemoteHits.length === 0 ? (
                   <div className="py-6 text-center text-[12px] opacity-75">
                     未在全机历史索引中命中相关正文或标题，试试换个关键词或放宽机器/宿主筛选。
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {remoteHits.map((hit) => (
+                    {visibleRemoteHits.map((hit) => (
                       <div
                         key={`${hit.entity_id}:${hit.conversation_id}`}
                         className="p-3 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"

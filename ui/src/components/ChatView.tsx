@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  AtSign,
   Bell,
   BellMinus,
   BellOff,
@@ -7,6 +8,7 @@ import {
   Check,
   ChevronDown,
   FileText,
+  FolderSync,
   Hash,
   Image as ImageIcon,
   Inbox,
@@ -25,15 +27,20 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import type {
+  BoardMemberInfo,
   BundleRef,
   CleanMessageView,
+  ContextReference,
   CustomSticker,
   DirectoryEntity,
   EntityPresenceState,
   NotifyMode,
+  TransferItem,
+  UiPersonalization,
 } from "../api/types";
 import {
   NOTIFY_MODE_META,
+  TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
 } from "../utils/entityHelpers";
@@ -44,6 +51,7 @@ import {
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
+import { MentionContextPicker } from "./MentionContextPicker";
 import { MessageBubble } from "./MessageBubble";
 
 export interface ChatViewProps {
@@ -70,9 +78,16 @@ export interface ChatViewProps {
   entityWallpaperDataUrl: string | null;
   entityAvatarDataUrl: string | null;
   ownerAvatarDataUrl: string | null;
+  allEntities?: DirectoryEntity[];
+  personalization?: Pick<UiPersonalization, "entity_aliases" | "resolved_titles" | "entity_avatars">;
   buildFileUrl: (fileId: string) => string;
   buildEntryUrl: (bundleId: string, entryName: string) => string;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
+  loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
+  onFetchTransferItems?: () => Promise<TransferItem[]>;
+  onFetchBoardMembers?: (machineId: string, boardId: string) => Promise<BoardMemberInfo[]>;
+  onFetchConversationMessages?: (entityId: string) => Promise<CleanMessageView[]>;
+  onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
   onUpdateEntityAvatar: (entityId: string, dataUrl: string | null) => void;
   onChangeNotifyMode: (entityId: string, mode: NotifyMode) => void;
   onAddCustomSticker: (sticker: CustomSticker) => void;
@@ -82,14 +97,17 @@ export interface ChatViewProps {
   onLoadMore: () => void;
   onUploadFile: (
     file: File | Blob,
-    explicitName?: string
-  ) => Promise<{ file_id: string; name: string; bytes: number; mime_type?: string }>;
+    explicitName?: string,
+    options?: { scope?: "uploads" | "transfer" }
+  ) => Promise<{ file_id: string; name: string; bytes: number; mime_type?: string; sha256?: string }>;
   onSendMessage: (payload: {
     target_entity_id: string;
     body: string;
     in_reply_to: string | null;
     file_ids: string[];
     bundle_ref: BundleRef | null;
+    context_refs?: ContextReference[];
+    mentions?: string[];
     meta?: Record<string, unknown>;
   }) => Promise<void>;
 }
@@ -107,6 +125,19 @@ interface DraftStickerState {
   dataUrl: string;
   approxBytes: number;
   label: string;
+}
+
+interface SelectedMention {
+  alias: string;
+  label: string;
+}
+
+interface ActiveMentionTrigger {
+  mode: "inline" | "button";
+  triggerChar: "@" | "#";
+  query: string;
+  startIndex: number;
+  endIndex: number;
 }
 
 const NOTIFY_MODES_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"];
@@ -137,6 +168,7 @@ const KAOMOJI_LIST = [
 
 const RECORDER_WAVE_BARS = [40, 75, 100, 62, 88, 52, 70];
 const MAX_RECORD_DURATION_MS = 120_000;
+const MAX_UPLOAD_FILE_BYTES = 64 * 1024 * 1024;
 
 function getNotifyStyle(mode: NotifyMode): {
   color: string;
@@ -194,6 +226,76 @@ function formatRecordTimer(ms: number): string {
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
 }
 
+function detectMentionTrigger(
+  text: string,
+  cursorPos: number
+): { triggerChar: "@" | "#"; query: string; startIndex: number; endIndex: number } | null {
+  if (cursorPos <= 0 || cursorPos > text.length) return null;
+  let idx = cursorPos - 1;
+  while (idx >= 0 && !/\s/.test(text[idx])) {
+    if (text[idx] === "@" || text[idx] === "#") {
+      const charBefore = idx > 0 ? text[idx - 1] : "";
+      // Allow line start, whitespace, CJK text or punctuation before @/#, while blocking email prefixes like user@example.com
+      if (!charBefore || !/[A-Za-z0-9._+-]/.test(charBefore)) {
+        const query = text.slice(idx + 1, cursorPos);
+        if (query.length <= 40) {
+          return {
+            triggerChar: text[idx] as "@" | "#",
+            query,
+            startIndex: idx,
+            endIndex: cursorPos,
+          };
+        }
+      }
+      return null;
+    }
+    idx -= 1;
+  }
+  return null;
+}
+
+function parseBoardCoords(
+  ent: DirectoryEntity | null
+): { machineId: string; boardId: string } | null {
+  if (!ent || ent.kind !== "board") return null;
+  if (ent.board_id) {
+    return { machineId: ent.machine_id || "development", boardId: ent.board_id };
+  }
+  const match = /^board:([^:]+):(.+)$/.exec(ent.entity_id);
+  if (match) {
+    return { machineId: ent.machine_id || match[1], boardId: match[2] };
+  }
+  return null;
+}
+
+function computeContextRefSignature(ref: ContextReference): string {
+  return JSON.stringify({
+    kind: ref.kind,
+    entity_id: ref.entity_id || "",
+    file_ids: ref.file_ids ? [...ref.file_ids].sort() : [],
+    message_ids: ref.message_ids ? [...ref.message_ids].sort() : [],
+    recent_rounds: ref.recent_rounds ?? null,
+  });
+}
+
+function formatContextChipCaption(ref: ContextReference): string {
+  if (ref.kind === "transfer") {
+    return ref.label || ref.title || "已选文件";
+  }
+  const title = ref.title || ref.label || ref.conversation_id || "对话引用";
+  const envParts = [
+    ref.machine_id ? formatMachineName(ref.machine_id) : "",
+    ref.host ? formatHostName(ref.host) : "",
+  ].filter(Boolean);
+  const depth =
+    ref.message_ids && ref.message_ids.length > 0
+      ? `${ref.message_ids.length}条消息`
+      : typeof ref.recent_rounds === "number" && ref.recent_rounds > 0
+        ? `近${ref.recent_rounds}轮`
+        : "0轮坐标";
+  return [title, envParts.join("/"), depth].filter(Boolean).join(" · ");
+}
+
 export function ChatView({
   entity,
   displayTitle,
@@ -218,9 +320,16 @@ export function ChatView({
   entityWallpaperDataUrl,
   entityAvatarDataUrl,
   ownerAvatarDataUrl,
+  allEntities = [],
+  personalization,
   buildFileUrl,
   buildEntryUrl,
   loadCachedImageUrl,
+  loadOriginalImageUrl,
+  onFetchTransferItems,
+  onFetchBoardMembers,
+  onFetchConversationMessages,
+  onJumpToEntity,
   onUpdateEntityAvatar,
   onChangeNotifyMode,
   onAddCustomSticker,
@@ -232,15 +341,31 @@ export function ChatView({
   onSendMessage,
 }: ChatViewProps): JSX.Element {
   const activeEntityId = entity?.entity_id ?? null;
+  const isTransferEntity = Boolean(
+    entity && (entity.entity_id === TRANSFER_ENTITY_ID || entity.kind === "transfer")
+  );
+  const isBoardEntity = Boolean(entity && entity.kind === "board");
 
-  // Per-conversation isolated draft & pending uploads to prevent cross-session bleed
+  // Per-conversation isolated draft, uploads, @mentions & context refs (never bleed across switches)
   const [draftByEntity, setDraftByEntity] = useState<Record<string, string>>({});
   const [uploadsByEntity, setUploadsByEntity] = useState<Record<string, PendingUpload[]>>({});
   const [uploadingCountByEntity, setUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [mentionsByEntity, setMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
+  const [contextRefsByEntity, setContextRefsByEntity] = useState<Record<string, ContextReference[]>>({});
 
   const draft = activeEntityId ? draftByEntity[activeEntityId] || "" : "";
   const uploads = activeEntityId ? uploadsByEntity[activeEntityId] || [] : [];
   const uploading = activeEntityId ? (uploadingCountByEntity[activeEntityId] || 0) > 0 : false;
+  const activeMentions = activeEntityId ? mentionsByEntity[activeEntityId] || [] : [];
+  const activeContextRefs = activeEntityId ? contextRefsByEntity[activeEntityId] || [] : [];
+
+  // Mention / context picker state
+  const [mentionTrigger, setMentionTrigger] = useState<ActiveMentionTrigger | null>(null);
+  const [transferItems, setTransferItems] = useState<TransferItem[]>([]);
+  const [loadingTransfer, setLoadingTransfer] = useState(false);
+  const [boardMembersByEntity, setBoardMembersByEntity] = useState<Record<string, BoardMemberInfo[]>>({});
+  const [loadingBoardMembers, setLoadingBoardMembers] = useState(false);
+  const dismissedTriggerKeyRef = useRef<string | null>(null);
 
   const [replyTarget, setReplyTarget] = useState<CleanMessageView | null>(null);
   const [errorTip, setErrorTip] = useState<string | null>(null);
@@ -260,6 +385,7 @@ export function ChatView({
   } | null>(null);
   const [notifyMenuOpen, setNotifyMenuOpen] = useState(false);
   const [stickerPanelOpen, setStickerPanelOpen] = useState(false);
+  const [composerMoreOpen, setComposerMoreOpen] = useState(false);
   const [stickerTab, setStickerTab] = useState<"emoji" | "stickers">("emoji");
   const [draftSticker, setDraftSticker] = useState<DraftStickerState | null>(null);
   const [compressingSticker, setCompressingSticker] = useState(false);
@@ -279,8 +405,12 @@ export function ChatView({
   const notifyMenuRef = useRef<HTMLDivElement | null>(null);
   const stickerPanelRef = useRef<HTMLDivElement | null>(null);
   const stickerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const composerMoreRef = useRef<HTMLDivElement | null>(null);
+  const composerMoreButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const mountedRef = useRef<boolean>(true);
+  const isComposingRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
@@ -292,6 +422,10 @@ export function ChatView({
   const lastRecoveredSeqRef = useRef<number>(0);
   const uploadsByEntityRef = useRef<Record<string, PendingUpload[]>>(uploadsByEntity);
   uploadsByEntityRef.current = uploadsByEntity;
+  const mentionsByEntityRef = useRef<Record<string, SelectedMention[]>>(mentionsByEntity);
+  mentionsByEntityRef.current = mentionsByEntity;
+  const contextRefsByEntityRef = useRef<Record<string, ContextReference[]>>(contextRefsByEntity);
+  contextRefsByEntityRef.current = contextRefsByEntity;
 
   const prevScrollAnchorRef = useRef<{ entityId: string | null; lastMsgId: string | null }>({
     entityId: null,
@@ -356,7 +490,7 @@ export function ChatView({
 
   // Dismiss popovers on outside pointer down or Esc
   useEffect(() => {
-    if (!notifyMenuOpen && !stickerPanelOpen) return;
+    if (!notifyMenuOpen && !stickerPanelOpen && !composerMoreOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (notifyMenuOpen && notifyMenuRef.current && target && !notifyMenuRef.current.contains(target)) {
@@ -367,15 +501,26 @@ export function ChatView({
         stickerPanelRef.current &&
         target &&
         !stickerPanelRef.current.contains(target) &&
-        !(stickerButtonRef.current && stickerButtonRef.current.contains(target))
+        !(stickerButtonRef.current && stickerButtonRef.current.contains(target)) &&
+        !(composerMoreRef.current && composerMoreRef.current.contains(target))
       ) {
         setStickerPanelOpen(false);
+      }
+      if (
+        composerMoreOpen &&
+        composerMoreRef.current &&
+        target &&
+        !composerMoreRef.current.contains(target) &&
+        !(composerMoreButtonRef.current && composerMoreButtonRef.current.contains(target))
+      ) {
+        setComposerMoreOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setNotifyMenuOpen(false);
         setStickerPanelOpen(false);
+        setComposerMoreOpen(false);
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
@@ -384,7 +529,7 @@ export function ChatView({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [notifyMenuOpen, stickerPanelOpen]);
+  }, [notifyMenuOpen, stickerPanelOpen, composerMoreOpen]);
 
   const stopRecordingResources = useCallback(() => {
     if (recordTimerRef.current !== null) {
@@ -460,6 +605,7 @@ export function ChatView({
 
   // Smoothly scroll to bottom when live "thinking / typing / queued" bubble appears while already near bottom
   useEffect(() => {
+    if (isTransferEntity) return;
     const phase = presence?.phase;
     if (phase !== "thinking" && phase !== "typing" && phase !== "queued") return;
     const container = scrollContainerRef.current;
@@ -468,18 +614,235 @@ export function ChatView({
     if (distanceToBottom <= 180) {
       listEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [presence?.phase, presence?.text, entity?.entity_id]);
+  }, [isTransferEntity, presence?.phase, presence?.text, entity?.entity_id]);
 
-  // Reset transient state when switching conversations
+  // Reset transient state when switching conversations (isolated per-entity drafts/refs/mentions remain intact)
   useEffect(() => {
     setReplyTarget(null);
     setExpandedTrackMsgId(null);
     setErrorTip(null);
     setNotifyMenuOpen(false);
     setStickerPanelOpen(false);
+    setComposerMoreOpen(false);
     setDraftSticker(null);
+    setMentionTrigger(null);
+    dismissedTriggerKeyRef.current = null;
+    isComposingRef.current = false;
     cancelVoiceRecording();
   }, [entity?.entity_id, cancelVoiceRecording]);
+
+  const refreshTransferItems = useCallback(async () => {
+    if (!onFetchTransferItems) return;
+    setLoadingTransfer(true);
+    try {
+      const items = await onFetchTransferItems();
+      if (mountedRef.current) {
+        setTransferItems(Array.isArray(items) ? items : []);
+      }
+    } catch {
+      // keep existing cached list on transient error
+    } finally {
+      if (mountedRef.current) {
+        setLoadingTransfer(false);
+      }
+    }
+  }, [onFetchTransferItems]);
+
+  const mentionPickerOpen = mentionTrigger !== null;
+
+  // Lazily fetch transfer items & board members whenever mention/context picker opens
+  useEffect(() => {
+    if (!mentionPickerOpen) return;
+    void refreshTransferItems();
+
+    const coords = parseBoardCoords(entity);
+    if (!coords || !entity || !onFetchBoardMembers) return;
+    const targetId = entity.entity_id;
+    let cancelled = false;
+    setLoadingBoardMembers(true);
+    void onFetchBoardMembers(coords.machineId, coords.boardId)
+      .then((members) => {
+        if (cancelled || !mountedRef.current) return;
+        setBoardMembersByEntity((prev) => ({
+          ...prev,
+          [targetId]: Array.isArray(members) ? members : [],
+        }));
+      })
+      .catch(() => {
+        // fallback handled smoothly inside MentionContextPicker
+      })
+      .finally(() => {
+        if (!cancelled && mountedRef.current) {
+          setLoadingBoardMembers(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [entity, mentionPickerOpen, onFetchBoardMembers, refreshTransferItems]);
+
+  const activeBoardMembers = useMemo(() => {
+    if (!entity || entity.kind !== "board") return [];
+    const fetched = boardMembersByEntity[entity.entity_id] || [];
+    const staticMembers = entity.members || [];
+    if (fetched.length === 0) return staticMembers;
+    if (staticMembers.length === 0) return fetched;
+    const merged: BoardMemberInfo[] = [...fetched];
+    const seen = new Set(
+      fetched.map((m) => (m.alias || m.member_id || m.title).trim().toLowerCase())
+    );
+    for (const sm of staticMembers) {
+      const key = (sm.alias || sm.member_id || sm.title).trim().toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(sm);
+      }
+    }
+    return merged;
+  }, [boardMembersByEntity, entity]);
+
+  const closeMentionPicker = useCallback(() => {
+    setMentionTrigger((prev) => {
+      if (prev && prev.mode === "inline" && activeEntityId) {
+        dismissedTriggerKeyRef.current = `${activeEntityId}:${prev.startIndex}:${prev.triggerChar}`;
+      }
+      return null;
+    });
+  }, [activeEntityId]);
+
+  const syncInlineMentionFromTextarea = useCallback(
+    (value: string, cursorPos: number) => {
+      if (!activeEntityId) return;
+      const detected = detectMentionTrigger(value, cursorPos);
+      if (!detected) {
+        dismissedTriggerKeyRef.current = null;
+        setMentionTrigger((prev) => (prev?.mode === "inline" ? null : prev));
+        return;
+      }
+      const anchorKey = `${activeEntityId}:${detected.startIndex}:${detected.triggerChar}`;
+      if (dismissedTriggerKeyRef.current === anchorKey) return;
+      setStickerPanelOpen(false);
+      setComposerMoreOpen(false);
+      setMentionTrigger({
+        mode: "inline",
+        triggerChar: detected.triggerChar,
+        query: detected.query,
+        startIndex: detected.startIndex,
+        endIndex: detected.endIndex,
+      });
+    },
+    [activeEntityId]
+  );
+
+  const handleAddMention = useCallback(
+    (alias: string, label: string) => {
+      if (!activeEntityId) return;
+      const cleanAlias = alias.trim().replace(/^@+/, "");
+      const cleanLabel = (label || cleanAlias).trim();
+      if (!cleanAlias) return;
+
+      setMentionsByEntity((prev) => {
+        const list = prev[activeEntityId] || [];
+        if (list.some((m) => m.alias.toLowerCase() === cleanAlias.toLowerCase())) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [activeEntityId]: [...list, { alias: cleanAlias, label: cleanLabel }],
+        };
+      });
+
+      if (mentionTrigger && mentionTrigger.mode === "inline") {
+        const { startIndex, endIndex } = mentionTrigger;
+        const replacement = `@${cleanAlias} `;
+        updateDraftForEntity(activeEntityId, (prev) => {
+          if (startIndex < 0 || endIndex > prev.length) return prev;
+          return `${prev.slice(0, startIndex)}${replacement}${prev.slice(endIndex)}`;
+        });
+        const nextPos = startIndex + replacement.length;
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextPos, nextPos);
+          }
+        });
+      } else {
+        window.requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+      dismissedTriggerKeyRef.current = null;
+      setMentionTrigger(null);
+    },
+    [activeEntityId, mentionTrigger, updateDraftForEntity]
+  );
+
+  const handleAddContextRef = useCallback(
+    (ref: ContextReference) => {
+      if (!activeEntityId) return;
+      const withId: ContextReference = ref.id
+        ? ref
+        : { ...ref, id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
+      const sig = computeContextRefSignature(withId);
+
+      setContextRefsByEntity((prev) => {
+        const list = prev[activeEntityId] || [];
+        if (list.some((item) => computeContextRefSignature(item) === sig)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [activeEntityId]: [...list, withId],
+        };
+      });
+
+      // Remove temporary inline "@query" or "#query" token once converted into structured chip
+      if (mentionTrigger && mentionTrigger.mode === "inline") {
+        const { startIndex, endIndex } = mentionTrigger;
+        updateDraftForEntity(activeEntityId, (prev) => {
+          if (startIndex < 0 || endIndex > prev.length) return prev;
+          return `${prev.slice(0, startIndex)}${prev.slice(endIndex)}`;
+        });
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(startIndex, startIndex);
+          }
+        });
+      } else {
+        window.requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+      dismissedTriggerKeyRef.current = null;
+      setMentionTrigger(null);
+    },
+    [activeEntityId, mentionTrigger, updateDraftForEntity]
+  );
+
+  const removeSelectedMention = (targetEntityId: string, alias: string) => {
+    setMentionsByEntity((prev) => {
+      const list = prev[targetEntityId] || [];
+      const remaining = list.filter((m) => m.alias !== alias);
+      if (remaining.length === 0) {
+        const copy = { ...prev };
+        delete copy[targetEntityId];
+        return copy;
+      }
+      return { ...prev, [targetEntityId]: remaining };
+    });
+  };
+
+  const removeSelectedContextRef = (targetEntityId: string, refIdOrIdx: string) => {
+    setContextRefsByEntity((prev) => {
+      const list = prev[targetEntityId] || [];
+      const remaining = list.filter((r, i) => (r.id || String(i)) !== refIdOrIdx);
+      if (remaining.length === 0) {
+        const copy = { ...prev };
+        delete copy[targetEntityId];
+        return copy;
+      }
+      return { ...prev, [targetEntityId]: remaining };
+    });
+  };
 
   const handleAvatarPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -496,15 +859,35 @@ export function ChatView({
   const handleFilesSelected = async (files: FileList | File[] | null) => {
     const targetEntityId = entity?.entity_id;
     if (!targetEntityId || !files || files.length === 0) return;
+    const isTransferTarget =
+      targetEntityId === TRANSFER_ENTITY_ID || entity?.kind === "transfer";
+    const uploadOptions = isTransferTarget ? { scope: "transfer" as const } : undefined;
     const fileList = Array.from(files);
+
+    const oversized = fileList.filter((f) => f.size > MAX_UPLOAD_FILE_BYTES);
+    const validFiles = fileList.filter((f) => f.size <= MAX_UPLOAD_FILE_BYTES);
+    if (oversized.length > 0) {
+      const previewNames = oversized
+        .slice(0, 2)
+        .map((f) => `${f.name} (${formatBytes(f.size)})`)
+        .join("、");
+      setErrorTip(
+        `单个文件上限 64 MiB，已跳过超大文件：${previewNames}${
+          oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
+        }`
+      );
+    } else {
+      setErrorTip(null);
+    }
+    if (validFiles.length === 0) return;
+
     setUploadingCountByEntity((prev) => ({
       ...prev,
       [targetEntityId]: (prev[targetEntityId] || 0) + 1,
     }));
-    setErrorTip(null);
     try {
-      for (const file of fileList) {
-        const res = await onUploadFile(file, file.name);
+      for (const file of validFiles) {
+        const res = await onUploadFile(file, file.name, uploadOptions);
         if (!mountedRef.current) return;
         const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
         const item: PendingUpload = {
@@ -555,18 +938,41 @@ export function ChatView({
   };
 
   const handleSubmit = async () => {
-    if (!entity) return;
+    if (!entity || submittingRef.current) return;
     const targetEntityId = entity.entity_id;
     const currentDraft = draftByEntity[targetEntityId] || "";
     const text = currentDraft.trim();
     const submittedUploads = [...(uploadsByEntityRef.current[targetEntityId] || [])];
-    if (!text && submittedUploads.length === 0) return;
+    const submittedMentions = [...(mentionsByEntityRef.current[targetEntityId] || [])];
+    const submittedContextRefs = [...(contextRefsByEntityRef.current[targetEntityId] || [])];
+    if (
+      !text &&
+      submittedUploads.length === 0 &&
+      submittedContextRefs.length === 0 &&
+      submittedMentions.length === 0
+    ) {
+      return;
+    }
 
+    submittingRef.current = true;
     const submittedReplyId = replyTarget?.msg_id ?? null;
     const submittedUploadIds = new Set(submittedUploads.map((u) => u.id));
+    const submittedMentionAliases = new Set(submittedMentions.map((m) => m.alias));
+    const submittedRefIds = new Set(submittedContextRefs.map((r, i) => r.id || String(i)));
     const fileIds = submittedUploads.map((u) => u.file_id).filter(Boolean);
+    const mentionAliases = submittedMentions.map((m) => m.alias);
+
+    const payloadMeta: Record<string, unknown> = {};
+    if (submittedContextRefs.length > 0) {
+      payloadMeta.context_refs = submittedContextRefs;
+    }
+    if (mentionAliases.length > 0) {
+      payloadMeta.mentions = mentionAliases;
+    }
 
     setErrorTip(null);
+    setMentionTrigger(null);
+    setComposerMoreOpen(false);
     onClearSendError?.();
     try {
       await onSendMessage({
@@ -575,6 +981,9 @@ export function ChatView({
         in_reply_to: submittedReplyId,
         file_ids: fileIds,
         bundle_ref: null,
+        ...(submittedContextRefs.length > 0 ? { context_refs: submittedContextRefs } : {}),
+        ...(mentionAliases.length > 0 ? { mentions: mentionAliases } : {}),
+        ...(Object.keys(payloadMeta).length > 0 ? { meta: payloadMeta } : {}),
       });
 
       setDraftByEntity((prev) => {
@@ -585,6 +994,30 @@ export function ChatView({
       });
       if (submittedReplyId) {
         setReplyTarget((prev) => (prev && prev.msg_id === submittedReplyId ? null : prev));
+      }
+      if (submittedMentionAliases.size > 0) {
+        setMentionsByEntity((prev) => {
+          const list = prev[targetEntityId] || [];
+          const remaining = list.filter((m) => !submittedMentionAliases.has(m.alias));
+          if (remaining.length === 0) {
+            const copy = { ...prev };
+            delete copy[targetEntityId];
+            return copy;
+          }
+          return { ...prev, [targetEntityId]: remaining };
+        });
+      }
+      if (submittedRefIds.size > 0) {
+        setContextRefsByEntity((prev) => {
+          const list = prev[targetEntityId] || [];
+          const remaining = list.filter((r, i) => !submittedRefIds.has(r.id || String(i)));
+          if (remaining.length === 0) {
+            const copy = { ...prev };
+            delete copy[targetEntityId];
+            return copy;
+          }
+          return { ...prev, [targetEntityId]: remaining };
+        });
       }
       if (submittedUploadIds.size > 0) {
         for (const u of submittedUploads) {
@@ -605,6 +1038,8 @@ export function ChatView({
       if (mountedRef.current) {
         setErrorTip(err instanceof Error ? err.message : "发送失败，请检查链路状态");
       }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -695,10 +1130,14 @@ export function ChatView({
   const handleStartVoiceRecording = async () => {
     if (!entity || recording || sendingVoice || requestingMicRef.current) return;
     const targetEntityId = entity.entity_id;
+    const isTransferAtRecord =
+      targetEntityId === TRANSFER_ENTITY_ID || entity.kind === "transfer";
     const replyMsgId = replyTarget?.msg_id ?? null;
     setErrorTip(null);
     onClearSendError?.();
     setStickerPanelOpen(false);
+    setComposerMoreOpen(false);
+    setMentionTrigger(null);
 
     if (
       typeof navigator === "undefined" ||
@@ -790,7 +1229,11 @@ export function ChatView({
         if (mountedRef.current) setSendingVoice(true);
         void (async () => {
           try {
-            const uploaded = await onUploadFile(blob, fileName);
+            const uploaded = await onUploadFile(
+              blob,
+              fileName,
+              isTransferAtRecord ? { scope: "transfer" } : undefined
+            );
             await onSendMessage({
               target_entity_id: targetEntityId,
               body: "[语音消息]",
@@ -925,7 +1368,9 @@ export function ChatView({
 
   // Build default metadata subtitle (machine · host · workspace)
   const defaultSubtitleParts: string[] = [];
-  if (entity.kind === "inbox") {
+  if (isTransferEntity) {
+    defaultSubtitleParts.push("手机↔电脑双向互传 · 512 MiB 独立空间（不随清缓存误删）");
+  } else if (entity.kind === "inbox") {
     defaultSubtitleParts.push("全机重要提醒直达");
   } else {
     if (entity.machine_id) defaultSubtitleParts.push(formatMachineName(entity.machine_id));
@@ -939,8 +1384,16 @@ export function ChatView({
   }
   const defaultSubtitle = defaultSubtitleParts.join(" · ") || resolvedTitle;
 
-  // Header subtitle prioritizes live presence state
+  // Header subtitle prioritizes live presence state (except File Transfer Assistant which keeps its clear storage hint)
   const headerPresenceInfo = (() => {
+    if (isTransferEntity) {
+      return {
+        text: defaultSubtitle,
+        color: "#0ea5e9",
+        dotColor: "#06b6d4",
+        pulse: false,
+      };
+    }
     if (!presence) {
       return { text: defaultSubtitle, color: "var(--text-secondary)", dotColor: null as string | null, pulse: false };
     }
@@ -992,13 +1445,17 @@ export function ChatView({
     }
   })();
 
-  const activeNotifyStyle = getNotifyStyle(notifyMode);
-  const activeNotifyMeta = NOTIFY_MODE_META[notifyMode];
+  const effectiveNotifyMode: NotifyMode =
+    isTransferEntity && notifyMode === "assistant" ? "notify" : notifyMode;
+  const activeNotifyStyle = getNotifyStyle(effectiveNotifyMode);
+  const activeNotifyMeta = NOTIFY_MODE_META[effectiveNotifyMode];
 
   const isPresenceWorking =
+    !isTransferEntity &&
     presence !== null &&
     (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued");
-  const isPresenceDoneNoReply = presence !== null && presence.phase === "done_no_reply";
+  const isPresenceDoneNoReply =
+    !isTransferEntity && presence !== null && presence.phase === "done_no_reply";
 
   const presenceBubbleLabel = presence?.text?.trim()
     ? presence.text.trim()
@@ -1009,10 +1466,14 @@ export function ChatView({
         : "对方正在准备回复...";
 
   const composerPlaceholder = isCompactComposer
-    ? "输入消息..."
-    : sendOnEnter
-      ? "输入消息，Enter 发送，Shift+Enter 换行，Ctrl+V 贴图"
-      : "输入消息，Ctrl+Enter 发送，Enter 换行，Ctrl+V 贴图";
+    ? isTransferEntity
+      ? "发文字或文件..."
+      : "发消息或 @引用..."
+    : isTransferEntity
+      ? "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传"
+      : sendOnEnter
+        ? "输入消息（@ 引用文件/对话，Enter 发送，Shift+Enter 换行）"
+        : "输入消息（@ 引用文件/对话，Ctrl+Enter 发送，Enter 换行）";
 
   const activeErrorMessage = errorTip || sendError || null;
 
@@ -1099,14 +1560,22 @@ export function ChatView({
             style={{
               background: entityAvatarDataUrl
                 ? "transparent"
+                : isTransferEntity
+                  ? "linear-gradient(135deg, rgba(6, 182, 212, 0.24), rgba(59, 130, 246, 0.22))"
+                  : entity.kind === "board"
+                    ? "rgba(16, 185, 129, 0.20)"
+                    : "var(--accent-soft)",
+              color: isTransferEntity
+                ? "#06b6d4"
                 : entity.kind === "board"
-                  ? "rgba(16, 185, 129, 0.20)"
-                  : "var(--accent-soft)",
-              color: entity.kind === "board" ? "var(--ok)" : "var(--accent-strong)",
+                  ? "var(--ok)"
+                  : "var(--accent-strong)",
             }}
           >
             {entityAvatarDataUrl ? (
               <img src={entityAvatarDataUrl} alt={resolvedTitle} className="w-8 h-8 object-cover" />
+            ) : isTransferEntity ? (
+              <FolderSync className="w-4 h-4" />
             ) : entity.kind === "board" ? (
               <Hash className="w-3.5 h-3.5" />
             ) : (
@@ -1181,16 +1650,26 @@ export function ChatView({
                 {NOTIFY_MODES_ORDER.map((mode) => {
                   const meta = NOTIFY_MODE_META[mode];
                   const st = getNotifyStyle(mode);
-                  const selected = notifyMode === mode;
+                  const disabledForTransfer = isTransferEntity && mode === "assistant";
+                  const selected = effectiveNotifyMode === mode && !disabledForTransfer;
                   return (
                     <button
                       key={mode}
                       type="button"
+                      disabled={disabledForTransfer}
                       onClick={() => {
+                        if (disabledForTransfer) return;
                         onChangeNotifyMode(entity.entity_id, mode);
                         setNotifyMenuOpen(false);
                       }}
-                      className="spring-btn w-full text-left px-2.5 py-2 rounded-[14px] flex items-start gap-2.5 cursor-pointer transition-colors"
+                      title={
+                        disabledForTransfer
+                          ? "文件传输助手为内置常驻入口，不可折叠进消息助手"
+                          : meta.description
+                      }
+                      className={`spring-btn w-full text-left px-2.5 py-2 rounded-[14px] flex items-start gap-2.5 transition-colors ${
+                        disabledForTransfer ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
+                      }`}
                       style={{
                         background: selected ? st.bg : "transparent",
                       }}
@@ -1209,12 +1688,18 @@ export function ChatView({
                           >
                             {meta.label}
                           </span>
-                          {selected && (
+                          {disabledForTransfer ? (
+                            <span className="text-[9.5px] px-1.5 py-[1px] rounded-full opacity-80 shrink-0 bg-black/10">
+                              内置保护
+                            </span>
+                          ) : selected ? (
                             <Check className="w-3.5 h-3.5 shrink-0" style={{ color: st.color }} />
-                          )}
+                          ) : null}
                         </div>
                         <div className="text-[10.5px] leading-snug opacity-70 mt-0.5">
-                          {meta.description}
+                          {disabledForTransfer
+                            ? "文件传输助手常驻主列表，不支持折叠收纳"
+                            : meta.description}
                         </div>
                       </div>
                     </button>
@@ -1259,11 +1744,36 @@ export function ChatView({
         )}
 
         {messages.length === 0 ? (
-          <div className="flex justify-center py-12">
-            <div className="glass-chrome px-4 py-2 rounded-full text-[12px] opacity-80">
-              暂无消息记录，发一句话开启纯净直连吧
+          isTransferEntity ? (
+            <div className="flex justify-center py-10 px-3">
+              <div className="glass-panel rounded-[22px] px-5 py-4 max-w-md text-center space-y-2">
+                <div
+                  className="w-10 h-10 mx-auto rounded-2xl flex items-center justify-center"
+                  style={{
+                    background:
+                      "linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(59, 130, 246, 0.20))",
+                    color: "#06b6d4",
+                  }}
+                >
+                  <FolderSync className="w-5 h-5" />
+                </div>
+                <div className="text-[13px] font-semibold">文件传输助手 · 双向极速互传</div>
+                <p
+                  className="text-[12px] leading-relaxed m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  把手机照片、文档或剪贴板文字发到这里，电脑立刻收到；在任意 Agent 窗口输入 @
+                  还能随时把这里的文件喂给它读喵～
+                </p>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="flex justify-center py-12">
+              <div className="glass-chrome px-4 py-2 rounded-full text-[12px] opacity-80">
+                暂无消息记录，发一句话开启纯净直连吧
+              </div>
+            </div>
+          )
         ) : (
           messages.map((msg) => {
             const isOut =
@@ -1301,6 +1811,7 @@ export function ChatView({
                 onOpenLightbox={(imgs, idx) =>
                   setLightboxState({ images: imgs, initialIndex: idx })
                 }
+                onJumpToEntity={onJumpToEntity}
               />
             );
           })
@@ -1369,6 +1880,26 @@ export function ChatView({
         style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
       >
         <div className="max-w-4xl mx-auto space-y-1.5 pointer-events-auto relative min-w-0">
+          {/* @ / # Cross-window Context & Board Member Mention Picker */}
+          <MentionContextPicker
+            open={mentionPickerOpen}
+            triggerChar={mentionTrigger?.triggerChar || "@"}
+            query={mentionTrigger?.query || ""}
+            isBoard={isBoardEntity}
+            activeEntityId={activeEntityId}
+            boardMembers={activeBoardMembers}
+            loadingBoardMembers={loadingBoardMembers}
+            allEntities={allEntities}
+            personalization={personalization}
+            transferItems={transferItems}
+            loadingTransfer={loadingTransfer}
+            onRefreshTransferItems={() => void refreshTransferItems()}
+            onFetchConversationMessages={onFetchConversationMessages}
+            onAddMention={handleAddMention}
+            onAddContextRef={handleAddContextRef}
+            onClose={closeMentionPicker}
+          />
+
           {/* Emoji & Custom Stickers Popover Panel */}
           {stickerPanelOpen && (
             <div
@@ -1632,12 +2163,19 @@ export function ChatView({
 
           {/* Active reply quote banner */}
           {replyTarget && (
-            <div className="anim-pop glass-chrome px-3.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]">
+            <div className="anim-pop glass-nav-pill px-3.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]">
               <div className="min-w-0 truncate">
                 <span className="font-semibold mr-1.5" style={{ color: "var(--accent-strong)" }}>
-                  回复 {replyTarget.sender_display?.title || replyTarget.from_peer}:
+                  回复{" "}
+                  {replyTarget.origin_kind === "human_owner" ||
+                  replyTarget.from_peer === ownerPeerId ||
+                  (replyTarget.sender_display?.title || "").includes("catlink_bridge") ||
+                  replyTarget.from_peer.includes("catlink_bridge")
+                    ? ownerDisplayName
+                    : replyTarget.sender_display?.title || replyTarget.from_peer}
+                  :
                 </span>
-                <span className="opacity-80">{replyTarget.body || "[附件]"}</span>
+                <span className="opacity-85">{replyTarget.body || "[附件]"}</span>
               </div>
               <button
                 type="button"
@@ -1646,6 +2184,75 @@ export function ChatView({
               >
                 <X className="w-3.5 h-3.5" />
               </button>
+            </div>
+          )}
+
+          {/* Selected @mentions & cross-window / transfer context chips (per-entity isolated) */}
+          {(activeMentions.length > 0 || activeContextRefs.length > 0) && (
+            <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl flex items-center gap-1.5 flex-wrap max-w-full min-w-0">
+              {activeMentions.map((m) => (
+                <span
+                  key={`m_${m.alias}`}
+                  title={m.label !== m.alias ? `精准唤醒 @${m.alias}` : `精准唤醒 @${m.label}`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
+                  style={{
+                    background: "rgba(14, 165, 233, 0.16)",
+                    border: "1px solid rgba(14, 165, 233, 0.36)",
+                    color: "var(--accent-strong)",
+                  }}
+                >
+                  <span className="truncate max-w-[160px]">@{m.label}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeSelectedMention(entity.entity_id, m.alias)}
+                    aria-label={`移除 @${m.label}`}
+                    className="cursor-pointer opacity-70 hover:opacity-100 shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+
+              {activeContextRefs.map((ref, idx) => {
+                const refKey = ref.id || String(idx);
+                const isTransferRef = ref.kind === "transfer";
+                const caption = formatContextChipCaption(ref);
+                return (
+                  <span
+                    key={`ref_${refKey}`}
+                    title={ref.preview ? `${caption}\n${ref.preview}` : caption}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
+                    style={
+                      isTransferRef
+                        ? {
+                            background: "rgba(245, 158, 11, 0.16)",
+                            border: "1px solid rgba(245, 158, 11, 0.38)",
+                            color: "var(--text-primary)",
+                          }
+                        : {
+                            background: "rgba(139, 92, 246, 0.16)",
+                            border: "1px solid rgba(139, 92, 246, 0.38)",
+                            color: "var(--text-primary)",
+                          }
+                    }
+                  >
+                    <span className="shrink-0" aria-hidden="true">
+                      {isTransferRef ? "📎" : "💬"}
+                    </span>
+                    <span className="truncate max-w-[210px] sm:max-w-[280px]">
+                      {isTransferRef ? `传输助手 · ${caption}` : caption}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeSelectedContextRef(entity.entity_id, refKey)}
+                      aria-label={`移除引用 ${caption}`}
+                      className="cursor-pointer opacity-70 hover:opacity-100 shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           )}
 
@@ -1674,6 +2281,95 @@ export function ChatView({
                   </button>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* Compact Mobile "+" Action Tray (< sm) so 360px textarea keeps >= 210px clear typing width */}
+          {composerMoreOpen && (
+            <div
+              ref={composerMoreRef}
+              className="sm:hidden anim-pop glass-panel w-full max-w-[296px] rounded-[20px] p-2 shadow-2xl grid grid-cols-4 gap-1.5"
+              style={{ background: "rgba(var(--surface-elevated-rgb), 0.95)" }}
+            >
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => {
+                  setComposerMoreOpen(false);
+                  imageInputRef.current?.click();
+                }}
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+              >
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center"
+                  style={{ background: "rgba(6, 182, 212, 0.16)", color: "#06b6d4" }}
+                >
+                  <ImageIcon className="w-4 h-4" />
+                </span>
+                <span className="text-[10.5px] font-medium">发图片</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => {
+                  setComposerMoreOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+              >
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center"
+                  style={{ background: "rgba(14, 165, 233, 0.16)", color: "var(--accent-strong)" }}
+                >
+                  {uploading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Paperclip className="w-4 h-4" />
+                  )}
+                </span>
+                <span className="text-[10.5px] font-medium">发文件</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setComposerMoreOpen(false);
+                  setMentionTrigger(null);
+                  setStickerPanelOpen((v) => !v);
+                }}
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer"
+              >
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center"
+                  style={{ background: "rgba(245, 158, 11, 0.16)", color: "var(--warn)" }}
+                >
+                  <Smile className="w-4 h-4" />
+                </span>
+                <span className="text-[10.5px] font-medium">表情包</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={sendingVoice || uploading}
+                onClick={() => {
+                  setComposerMoreOpen(false);
+                  void handleStartVoiceRecording();
+                }}
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+              >
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center"
+                  style={{ background: "rgba(139, 92, 246, 0.16)", color: "#8b5cf6" }}
+                >
+                  {sendingVoice ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Mic className="w-4 h-4" />
+                  )}
+                </span>
+                <span className="text-[10.5px] font-medium">录语音</span>
+              </button>
             </div>
           )}
 
@@ -1731,74 +2427,217 @@ export function ChatView({
               </div>
             </div>
           ) : (
-            <div className="glass-nav-pill w-full min-w-0 max-w-full rounded-[26px] px-1.5 sm:px-2 py-1.5 flex items-center gap-0.5 sm:gap-1.5">
-              <button
-                ref={stickerButtonRef}
-                type="button"
-                onClick={() => setStickerPanelOpen((v) => !v)}
-                title="表情、颜文字与我的表情包"
-                aria-label="打开表情与表情包面板"
-                className="spring-btn p-1.5 sm:p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-                style={
-                  stickerPanelOpen
-                    ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
-                    : undefined
-                }
-              >
-                <Smile className="w-[18px] h-[18px]" />
-              </button>
+            <div className="glass-nav-pill relative z-40 w-full min-w-0 max-w-full rounded-[26px] px-1.5 sm:px-2 py-1.5 flex items-center gap-1 sm:gap-1.5">
+              {/* Compact Mobile Toolbar (< sm): "+" Drawer + "@" Quick Mention */}
+              <div className="flex sm:hidden items-center gap-0.5 shrink-0">
+                <button
+                  ref={composerMoreButtonRef}
+                  type="button"
+                  onClick={() => {
+                    setMentionTrigger(null);
+                    setStickerPanelOpen(false);
+                    setComposerMoreOpen((v) => !v);
+                  }}
+                  title="更多输入功能（图片、文件、表情、语音）"
+                  aria-label="展开更多输入功能"
+                  aria-expanded={composerMoreOpen}
+                  className="spring-btn p-1.5 rounded-full opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+                  style={
+                    composerMoreOpen || stickerPanelOpen
+                      ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
+                      : undefined
+                  }
+                >
+                  {uploading || sendingVoice ? (
+                    <Loader2 className="w-[18px] h-[18px] animate-spin" />
+                  ) : (
+                    <Plus
+                      className={`w-[18px] h-[18px] transition-transform duration-150 ${
+                        composerMoreOpen ? "rotate-45" : ""
+                      }`}
+                    />
+                  )}
+                </button>
 
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => imageInputRef.current?.click()}
-                title="发送图片"
-                aria-label="发送图片"
-                className="spring-btn p-1.5 sm:p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-              >
-                <ImageIcon className="w-[18px] h-[18px]" />
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStickerPanelOpen(false);
+                    setComposerMoreOpen(false);
+                    dismissedTriggerKeyRef.current = null;
+                    setMentionTrigger((prev) =>
+                      prev
+                        ? null
+                        : {
+                            mode: "button",
+                            triggerChar: "@",
+                            query: "",
+                            startIndex: -1,
+                            endIndex: -1,
+                          }
+                    );
+                  }}
+                  title={
+                    isBoardEntity
+                      ? "唤醒本板成员 / 引用文件传输助手或其它对话 (@)"
+                      : "引用文件传输助手或其它对话窗口 (@)"
+                  }
+                  aria-label="打开 @ 引用与唤醒面板"
+                  aria-expanded={mentionPickerOpen}
+                  className="spring-btn p-1.5 rounded-full opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+                  style={
+                    mentionPickerOpen
+                      ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
+                      : undefined
+                  }
+                >
+                  <AtSign className="w-[17px] h-[17px]" />
+                </button>
+              </div>
 
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
-                title="发送文件"
-                aria-label="发送文件"
-                className="spring-btn p-1.5 sm:p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-              >
-                {uploading ? (
-                  <Loader2 className="w-[18px] h-[18px] animate-spin" />
-                ) : (
-                  <Paperclip className="w-[18px] h-[18px]" />
-                )}
-              </button>
+              {/* Desktop / Tablet Full Toolbar (sm+) */}
+              <div className="hidden sm:flex items-center gap-1 shrink-0">
+                <button
+                  ref={stickerButtonRef}
+                  type="button"
+                  onClick={() => {
+                    setMentionTrigger(null);
+                    setComposerMoreOpen(false);
+                    setStickerPanelOpen((v) => !v);
+                  }}
+                  title="表情、颜文字与我的表情包"
+                  aria-label="打开表情与表情包面板"
+                  className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                  style={
+                    stickerPanelOpen
+                      ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
+                      : undefined
+                  }
+                >
+                  <Smile className="w-[18px] h-[18px]" />
+                </button>
 
-              <button
-                type="button"
-                disabled={sendingVoice || uploading}
-                onClick={() => void handleStartVoiceRecording()}
-                title="录制语音消息"
-                aria-label="录制语音消息"
-                className="spring-btn p-1.5 sm:p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-              >
-                {sendingVoice ? (
-                  <Loader2 className="w-[18px] h-[18px] animate-spin" />
-                ) : (
-                  <Mic className="w-[18px] h-[18px]" />
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStickerPanelOpen(false);
+                    setComposerMoreOpen(false);
+                    dismissedTriggerKeyRef.current = null;
+                    setMentionTrigger((prev) =>
+                      prev
+                        ? null
+                        : {
+                            mode: "button",
+                            triggerChar: "@",
+                            query: "",
+                            startIndex: -1,
+                            endIndex: -1,
+                          }
+                    );
+                  }}
+                  title={
+                    isBoardEntity
+                      ? "唤醒本板成员 / 引用文件传输助手或其它对话 (@)"
+                      : "引用文件传输助手或其它对话窗口 (@)"
+                  }
+                  aria-label="打开 @ 引用与唤醒面板"
+                  aria-expanded={mentionPickerOpen}
+                  className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                  style={
+                    mentionPickerOpen
+                      ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
+                      : undefined
+                  }
+                >
+                  <AtSign className="w-[18px] h-[18px]" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => imageInputRef.current?.click()}
+                  title="发送图片"
+                  aria-label="发送图片"
+                  className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-[18px] h-[18px]" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="发送文件"
+                  aria-label="发送文件"
+                  className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  {uploading ? (
+                    <Loader2 className="w-[18px] h-[18px] animate-spin" />
+                  ) : (
+                    <Paperclip className="w-[18px] h-[18px]" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={sendingVoice || uploading}
+                  onClick={() => void handleStartVoiceRecording()}
+                  title="录制语音消息"
+                  aria-label="录制语音消息"
+                  className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  {sendingVoice ? (
+                    <Loader2 className="w-[18px] h-[18px] animate-spin" />
+                  ) : (
+                    <Mic className="w-[18px] h-[18px]" />
+                  )}
+                </button>
+              </div>
 
               <textarea
                 ref={textareaRef}
                 rows={1}
                 value={draft}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
+                  const target = e.currentTarget;
+                  syncInlineMentionFromTextarea(target.value, target.selectionStart ?? target.value.length);
+                }}
                 onChange={(e) => {
-                  if (activeEntityId) updateDraftForEntity(activeEntityId, e.target.value);
+                  const val = e.target.value;
+                  const cursor = e.target.selectionStart ?? val.length;
+                  if (activeEntityId) updateDraftForEntity(activeEntityId, val);
+                  if (!isComposingRef.current && !(e.nativeEvent as InputEvent | undefined)?.isComposing) {
+                    syncInlineMentionFromTextarea(val, cursor);
+                  }
+                }}
+                onClick={(e) => {
+                  if (isComposingRef.current) return;
+                  const target = e.currentTarget;
+                  syncInlineMentionFromTextarea(target.value, target.selectionStart ?? target.value.length);
+                }}
+                onKeyUp={(e) => {
+                  if (isComposingRef.current || e.key === "Escape" || e.key === "Enter") return;
+                  if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+                    const target = e.currentTarget;
+                    syncInlineMentionFromTextarea(target.value, target.selectionStart ?? target.value.length);
+                  }
                 }}
                 onPaste={handlePaste}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return;
+                  if (e.nativeEvent.isComposing || isComposingRef.current) return;
+                  if (e.key === "Escape" && mentionPickerOpen) {
+                    e.preventDefault();
+                    closeMentionPicker();
+                    return;
+                  }
+                  if (e.key === "Enter" && mentionPickerOpen) {
+                    e.preventDefault();
+                    return;
+                  }
                   if (e.key !== "Enter") return;
                   if (sendOnEnter) {
                     if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
@@ -1823,7 +2662,10 @@ export function ChatView({
                   uploading ||
                   sendingVoice ||
                   (sending && (burstMergeMs <= 0 || uploads.length > 0)) ||
-                  (!draft.trim() && uploads.length === 0)
+                  (!draft.trim() &&
+                    uploads.length === 0 &&
+                    activeContextRefs.length === 0 &&
+                    activeMentions.length === 0)
                 }
                 onClick={() => void handleSubmit()}
                 aria-label="发送"
@@ -1859,6 +2701,7 @@ export function ChatView({
         <ImageLightboxModal
           images={lightboxState.images}
           initialIndex={lightboxState.initialIndex}
+          loadOriginalImageUrl={loadOriginalImageUrl}
           onClose={() => setLightboxState(null)}
         />
       )}
