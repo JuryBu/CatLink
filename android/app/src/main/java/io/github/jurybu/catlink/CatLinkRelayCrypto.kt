@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
+import java.math.BigDecimal
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -214,13 +215,20 @@ object CatLinkRelayCrypto {
     }
 
     private fun formatCanonicalNumber(n: Number): String {
+        if (n is BigDecimal) {
+            if (n.compareTo(BigDecimal.ZERO) == 0) return "0"
+            val stripped = n.stripTrailingZeros()
+            return if (stripped.scale() <= 0) stripped.toBigInteger().toString() else stripped.toPlainString()
+        }
         if (n is Double) {
             if (!n.isFinite()) return "null"
+            if (n == 0.0) return "0"
             val l = n.toLong()
             if (n == l.toDouble()) return l.toString()
         }
         if (n is Float) {
             if (!n.isFinite()) return "null"
+            if (n == 0.0f) return "0"
             val l = n.toLong()
             if (n == l.toFloat()) return l.toString()
         }
