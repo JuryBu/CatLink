@@ -193,4 +193,69 @@ class AppSelfUpdaterTest {
             tempCacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun parseHttpsUrlListDeduplicatesValidatesFiltersAndCapsAtSix() {
+        val mixedJson = """
+            [
+              "https://mirror1.example.com/catlink.apk",
+              "http://insecure.example.com/catlink.apk",
+              "https://mirror1.example.com/catlink.apk",
+              "https://user:pass@evil.example.com/catlink.apk",
+              "https://bad.example.com/catlink.apk\nX-Inject: 1",
+              "https://bad.example.com/catlink\u0000.apk",
+              "file:///data/local/tmp/catlink.apk",
+              "javascript:alert(1)",
+              "https://\\slash.example.com/catlink.apk",
+              null,
+              123,
+              "https://mirror2.example.com/catlink.apk",
+              "https://mirror3.example.com/catlink.apk",
+              "https://mirror4.example.com/catlink.apk",
+              "https://mirror5.example.com/catlink.apk",
+              "https://mirror6.example.com/catlink.apk",
+              "https://mirror7.example.com/catlink.apk"
+            ]
+        """.trimIndent()
+
+        val parsed = AppSelfUpdater.parseHttpsUrlList(mixedJson)
+        assertEquals(
+            listOf(
+                "https://mirror1.example.com/catlink.apk",
+                "https://mirror2.example.com/catlink.apk",
+                "https://mirror3.example.com/catlink.apk",
+                "https://mirror4.example.com/catlink.apk",
+                "https://mirror5.example.com/catlink.apk",
+                "https://mirror6.example.com/catlink.apk",
+            ),
+            parsed,
+        )
+
+        // Single bare HTTPS URL compatibility
+        assertEquals(
+            listOf("https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-web-bundle.zip"),
+            AppSelfUpdater.parseHttpsUrlList(
+                "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-web-bundle.zip",
+            ),
+        )
+
+        // Single JSON-quoted HTTPS URL compatibility
+        assertEquals(
+            listOf("https://example.com/bundle.zip"),
+            AppSelfUpdater.parseHttpsUrlList("\"https://example.com/bundle.zip\""),
+        )
+
+        // Single invalid / newline / non-HTTPS strings rejected
+        assertTrue(AppSelfUpdater.parseHttpsUrlList("").isEmpty())
+        assertTrue(AppSelfUpdater.parseHttpsUrlList("   ").isEmpty())
+        assertTrue(AppSelfUpdater.parseHttpsUrlList("http://example.com/bundle.zip").isEmpty())
+        assertTrue(AppSelfUpdater.parseHttpsUrlList("https://user:secret@example.com/bundle.zip").isEmpty())
+        assertTrue(AppSelfUpdater.parseHttpsUrlList("https://example.com/bundle.zip\n").isEmpty())
+        assertTrue(AppSelfUpdater.parseHttpsUrlList("[invalid json").isEmpty())
+
+        // fetchHttpsText returns ok=false cleanly when no valid HTTPS URL is supplied
+        val emptyFetch = AppSelfUpdater.fetchHttpsText(listOf("http://example.com/a.txt", "https://user:pass@example.com/b.txt"))
+        assertFalse(emptyFetch.getBoolean("ok"))
+        assertTrue(emptyFetch.getString("error").isNotBlank())
+    }
 }

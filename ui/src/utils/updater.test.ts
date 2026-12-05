@@ -4,15 +4,17 @@ import {
   APP_FALLBACK_VERSION,
   GITHUB_OWNER_REPO,
   applyDownloadMirror,
+  buildCandidateDownloadUrls,
   checkLatestRelease,
   compareSemver,
   isValidMirrorPrefix,
   normalizeUpdateProgress,
+  parseGithubAssetDigest,
   parseSha256Sums,
 } from "./updater.ts";
 
-test("constants align with CatLink v0.3.1 release repo", () => {
-  assert.equal(APP_FALLBACK_VERSION, "0.3.1");
+test("constants align with CatLink v0.3.2 release repo", () => {
+  assert.equal(APP_FALLBACK_VERSION, "0.3.2");
   assert.equal(GITHUB_OWNER_REPO, "JuryBu/CatLink");
 });
 
@@ -231,11 +233,149 @@ test("checkLatestRelease falls back to direct SHA256SUMS when mirror fails and s
   });
 
   assert.equal(capturedAcceptHeader, "application/vnd.github+json");
-  assert.equal(shaAttempts, 2);
+  assert.ok(shaAttempts >= 2);
   assert.equal(res.status, "available");
   assert.equal(res.asset?.name, "CatLink-custom-setup.exe");
   assert.equal(res.asset?.sha256, fallbackExeSha);
   assert.equal(res.sha256VerifiedAvailable, true);
+});
+
+test("checkLatestRelease resolves SHA-256 directly from GitHub API asset.digest with zero extra CORS fetch", async () => {
+  const exeSha = "568e7672dcef741190c04cd5ac1a89fa6d0f8edb9480cf75ad1d4b90a83c7c8d";
+  let callCount = 0;
+  const mockFetch: typeof fetch = async (input) => {
+    callCount += 1;
+    const url = String(input);
+    if (url.includes("api.github.com/repos/JuryBu/CatLink/releases/latest")) {
+      return new Response(
+        JSON.stringify({
+          tag_name: "v0.3.2",
+          body: "## 更新内容\n- 零跨域校验",
+          assets: [
+            {
+              name: "catlink-desktop.exe",
+              size: 4_433_920,
+              digest: `sha256:${exeSha}`,
+              browser_download_url:
+                "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-desktop.exe",
+            },
+            {
+              name: "SHA256SUMS.txt",
+              size: 190,
+              browser_download_url:
+                "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/SHA256SUMS.txt",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    throw new Error("CORS blocked unexpected fetch: " + url);
+  };
+
+  assert.equal(parseGithubAssetDigest(`sha256:${exeSha.toUpperCase()}`), exeSha);
+  assert.equal(parseGithubAssetDigest("invalid"), "");
+
+  const res = await checkLatestRelease({
+    platform: "tauri",
+    currentVersion: "0.3.0",
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(callCount, 1);
+  assert.equal(res.status, "available");
+  assert.equal(res.sha256VerifiedAvailable, true);
+  assert.equal(res.asset?.sha256, exeSha);
+  assert.equal(res.updateKind, "full_package");
+  assert.ok((res.asset?.candidateUrls.length ?? 0) >= 2);
+});
+
+test("buildCandidateDownloadUrls builds prioritized deduplicated direct + mirror chain", () => {
+  const orig = "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-desktop.exe";
+  const defaultChain = buildCandidateDownloadUrls(orig, "");
+  assert.equal(defaultChain[0], orig);
+  assert.ok(defaultChain.includes(`https://gh-proxy.com/${orig}`));
+
+  const customChain = buildCandidateDownloadUrls(orig, "https://my-mirror.example/");
+  assert.equal(customChain[0], `https://my-mirror.example/${orig}`);
+  assert.equal(customChain[1], orig);
+});
+
+test("checkLatestRelease selects lightweight web_ota on compatible Android and falls back to full_package when min_android_version_code increases", async () => {
+  const apkSha = "a".repeat(64);
+  const webSha = "b".repeat(64);
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("releases/latest")) {
+      return new Response(
+        JSON.stringify({
+          tag_name: "v0.3.3",
+          body: "轻量流量包测试",
+          assets: [
+            {
+              name: "catlink-android-arm64-v8a-release.apk",
+              size: 700_000,
+              digest: `sha256:${apkSha}`,
+              browser_download_url:
+                "https://github.com/JuryBu/CatLink/releases/download/v0.3.3/catlink-android-arm64-v8a-release.apk",
+            },
+            {
+              name: "catlink-web-bundle.zip",
+              size: 280_000,
+              digest: `sha256:${webSha}`,
+              browser_download_url:
+                "https://github.com/JuryBu/CatLink/releases/download/v0.3.3/catlink-web-bundle.zip",
+            },
+            {
+              name: "catlink-manifest.json",
+              size: 512,
+              browser_download_url:
+                "https://github.com/JuryBu/CatLink/releases/download/v0.3.3/catlink-manifest.json",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("blocked", { status: 403 });
+  };
+
+  const nativeManifestFetch = async () =>
+    JSON.stringify({
+      schema_version: 1,
+      version: "0.3.3",
+      min_android_version_code: 5,
+      web_bundle: { name: "catlink-web-bundle.zip", size: 280_000, sha256: webSha },
+    });
+
+  // Compatible Android (versionCode 5 >= 5) chooses instant web_ota
+  const otaRes = await checkLatestRelease({
+    platform: "android",
+    currentVersion: "0.3.2",
+    currentVersionCode: 5,
+    supportsWebOta: true,
+    fetchImpl: mockFetch,
+    nativeFetchText: nativeManifestFetch,
+  });
+  assert.equal(otaRes.status, "available");
+  assert.equal(otaRes.updateKind, "web_ota");
+  assert.equal(otaRes.asset?.name, "catlink-web-bundle.zip");
+  assert.equal(otaRes.asset?.sha256, webSha);
+  assert.equal(otaRes.sha256VerifiedAvailable, true);
+
+  // Older native Android (versionCode 4 < 5) chooses full_package APK
+  const fullRes = await checkLatestRelease({
+    platform: "android",
+    currentVersion: "0.3.1",
+    currentVersionCode: 4,
+    supportsWebOta: true,
+    fetchImpl: mockFetch,
+    nativeFetchText: nativeManifestFetch,
+  });
+  assert.equal(fullRes.status, "available");
+  assert.equal(fullRes.updateKind, "full_package");
+  assert.equal(fullRes.asset?.name, "catlink-android-arm64-v8a-release.apk");
+  assert.equal(fullRes.asset?.sha256, apkSha);
 });
 
 test("checkLatestRelease flags missing SHA256SUMS safely and handles rate-limit/network errors", async () => {

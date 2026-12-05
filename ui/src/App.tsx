@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CatLinkGatewayClient, looksLikeRawConversationId, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
+  fetchNativeHttpsText,
   getAndroidDiagnosticReport,
   getAppRuntimeInfo,
   listenDesktopTrayActions,
   listenDesktopUpdateProgress,
   loadStoredState,
   markAndroidCrashReportUploaded,
+  markAndroidWebOtaHealthy,
   notifyActiveEntityToNative,
   playSoftNotificationChime,
   pushDesktopNotification,
@@ -56,6 +58,7 @@ import { NavRail, type MainNavTab } from "./components/NavRail";
 import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage";
 import { TitleBar } from "./components/TitleBar";
+import { UpdateModal } from "./components/UpdateModal";
 import {
   TRANSFER_ENTITY_ID,
   getDisplayTitle,
@@ -73,7 +76,7 @@ import {
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
 import {
   APP_FALLBACK_VERSION,
-  applyDownloadMirror,
+  buildCandidateDownloadUrls,
   checkLatestRelease,
   isValidSha256Hex,
   normalizeUpdateProgress,
@@ -213,6 +216,7 @@ export function App() {
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
   const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 24 * 1024 * 1024));
@@ -251,9 +255,10 @@ export function App() {
   updateCheckResultRef.current = updateCheckResult;
   connectedRef.current = connected;
 
-  // Install global frontend error hooks once for remote diagnostic log collection
+  // Install global frontend error hooks once and confirm Android Web OTA boot health
   useEffect(() => {
     installGlobalFrontendErrorHooks();
+    markAndroidWebOtaHealthy();
     appendDiagLog("INFO", "BOOT", `platform=${detectPlatform()} version=${APP_FALLBACK_VERSION}`);
   }, []);
 
@@ -472,7 +477,7 @@ export function App() {
     };
   }, []);
 
-  // Silent update check 6 seconds after boot (tauri / android only; failures stay completely silent)
+  // Auto update check 2.5 seconds after boot (pops centered UpdateModal automatically when a newer version is ready)
   useEffect(() => {
     if (!booted) return;
     const platform = detectPlatform();
@@ -489,18 +494,32 @@ export function App() {
           const result = await checkLatestRelease({
             platform: runtime.platform,
             currentVersion: runtime.version,
+            currentVersionCode: runtime.versionCode,
+            supportsWebOta: runtime.supportsWebOta,
             mirrorPrefix: personalizationRef.current.update_mirror_prefix,
             timeoutMs: 12000,
+            nativeFetchText: fetchNativeHttpsText,
           });
           if (!alive || manualUpdateCheckedRef.current) return;
           if (result.status === "available" || result.status === "up_to_date") {
             setUpdateCheckResult(result);
+            if (result.status === "available" && result.sha256VerifiedAvailable) {
+              let skippedVer = "";
+              try {
+                skippedVer = localStorage.getItem("catlink.skipped_update_version.v1") || "";
+              } catch {
+                // ignore storage errors
+              }
+              if (skippedVer !== result.latestVersion) {
+                setUpdateModalOpen(true);
+              }
+            }
           }
         } catch {
           // silent background check never surfaces errors
         }
       })();
-    }, 6000);
+    }, 2500);
 
     return () => {
       alive = false;
@@ -521,7 +540,10 @@ export function App() {
       const result = await checkLatestRelease({
         platform: runtime.platform,
         currentVersion: runtime.version,
+        currentVersionCode: runtime.versionCode,
+        supportsWebOta: runtime.supportsWebOta,
         mirrorPrefix: effectiveMirror,
+        nativeFetchText: fetchNativeHttpsText,
       });
       setUpdateCheckResult(result);
     } finally {
@@ -547,21 +569,31 @@ export function App() {
       mirrorPrefixOverride !== undefined
         ? mirrorPrefixOverride
         : personalizationRef.current.update_mirror_prefix;
-    const downloadUrl = applyDownloadMirror(latest.asset.originalDownloadUrl, effectiveMirror);
+    const candidateUrls = buildCandidateDownloadUrls(
+      latest.asset.originalDownloadUrl,
+      effectiveMirror
+    );
+    const primaryUrl = candidateUrls[0] || latest.asset.downloadUrl;
     const versionTag = latest.tagName || `v${latest.latestVersion}`;
+    const isWebOta = latest.updateKind === "web_ota";
 
     setUpdateProgress({
       phase: "downloading",
       percent: 0,
       downloaded_bytes: 0,
       total_bytes: latest.asset.sizeBytes,
-      message: "正在连接下载通道并准备 SHA-256 安全校验…",
+      message: isWebOta
+        ? "正在高速下载轻量流量包并准备 SHA-256 校验…"
+        : "正在连接高速下载通道并准备 SHA-256 安全校验…",
     });
 
     const res = await startNativeSelfUpdate({
-      downloadUrl,
+      downloadUrl: primaryUrl,
+      downloadUrls: candidateUrls,
       expectedSha256: latest.asset.sha256,
+      expectedBytes: latest.asset.sizeBytes,
       versionTag,
+      updateKind: latest.updateKind,
     });
     if (!res.started) {
       setUpdateProgress({
@@ -2707,6 +2739,39 @@ export function App() {
           )}
         </div>
       </div>
+
+      {/* Mobile status-bar anti-bleed shield so scrolled cards never collide with OS clock/icons */}
+      <div
+        aria-hidden="true"
+        className="md:hidden fixed top-0 left-0 right-0 z-40 pointer-events-none"
+        style={{
+          height: "var(--catlink-safe-top, env(safe-area-inset-top, 0px))",
+          background:
+            "linear-gradient(180deg, rgba(var(--surface-rgb), 0.78) 0%, rgba(var(--surface-rgb), 0.35) 75%, rgba(var(--surface-rgb), 0) 100%)",
+          backdropFilter: "blur(10px)",
+          WebkitBackdropFilter: "blur(10px)",
+        }}
+      />
+
+      {/* Automatic Centered In-App Update Modal (Instant 1-Click Update / Lightweight Web OTA) */}
+      <UpdateModal
+        open={updateModalOpen}
+        appRuntimeInfo={appRuntimeInfo}
+        updateCheckResult={updateCheckResult}
+        updateProgress={updateProgress}
+        onStartSelfUpdate={() => handleStartSelfUpdate()}
+        onResumeAndroidInstall={handleResumeAndroidInstall}
+        onRemindLater={() => setUpdateModalOpen(false)}
+        onSkipVersion={(ver) => {
+          try {
+            localStorage.setItem("catlink.skipped_update_version.v1", ver);
+          } catch {
+            // ignore storage errors
+          }
+          setUpdateModalOpen(false);
+        }}
+        onDismissError={() => setUpdateProgress(null)}
+      />
     </div>
   );
 }

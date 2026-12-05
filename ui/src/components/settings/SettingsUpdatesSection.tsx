@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AppRuntimeInfo } from "../../api/platform";
@@ -24,6 +25,7 @@ import {
   type UpdateCheckResult,
   type UpdateProgressEvent,
 } from "../../utils/updater";
+import { MarkdownMessage } from "../MarkdownMessage";
 
 function formatSyncTimestamp(tsMs: number | null | undefined): string {
   if (!tsMs || tsMs <= 0) return "";
@@ -112,7 +114,9 @@ export function SettingsUpdatesSection({
     updateProgress !== null &&
     (updateProgress.phase === "downloading" ||
       updateProgress.phase === "verifying" ||
-      updateProgress.phase === "installing");
+      updateProgress.phase === "installing" ||
+      updateProgress.phase === "reloading");
+  const isWebOtaAvailable = updateCheckResult?.updateKind === "web_ota";
   const runtimePlatformBadge = getRuntimePlatformBadge(appRuntimeInfo);
   const mirrorDraftTrimmed = mirrorDraft.trim();
   const mirrorDraftValid = isValidMirrorPrefix(mirrorDraftTrimmed);
@@ -169,6 +173,15 @@ export function SettingsUpdatesSection({
                 >
                   v{appRuntimeInfo.version}
                 </span>
+                {appRuntimeInfo.webOtaVersion && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0"
+                    style={{ background: "rgba(16, 185, 129, 0.14)", color: "var(--ok)" }}
+                  >
+                    <Zap className="w-3 h-3 shrink-0" />
+                    <span>流量包热更生效中</span>
+                  </span>
+                )}
               </div>
               <div
                 className="text-[11.5px] flex items-center gap-1.5 flex-wrap"
@@ -262,21 +275,27 @@ export function SettingsUpdatesSection({
                 <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: "#8b5cf6" }} />
               ) : updateProgress.phase === "need_install_permission" ? (
                 <Shield className="w-4 h-4 shrink-0" style={{ color: "var(--warn)" }} />
-              ) : updateProgress.phase === "installing" ? (
+              ) : updateProgress.phase === "installing" || updateProgress.phase === "reloading" ? (
                 <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: "var(--ok)" }} />
               ) : (
                 <Download className="w-4 h-4 shrink-0 animate-bounce" style={{ color: "var(--accent)" }} />
               )}
               <span className="truncate">
                 {updateProgress.phase === "downloading"
-                  ? "正在下载安装包"
+                  ? isWebOtaAvailable
+                    ? "正在下载轻量流量包"
+                    : "正在应用内下载更新包"
                   : updateProgress.phase === "verifying"
                     ? "正在核验 SHA-256 指纹"
                     : updateProgress.phase === "need_install_permission"
                       ? "需要授予安装未知应用权限"
-                      : updateProgress.phase === "installing"
-                        ? "验签通过，正在拉起覆盖安装"
-                        : "自动更新未完成"}
+                      : updateProgress.phase === "reloading"
+                        ? "验签通过，正在 1 秒原地热刷新"
+                        : updateProgress.phase === "installing"
+                          ? appRuntimeInfo.platform === "tauri"
+                            ? "验签通过，正在自动替换并重启"
+                            : "验签通过，正在拉起覆盖安装"
+                          : "自动更新未完成"}
               </span>
             </div>
 
@@ -488,6 +507,15 @@ export function SettingsUpdatesSection({
                     }}
                   />
                   <span className="text-[14px] font-bold">发现新版本 v{updateCheckResult.latestVersion}</span>
+                  {isWebOtaAvailable && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                      style={{ background: "rgba(16, 185, 129, 0.16)", color: "var(--ok)" }}
+                    >
+                      <Zap className="w-3 h-3 shrink-0" />
+                      <span>流量包热更 · 免弹安装器</span>
+                    </span>
+                  )}
                   {updateCheckResult.asset && updateCheckResult.asset.sizeBytes > 0 && (
                     <span
                       className="px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums"
@@ -523,14 +551,17 @@ export function SettingsUpdatesSection({
             </div>
 
             <div
-              className="p-3 rounded-xl max-h-56 overflow-y-auto text-[12px] leading-relaxed whitespace-pre-wrap break-words selectable-text"
+              className="p-3.5 rounded-xl max-h-60 overflow-y-auto text-[12.5px] leading-relaxed selectable-text"
               style={{
                 background: "rgba(var(--surface-rgb), 0.56)",
                 border: "1px solid var(--border-subtle)",
                 color: "var(--text-primary)",
               }}
             >
-              {updateCheckResult.releaseNotes || "本次更新包含体验打磨与稳定性改进。"}
+              <MarkdownMessage
+                content={updateCheckResult.releaseNotes || "本次更新包含体验打磨与稳定性改进。"}
+                compact
+              />
             </div>
 
             {updateCheckResult.asset?.sha256 && (
@@ -562,10 +593,25 @@ export function SettingsUpdatesSection({
                     void onStartSelfUpdate(mirrorDraftValid ? mirrorDraftTrimmed : savedMirrorPrefix)
                   }
                   className="spring-btn max-w-full px-5 py-2 rounded-full text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
-                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  style={{
+                    background: isWebOtaAvailable
+                      ? "linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)"
+                      : "var(--accent)",
+                    color: "#ffffff",
+                  }}
                 >
-                  <Download className="w-4 h-4 shrink-0" />
-                  <span>{isUpdateBusy ? "正在更新中…" : "自动下载并更新"}</span>
+                  {isWebOtaAvailable ? (
+                    <Zap className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Download className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isUpdateBusy
+                      ? "正在更新中…"
+                      : isWebOtaAvailable
+                        ? "一键秒更流量包"
+                        : "应用内一键更新"}
+                  </span>
                 </button>
               ) : (
                 <a
@@ -601,7 +647,7 @@ export function SettingsUpdatesSection({
                 color: savedMirrorPrefix ? "var(--accent-strong)" : "var(--text-secondary)",
               }}
             >
-              {savedMirrorPrefix ? "已启用镜像加速" : "默认直连 GitHub"}
+              {savedMirrorPrefix ? "已启用自定义镜像" : "智能直连 + 自动高速切换"}
             </span>
           </div>
           <span className="opacity-70 shrink-0">
@@ -612,10 +658,10 @@ export function SettingsUpdatesSection({
         {mirrorExpanded && (
           <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
             <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              默认留空将直连 GitHub 官方下载通道；若国内网络下载较慢，可填入合法的{" "}
-              <code className="font-mono">https://</code> 镜像前缀（如{" "}
-              <code className="font-mono">https://ghfast.top/</code>
-              ），仅保存在本机，保存即生效。无论是否使用镜像，安装前都会强制验证官方 SHA-256 指纹。
+              默认留空会自动直连并在受阻时无感切换到内置高速加速通道；如需指定个人镜像，可填入合法的{" "}
+              <code className="font-mono">https://</code> 前缀（如{" "}
+              <code className="font-mono">https://gh-proxy.com/</code>
+              ），仅保存在本机。无论走哪条通道，安装前都会强制核验 SHA-256 指纹。
             </p>
 
             <div className="flex flex-col sm:flex-row gap-2">
@@ -623,7 +669,7 @@ export function SettingsUpdatesSection({
                 type="url"
                 value={mirrorDraft}
                 onChange={(e) => setMirrorDraft(e.target.value)}
-                placeholder="留空直连 GitHub，例如 https://ghfast.top/"
+                placeholder="留空自动选路，或填入 https://gh-proxy.com/"
                 className="flex-1 min-w-0 w-full px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12px] font-mono"
                 style={{
                   color: "var(--text-primary)",

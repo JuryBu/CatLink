@@ -31,7 +31,12 @@ interface AndroidBridge {
   openBatteryOptimizationSettings(): void;
   getPlatformInfo(): string;
   canInstallPackages?(): boolean;
+  fetchHttpsText?(urlsJson: string): string;
   startSelfUpdate?(downloadUrl: string, expectedSha256: string, versionTag: string): string;
+  startSelfUpdateMulti?(downloadUrlsJson: string, expectedSha256: string, versionTag: string): string;
+  startWebOtaUpdate?(downloadUrlsJson: string, expectedSha256: string, versionTag: string): string;
+  markWebOtaBootHealthy?(): boolean;
+  getWebOtaStatusJson?(): string;
   resumePendingApkInstall?(): string;
   readClipboardText?(): string;
   getNotificationSoundStyle?(): string;
@@ -71,12 +76,15 @@ export type DesktopTrayAction =
 export interface AppRuntimeInfo {
   platform: RuntimePlatform;
   version: string;
+  nativeVersion?: string;
+  webOtaVersion?: string;
   versionCode?: number;
   os?: string;
   arch?: string;
   sdk?: number;
   model?: string;
   canSelfUpdate: boolean;
+  supportsWebOta?: boolean;
 }
 
 export interface StartSelfUpdateResult {
@@ -242,20 +250,35 @@ export async function getAppRuntimeInfo(): Promise<AppRuntimeInfo> {
       const parsed = JSON.parse(raw) as {
         platform?: string;
         version?: string;
+        native_version?: string;
+        web_ota_version?: string;
         version_code?: number;
         sdk?: number;
         model?: string;
+        supports_web_ota?: boolean;
       };
+      const effectiveVer = normalizeVersionTag(parsed?.version || APP_FALLBACK_VERSION);
+      const nativeVer = parsed?.native_version
+        ? normalizeVersionTag(parsed.native_version)
+        : effectiveVer;
+      const otaVer = parsed?.web_ota_version ? normalizeVersionTag(parsed.web_ota_version) : "";
       return {
         platform: "android",
-        version: normalizeVersionTag(parsed?.version || APP_FALLBACK_VERSION),
+        version: effectiveVer,
+        nativeVersion: nativeVer,
+        webOtaVersion: otaVer || undefined,
         versionCode:
           typeof parsed?.version_code === "number" && Number.isFinite(parsed.version_code)
             ? parsed.version_code
             : undefined,
         sdk: typeof parsed?.sdk === "number" && Number.isFinite(parsed.sdk) ? parsed.sdk : undefined,
         model: typeof parsed?.model === "string" ? parsed.model : undefined,
-        canSelfUpdate: typeof window.CatLinkAndroid.startSelfUpdate === "function",
+        canSelfUpdate:
+          typeof window.CatLinkAndroid.startSelfUpdateMulti === "function" ||
+          typeof window.CatLinkAndroid.startSelfUpdate === "function",
+        supportsWebOta:
+          Boolean(parsed?.supports_web_ota) &&
+          typeof window.CatLinkAndroid.startWebOtaUpdate === "function",
       };
     } catch {
       return {
@@ -289,16 +312,70 @@ export function canAndroidInstallPackages(): boolean | null {
   return null;
 }
 
+export async function fetchNativeHttpsText(urls: string[]): Promise<string | null> {
+  const validUrls = urls.map((u) => u.trim()).filter((u) => /^https:\/\//i.test(u));
+  if (validUrls.length === 0) return null;
+
+  const platform = detectPlatform();
+  if (platform === "tauri") {
+    try {
+      const text = await tauriInvoke<string>("fetch_https_text", { urls: validUrls });
+      return typeof text === "string" && text.trim().length > 0 ? text : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (platform === "android" && typeof window.CatLinkAndroid?.fetchHttpsText === "function") {
+    try {
+      const raw = window.CatLinkAndroid.fetchHttpsText(JSON.stringify(validUrls));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { ok?: boolean; text?: string };
+      if (parsed?.ok && typeof parsed.text === "string" && parsed.text.trim().length > 0) {
+        return parsed.text;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export function markAndroidWebOtaHealthy(): boolean {
+  if (detectPlatform() === "android" && typeof window.CatLinkAndroid?.markWebOtaBootHealthy === "function") {
+    try {
+      return Boolean(window.CatLinkAndroid.markWebOtaBootHealthy());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function startNativeSelfUpdate(params: {
   downloadUrl: string;
+  downloadUrls?: string[];
   expectedSha256: string;
+  expectedBytes?: number;
   versionTag: string;
+  updateKind?: "web_ota" | "full_package";
 }): Promise<StartSelfUpdateResult> {
   const downloadUrl = params.downloadUrl.trim();
+  const candidateUrls = (
+    Array.isArray(params.downloadUrls) && params.downloadUrls.length > 0
+      ? params.downloadUrls
+      : [downloadUrl]
+  )
+    .map((u) => u.trim())
+    .filter((u) => /^https:\/\//i.test(u));
+  const primaryUrl = candidateUrls[0] || downloadUrl;
   const expectedSha256 = params.expectedSha256.trim().toLowerCase();
   const versionTag = params.versionTag.trim();
+  const updateKind = params.updateKind === "web_ota" ? "web_ota" : "full_package";
 
-  if (!/^https:\/\//i.test(downloadUrl)) {
+  if (!/^https:\/\//i.test(primaryUrl)) {
     return { started: false, error: "仅允许通过安全 HTTPS 链接下载更新包" };
   }
   if (!isValidSha256Hex(expectedSha256)) {
@@ -309,8 +386,13 @@ export async function startNativeSelfUpdate(params: {
   if (platform === "tauri") {
     try {
       await tauriInvoke("install_desktop_update", {
-        downloadUrl,
+        downloadUrl: primaryUrl,
+        downloadUrls: candidateUrls,
         expectedSha256,
+        expectedBytes:
+          typeof params.expectedBytes === "number" && params.expectedBytes > 0
+            ? Math.round(params.expectedBytes)
+            : undefined,
         versionTag,
       });
       return { started: true };
@@ -323,6 +405,46 @@ export async function startNativeSelfUpdate(params: {
   }
 
   if (platform === "android" && window.CatLinkAndroid) {
+    if (updateKind === "web_ota" && typeof window.CatLinkAndroid.startWebOtaUpdate === "function") {
+      try {
+        const raw = window.CatLinkAndroid.startWebOtaUpdate(
+          JSON.stringify(candidateUrls),
+          expectedSha256,
+          versionTag
+        );
+        const parsed = raw ? (JSON.parse(raw) as { started?: boolean; error?: string }) : null;
+        if (parsed && typeof parsed.started === "boolean") {
+          return { started: parsed.started, error: parsed.error };
+        }
+        return { started: true };
+      } catch (err) {
+        return {
+          started: false,
+          error: err instanceof Error ? err.message : "安卓轻量流量包热更新启动失败",
+        };
+      }
+    }
+
+    if (typeof window.CatLinkAndroid.startSelfUpdateMulti === "function") {
+      try {
+        const raw = window.CatLinkAndroid.startSelfUpdateMulti(
+          JSON.stringify(candidateUrls),
+          expectedSha256,
+          versionTag
+        );
+        const parsed = raw ? (JSON.parse(raw) as { started?: boolean; error?: string }) : null;
+        if (parsed && typeof parsed.started === "boolean") {
+          return { started: parsed.started, error: parsed.error };
+        }
+        return { started: true };
+      } catch (err) {
+        return {
+          started: false,
+          error: err instanceof Error ? err.message : "安卓端更新启动失败",
+        };
+      }
+    }
+
     if (typeof window.CatLinkAndroid.startSelfUpdate !== "function") {
       return {
         started: false,
@@ -330,7 +452,7 @@ export async function startNativeSelfUpdate(params: {
       };
     }
     try {
-      const raw = window.CatLinkAndroid.startSelfUpdate(downloadUrl, expectedSha256, versionTag);
+      const raw = window.CatLinkAndroid.startSelfUpdate(primaryUrl, expectedSha256, versionTag);
       const parsed = raw ? (JSON.parse(raw) as { started?: boolean; error?: string }) : null;
       if (parsed && typeof parsed.started === "boolean") {
         return { started: parsed.started, error: parsed.error };

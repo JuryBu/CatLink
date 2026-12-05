@@ -540,8 +540,8 @@ fn send_desktop_notification<R: Runtime>(
         .map_err(|e| format!("notification failed: {e}"))
 }
 
-fn validate_desktop_update_request(download_url: &str, expected_sha256: &str) -> Result<(String, String), String> {
-    let url = download_url.trim();
+fn validate_https_url(raw_url: &str) -> Result<String, String> {
+    let url = raw_url.trim();
     if !url.starts_with("https://") {
         return Err("更新下载地址必须使用 HTTPS 加密连接".to_string());
     }
@@ -553,11 +553,107 @@ fn validate_desktop_update_request(download_url: &str, expected_sha256: &str) ->
     if host_part.is_empty() || !host_part.contains('.') || host_part.contains('@') {
         return Err("更新下载域名格式无效".to_string());
     }
+    Ok(url.to_string())
+}
+
+fn validate_https_url_list(urls: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in urls {
+        if let Ok(clean) = validate_https_url(raw) {
+            if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&clean)) {
+                out.push(clean);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("缺少有效的 HTTPS 更新地址".to_string());
+    }
+    Ok(out)
+}
+
+fn validate_desktop_update_request(download_url: &str, expected_sha256: &str) -> Result<(String, String), String> {
+    let url = validate_https_url(download_url)?;
     let sha = expected_sha256.trim().to_ascii_lowercase();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("缺少有效的 64 位 SHA-256 校验码，为保障安全已拦截安装".to_string());
     }
-    Ok((url.to_string(), sha))
+    Ok((url, sha))
+}
+
+#[tauri::command]
+async fn fetch_https_text(urls: Vec<String>) -> Result<String, String> {
+    let candidates = validate_https_url_list(&urls)?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = candidates;
+        return Err("当前仅支持 Windows 原生安全拉取".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+        let mut last_err = String::from("所有候选更新通道均无法连接");
+        for url in candidates {
+            let dl_url = url.clone();
+            let curl_res = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("curl.exe")
+                    .args([
+                        "--fail",
+                        "--location",
+                        "--silent",
+                        "--show-error",
+                        "--connect-timeout",
+                        "8",
+                        "--max-time",
+                        "18",
+                        "--max-filesize",
+                        "2097152",
+                        "--proto",
+                        "=https",
+                        "--proto-redir",
+                        "=https",
+                        "-H",
+                        "Accept: application/vnd.github+json, application/json, text/plain, */*",
+                        "-H",
+                        "User-Agent: CatLink-Desktop-Updater",
+                        "--",
+                    ])
+                    .arg(&dl_url)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+            })
+            .await
+            .map_err(|e| format!("网络拉取线程异常：{e}"))?;
+
+            match curl_res {
+                Ok(out) if out.status.success() && out.stdout.len() <= MAX_TEXT_BYTES => {
+                    if let Ok(text) = String::from_utf8(out.stdout) {
+                        if !text.trim().is_empty() {
+                            return Ok(text);
+                        }
+                    }
+                    last_err = "响应文本编码无效".to_string();
+                }
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    last_err = if msg.is_empty() {
+                        format!("拉取失败（退出码 {:?}）", out.status.code())
+                    } else {
+                        msg
+                    };
+                }
+                Err(e) => {
+                    last_err = format!("启动系统网络组件失败：{e}");
+                }
+            }
+        }
+        Err(last_err)
+    }
 }
 
 fn constant_time_hex_eq(a: &str, b: &str) -> bool {
@@ -729,11 +825,18 @@ fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) 
 async fn install_desktop_update<R: Runtime>(
     app: AppHandle<R>,
     download_url: String,
+    download_urls: Option<Vec<String>>,
     expected_sha256: String,
     expected_bytes: Option<u64>,
     version_tag: Option<String>,
 ) -> Result<(), String> {
-    let (url, sha_lower) = validate_desktop_update_request(&download_url, &expected_sha256)?;
+    let (primary_url, sha_lower) = validate_desktop_update_request(&download_url, &expected_sha256)?;
+    let mut raw_list = Vec::new();
+    if let Some(extra) = download_urls {
+        raw_list.extend(extra);
+    }
+    raw_list.push(primary_url);
+    let candidate_urls = validate_https_url_list(&raw_list)?;
     if UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -744,7 +847,7 @@ async fn install_desktop_update<R: Runtime>(
     let result: Result<(), String> = async {
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (&app, &url, &sha_lower, &expected_bytes, &version_tag);
+            let _ = (&app, &candidate_urls, &sha_lower, &expected_bytes, &version_tag);
             return Err("当前仅 Windows 桌面端支持原地自动热替换更新".to_string());
         }
 
@@ -767,115 +870,144 @@ async fn install_desktop_update<R: Runtime>(
 
             let total_hint = expected_bytes.unwrap_or(0);
             let label = version_tag.unwrap_or_else(|| "最新版本".to_string());
-            emit_update_progress(
-                &app,
-                "downloading",
-                2,
-                0,
-                total_hint,
-                format!("正在后台下载 {label} 安装包..."),
-            );
+            let total_channels = candidate_urls.len();
+            let mut last_download_err = String::from("所有更新下载通道均失败");
+            let mut verified_final_size: Option<u64> = None;
 
-            let download_done = std::sync::Arc::new(AtomicBool::new(false));
-            let poller_done = download_done.clone();
-            let poller_app = app.clone();
-            let poller_staged = staged_exe.clone();
-            let poller_label = label.clone();
-            let poller_handle = std::thread::spawn(move || {
-                while !poller_done.load(Ordering::Relaxed) {
-                    if let Ok(meta) = fs::metadata(&poller_staged) {
-                        let dl = meta.len();
-                        let pct = if total_hint > 0 {
-                            ((dl.saturating_mul(92)) / total_hint).min(92) as u8
-                        } else {
-                            ((dl / (80 * 1024)).min(88) as u8).max(4)
-                        };
-                        emit_update_progress(
-                            &poller_app,
-                            "downloading",
-                            pct,
-                            dl,
-                            total_hint,
-                            format!("正在下载 {poller_label}..."),
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            });
-
-            let dl_url = url.clone();
-            let dl_target = staged_exe.clone();
-            let curl_res = tokio::task::spawn_blocking(move || {
-                std::process::Command::new("curl.exe")
-                    .args([
-                        "--fail",
-                        "--location",
-                        "--silent",
-                        "--show-error",
-                        "--connect-timeout",
-                        "20",
-                        "--max-time",
-                        "240",
-                        "--max-filesize",
-                        &MAX_DESKTOP_UPDATE_BYTES.to_string(),
-                        "--proto",
-                        "=https",
-                        "--proto-redir",
-                        "=https",
-                        "-o",
-                    ])
-                    .arg(&dl_target)
-                    .arg("--")
-                    .arg(&dl_url)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-            })
-            .await
-            .map_err(|e| format!("下载线程异常：{e}"))?;
-
-            download_done.store(true, Ordering::Relaxed);
-            let _ = poller_handle.join();
-
-            let output = match curl_res {
-                Ok(out) => out,
-                Err(e) => {
-                    let _ = fs::remove_file(&staged_exe);
-                    return Err(format!("启动系统下载组件失败：{e}"));
-                }
-            };
-            if !output.status.success() {
+            for (idx, dl_url) in candidate_urls.iter().enumerate() {
                 let _ = fs::remove_file(&staged_exe);
-                let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(if err_msg.is_empty() {
-                    format!("下载更新包失败（退出码 {:?}）", output.status.code())
+                let channel_note = if idx == 0 {
+                    format!("正在后台下载 {label} 安装包...")
                 } else {
-                    format!("下载更新包失败：{err_msg}")
+                    format!("前序通道连接较慢，已自动切换高速通道 ({}/{total_channels}) 下载 {label}...", idx + 1)
+                };
+                emit_update_progress(
+                    &app,
+                    "downloading",
+                    2,
+                    0,
+                    total_hint,
+                    channel_note,
+                );
+
+                let download_done = std::sync::Arc::new(AtomicBool::new(false));
+                let poller_done = download_done.clone();
+                let poller_app = app.clone();
+                let poller_staged = staged_exe.clone();
+                let poller_label = label.clone();
+                let poller_idx = idx;
+                let poller_handle = std::thread::spawn(move || {
+                    while !poller_done.load(Ordering::Relaxed) {
+                        if let Ok(meta) = fs::metadata(&poller_staged) {
+                            let dl = meta.len();
+                            let pct = if total_hint > 0 {
+                                ((dl.saturating_mul(92)) / total_hint).min(92) as u8
+                            } else {
+                                ((dl / (80 * 1024)).min(88) as u8).max(4)
+                            };
+                            let msg = if poller_idx == 0 {
+                                format!("正在下载 {poller_label}...")
+                            } else {
+                                format!("正在通过高速通道 ({}/{total_channels}) 下载 {poller_label}...", poller_idx + 1)
+                            };
+                            emit_update_progress(
+                                &poller_app,
+                                "downloading",
+                                pct,
+                                dl,
+                                total_hint,
+                                msg,
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
                 });
+
+                let dl_url_owned = dl_url.clone();
+                let dl_target = staged_exe.clone();
+                let curl_res = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new("curl.exe")
+                        .args([
+                            "--fail",
+                            "--location",
+                            "--silent",
+                            "--show-error",
+                            "--connect-timeout",
+                            "8",
+                            "--max-time",
+                            "120",
+                            "--max-filesize",
+                            &MAX_DESKTOP_UPDATE_BYTES.to_string(),
+                            "--proto",
+                            "=https",
+                            "--proto-redir",
+                            "=https",
+                            "-o",
+                        ])
+                        .arg(&dl_target)
+                        .arg("--")
+                        .arg(&dl_url_owned)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                })
+                .await
+                .map_err(|e| format!("下载线程异常：{e}"))?;
+
+                download_done.store(true, Ordering::Relaxed);
+                let _ = poller_handle.join();
+
+                let output = match curl_res {
+                    Ok(out) => out,
+                    Err(e) => {
+                        let _ = fs::remove_file(&staged_exe);
+                        last_download_err = format!("启动系统下载组件失败：{e}");
+                        continue;
+                    }
+                };
+                if !output.status.success() {
+                    let _ = fs::remove_file(&staged_exe);
+                    let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    last_download_err = if err_msg.is_empty() {
+                        format!("下载更新包失败（退出码 {:?}）", output.status.code())
+                    } else {
+                        format!("下载更新包失败：{err_msg}")
+                    };
+                    continue;
+                }
+
+                emit_update_progress(
+                    &app,
+                    "verifying",
+                    95,
+                    total_hint,
+                    total_hint,
+                    "下载完成，正在核验 PE 文件头与 SHA-256 完整性...",
+                );
+
+                let verify_path = staged_exe.clone();
+                let verify_sha = sha_lower.clone();
+                let verified_size = tokio::task::spawn_blocking(move || {
+                    verify_pe_and_sha256(&verify_path, &verify_sha)
+                })
+                .await
+                .map_err(|e| format!("校验线程异常：{e}"))?;
+
+                match verified_size {
+                    Ok(sz) => {
+                        verified_final_size = Some(sz);
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_file(&staged_exe);
+                        last_download_err = err;
+                        continue;
+                    }
+                }
             }
 
-            emit_update_progress(
-                &app,
-                "verifying",
-                95,
-                total_hint,
-                total_hint,
-                "下载完成，正在核验 PE 文件头与 SHA-256 完整性...",
-            );
-
-            let verify_path = staged_exe.clone();
-            let verify_sha = sha_lower.clone();
-            let verified_size = tokio::task::spawn_blocking(move || {
-                verify_pe_and_sha256(&verify_path, &verify_sha)
-            })
-            .await
-            .map_err(|e| format!("校验线程异常：{e}"))?;
-
-            let final_size = match verified_size {
-                Ok(sz) => sz,
-                Err(err) => {
-                    let _ = fs::remove_file(&staged_exe);
-                    return Err(err);
-                }
+            let final_size = match verified_final_size {
+                Some(sz) => sz,
+                None => return Err(last_download_err),
             };
 
             emit_update_progress(
@@ -1019,6 +1151,7 @@ pub fn run() {
             save_user_config,
             read_local_gateway_bootstrap,
             send_desktop_notification,
+            fetch_https_text,
             install_desktop_update
         ])
         .run(tauri::generate_context!())
@@ -1077,6 +1210,14 @@ mod tests {
             &valid_sha
         )
         .is_err());
+        let list = validate_https_url_list(&[
+            "http://insecure.example/a".to_string(),
+            "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-desktop.exe".to_string(),
+            "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-desktop.exe".to_string(),
+            "https://gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-desktop.exe".to_string(),
+        ])
+        .expect("should keep deduplicated valid https urls");
+        assert_eq!(list.len(), 2);
     }
 
     #[test]

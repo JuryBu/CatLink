@@ -42,11 +42,25 @@ jobs:
           pnpm test:ui
           pnpm build
 
+      - name: Package lightweight Web OTA bundle (catlink-web-bundle.zip)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd ui/dist && zip -r -9 ../../catlink-web-bundle.zip .)
+          ls -lh catlink-web-bundle.zip
+
       - name: Upload frontend dist
         uses: actions/upload-artifact@v4
         with:
           name: release-ui-dist
           path: ui/dist
+          retention-days: 1
+
+      - name: Upload Web OTA bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-bundle
+          path: catlink-web-bundle.zip
           retention-days: 1
 
   build-windows:
@@ -198,13 +212,52 @@ jobs:
           name: release-android-apk
           path: release-assets
 
-      - name: Compute SHA256SUMS.txt
+      - name: Download Web OTA bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-web-bundle
+          path: release-assets
+
+      - name: Compute SHA256SUMS.txt and catlink-manifest.json
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+          fi
+          export RELEASE_TAG="$TAG"
           cd release-assets
-          sha256sum catlink-desktop.exe catlink-android-arm64-v8a-release.apk > SHA256SUMS.txt
+          sha256sum catlink-desktop.exe catlink-android-arm64-v8a-release.apk catlink-web-bundle.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const compat = JSON.parse(fs.readFileSync("../scripts/ota-compat.json", "utf8"));
+            const pkg = JSON.parse(fs.readFileSync("../package.json", "utf8"));
+            const gradle = fs.readFileSync("../android/app/build.gradle.kts", "utf8");
+            const vcMatch = gradle.match(/versionCode\s*=\s*(\d+)/);
+            const androidVersionCode = vcMatch ? Number(vcMatch[1]) : Number(compat.min_android_version_code || 1);
+            const info = (name) => {
+              const buf = fs.readFileSync(name);
+              return { name, size: buf.length, sha256: crypto.createHash("sha256").update(buf).digest("hex") };
+            };
+            const manifest = {
+              schema_version: 1,
+              version: String(pkg.version || "").replace(/^v/i, ""),
+              tag: process.env.RELEASE_TAG || ("v" + pkg.version),
+              min_android_version_code: Number(compat.min_android_version_code || androidVersionCode),
+              min_desktop_version: String(compat.min_desktop_version || pkg.version),
+              web_bundle: info("catlink-web-bundle.zip"),
+              android_apk: { ...info("catlink-android-arm64-v8a-release.apk"), version_code: androidVersionCode },
+              desktop_exe: info("catlink-desktop.exe"),
+              generated_at: new Date().toISOString()
+            };
+            fs.writeFileSync("catlink-manifest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          '
+          cat catlink-manifest.json
 
       - name: Create or update GitHub Release
         shell: bash
@@ -225,12 +278,16 @@ jobs:
             gh release upload "$TAG" \
               release-assets/catlink-desktop.exe \
               release-assets/catlink-android-arm64-v8a-release.apk \
+              release-assets/catlink-web-bundle.zip \
+              release-assets/catlink-manifest.json \
               release-assets/SHA256SUMS.txt \
               --clobber
           else
             gh release create "$TAG" \
               release-assets/catlink-desktop.exe \
               release-assets/catlink-android-arm64-v8a-release.apk \
+              release-assets/catlink-web-bundle.zip \
+              release-assets/catlink-manifest.json \
               release-assets/SHA256SUMS.txt \
               --title "CatLink ${TAG}" \
               --generate-notes

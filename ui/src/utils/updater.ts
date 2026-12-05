@@ -1,15 +1,27 @@
-export const APP_FALLBACK_VERSION = "0.3.1";
+export const APP_FALLBACK_VERSION = "0.3.2";
 export const GITHUB_OWNER_REPO = "JuryBu/CatLink";
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_OWNER_REPO}/releases/latest`;
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER_REPO}/releases`;
 
+/**
+ * Verified HTTPS acceleration prefixes used automatically as fallback channels
+ * when direct GitHub connections are slow or blocked. Every downloaded artifact
+ * is still verified byte-for-byte with constant-time SHA-256 before install.
+ */
+export const DEFAULT_FALLBACK_MIRRORS: readonly string[] = [
+  "https://gh-proxy.com/",
+  "https://edgeone.gh-proxy.com/",
+];
+
 export type UpdateRuntimePlatform = "tauri" | "android" | "web";
+export type UpdatePackageKind = "web_ota" | "full_package";
 
 export type UpdateProgressPhase =
   | "downloading"
   | "verifying"
   | "need_install_permission"
   | "installing"
+  | "reloading"
   | "error";
 
 export interface UpdateProgressEvent {
@@ -25,6 +37,7 @@ export interface UpdateAssetInfo {
   sizeBytes: number;
   originalDownloadUrl: string;
   downloadUrl: string;
+  candidateUrls: string[];
   sha256: string;
 }
 
@@ -37,7 +50,10 @@ export interface UpdateCheckResult {
   releaseNotes?: string;
   publishedAt?: string;
   releaseUrl?: string;
+  updateKind?: UpdatePackageKind;
   asset?: UpdateAssetInfo;
+  fullPackageAsset?: UpdateAssetInfo;
+  webBundleAsset?: UpdateAssetInfo;
   sha256VerifiedAvailable?: boolean;
   message: string;
   checkedAtMs?: number;
@@ -46,9 +62,16 @@ export interface UpdateCheckResult {
 export interface CheckLatestReleaseOptions {
   platform: UpdateRuntimePlatform;
   currentVersion: string;
+  currentVersionCode?: number;
+  supportsWebOta?: boolean;
   mirrorPrefix?: string | null;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /**
+   * Optional CORS-free native HTTPS text fetcher (Tauri Rust / Android OkHttp).
+   * Receives candidate URLs in priority order and returns response text or null.
+   */
+  nativeFetchText?: (urls: string[]) => Promise<string | null>;
 }
 
 interface ParsedSemver {
@@ -62,6 +85,7 @@ interface GithubReleaseAsset {
   name?: string;
   browser_download_url?: string;
   size?: number;
+  digest?: string | null;
 }
 
 interface GithubReleaseResponse {
@@ -73,11 +97,22 @@ interface GithubReleaseResponse {
   assets?: GithubReleaseAsset[];
 }
 
+interface CatLinkReleaseManifest {
+  schema_version?: number;
+  version?: string;
+  min_android_version_code?: number;
+  min_desktop_version?: string;
+  web_bundle?: { name?: string; size?: number; sha256?: string };
+  android_apk?: { name?: string; version_code?: number; size?: number; sha256?: string };
+  desktop_exe?: { name?: string; size?: number; sha256?: string };
+}
+
 const VALID_UPDATE_PHASES = new Set<UpdateProgressPhase>([
   "downloading",
   "verifying",
   "need_install_permission",
   "installing",
+  "reloading",
   "error",
 ]);
 
@@ -131,7 +166,6 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
   if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
   if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
 
-  // Release version is strictly greater than prerelease of the same core tuple
   const aHasPre = pa.prerelease.length > 0;
   const bHasPre = pb.prerelease.length > 0;
   if (!aHasPre && !bHasPre) return 0;
@@ -198,8 +232,17 @@ export function isValidSha256Hex(raw: string | null | undefined): boolean {
 }
 
 /**
+ * Parse GitHub API asset.digest field (e.g. "sha256:abcd...").
+ */
+export function parseGithubAssetDigest(digest: string | null | undefined): string {
+  if (!digest || typeof digest !== "string") return "";
+  const cleaned = digest.trim().replace(/^sha256:/i, "").trim().toLowerCase();
+  return isValidSha256Hex(cleaned) ? cleaned : "";
+}
+
+/**
  * Validate whether an optional download mirror prefix is a safe HTTPS prefix.
- * Empty / whitespace-only values are considered valid ("direct connection").
+ * Empty / whitespace-only values are considered valid ("direct + auto fallback").
  */
 export function isValidMirrorPrefix(mirrorPrefix?: string | null): boolean {
   const trimmed = String(mirrorPrefix ?? "").trim();
@@ -242,6 +285,39 @@ export function applyDownloadMirror(
   return `${normalizedPrefix}${cleanOriginal}`;
 }
 
+/**
+ * Build prioritized, deduplicated HTTPS candidate URLs for resilient downloads:
+ * - If user configured a custom mirror: [userMirror, direct, ...defaultFallbackMirrors]
+ * - Otherwise: [direct, ...defaultFallbackMirrors]
+ */
+export function buildCandidateDownloadUrls(
+  originalUrl: string,
+  mirrorPrefix?: string | null,
+  fallbackMirrors: readonly string[] = DEFAULT_FALLBACK_MIRRORS
+): string[] {
+  const cleanOriginal = String(originalUrl ?? "").trim();
+  if (!cleanOriginal || !/^https:\/\//i.test(cleanOriginal)) return [];
+
+  const list: string[] = [];
+  const pushUnique = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (!trimmed || !/^https:\/\//i.test(trimmed)) return;
+    if (!list.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) {
+      list.push(trimmed);
+    }
+  };
+
+  const userMirror = String(mirrorPrefix ?? "").trim();
+  if (userMirror && isValidMirrorPrefix(userMirror)) {
+    pushUnique(applyDownloadMirror(cleanOriginal, userMirror));
+  }
+  pushUnique(cleanOriginal);
+  for (const fallback of fallbackMirrors) {
+    pushUnique(applyDownloadMirror(cleanOriginal, fallback));
+  }
+  return list;
+}
+
 export function normalizeUpdateProgress(raw: unknown): UpdateProgressEvent | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -274,7 +350,10 @@ function selectPlatformAsset(
   platform: UpdateRuntimePlatform
 ): GithubReleaseAsset | null {
   const valid = assets.filter(
-    (a) => typeof a?.name === "string" && typeof a?.browser_download_url === "string" && a.browser_download_url.trim().length > 0
+    (a) =>
+      typeof a?.name === "string" &&
+      typeof a?.browser_download_url === "string" &&
+      a.browser_download_url.trim().length > 0
   );
 
   if (platform === "tauri") {
@@ -294,6 +373,22 @@ function selectPlatformAsset(
   }
 
   return null;
+}
+
+function findAssetByExactName(
+  assets: GithubReleaseAsset[],
+  expectedName: string
+): GithubReleaseAsset | null {
+  const lower = expectedName.toLowerCase();
+  return (
+    assets.find(
+      (a) =>
+        typeof a?.name === "string" &&
+        a.name.trim().toLowerCase() === lower &&
+        typeof a.browser_download_url === "string" &&
+        a.browser_download_url.trim().length > 0
+    ) ?? null
+  );
 }
 
 function lookupSha256ForAsset(
@@ -323,116 +418,278 @@ async function fetchWithTimeout(
   }
 }
 
+async function fetchTextResilient(
+  urls: string[],
+  timeoutMs: number,
+  fetchImpl: typeof fetch,
+  nativeFetchText?: (urls: string[]) => Promise<string | null>
+): Promise<string | null> {
+  if (urls.length === 0) return null;
+
+  if (nativeFetchText) {
+    try {
+      const nativeText = await nativeFetchText(urls);
+      if (nativeText && nativeText.trim().length > 0) {
+        return nativeText;
+      }
+    } catch {
+      // Fallback to browser fetch below
+    }
+  }
+
+  const perCandidateTimeout = Math.min(timeoutMs, 8000);
+  for (const candidateUrl of urls) {
+    try {
+      const resp = await fetchWithTimeout(
+        fetchImpl,
+        candidateUrl,
+        { method: "GET" },
+        perCandidateTimeout
+      );
+      if (!resp.ok) continue;
+      const txt = await resp.text();
+      if (txt && txt.trim().length > 0) {
+        return txt;
+      }
+    } catch {
+      // Try next mirror / fallback URL (handles CORS on github release redirects too)
+    }
+  }
+  return null;
+}
+
 export async function checkLatestRelease(
   options: CheckLatestReleaseOptions
 ): Promise<UpdateCheckResult> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs =
-    typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : 15000;
+    typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : 12000;
   const currentVersion = normalizeVersionTag(options.currentVersion);
 
   try {
-    const resp = await fetchWithTimeout(
-      fetchImpl,
-      GITHUB_LATEST_RELEASE_API,
-      {
-        method: "GET",
-        headers: {
-          Accept: "application/vnd.github+json",
-        },
-      },
-      timeoutMs
-    );
+    let release: GithubReleaseResponse | null = null;
+    let lastHttpErrorStatus: number | null = null;
+    let lastRateRemaining: string | null = null;
 
-    if (resp.status === 404) {
-      return {
-        status: "up_to_date",
-        currentVersion,
-        latestVersion: currentVersion,
-        releaseUrl: GITHUB_RELEASES_PAGE_URL,
-        message: "当前已是最新开发版，待新版本发布后可在此一键自动更新",
-        checkedAtMs: Date.now(),
-      };
+    try {
+      const resp = await fetchWithTimeout(
+        fetchImpl,
+        GITHUB_LATEST_RELEASE_API,
+        {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+          },
+        },
+        Math.min(timeoutMs, 10000)
+      );
+
+      if (resp.status === 404) {
+        return {
+          status: "up_to_date",
+          currentVersion,
+          latestVersion: currentVersion,
+          releaseUrl: GITHUB_RELEASES_PAGE_URL,
+          message: "当前已是最新开发版，待新版本发布后可在此一键自动更新",
+          checkedAtMs: Date.now(),
+        };
+      }
+
+      if (resp.ok) {
+        release = (await resp.json()) as GithubReleaseResponse;
+      } else {
+        lastHttpErrorStatus = resp.status;
+        lastRateRemaining = resp.headers?.get?.("x-ratelimit-remaining") ?? null;
+      }
+    } catch {
+      // Fall through to native CORS-free fetcher if available
     }
 
-    if (!resp.ok) {
-      const rateRemaining = resp.headers?.get?.("x-ratelimit-remaining");
-      const msg =
-        resp.status === 403 && rateRemaining === "0"
-          ? "GitHub 版本接口请求过于频繁，请稍后再试"
-          : `检查更新失败（GitHub 返回 HTTP ${resp.status}），请稍后重试`;
+    if (!release && options.nativeFetchText) {
+      try {
+        const rawJson = await options.nativeFetchText([GITHUB_LATEST_RELEASE_API]);
+        if (rawJson) {
+          release = JSON.parse(rawJson) as GithubReleaseResponse;
+        }
+      } catch {
+        // Ignore parse/network error and report below
+      }
+    }
+
+    if (!release) {
+      if (lastHttpErrorStatus !== null) {
+        const msg =
+          lastHttpErrorStatus === 403 && lastRateRemaining === "0"
+            ? "GitHub 版本接口请求过于频繁，请稍后再试"
+            : `检查更新失败（GitHub 返回 HTTP ${lastHttpErrorStatus}），请稍后重试`;
+        return {
+          status: "error",
+          currentVersion,
+          latestVersion: currentVersion,
+          releaseUrl: GITHUB_RELEASES_PAGE_URL,
+          message: msg,
+          checkedAtMs: Date.now(),
+        };
+      }
       return {
         status: "error",
         currentVersion,
         latestVersion: currentVersion,
         releaseUrl: GITHUB_RELEASES_PAGE_URL,
-        message: msg,
+        message: "连接版本服务器超时，请检查网络或稍后重试",
         checkedAtMs: Date.now(),
       };
     }
 
-    const release = (await resp.json()) as GithubReleaseResponse;
     const tagName = String(release.tag_name ?? "").trim();
     const latestVersion = normalizeVersionTag(tagName || currentVersion);
     const releaseNotes = typeof release.body === "string" ? release.body.trim() : "";
     const publishedAt = typeof release.published_at === "string" ? release.published_at : undefined;
     const rawHtmlUrl = typeof release.html_url === "string" ? release.html_url.trim() : "";
     const releaseUrl = /^https:\/\//i.test(rawHtmlUrl) ? rawHtmlUrl : GITHUB_RELEASES_PAGE_URL;
-    const releaseName = typeof release.name === "string" && release.name.trim() ? release.name.trim() : tagName || `v${latestVersion}`;
+    const releaseName =
+      typeof release.name === "string" && release.name.trim()
+        ? release.name.trim()
+        : tagName || `v${latestVersion}`;
     const assets = Array.isArray(release.assets) ? release.assets : [];
 
     const hasNewer = compareSemver(latestVersion, currentVersion) > 0;
     const targetAsset = selectPlatformAsset(assets, options.platform);
-    const shaAsset =
-      assets.find(
-        (a) =>
-          typeof a?.name === "string" &&
-          a.name.trim().toLowerCase() === "sha256sums.txt" &&
-          typeof a.browser_download_url === "string" &&
-          a.browser_download_url.trim().length > 0
-      ) ?? null;
+    const webBundleRaw = findAssetByExactName(assets, "catlink-web-bundle.zip");
+    const manifestRaw = findAssetByExactName(assets, "catlink-manifest.json");
+    const shaAsset = findAssetByExactName(assets, "SHA256SUMS.txt");
 
-    let resolvedAsset: UpdateAssetInfo | undefined;
-    let sha256VerifiedAvailable = false;
+    // Step 1: Parse authoritative SHA-256 directly from GitHub API asset.digest (ZERO CORS!)
+    let targetSha = parseGithubAssetDigest(targetAsset?.digest);
+    let webBundleSha = parseGithubAssetDigest(webBundleRaw?.digest);
 
-    if (targetAsset && targetAsset.name && targetAsset.browser_download_url) {
-      const originalDownloadUrl = targetAsset.browser_download_url.trim();
-      const mirroredDownloadUrl = applyDownloadMirror(originalDownloadUrl, options.mirrorPrefix);
-      let expectedSha256 = "";
-
-      if (hasNewer && shaAsset?.browser_download_url) {
-        const rawShaUrl = shaAsset.browser_download_url.trim();
-        const shaUrlsToTry = [applyDownloadMirror(rawShaUrl, options.mirrorPrefix)];
-        if (shaUrlsToTry[0] !== rawShaUrl) {
-          shaUrlsToTry.push(rawShaUrl);
+    // Step 2: Fetch optional catlink-manifest.json when newer & web OTA might apply
+    let manifest: CatLinkReleaseManifest | null = null;
+    if (
+      hasNewer &&
+      options.platform === "android" &&
+      options.supportsWebOta &&
+      webBundleRaw?.browser_download_url &&
+      manifestRaw?.browser_download_url
+    ) {
+      const manifestUrls = buildCandidateDownloadUrls(
+        manifestRaw.browser_download_url,
+        options.mirrorPrefix
+      );
+      // For browser fetch without nativeFetchText, prefer CORS-friendly mirrors first
+      const orderedManifestUrls = options.nativeFetchText
+        ? manifestUrls
+        : [...manifestUrls.filter((u) => !u.startsWith("https://github.com/")), ...manifestUrls.filter((u) => u.startsWith("https://github.com/"))];
+      const manifestText = await fetchTextResilient(
+        orderedManifestUrls,
+        timeoutMs,
+        fetchImpl,
+        options.nativeFetchText
+      );
+      if (manifestText) {
+        try {
+          manifest = JSON.parse(manifestText) as CatLinkReleaseManifest;
+          if (!isValidSha256Hex(webBundleSha) && isValidSha256Hex(manifest.web_bundle?.sha256)) {
+            webBundleSha = manifest.web_bundle!.sha256!.trim().toLowerCase();
+          }
+          if (!isValidSha256Hex(targetSha) && isValidSha256Hex(manifest.android_apk?.sha256)) {
+            targetSha = manifest.android_apk!.sha256!.trim().toLowerCase();
+          }
+        } catch {
+          manifest = null;
         }
+      }
+    }
 
-        for (const candidateUrl of shaUrlsToTry) {
-          try {
-            const shaResp = await fetchWithTimeout(fetchImpl, candidateUrl, { method: "GET" }, timeoutMs);
-            if (!shaResp.ok) continue;
-            const shaText = await shaResp.text();
-            const sums = parseSha256Sums(shaText);
-            const matched = lookupSha256ForAsset(sums, targetAsset.name);
-            if (isValidSha256Hex(matched)) {
-              expectedSha256 = matched.toLowerCase();
-              break;
-            }
-          } catch {
-            // Try fallback URL if mirror timed out or failed
+    // Step 3: Fallback to SHA256SUMS.txt ONLY if asset.digest and manifest didn't already provide SHA-256
+    if (
+      hasNewer &&
+      targetAsset?.name &&
+      !isValidSha256Hex(targetSha) &&
+      shaAsset?.browser_download_url
+    ) {
+      const rawShaUrls = buildCandidateDownloadUrls(
+        shaAsset.browser_download_url,
+        options.mirrorPrefix
+      );
+      // In browser WebView without native bridge, try CORS-enabled mirrors before github.com redirect
+      const orderedShaUrls = options.nativeFetchText
+        ? rawShaUrls
+        : [...rawShaUrls.filter((u) => !u.startsWith("https://github.com/")), ...rawShaUrls.filter((u) => u.startsWith("https://github.com/"))];
+      const shaText = await fetchTextResilient(
+        orderedShaUrls,
+        timeoutMs,
+        fetchImpl,
+        options.nativeFetchText
+      );
+      if (shaText) {
+        const sums = parseSha256Sums(shaText);
+        const matched = lookupSha256ForAsset(sums, targetAsset.name);
+        if (isValidSha256Hex(matched)) {
+          targetSha = matched.toLowerCase();
+        }
+        if (webBundleRaw?.name && !isValidSha256Hex(webBundleSha)) {
+          const matchedWeb = lookupSha256ForAsset(sums, webBundleRaw.name);
+          if (isValidSha256Hex(matchedWeb)) {
+            webBundleSha = matchedWeb.toLowerCase();
           }
         }
       }
+    }
 
-      sha256VerifiedAvailable = isValidSha256Hex(expectedSha256);
-      resolvedAsset = {
+    let fullPackageAsset: UpdateAssetInfo | undefined;
+    if (targetAsset?.name && targetAsset.browser_download_url) {
+      const originalDownloadUrl = targetAsset.browser_download_url.trim();
+      const candidateUrls = buildCandidateDownloadUrls(originalDownloadUrl, options.mirrorPrefix);
+      fullPackageAsset = {
         name: targetAsset.name,
-        sizeBytes: typeof targetAsset.size === "number" && Number.isFinite(targetAsset.size) ? targetAsset.size : 0,
+        sizeBytes:
+          typeof targetAsset.size === "number" && Number.isFinite(targetAsset.size)
+            ? targetAsset.size
+            : 0,
         originalDownloadUrl,
-        downloadUrl: mirroredDownloadUrl,
-        sha256: expectedSha256,
+        downloadUrl: candidateUrls[0] || originalDownloadUrl,
+        candidateUrls,
+        sha256: isValidSha256Hex(targetSha) ? targetSha : "",
       };
     }
+
+    let webBundleAsset: UpdateAssetInfo | undefined;
+    if (webBundleRaw?.name && webBundleRaw.browser_download_url && isValidSha256Hex(webBundleSha)) {
+      const originalDownloadUrl = webBundleRaw.browser_download_url.trim();
+      const candidateUrls = buildCandidateDownloadUrls(originalDownloadUrl, options.mirrorPrefix);
+      webBundleAsset = {
+        name: webBundleRaw.name,
+        sizeBytes:
+          typeof webBundleRaw.size === "number" && Number.isFinite(webBundleRaw.size)
+            ? webBundleRaw.size
+            : 0,
+        originalDownloadUrl,
+        downloadUrl: candidateUrls[0] || originalDownloadUrl,
+        candidateUrls,
+        sha256: webBundleSha,
+      };
+    }
+
+    // Decide whether Android can perform instant lightweight Web OTA (~280KB, no APK prompt)
+    const minAndroidVc =
+      typeof manifest?.min_android_version_code === "number" &&
+      Number.isFinite(manifest.min_android_version_code)
+        ? manifest.min_android_version_code
+        : null;
+    const canUseWebOta =
+      hasNewer &&
+      options.platform === "android" &&
+      Boolean(options.supportsWebOta) &&
+      typeof options.currentVersionCode === "number" &&
+      options.currentVersionCode > 0 &&
+      minAndroidVc !== null &&
+      options.currentVersionCode >= minAndroidVc &&
+      Boolean(webBundleAsset && isValidSha256Hex(webBundleAsset.sha256));
+
+    const updateKind: UpdatePackageKind = canUseWebOta ? "web_ota" : "full_package";
+    const activeAsset = canUseWebOta ? webBundleAsset : fullPackageAsset;
+    const sha256VerifiedAvailable = Boolean(activeAsset && isValidSha256Hex(activeAsset.sha256));
 
     if (!hasNewer) {
       return {
@@ -444,20 +701,25 @@ export async function checkLatestRelease(
         releaseNotes,
         publishedAt,
         releaseUrl,
-        asset: resolvedAsset,
-        sha256VerifiedAvailable,
+        updateKind: "full_package",
+        asset: fullPackageAsset,
+        fullPackageAsset,
+        webBundleAsset,
+        sha256VerifiedAvailable: Boolean(fullPackageAsset && isValidSha256Hex(fullPackageAsset.sha256)),
         message: `当前 v${currentVersion} 已是最新版本`,
         checkedAtMs: Date.now(),
       };
     }
 
-    let availableMsg = `发现新版本 v${latestVersion}，已就绪 SHA-256 安全校验，可一键自动更新`;
+    let availableMsg = canUseWebOta
+      ? `发现新版本 v${latestVersion}，支持轻量流量包热更新（免弹安装器，1 秒原地生效）`
+      : `发现新版本 v${latestVersion}，已完成 SHA-256 校验就绪，可应用内一键更新`;
     if (options.platform === "web") {
       availableMsg = `发现新版本 v${latestVersion}，可前往发布页下载最新桌面端或安卓端`;
-    } else if (!resolvedAsset) {
-      availableMsg = `发现新版本 v${latestVersion}，但当前发布尚未附带本平台安装包，请稍后再试或前往发布页查看`;
+    } else if (!activeAsset) {
+      availableMsg = `发现新版本 v${latestVersion}，但当前发布尚未附带本平台安装包，请稍后再试`;
     } else if (!sha256VerifiedAvailable) {
-      availableMsg = `发现新版本 v${latestVersion}，但暂未获取到 SHA256SUMS.txt 验签指纹（为保障安全已暂停一键安装，可稍后重试或检查镜像前缀）`;
+      availableMsg = `发现新版本 v${latestVersion}，暂未获取到校验指纹，请稍后重试`;
     }
 
     return {
@@ -469,7 +731,10 @@ export async function checkLatestRelease(
       releaseNotes,
       publishedAt,
       releaseUrl,
-      asset: resolvedAsset,
+      updateKind,
+      asset: activeAsset,
+      fullPackageAsset,
+      webBundleAsset,
       sha256VerifiedAvailable,
       message: availableMsg,
       checkedAtMs: Date.now(),
@@ -482,7 +747,7 @@ export async function checkLatestRelease(
       latestVersion: currentVersion,
       releaseUrl: GITHUB_RELEASES_PAGE_URL,
       message: isAbort
-        ? "连接 GitHub 检查更新超时，请检查网络后重试"
+        ? "连接版本服务器超时，请检查网络后重试"
         : "检查更新失败，请检查网络连接后重试",
       checkedAtMs: Date.now(),
     };

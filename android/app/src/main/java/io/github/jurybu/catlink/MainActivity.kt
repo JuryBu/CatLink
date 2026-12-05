@@ -56,6 +56,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var rootLayout: FrameLayout
     private lateinit var webView: WebView
     private lateinit var store: RelayConfigStore
+    @Volatile
+    private lateinit var assetLoader: WebViewAssetLoader
+    @Volatile
+    private var activeWebOtaVersion: String = ""
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermRequest: PermissionRequest? = null
     private var pendingWebPermResources: List<String> = emptyList()
@@ -134,9 +138,7 @@ class MainActivity : ComponentActivity() {
         ensureForegroundService()
         requestNotificationPermissionIfNeeded()
 
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
+        val initialEntryUrl = rebuildAssetLoader()
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#16181D"))
@@ -392,7 +394,40 @@ class MainActivity : ComponentActivity() {
             }
         })
 
-        webView.loadUrl("https://appassets.androidplatform.net/assets/web/index.html")
+        webView.loadUrl(initialEntryUrl)
+    }
+
+    private fun rebuildAssetLoader(): String {
+        val ota = WebOtaManager.resolveActiveWebDir(
+            context = this,
+            apkVersionName = BuildConfig.VERSION_NAME,
+            apkVersionCode = BuildConfig.VERSION_CODE,
+        )
+        if (ota != null) {
+            try {
+                assetLoader = WebViewAssetLoader.Builder()
+                    .addPathHandler("/", WebViewAssetLoader.InternalStoragePathHandler(this, ota.dir))
+                    .build()
+                activeWebOtaVersion = ota.version
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "WebOTA",
+                    "Activated Web OTA slot=${ota.slot} version=${ota.version}"
+                )
+                return "https://appassets.androidplatform.net/index.html"
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "WebOTA",
+                    "InternalStoragePathHandler failed, fallback to APK assets: ${t.javaClass.simpleName}: ${t.message}"
+                )
+            }
+        }
+        assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+        activeWebOtaVersion = ""
+        return "https://appassets.androidplatform.net/assets/web/index.html"
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -837,10 +872,15 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun getPlatformInfo(): String {
+            val otaVersion = activeWebOtaVersion
             val obj = JSONObject()
             obj.put("platform", "android")
-            obj.put("version", BuildConfig.VERSION_NAME)
+            obj.put("version", otaVersion.ifBlank { BuildConfig.VERSION_NAME })
             obj.put("version_code", BuildConfig.VERSION_CODE)
+            obj.put("native_version", BuildConfig.VERSION_NAME)
+            obj.put("web_ota_version", otaVersion)
+            obj.put("supports_web_ota", true)
+            obj.put("supports_multi_url_update", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -848,6 +888,12 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun canInstallPackages(): Boolean = AppSelfUpdater.canInstallPackages(this@MainActivity)
+
+        @JavascriptInterface
+        fun fetchHttpsText(urlsJson: String): String {
+            val urls = AppSelfUpdater.parseHttpsUrlList(urlsJson)
+            return AppSelfUpdater.fetchHttpsText(urls).toString()
+        }
 
         @JavascriptInterface
         fun startSelfUpdate(downloadUrl: String, expectedSha256: String, versionTag: String): String {
@@ -860,6 +906,54 @@ class MainActivity : ComponentActivity() {
                 emitUpdateProgress(progress)
             }.toString()
         }
+
+        @JavascriptInterface
+        fun startSelfUpdateMulti(downloadUrlsJson: String, expectedSha256: String, versionTag: String): String {
+            val urls = AppSelfUpdater.parseHttpsUrlList(downloadUrlsJson)
+            return AppSelfUpdater.startDownloadAndInstallMulti(
+                context = this@MainActivity,
+                downloadUrls = urls,
+                expectedSha256 = expectedSha256,
+                versionTag = versionTag,
+            ) { progress ->
+                emitUpdateProgress(progress)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun startWebOtaUpdate(downloadUrlsJson: String, expectedSha256: String, versionTag: String): String {
+            val urls = AppSelfUpdater.parseHttpsUrlList(downloadUrlsJson)
+            return AppSelfUpdater.startWebOtaUpdate(
+                context = this@MainActivity,
+                downloadUrls = urls,
+                expectedSha256 = expectedSha256,
+                versionTag = versionTag,
+                apkVersionCode = BuildConfig.VERSION_CODE,
+                onProgress = { progress ->
+                    emitUpdateProgress(progress)
+                },
+                onReloadRequired = {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || !::webView.isInitialized) return@runOnUiThread
+                        Handler(Looper.getMainLooper()).postDelayed(
+                            Runnable {
+                                if (isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
+                                val targetUrl = rebuildAssetLoader()
+                                webView.clearCache(true)
+                                webView.loadUrl(targetUrl)
+                            },
+                            350L,
+                        )
+                    }
+                },
+            ).toString()
+        }
+
+        @JavascriptInterface
+        fun markWebOtaBootHealthy(): Boolean = WebOtaManager.markBootHealthy(this@MainActivity)
+
+        @JavascriptInterface
+        fun getWebOtaStatusJson(): String = WebOtaManager.getStatusJson(this@MainActivity).toString()
 
         @JavascriptInterface
         fun resumePendingApkInstall(): String {
