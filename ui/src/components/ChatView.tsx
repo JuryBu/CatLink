@@ -379,6 +379,7 @@ export function ChatView({
   const [replyTarget, setReplyTarget] = useState<CleanMessageView | null>(null);
   const [errorTip, setErrorTip] = useState<string | null>(null);
   const [expandedTrackMsgId, setExpandedTrackMsgId] = useState<string | null>(null);
+  const [doneBannerCollapsed, setDoneBannerCollapsed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isCompactComposer, setIsCompactComposer] = useState(true);
 
@@ -806,6 +807,7 @@ export function ChatView({
   useEffect(() => {
     setReplyTarget(null);
     setExpandedTrackMsgId(null);
+    setDoneBannerCollapsed(false);
     setErrorTip(null);
     setNotifyMenuOpen(false);
     setStickerPanelOpen(false);
@@ -816,6 +818,13 @@ export function ChatView({
     isComposingRef.current = false;
     cancelVoiceRecording();
   }, [entity?.entity_id, cancelVoiceRecording]);
+
+  // Re-expand the done_no_reply banner whenever a fresh done_no_reply event arrives
+  useEffect(() => {
+    if (!isTransferEntity && presence?.phase === "done_no_reply") {
+      setDoneBannerCollapsed(false);
+    }
+  }, [isTransferEntity, presence?.phase, presence?.updated_at_ms, presence?.text]);
 
   const refreshTransferItems = useCallback(async () => {
     if (!onFetchTransferItems) return;
@@ -2022,8 +2031,8 @@ export function ChatView({
                 resolvedTitle.slice(0, 1).toUpperCase()
               )}
             </div>
-            <div className="glass-bubble-in rounded-[20px] rounded-tl-[6px] px-3.5 py-2 inline-flex items-center gap-2.5 max-w-[80%]">
-              <span className="inline-flex items-center gap-1 shrink-0" aria-hidden="true">
+            <div className="glass-bubble-in rounded-[20px] rounded-tl-[6px] px-3.5 py-2 inline-flex items-start gap-2.5 max-w-[86%] min-w-0">
+              <span className="inline-flex items-center gap-1 shrink-0 pt-1.5" aria-hidden="true">
                 {[0, 1, 2].map((dotIdx) => (
                   <span
                     key={dotIdx}
@@ -2037,7 +2046,10 @@ export function ChatView({
                   />
                 ))}
               </span>
-              <span className="text-[12.5px] truncate" style={{ color: "var(--text-secondary)" }}>
+              <span
+                className="text-[12.5px] leading-relaxed break-words whitespace-pre-wrap min-w-0"
+                style={{ color: "var(--text-secondary)" }}
+              >
                 {presenceBubbleLabel}
               </span>
             </div>
@@ -2045,18 +2057,38 @@ export function ChatView({
         )}
 
         {isPresenceDoneNoReply && (
-          <div className="anim-pop flex justify-center pt-1">
-            <div
-              className="glass-chrome px-3.5 py-1 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1.5 max-w-full"
-              style={{ color: "var(--ok)" }}
-            >
-              <Check className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">
-                {presence?.text?.trim()
-                  ? `对方已阅并处理完成：${presence.text.trim()}`
-                  : "对方已阅并处理完成（无需回复）"}
-              </span>
-            </div>
+          <div className="anim-pop flex justify-center pt-1 px-1 max-w-full">
+            {doneBannerCollapsed ? (
+              <button
+                type="button"
+                onClick={() => setDoneBannerCollapsed(false)}
+                className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                style={{ color: "var(--ok)" }}
+              >
+                <Check className="w-3.5 h-3.5 shrink-0" />
+                <span>对方已处理完成 · 展开备注 ▾</span>
+              </button>
+            ) : (
+              <div
+                className="glass-chrome px-3.5 py-2 rounded-2xl text-[11.5px] font-medium flex items-start gap-2 max-w-[94%] min-w-0"
+                style={{ color: "var(--ok)" }}
+              >
+                <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-relaxed break-words whitespace-pre-wrap min-w-0 flex-1">
+                  {presence?.text?.trim()
+                    ? `对方已阅并处理完成：${presence.text.trim()}`
+                    : "对方已阅并处理完成（无需回复）"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDoneBannerCollapsed(true)}
+                  className="shrink-0 text-[10.5px] px-2 py-0.5 rounded-full hover:bg-black/10 transition cursor-pointer opacity-80 hover:opacity-100"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  收起 ▴
+                </button>
+              </div>
+            )}
           </div>
         )}
 

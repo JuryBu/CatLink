@@ -1,5 +1,6 @@
 import { Check, Copy } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { detectPlatform, openExternalUrl } from "../api/platform";
 import {
   parseMarkdown,
   type InlineNode,
@@ -84,6 +85,12 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): JSX.Element[
             href={node.href}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => {
+              if (detectPlatform() === "tauri") {
+                e.preventDefault();
+                void openExternalUrl(node.href);
+              }
+            }}
             className="underline decoration-dotted break-all hover:opacity-85"
             style={{ color: "var(--accent-strong)" }}
           >

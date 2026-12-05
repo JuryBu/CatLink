@@ -540,6 +540,46 @@ fn send_desktop_notification<R: Runtime>(
         .map_err(|e| format!("notification failed: {e}"))
 }
 
+fn validate_external_url(raw_url: &str) -> Result<String, String> {
+    let url = raw_url.trim();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("仅支持打开 http:// 或 https:// 外部链接".to_string());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("外部链接包含非法字符".to_string());
+    }
+    Ok(url.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let clean = validate_external_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("无法打开外部浏览器：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("无法打开外部浏览器：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("无法打开外部浏览器：{e}"))?;
+        return Ok(());
+    }
+}
+
 fn validate_https_url(raw_url: &str) -> Result<String, String> {
     let url = raw_url.trim();
     if !url.starts_with("https://") {
@@ -1151,6 +1191,7 @@ pub fn run() {
             save_user_config,
             read_local_gateway_bootstrap,
             send_desktop_notification,
+            open_external_url,
             fetch_https_text,
             install_desktop_update
         ])
@@ -1218,6 +1259,9 @@ mod tests {
         ])
         .expect("should keep deduplicated valid https urls");
         assert_eq!(list.len(), 2);
+        assert!(validate_external_url("https://github.com/JuryBu/CatLink/releases").is_ok());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
     }
 
     #[test]

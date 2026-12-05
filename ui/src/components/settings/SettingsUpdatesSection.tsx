@@ -16,7 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { AppRuntimeInfo } from "../../api/platform";
+import { detectPlatform, openExternalUrl, type AppRuntimeInfo } from "../../api/platform";
 import type { UiPersonalization } from "../../api/types";
 import { formatBytes } from "../../utils/themeSchedule";
 import {
@@ -456,6 +456,12 @@ export function SettingsUpdatesSection({
                 href={updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (detectPlatform() === "tauri") {
+                    e.preventDefault();
+                    void openExternalUrl(updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL);
+                  }
+                }}
                 className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:underline"
                 style={{ color: "var(--accent-strong)" }}
               >
@@ -542,6 +548,12 @@ export function SettingsUpdatesSection({
                 href={updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (detectPlatform() === "tauri") {
+                    e.preventDefault();
+                    void openExternalUrl(updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL);
+                  }
+                }}
                 className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0"
                 style={{ color: "var(--accent-strong)" }}
               >
@@ -618,6 +630,12 @@ export function SettingsUpdatesSection({
                   href={updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={(e) => {
+                    if (detectPlatform() === "tauri") {
+                      e.preventDefault();
+                      void openExternalUrl(updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL);
+                    }
+                  }}
                   className="spring-btn px-4 py-2 rounded-full text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0"
                   style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                 >

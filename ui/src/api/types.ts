@@ -17,6 +17,7 @@ export interface EntityPresenceState {
   text?: string;
   updated_at_ms: number;
   last_msg_id?: string;
+  custom_note?: boolean;
 }
 
 export interface StateTrackEntry {

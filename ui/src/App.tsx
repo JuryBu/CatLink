@@ -68,6 +68,11 @@ import {
 } from "./utils/entityHelpers";
 import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pairing";
 import {
+  DONE_BANNER_IDLE_GUARD_MS,
+  reducePresenceFromPresenceUpdate,
+  reducePresenceFromStateUpdate,
+} from "./utils/presence";
+import {
   BoundedObjectUrlCache,
   createBubbleThumbnailBlob,
   createPersistentThumbBlob,
@@ -237,6 +242,7 @@ export function App() {
   const lastProfileSyncedAtRef = useRef<number | null>(lastProfileSyncedAtMs);
   const updateCheckResultRef = useRef<UpdateCheckResult | null>(updateCheckResult);
   const manualUpdateCheckedRef = useRef(false);
+  const lastAutoUpdateCheckRef = useRef(0);
   const lastForegroundSyncRef = useRef(0);
   const connectedRef = useRef(false);
   const autoCrashUploadedRef = useRef(false);
@@ -306,7 +312,9 @@ export function App() {
             changed = true;
             // Clear custom text on timeout so header shows clean machine/host/workspace metadata
             next[eid] = { phase: "idle", updated_at_ms: now };
-          } else if ((st.phase === "done_no_reply" || st.phase === "idle") && age > 180_000) {
+          } else if (st.phase === "idle" && age > 180_000) {
+            changed = true;
+          } else if (st.phase === "done_no_reply" && age > DONE_BANNER_IDLE_GUARD_MS) {
             changed = true;
           } else {
             next[eid] = st;
@@ -486,6 +494,7 @@ export function App() {
     let alive = true;
     const timer = window.setTimeout(() => {
       if (!alive || manualUpdateCheckedRef.current) return;
+      lastAutoUpdateCheckRef.current = Date.now();
       void (async () => {
         try {
           const runtime = await getAppRuntimeInfo();
@@ -1450,56 +1459,12 @@ export function App() {
           const now = Date.now();
           setPresenceByEntity((prev) => {
             const cur = prev[targetEid];
-            // Prevent a late state_update from an older message overwriting a newer message's active presence
-            if (cur?.last_msg_id && st.msg_id && cur.last_msg_id !== st.msg_id && st.stage >= 5) {
-              return prev;
-            }
-            if (st.stage === 4) {
-              return {
-                ...prev,
-                [targetEid]: {
-                  phase: "thinking",
-                  text: st.note || "已送达对话，正在查看消息...",
-                  updated_at_ms: now,
-                  last_msg_id: st.msg_id,
-                },
-              };
-            }
-            if (st.stage === 5 && st.result === "processing") {
-              return {
-                ...prev,
-                [targetEid]: {
-                  phase: "typing",
-                  text: st.note || "对方正在思考并准备回复...",
-                  updated_at_ms: now,
-                  last_msg_id: st.msg_id,
-                },
-              };
-            }
-            if (st.stage === 5 && st.result === "done") {
-              if (!cur) return prev;
-              return {
-                ...prev,
-                [targetEid]: {
-                  phase: "done_no_reply",
-                  text: st.note || "已阅并处理完成",
-                  updated_at_ms: now,
-                  last_msg_id: st.msg_id,
-                },
-              };
-            }
-            if (st.stage === 5 && st.result === "failed") {
-              return {
-                ...prev,
-                [targetEid]: {
-                  phase: "offline",
-                  text: st.note || "目标处理异常或暂不可达",
-                  updated_at_ms: now,
-                  last_msg_id: st.msg_id,
-                },
-              };
-            }
-            return prev;
+            const nextState = reducePresenceFromStateUpdate(cur, st, now);
+            if (!nextState || nextState === cur) return prev;
+            return {
+              ...prev,
+              [targetEid]: nextState,
+            };
           });
         }
       } else if (ev.type === "presence_update" && ev.data) {
@@ -1510,14 +1475,23 @@ export function App() {
           updated_at_ms?: number;
         };
         if (d.entity_id && d.entity_id !== TRANSFER_ENTITY_ID && d.phase) {
-          setPresenceByEntity((prev) => ({
-            ...prev,
-            [d.entity_id!]: {
-              phase: d.phase!,
-              text: d.text,
-              updated_at_ms: d.updated_at_ms || Date.now(),
-            },
-          }));
+          setPresenceByEntity((prev) => {
+            const cur = prev[d.entity_id!];
+            const nextState = reducePresenceFromPresenceUpdate(
+              cur,
+              {
+                phase: d.phase!,
+                text: d.text,
+                updated_at_ms: d.updated_at_ms,
+              },
+              Date.now()
+            );
+            if (nextState === cur) return prev;
+            return {
+              ...prev,
+              [d.entity_id!]: nextState,
+            };
+          });
         }
       } else if (ev.type === "profile_sync" && ev.data) {
         const raw = ev.data as { profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>;
@@ -1657,6 +1631,42 @@ export function App() {
       const curEid = selectedEntityRef.current;
       if (curEid) {
         void loadMessagesForEntity(curEid);
+      }
+      // Also re-check for updates on foreground resume if >= 5 min since last check
+      const plat = detectPlatform();
+      if ((plat === "tauri" || plat === "android") && now - lastAutoUpdateCheckRef.current >= 300_000) {
+        lastAutoUpdateCheckRef.current = now;
+        void (async () => {
+          try {
+            const runtime = await getAppRuntimeInfo();
+            setAppRuntimeInfo(runtime);
+            const res = await checkLatestRelease({
+              platform: runtime.platform,
+              currentVersion: runtime.version,
+              currentVersionCode: runtime.versionCode,
+              supportsWebOta: runtime.supportsWebOta,
+              mirrorPrefix: personalizationRef.current.update_mirror_prefix,
+              timeoutMs: 12000,
+              nativeFetchText: fetchNativeHttpsText,
+            });
+            if (res.status === "available" || res.status === "up_to_date") {
+              setUpdateCheckResult(res);
+              if (res.status === "available" && res.sha256VerifiedAvailable) {
+                let skippedVer = "";
+                try {
+                  skippedVer = localStorage.getItem("catlink.skipped_update_version.v1") || "";
+                } catch {
+                  // ignore
+                }
+                if (skippedVer !== res.latestVersion) {
+                  setUpdateModalOpen(true);
+                }
+              }
+            }
+          } catch {
+            // silent
+          }
+        })();
       }
     };
     const handleOnline = () => {

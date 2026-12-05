@@ -312,6 +312,27 @@ export function canAndroidInstallPackages(): boolean | null {
   return null;
 }
 
+export async function openExternalUrl(rawUrl: string): Promise<boolean> {
+  const url = String(rawUrl ?? "").trim();
+  if (!/^https?:\/\//i.test(url)) return false;
+
+  if (detectPlatform() === "tauri") {
+    try {
+      await tauriInvoke("open_external_url", { url });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchNativeHttpsText(urls: string[]): Promise<string | null> {
   const validUrls = urls.map((u) => u.trim()).filter((u) => /^https:\/\//i.test(u));
   if (validUrls.length === 0) return null;

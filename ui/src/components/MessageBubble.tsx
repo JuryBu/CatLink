@@ -928,6 +928,15 @@ export function MessageBubble({
                     {stageSummary.label}
                     {displayElapsedLabel ? ` ${displayElapsedLabel}` : ""}
                   </span>
+                  {Boolean(
+                    stageSummary.note &&
+                      stageSummary.note.trim() &&
+                      stageSummary.note.trim() !== "对方已回复"
+                  ) && (
+                    <span className="text-[0.86em] opacity-85 ml-0.5">
+                      {expandedTrack ? "· 收起 ▴" : "· 备注 ▾"}
+                    </span>
+                  )}
                 </button>
               ))}
           </div>
@@ -987,8 +996,11 @@ export function MessageBubble({
 
             {stageSummary.note && (
               <div
-                className="text-[10.5px] opacity-80 text-right break-words"
-                style={{ color: "var(--text-secondary)" }}
+                className="text-[11px] leading-relaxed text-left whitespace-pre-wrap break-words px-2 py-1.5 rounded-xl mt-0.5"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.45)",
+                  color: "var(--text-primary)",
+                }}
               >
                 {stageSummary.note}
               </div>
