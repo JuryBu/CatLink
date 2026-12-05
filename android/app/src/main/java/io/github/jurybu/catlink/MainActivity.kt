@@ -462,6 +462,7 @@ class MainActivity : ComponentActivity() {
             ensureForegroundService()
         }
         RelayPushService.replayStatusToUi()
+        emitToJs("""{"type":"app_resumed","data":{"ts_ms":${System.currentTimeMillis()}}}""")
         if (AppSelfUpdater.hasPendingInstall() && AppSelfUpdater.canInstallPackages(this)) {
             AppSelfUpdater.resumePendingInstall(this) { progress ->
                 emitUpdateProgress(progress)
@@ -835,7 +836,11 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun setActiveEntity(entityId: String) {
-            RelayPushService.activeEntityInUi = entityId
+            val clean = entityId.trim()
+            RelayPushService.activeEntityInUi = clean
+            if (clean.isNotEmpty()) {
+                RelayPushService.clearNotificationsForEntity(this@MainActivity, clean)
+            }
         }
 
         @JavascriptInterface

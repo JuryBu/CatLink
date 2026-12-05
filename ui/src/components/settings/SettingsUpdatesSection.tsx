@@ -563,7 +563,7 @@ export function SettingsUpdatesSection({
             </div>
 
             <div
-              className="p-3.5 rounded-xl max-h-60 overflow-y-auto text-[12.5px] leading-relaxed selectable-text"
+              className="px-3.5 pt-4 pb-3.5 rounded-xl max-h-60 overflow-y-auto text-[12.5px] leading-relaxed selectable-text"
               style={{
                 background: "rgba(var(--surface-rgb), 0.56)",
                 border: "1px solid var(--border-subtle)",

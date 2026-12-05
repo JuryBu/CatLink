@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EntityPresenceState, StateTrackEntry } from "../api/types.ts";
+import type { CleanMessageView, EntityPresenceState, StateTrackEntry } from "../api/types.ts";
 import {
   DONE_BANNER_IDLE_GUARD_MS,
+  deriveTrailingDoneBanner,
+  isConversationActivelyViewed,
   isGenericPresenceText,
+  mergeMessageWithCachedNote,
   reducePresenceFromPresenceUpdate,
   reducePresenceFromStateUpdate,
 } from "./presence.ts";
@@ -24,7 +27,11 @@ test("generic bridge heartbeat does not clobber a custom ACK processing note", (
     stage: 5,
     result: "processing",
     note: "正在看截图并核对气泡可折叠状态备注",
-    ts_ms: base,
+    ack_seq: 2,
+    updated_at_ms: base,
+    from_peer: "bridge",
+    reporter_peer: "bridge",
+    stage_name: "PROCESSED",
   };
   const s1 = reducePresenceFromStateUpdate(undefined, st, base);
   assert.equal(s1?.phase, "typing");
@@ -44,10 +51,10 @@ test("generic bridge heartbeat does not clobber a custom ACK processing note", (
   // A new specific ACK progress note replaces the old custom note
   const s3 = reducePresenceFromPresenceUpdate(
     s2,
-    { phase: "typing", text: "正在打包并校验 v0.3.3 资产", updated_at_ms: base + 25_000 },
+    { phase: "typing", text: "正在打包并校验 v0.3.4 资产", updated_at_ms: base + 25_000 },
     base + 25_000
   );
-  assert.equal(s3.text, "正在打包并校验 v0.3.3 资产");
+  assert.equal(s3.text, "正在打包并校验 v0.3.4 资产");
   assert.equal(s3.custom_note, true);
 });
 
@@ -65,7 +72,11 @@ test("generic stage 4 delivery for a burst message preserves active custom proce
     target_entity: "conv:dev:ag:1",
     stage: 4,
     note: "已送达，对方正在准备回复...",
-    ts_ms: base + 5_000,
+    ack_seq: 1,
+    updated_at_ms: base + 5_000,
+    from_peer: "bridge",
+    reporter_peer: "bridge",
+    stage_name: "INJECTED",
   };
   const next = reducePresenceFromStateUpdate(active, stage4, base + 5_000);
   assert.equal(next?.text, "正在核查日志并准备回复");
@@ -73,7 +84,7 @@ test("generic stage 4 delivery for a burst message preserves active custom proce
   assert.equal(next?.last_msg_id, "m-2");
 });
 
-test("done_no_reply banner survives subsequent idle heartbeat until timeout expires", () => {
+test("done_no_reply banner survives subsequent idle heartbeat until timeout expires, while auto-reply clears to idle", () => {
   const base = 1_700_000_200_000;
   const doneState = reducePresenceFromStateUpdate(
     undefined,
@@ -83,7 +94,11 @@ test("done_no_reply banner survives subsequent idle heartbeat until timeout expi
       stage: 5,
       result: "done",
       note: "已同步全局 RULES 并校验通过",
-      ts_ms: base,
+      ack_seq: 100,
+      updated_at_ms: base,
+      from_peer: "bridge",
+      reporter_peer: "bridge",
+      stage_name: "PROCESSED",
     },
     base
   );
@@ -106,4 +121,165 @@ test("done_no_reply banner survives subsequent idle heartbeat until timeout expi
     base + DONE_BANNER_IDLE_GUARD_MS + 1_000
   );
   assert.equal(cleared.phase, "idle");
+
+  // Bridge auto-close "对方已回复" should settle to idle rather than redundant done_no_reply banner
+  const autoReplied = reducePresenceFromPresenceUpdate(
+    doneState,
+    { phase: "done_no_reply", text: "对方已回复", updated_at_ms: base + 40_000 },
+    base + 40_000
+  );
+  assert.equal(autoReplied.phase, "idle");
+});
+
+test("mergeMessageWithCachedNote keeps meaningful custom note when history reloads with 对方已回复", () => {
+  const base = 1_700_000_300_000;
+  const incoming: CleanMessageView = {
+    msg_id: "m-50",
+    target_entity: "conv:1",
+    from_peer: "P_owner",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: base,
+    op: "chat",
+    recipients: ["conv:1"],
+    body: "测试消息",
+    states: [
+      {
+        msg_id: "m-50",
+        target_entity: "conv:1",
+        from_peer: "bridge",
+        reporter_peer: "bridge",
+        stage: 5,
+        stage_name: "PROCESSED",
+        ack_seq: 101,
+        result: "done",
+        note: "对方已回复",
+        updated_at_ms: base + 5000,
+      },
+    ],
+  };
+  const merged = mergeMessageWithCachedNote(undefined, incoming, "已定位草稿丢失根因并修复");
+  assert.equal(merged.states[0].note, "已定位草稿丢失根因并修复");
+});
+
+test("deriveTrailingDoneBanner hydrates persistent done banner only when latest message is owner done without reply", () => {
+  const base = 1_700_000_400_000;
+  const ownerDone: CleanMessageView = {
+    msg_id: "m-60",
+    target_entity: "conv:1",
+    from_peer: "P_owner",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: base,
+    op: "chat",
+    recipients: ["conv:1"],
+    body: "收到了吗",
+    states: [
+      {
+        msg_id: "m-60",
+        target_entity: "conv:1",
+        from_peer: "bridge",
+        reporter_peer: "bridge",
+        stage: 5,
+        stage_name: "PROCESSED",
+        ack_seq: 100,
+        result: "done",
+        note: "已核验并写入归档",
+        updated_at_ms: base + 4000,
+      },
+    ],
+  };
+  const hydrated = deriveTrailingDoneBanner([ownerDone], "P_owner");
+  assert.equal(hydrated?.msgId, "m-60");
+  assert.equal(hydrated?.text, "已核验并写入归档");
+  assert.equal(hydrated?.hasCustomNote, true);
+
+  // Once an agent reply follows, trailing banner disappears cleanly
+  const agentReply: CleanMessageView = {
+    ...ownerDone,
+    msg_id: "m-61",
+    from_peer: "agent-1",
+    origin_kind: "agent_peer",
+    created_at_ms: base + 6000,
+    body: "收到啦",
+    states: [],
+  };
+  assert.equal(deriveTrailingDoneBanner([ownerDone, agentReply], "P_owner"), null);
+});
+
+test("isConversationActivelyViewed guards mobile list tab and unfocused desktop windows from clearing unread", () => {
+  // Mobile sitting on conversation list (not entered chat yet) -> MUST NOT clear unread
+  assert.equal(
+    isConversationActivelyViewed({
+      entityId: "conv:1",
+      selectedEntityId: "conv:1",
+      activeTab: "messages",
+      mobileInChat: false,
+      isNarrowViewport: true,
+      isDocumentVisible: true,
+      isWindowFocused: true,
+      requireFocus: false,
+    }),
+    false
+  );
+
+  // Mobile inside chat -> actively viewed
+  assert.equal(
+    isConversationActivelyViewed({
+      entityId: "conv:1",
+      selectedEntityId: "conv:1",
+      activeTab: "messages",
+      mobileInChat: true,
+      isNarrowViewport: true,
+      isDocumentVisible: true,
+      isWindowFocused: true,
+      requireFocus: false,
+    }),
+    true
+  );
+
+  // Desktop left open unattended (unfocused) -> MUST NOT silently clear unread across devices
+  assert.equal(
+    isConversationActivelyViewed({
+      entityId: "conv:1",
+      selectedEntityId: "conv:1",
+      activeTab: "messages",
+      mobileInChat: false,
+      isNarrowViewport: false,
+      isDocumentVisible: true,
+      isWindowFocused: false,
+      requireFocus: true,
+    }),
+    false
+  );
+
+  // Desktop focused on messages tab -> actively viewed
+  assert.equal(
+    isConversationActivelyViewed({
+      entityId: "conv:1",
+      selectedEntityId: "conv:1",
+      activeTab: "messages",
+      mobileInChat: false,
+      isNarrowViewport: false,
+      isDocumentVisible: true,
+      isWindowFocused: true,
+      requireFocus: true,
+    }),
+    true
+  );
+
+  // Settings tab -> NOT viewing chat
+  assert.equal(
+    isConversationActivelyViewed({
+      entityId: "conv:1",
+      selectedEntityId: "conv:1",
+      activeTab: "settings",
+      mobileInChat: true,
+      isNarrowViewport: false,
+      isDocumentVisible: true,
+      isWindowFocused: true,
+      requireFocus: true,
+    }),
+    false
+  );
 });

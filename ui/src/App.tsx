@@ -66,9 +66,21 @@ import {
   isEntityInMyContacts,
   parseEntityCoordinates,
 } from "./utils/entityHelpers";
+import {
+  loadCollapsedDoneBanners,
+  loadPersistedDrafts,
+  loadPersistedMsgNotes,
+  persistMsgNote,
+  saveCollapsedDoneBanner,
+  savePersistedDrafts,
+  updateDraftMapEntry,
+} from "./utils/drafts";
 import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pairing";
 import {
   DONE_BANNER_IDLE_GUARD_MS,
+  isConversationActivelyViewed,
+  isMeaningfulStateNote,
+  mergeMessageWithCachedNote,
   reducePresenceFromPresenceUpdate,
   reducePresenceFromStateUpdate,
 } from "./utils/presence";
@@ -201,8 +213,15 @@ export function App() {
     text: string;
     seq: number;
   } | null>(null);
+  const [draftByEntity, setDraftByEntity] = useState<Record<string, string>>(() =>
+    loadPersistedDrafts()
+  );
+  const [collapsedDoneBanners, setCollapsedDoneBanners] = useState<Record<string, string>>(() =>
+    loadCollapsedDoneBanners()
+  );
   const [queuedBurstCountByEntity, setQueuedBurstCountByEntity] = useState<Record<string, number>>({});
   const [queuedBurstDeadlineByEntity, setQueuedBurstDeadlineByEntity] = useState<Record<string, number>>({});
+  const [queuedBurstPreviewByEntity, setQueuedBurstPreviewByEntity] = useState<Record<string, string>>({});
   const [imeNonce, setImeNonce] = useState(0);
   const [imageCacheBytes, setImageCacheBytes] = useState(0);
   const [backendStorage, setBackendStorage] = useState<BackendStorageStats | null>(null);
@@ -234,6 +253,9 @@ export function App() {
   const profileSyncTimerRef = useRef<number | null>(null);
   const bootstrapRetriedRef = useRef(false);
   const selectedEntityRef = useRef<string | null>(null);
+  const activeTabRef = useRef<MainNavTab>(activeTab);
+  const mobileInChatRef = useRef<boolean>(mobileInChat);
+  const msgNotesRef = useRef<Record<string, string>>(loadPersistedMsgNotes());
   const connectionRef = useRef<ConnectionProfile>(connection);
   const personalizationRef = useRef<UiPersonalization>(personalization);
   const presenceRef = useRef<Record<string, EntityPresenceState>>(presenceByEntity);
@@ -244,6 +266,7 @@ export function App() {
   const manualUpdateCheckedRef = useRef(false);
   const lastAutoUpdateCheckRef = useRef(0);
   const lastForegroundSyncRef = useRef(0);
+  const lastRemoteDiagPushRef = useRef(0);
   const connectedRef = useRef(false);
   const autoCrashUploadedRef = useRef(false);
   const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
@@ -252,6 +275,8 @@ export function App() {
   );
 
   selectedEntityRef.current = selectedEntityId;
+  activeTabRef.current = activeTab;
+  mobileInChatRef.current = mobileInChat;
   connectionRef.current = connection;
   personalizationRef.current = personalization;
   presenceRef.current = presenceByEntity;
@@ -266,6 +291,89 @@ export function App() {
     installGlobalFrontendErrorHooks();
     markAndroidWebOtaHealthy();
     appendDiagLog("INFO", "BOOT", `platform=${detectPlatform()} version=${APP_FALLBACK_VERSION}`);
+  }, []);
+
+  const handleUpdateDraft = useCallback(
+    (entityId: string, updater: string | ((prev: string) => string)) => {
+      setDraftByEntity((prev) => {
+        const next = updateDraftMapEntry(prev, entityId, updater);
+        if (next !== prev) {
+          savePersistedDrafts(next);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleToggleDoneBannerCollapse = useCallback(
+    (entityId: string, bannerKey: string, collapsed: boolean) => {
+      setCollapsedDoneBanners((prev) =>
+        saveCollapsedDoneBanner(prev, entityId, bannerKey, collapsed)
+      );
+    },
+    []
+  );
+
+  const isActivelyViewingEntity = useCallback((eid: string | null): boolean => {
+    const plat = detectPlatform();
+    const isNarrow =
+      typeof window !== "undefined" ? window.innerWidth < 768 : plat === "android";
+    const isVisible =
+      typeof document === "undefined" ? true : document.visibilityState === "visible";
+    const isFocused =
+      typeof document === "undefined" || typeof document.hasFocus !== "function"
+        ? true
+        : document.hasFocus();
+    return isConversationActivelyViewed({
+      entityId: eid,
+      selectedEntityId: selectedEntityRef.current,
+      activeTab: activeTabRef.current,
+      mobileInChat: mobileInChatRef.current,
+      isNarrowViewport: isNarrow,
+      isDocumentVisible: isVisible,
+      isWindowFocused: isFocused,
+      requireFocus: plat === "tauri",
+    });
+  }, []);
+
+  const triggerSilentUpdateCheckIfDue = useCallback((minIntervalMs = 120_000) => {
+    const plat = detectPlatform();
+    if (plat !== "tauri" && plat !== "android") return;
+    const now = Date.now();
+    if (now - lastAutoUpdateCheckRef.current < minIntervalMs) return;
+    lastAutoUpdateCheckRef.current = now;
+    void (async () => {
+      try {
+        const runtime = await getAppRuntimeInfo();
+        setAppRuntimeInfo(runtime);
+        const res = await checkLatestRelease({
+          platform: runtime.platform,
+          currentVersion: runtime.version,
+          currentVersionCode: runtime.versionCode,
+          supportsWebOta: runtime.supportsWebOta,
+          mirrorPrefix: personalizationRef.current.update_mirror_prefix,
+          timeoutMs: 12000,
+          nativeFetchText: fetchNativeHttpsText,
+        });
+        if (res.status === "available" || res.status === "up_to_date") {
+          setUpdateCheckResult(res);
+          if (res.status === "available" && res.sha256VerifiedAvailable) {
+            let skippedVer = "";
+            try {
+              skippedVer = localStorage.getItem("catlink.skipped_update_version.v1") || "";
+            } catch {
+              // ignore
+            }
+            if (skippedVer !== res.latestVersion) {
+              setUpdateModalOpen(true);
+            }
+          }
+        }
+      } catch {
+        // silent
+      }
+    })();
   }, []);
 
   const resolvedTheme = useMemo(
@@ -1103,6 +1211,13 @@ export function App() {
             : rawFetched;
         for (const m of fetched) {
           cacheResolvedTitleFromMessage(entityId, m);
+          if (Array.isArray(m.states)) {
+            for (const s of m.states) {
+              if (isMeaningfulStateNote(s.note)) {
+                msgNotesRef.current = persistMsgNote(msgNotesRef.current, m.msg_id, s.note!);
+              }
+            }
+          }
         }
 
         setHasMoreByEntity((prev) => ({
@@ -1111,9 +1226,17 @@ export function App() {
         }));
         setMessagesByEntity((prev) => {
           const existing = prev[entityId] || [];
+          const existingById = new Map<string, CleanMessageView>();
+          for (const em of existing) existingById.set(em.msg_id, em);
+
           const mergedMap = new Map<string, CleanMessageView>();
           for (const m of beforeCursor !== undefined ? [...fetched, ...existing] : [...existing, ...fetched]) {
-            mergedMap.set(m.msg_id, m);
+            const enriched = mergeMessageWithCachedNote(
+              existingById.get(m.msg_id),
+              m,
+              msgNotesRef.current[m.msg_id]
+            );
+            mergedMap.set(m.msg_id, enriched);
           }
           const sorted = Array.from(mergedMap.values()).sort(
             (a, b) => a.created_at_ms - b.created_at_ms
@@ -1124,14 +1247,14 @@ export function App() {
           (acc, m) => Math.max(acc, m.local_cursor_seq ?? 0),
           res.newest_cursor || res.next_cursor || 0
         );
-        if (maxCursor > 0) {
+        if (maxCursor > 0 && isActivelyViewingEntity(entityId)) {
           void client.markRead(entityId, maxCursor);
         }
       } finally {
         if (beforeCursor !== undefined) setLoadingMore(false);
       }
     },
-    [cacheResolvedTitleFromMessage]
+    [cacheResolvedTitleFromMessage, isActivelyViewingEntity]
   );
 
   const handleForceReconnect = useCallback(
@@ -1359,7 +1482,7 @@ export function App() {
           );
         }
 
-        const isViewing = selectedEntityRef.current === eid && document.visibilityState === "visible";
+        const isViewing = isActivelyViewingEntity(eid);
         const notifyMode = getEffectiveNotifyMode(
           eid,
           personalizationRef.current,
@@ -1367,6 +1490,9 @@ export function App() {
         );
         const shouldCountUnread =
           eid !== TRANSFER_ENTITY_ID && !isSelf && !isViewing && notifyMode !== "mute";
+        if (isViewing && !isSelf && (msg.local_cursor_seq ?? 0) > 0) {
+          void client.markRead(eid, msg.local_cursor_seq!);
+        }
 
         setEntities((prev) => {
           const exists = prev.some((e) => e.entity_id === eid);
@@ -1449,10 +1575,17 @@ export function App() {
       } else if (ev.type === "state_update" && ev.data) {
         const st = ev.data as StateTrackEntry;
         const targetEid = st.target_entity === "P_owner" ? "owner:inbox" : st.target_entity;
+        if (st.msg_id && isMeaningfulStateNote(st.note)) {
+          msgNotesRef.current = persistMsgNote(msgNotesRef.current, st.msg_id, st.note!);
+        }
+        const effectiveState: StateTrackEntry =
+          st.msg_id && !isMeaningfulStateNote(st.note) && msgNotesRef.current[st.msg_id]
+            ? { ...st, note: msgNotesRef.current[st.msg_id] }
+            : st;
         setMessagesByEntity((prev) => {
           const list = prev[targetEid];
           if (!list) return prev;
-          const updated = mergeMessageStateUpdate(list, st);
+          const updated = mergeMessageStateUpdate(list, effectiveState);
           return updated === list ? prev : { ...prev, [targetEid]: updated };
         });
         if (targetEid && targetEid !== TRANSFER_ENTITY_ID) {
@@ -1579,6 +1712,41 @@ export function App() {
         if (d.visible) {
           setImeNonce((n) => n + 1);
         }
+      } else if (ev.type === "app_resumed") {
+        triggerSilentUpdateCheckIfDue(120_000);
+        const curEid = selectedEntityRef.current;
+        if (curEid) {
+          void loadMessagesForEntity(curEid);
+        }
+      } else if (ev.type === "request_client_logs") {
+        const d = (ev.data || {}) as {
+          request_id?: string;
+          target_device_id?: string;
+          target_platform?: string;
+          reason?: string;
+        };
+        const nowMs = Date.now();
+        if (nowMs - lastRemoteDiagPushRef.current >= 15_000) {
+          const plat = detectPlatform();
+          const platformMatch =
+            !d.target_platform || d.target_platform.toLowerCase() === plat.toLowerCase();
+          if (platformMatch) {
+            lastRemoteDiagPushRef.current = nowMs;
+            const reqTag = d.request_id ? `remote_fetch_${d.request_id}` : d.reason || "remote_fetch";
+            void (async () => {
+              try {
+                if (d.target_device_id) {
+                  const native = getAndroidDiagnosticReport("check_id");
+                  const myId = native?.device_id || `${plat}_local`;
+                  if (myId !== d.target_device_id) return;
+                }
+                await handleSyncDiagnosticLogs(reqTag);
+              } catch {
+                // silent remote diagnostic pull
+              }
+            })();
+          }
+        }
       }
     });
 
@@ -1610,6 +1778,9 @@ export function App() {
     applyRemoteProfile,
     updatePersonalization,
     handleSaveConnection,
+    isActivelyViewingEntity,
+    triggerSilentUpdateCheckIfDue,
+    handleSyncDiagnosticLogs,
   ]);
 
   // Catch up active conversation & directory whenever app returns to foreground or network recovers
@@ -1630,44 +1801,15 @@ export function App() {
       void refreshDirectoryAndStatus(client);
       const curEid = selectedEntityRef.current;
       if (curEid) {
+        if (isActivelyViewingEntity(curEid)) {
+          setEntities((prev) =>
+            prev.map((e) => (e.entity_id === curEid ? { ...e, unread_count: 0 } : e))
+          );
+        }
         void loadMessagesForEntity(curEid);
       }
-      // Also re-check for updates on foreground resume if >= 5 min since last check
-      const plat = detectPlatform();
-      if ((plat === "tauri" || plat === "android") && now - lastAutoUpdateCheckRef.current >= 300_000) {
-        lastAutoUpdateCheckRef.current = now;
-        void (async () => {
-          try {
-            const runtime = await getAppRuntimeInfo();
-            setAppRuntimeInfo(runtime);
-            const res = await checkLatestRelease({
-              platform: runtime.platform,
-              currentVersion: runtime.version,
-              currentVersionCode: runtime.versionCode,
-              supportsWebOta: runtime.supportsWebOta,
-              mirrorPrefix: personalizationRef.current.update_mirror_prefix,
-              timeoutMs: 12000,
-              nativeFetchText: fetchNativeHttpsText,
-            });
-            if (res.status === "available" || res.status === "up_to_date") {
-              setUpdateCheckResult(res);
-              if (res.status === "available" && res.sha256VerifiedAvailable) {
-                let skippedVer = "";
-                try {
-                  skippedVer = localStorage.getItem("catlink.skipped_update_version.v1") || "";
-                } catch {
-                  // ignore
-                }
-                if (skippedVer !== res.latestVersion) {
-                  setUpdateModalOpen(true);
-                }
-              }
-            }
-          } catch {
-            // silent
-          }
-        })();
-      }
+      // Also re-check for updates on foreground resume if >= 2 min since last check
+      triggerSilentUpdateCheckIfDue(120_000);
     };
     const handleOnline = () => {
       appendDiagLog("INFO", "NET", "browser/system online event fired");
@@ -1704,25 +1846,31 @@ export function App() {
     };
     document.addEventListener("visibilitychange", handleResumeSync);
     window.addEventListener("focus", handleResumeSync);
+    window.addEventListener("pageshow", handleResumeSync);
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
     return () => {
       if (onlineFallbackTimer !== null) window.clearTimeout(onlineFallbackTimer);
       document.removeEventListener("visibilitychange", handleResumeSync);
       window.removeEventListener("focus", handleResumeSync);
+      window.removeEventListener("pageshow", handleResumeSync);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [booted, loadMessagesForEntity, refreshDirectoryAndStatus]);
+  }, [booted, loadMessagesForEntity, refreshDirectoryAndStatus, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue]);
 
-  // Load messages whenever selected entity changes
+  // Load messages and mark read ONLY when the user genuinely enters/views the conversation
   useEffect(() => {
     if (!selectedEntityId) return;
-    setEntities((prev) =>
-      prev.map((e) => (e.entity_id === selectedEntityId ? { ...e, unread_count: 0 } : e))
-    );
-    void loadMessagesForEntity(selectedEntityId);
-  }, [selectedEntityId, loadMessagesForEntity]);
+    if (isActivelyViewingEntity(selectedEntityId)) {
+      setEntities((prev) =>
+        prev.map((e) => (e.entity_id === selectedEntityId ? { ...e, unread_count: 0 } : e))
+      );
+      void loadMessagesForEntity(selectedEntityId);
+    } else if (!messagesByEntityRef.current[selectedEntityId]) {
+      void loadMessagesForEntity(selectedEntityId);
+    }
+  }, [selectedEntityId, mobileInChat, activeTab, loadMessagesForEntity, isActivelyViewingEntity]);
 
   // Keep Android native active-entity suppression strictly aligned with whether the user is actively viewing that chat
   useEffect(() => {
@@ -2068,9 +2216,47 @@ export function App() {
         delete copy[eid];
         return copy;
       });
+      setQueuedBurstPreviewByEntity((prev) => {
+        if (!(eid in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[eid];
+        return copy;
+      });
       void dispatchSendBatch(eid, curQ.items, true);
     },
     [dispatchSendBatch]
+  );
+
+  const handleCancelBurstQueue = useCallback(
+    (eid: string) => {
+      const curQ = burstQueuesRef.current.get(eid);
+      if (!curQ || curQ.items.length === 0) return;
+      if (curQ.timer !== null) window.clearTimeout(curQ.timer);
+      burstQueuesRef.current.delete(eid);
+      setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+      setQueuedBurstDeadlineByEntity((prev) => {
+        if (!(eid in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[eid];
+        return copy;
+      });
+      setQueuedBurstPreviewByEntity((prev) => {
+        if (!(eid in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[eid];
+        return copy;
+      });
+      const mergedText = curQ.items
+        .map((it) => it.body.trim())
+        .filter(Boolean)
+        .join("\n");
+      if (mergedText) {
+        handleUpdateDraft(eid, (existing) =>
+          existing.trim() ? `${mergedText}\n${existing}` : mergedText
+        );
+      }
+    },
+    [handleUpdateDraft]
   );
 
   const handleSendMessage = useCallback(
@@ -2100,6 +2286,12 @@ export function App() {
             delete copy[eid];
             return copy;
           });
+          setQueuedBurstPreviewByEntity((prev) => {
+            if (!(eid in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[eid];
+            return copy;
+          });
           await dispatchSendBatch(eid, flushed, false);
         } else {
           await dispatchSendBatch(eid, [payload], false);
@@ -2113,13 +2305,25 @@ export function App() {
       q.deadlineMs = deadlineMs;
       if (q.timer !== null) window.clearTimeout(q.timer);
       const batchCount = q.items.length;
+      const batchPreview = q.items
+        .map((it) => it.body.trim())
+        .filter(Boolean)
+        .join(" / ")
+        .replace(/\s+/g, " ");
       setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: batchCount }));
       setQueuedBurstDeadlineByEntity((prev) => ({ ...prev, [eid]: deadlineMs }));
+      setQueuedBurstPreviewByEntity((prev) => ({ ...prev, [eid]: batchPreview }));
       q.timer = window.setTimeout(() => {
         const curQ = burstQueuesRef.current.get(eid);
         burstQueuesRef.current.delete(eid);
         setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
         setQueuedBurstDeadlineByEntity((prev) => {
+          if (!(eid in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[eid];
+          return copy;
+        });
+        setQueuedBurstPreviewByEntity((prev) => {
           if (!(eid in prev)) return prev;
           const copy = { ...prev };
           delete copy[eid];
@@ -2463,6 +2667,7 @@ export function App() {
                   personalization={personalization}
                   chattedEntityIds={chattedEntityIds}
                   presenceByEntity={presenceByEntity}
+                  draftByEntity={draftByEntity}
                   defaultFilter={activeTab === "boards" ? "board" : "all"}
                   connected={connected}
                   inAssistantView={inAssistantView}
@@ -2511,8 +2716,14 @@ export function App() {
                   queuedBurstDeadlineMs={
                     selectedEntityId ? queuedBurstDeadlineByEntity[selectedEntityId] ?? null : null
                   }
+                  queuedBurstPreview={
+                    selectedEntityId ? queuedBurstPreviewByEntity[selectedEntityId] || "" : ""
+                  }
                   onFlushBurstQueue={() => {
                     if (selectedEntityId) handleFlushBurstQueue(selectedEntityId);
+                  }}
+                  onCancelBurstQueue={() => {
+                    if (selectedEntityId) handleCancelBurstQueue(selectedEntityId);
                   }}
                   mobileVisibleKey={`${activeTab}:${mobileInChat ? 1 : 0}:${selectedEntityId || ""}`}
                   imeNonce={imeNonce}
@@ -2523,6 +2734,10 @@ export function App() {
                   sending={isSelectedSending}
                   sendError={selectedEntityId ? sendErrorByEntity[selectedEntityId] || null : null}
                   recoveredDraft={recoveredDraft}
+                  draftByEntity={draftByEntity}
+                  onUpdateDraft={handleUpdateDraft}
+                  collapsedDoneBanners={collapsedDoneBanners}
+                  onToggleDoneBannerCollapse={handleToggleDoneBannerCollapse}
                   onClearSendError={handleClearSendError}
                   entityWallpaperDataUrl={resolvedChatWallpaper}
                   entityAvatarDataUrl={

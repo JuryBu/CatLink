@@ -13,6 +13,7 @@ import {
   Hash,
   Inbox,
   MoreHorizontal,
+  Pencil,
   Pin,
   PinOff,
   Radio,
@@ -40,6 +41,7 @@ import {
   getEffectiveNotifyMode,
   shouldShowInMainMessages,
 } from "../utils/entityHelpers";
+import { formatDraftPreview } from "../utils/drafts";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 
 export type ListFilterKind = "all" | "board" | "inbox" | "direct";
@@ -51,6 +53,7 @@ export interface ConversationListProps {
   personalization: UiPersonalization;
   chattedEntityIds: Set<string>;
   presenceByEntity: Record<string, EntityPresenceState>;
+  draftByEntity?: Record<string, string>;
   defaultFilter?: ListFilterKind;
   connected: boolean;
   inAssistantView?: boolean;
@@ -149,6 +152,7 @@ export function ConversationList({
   personalization,
   chattedEntityIds,
   presenceByEntity,
+  draftByEntity,
   defaultFilter = "all",
   connected,
   inAssistantView: inAssistantViewProp,
@@ -268,10 +272,11 @@ export function ConversationList({
         (e.machine_id || "").toLowerCase().includes(q) ||
         formatMachineName(e.machine_id).toLowerCase().includes(q) ||
         formatHostName(e.host).toLowerCase().includes(q) ||
-        (e.last_preview || "").toLowerCase().includes(q)
+        (e.last_preview || "").toLowerCase().includes(q) ||
+        formatDraftPreview(draftByEntity?.[e.entity_id]).toLowerCase().includes(q)
       );
     };
-  }, [query, machineFilter, hostFilter, workspaceFilter, personalization]);
+  }, [query, machineFilter, hostFilter, workspaceFilter, personalization, draftByEntity]);
 
   const sortEntities = useMemo(() => {
     const pinnedSet = new Set(personalization.pinned_entities || []);
@@ -1070,28 +1075,47 @@ export function ConversationList({
                     )}
                   </div>
 
-                  {/* Preview or live presence indicator + unread badge */}
+                  {/* Draft, live presence indicator, or last message preview + unread badge */}
                   <div className="flex items-center justify-between gap-2 mt-1">
-                    {presenceInfo?.active ? (
-                      <div
-                        className="flex items-center gap-1.5 catlink-scaled-preview font-medium truncate min-w-0"
-                        style={{ color: "var(--ok)" }}
-                      >
-                        <span
-                          className="w-1.5 h-1.5 rounded-full shrink-0 animate-pulse"
-                          style={{ background: "var(--ok)" }}
-                        />
-                        <span className="truncate">{presenceInfo.text}</span>
-                      </div>
-                    ) : (
-                      <p
-                        className="catlink-scaled-preview truncate"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {item.last_preview ||
-                          (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
-                      </p>
-                    )}
+                    {(() => {
+                      const draftPreview = formatDraftPreview(draftByEntity?.[item.entity_id]);
+                      if (draftPreview) {
+                        return (
+                          <div className="flex items-center gap-1 catlink-scaled-preview min-w-0">
+                            <Pencil className="w-3 h-3 shrink-0" style={{ color: "#f97316" }} />
+                            <span className="font-semibold shrink-0" style={{ color: "#f97316" }}>
+                              草稿
+                            </span>
+                            <span className="truncate" style={{ color: "var(--text-secondary)" }}>
+                              {draftPreview}
+                            </span>
+                          </div>
+                        );
+                      }
+                      if (presenceInfo?.active) {
+                        return (
+                          <div
+                            className="flex items-center gap-1.5 catlink-scaled-preview font-medium truncate min-w-0"
+                            style={{ color: "var(--ok)" }}
+                          >
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0 animate-pulse"
+                              style={{ background: "var(--ok)" }}
+                            />
+                            <span className="truncate">{presenceInfo.text}</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <p
+                          className="catlink-scaled-preview truncate"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {item.last_preview ||
+                            (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
+                        </p>
+                      );
+                    })()}
 
                     {/* Unread indicator respects 4-tier notify mode */}
                     {unread > 0 && notifyMode === "notify" && (

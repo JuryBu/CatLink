@@ -49,6 +49,8 @@ import {
   compressStickerFileToDataUrl,
   sanitizeRasterImageDataUrl,
 } from "../utils/storageBudget";
+import { updateDraftMapEntry } from "../utils/drafts";
+import { deriveTrailingDoneBanner } from "../utils/presence";
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
@@ -66,13 +68,19 @@ export interface ChatViewProps {
   voiceToTextEnabled?: boolean;
   sendError?: string | null;
   recoveredDraft?: { entityId: string; text: string; seq: number } | null;
+  draftByEntity?: Record<string, string>;
+  onUpdateDraft?: (entityId: string, updater: string | ((prev: string) => string)) => void;
+  collapsedDoneBanners?: Record<string, string>;
+  onToggleDoneBannerCollapse?: (entityId: string, bannerKey: string, collapsed: boolean) => void;
   onClearSendError?: () => void;
   notifyMode: NotifyMode;
   sendOnEnter: boolean;
   burstMergeMs: number;
   queuedBurstCount: number;
   queuedBurstDeadlineMs?: number | null;
+  queuedBurstPreview?: string;
   onFlushBurstQueue?: () => void;
+  onCancelBurstQueue?: () => void;
   mobileVisibleKey?: string;
   imeNonce?: number;
   presence: EntityPresenceState | null;
@@ -312,13 +320,19 @@ export function ChatView({
   voiceToTextEnabled = false,
   sendError = null,
   recoveredDraft = null,
+  draftByEntity: controlledDraftByEntity,
+  onUpdateDraft,
+  collapsedDoneBanners,
+  onToggleDoneBannerCollapse,
   onClearSendError,
   notifyMode,
   sendOnEnter,
   burstMergeMs,
   queuedBurstCount,
   queuedBurstDeadlineMs = null,
+  queuedBurstPreview = "",
   onFlushBurstQueue,
+  onCancelBurstQueue,
   mobileVisibleKey = "",
   imeNonce = 0,
   presence,
@@ -355,8 +369,9 @@ export function ChatView({
   );
   const isBoardEntity = Boolean(entity && entity.kind === "board");
 
-  // Per-conversation isolated draft, uploads, @mentions & context refs (never bleed across switches)
-  const [draftByEntity, setDraftByEntity] = useState<Record<string, string>>({});
+  // Per-conversation isolated draft (persisted in parent App when controlled), uploads, @mentions & context refs
+  const [localDraftByEntity, setLocalDraftByEntity] = useState<Record<string, string>>({});
+  const draftByEntity = controlledDraftByEntity ?? localDraftByEntity;
   const [uploadsByEntity, setUploadsByEntity] = useState<Record<string, PendingUpload[]>>({});
   const [uploadingCountByEntity, setUploadingCountByEntity] = useState<Record<string, number>>({});
   const [mentionsByEntity, setMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
@@ -379,7 +394,7 @@ export function ChatView({
   const [replyTarget, setReplyTarget] = useState<CleanMessageView | null>(null);
   const [errorTip, setErrorTip] = useState<string | null>(null);
   const [expandedTrackMsgId, setExpandedTrackMsgId] = useState<string | null>(null);
-  const [doneBannerCollapsed, setDoneBannerCollapsed] = useState(false);
+  const [localDoneBannerCollapsed, setLocalDoneBannerCollapsed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isCompactComposer, setIsCompactComposer] = useState(true);
 
@@ -523,19 +538,19 @@ export function ChatView({
 
   const updateDraftForEntity = useCallback(
     (targetId: string, updater: string | ((prev: string) => string)) => {
-      setDraftByEntity((prev) => {
-        const current = prev[targetId] || "";
-        const next = typeof updater === "function" ? updater(current) : updater;
-        if (next === current) return prev;
-        if (!next) {
-          const copy = { ...prev };
-          delete copy[targetId];
-          return copy;
-        }
-        return { ...prev, [targetId]: next };
-      });
+      if (onUpdateDraft) {
+        onUpdateDraft(targetId, updater);
+        return;
+      }
+      setLocalDraftByEntity((prev) => updateDraftMapEntry(prev, targetId, updater));
     },
-    []
+    [onUpdateDraft]
+  );
+
+  // Hydrate bottom done banner from either live presence or the trailing persisted done message
+  const trailingDoneBanner = useMemo(
+    () => (isTransferEntity ? null : deriveTrailingDoneBanner(messages, ownerPeerId)),
+    [isTransferEntity, messages, ownerPeerId]
   );
 
   // Recover failed burst draft back into its exact target entity
@@ -544,14 +559,11 @@ export function ChatView({
     if (recoveredDraft.seq === lastRecoveredSeqRef.current) return;
     lastRecoveredSeqRef.current = recoveredDraft.seq;
     const { entityId, text } = recoveredDraft;
-    setDraftByEntity((prev) => {
-      const existing = prev[entityId] || "";
-      if (!existing.trim()) {
-        return { ...prev, [entityId]: text };
-      }
-      return { ...prev, [entityId]: `${text}\n${existing}` };
+    updateDraftForEntity(entityId, (existing) => {
+      if (!existing.trim()) return text;
+      return `${text}\n${existing}`;
     });
-  }, [recoveredDraft]);
+  }, [recoveredDraft, updateDraftForEntity]);
 
   // ResizeObserver for clean single-line placeholder without truncation on narrow viewports
   useEffect(() => {
@@ -807,7 +819,7 @@ export function ChatView({
   useEffect(() => {
     setReplyTarget(null);
     setExpandedTrackMsgId(null);
-    setDoneBannerCollapsed(false);
+    setLocalDoneBannerCollapsed(false);
     setErrorTip(null);
     setNotifyMenuOpen(false);
     setStickerPanelOpen(false);
@@ -819,10 +831,10 @@ export function ChatView({
     cancelVoiceRecording();
   }, [entity?.entity_id, cancelVoiceRecording]);
 
-  // Re-expand the done_no_reply banner whenever a fresh done_no_reply event arrives
+  // Re-expand local fallback done banner whenever a fresh done_no_reply event arrives
   useEffect(() => {
     if (!isTransferEntity && presence?.phase === "done_no_reply") {
-      setDoneBannerCollapsed(false);
+      setLocalDoneBannerCollapsed(false);
     }
   }, [isTransferEntity, presence?.phase, presence?.updated_at_ms, presence?.text]);
 
@@ -1181,12 +1193,9 @@ export function ChatView({
         ...(Object.keys(payloadMeta).length > 0 ? { meta: payloadMeta } : {}),
       });
 
-      setDraftByEntity((prev) => {
-        if ((prev[targetEntityId] || "") !== currentDraft) return prev;
-        const copy = { ...prev };
-        delete copy[targetEntityId];
-        return copy;
-      });
+      updateDraftForEntity(targetEntityId, (existing) =>
+        existing === currentDraft ? "" : existing
+      );
       if (submittedReplyId) {
         setReplyTarget((prev) => (prev && prev.msg_id === submittedReplyId ? null : prev));
       }
@@ -1649,8 +1658,35 @@ export function ChatView({
     !isTransferEntity &&
     presence !== null &&
     (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued");
-  const isPresenceDoneNoReply =
-    !isTransferEntity && presence !== null && presence.phase === "done_no_reply";
+  const activeDoneBanner = (() => {
+    if (isTransferEntity || isPresenceWorking) return null;
+    if (presence !== null && presence.phase === "done_no_reply") {
+      const txt = presence.text?.trim() || "";
+      if (txt === "对方已回复") return null;
+      return {
+        key: `${presence.last_msg_id || "live"}:${txt || "done"}`,
+        text: txt,
+      };
+    }
+    if (trailingDoneBanner) {
+      return {
+        key: trailingDoneBanner.key,
+        text: trailingDoneBanner.text,
+      };
+    }
+    return null;
+  })();
+  const isDoneBannerCollapsed =
+    activeDoneBanner && activeEntityId && collapsedDoneBanners
+      ? collapsedDoneBanners[activeEntityId] === activeDoneBanner.key
+      : localDoneBannerCollapsed;
+  const setDoneBannerCollapsedState = (collapsed: boolean) => {
+    if (activeDoneBanner && activeEntityId && onToggleDoneBannerCollapse) {
+      onToggleDoneBannerCollapse(activeEntityId, activeDoneBanner.key, collapsed);
+    } else {
+      setLocalDoneBannerCollapsed(collapsed);
+    }
+  };
 
   const presenceBubbleLabel = presence?.text?.trim()
     ? presence.text.trim()
@@ -2056,12 +2092,12 @@ export function ChatView({
           </div>
         )}
 
-        {isPresenceDoneNoReply && (
+        {activeDoneBanner && (
           <div className="anim-pop flex justify-center pt-1 px-1 max-w-full">
-            {doneBannerCollapsed ? (
+            {isDoneBannerCollapsed ? (
               <button
                 type="button"
-                onClick={() => setDoneBannerCollapsed(false)}
+                onClick={() => setDoneBannerCollapsedState(false)}
                 className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 style={{ color: "var(--ok)" }}
               >
@@ -2075,13 +2111,13 @@ export function ChatView({
               >
                 <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-relaxed break-words whitespace-pre-wrap min-w-0 flex-1">
-                  {presence?.text?.trim()
-                    ? `对方已阅并处理完成：${presence.text.trim()}`
+                  {activeDoneBanner.text
+                    ? `对方已阅并处理完成：${activeDoneBanner.text}`
                     : "对方已阅并处理完成（无需回复）"}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setDoneBannerCollapsed(true)}
+                  onClick={() => setDoneBannerCollapsedState(true)}
                   className="shrink-0 text-[10.5px] px-2 py-0.5 rounded-full hover:bg-black/10 transition cursor-pointer opacity-80 hover:opacity-100"
                   style={{ color: "var(--text-secondary)" }}
                 >
@@ -2381,7 +2417,7 @@ export function ChatView({
             </div>
           )}
 
-          {/* Burst merge queue banner with live countdown + immediate send action */}
+          {/* Burst merge queue banner with live countdown + immediate send / undo to draft */}
           {queuedBurstCount > 0 && (
             <div
               className="anim-pop glass-header-pill px-3 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]"
@@ -2390,13 +2426,22 @@ export function ChatView({
               <div className="flex items-center gap-2 min-w-0">
                 <Layers className="w-3.5 h-3.5 shrink-0 animate-pulse" />
                 <span className="truncate font-medium">
-                  已排队 {queuedBurstCount} 条连发消息
-                  {burstCountdownMs > 0
-                    ? ` · ${(burstCountdownMs / 1000).toFixed(1)}s 后合并发出`
-                    : " · 即将发出"}
+                  合发等待({queuedBurstCount}条
+                  {burstCountdownMs > 0 ? ` · ${(burstCountdownMs / 1000).toFixed(1)}s` : ""})
+                  {queuedBurstPreview ? `：${queuedBurstPreview}` : " · 即将发出"}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
+                {onCancelBurstQueue && (
+                  <button
+                    type="button"
+                    onClick={onCancelBurstQueue}
+                    className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer hover:bg-black/10"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    回草稿
+                  </button>
+                )}
                 {onFlushBurstQueue && (
                   <button
                     type="button"

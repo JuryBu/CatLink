@@ -152,7 +152,7 @@ export function UpdateModal({
 
         {/* Rendered Markdown Release Notes */}
         <div
-          className="flex-1 min-h-[96px] max-h-[260px] overflow-y-auto rounded-2xl p-3.5 text-[12.5px] leading-relaxed selectable-text"
+          className="flex-1 min-h-[96px] max-h-[260px] overflow-y-auto rounded-2xl px-3.5 pt-4 pb-3.5 text-[12.5px] leading-relaxed selectable-text"
           style={{
             background: "rgba(var(--surface-rgb), 0.56)",
             border: "1px solid var(--border-subtle)",

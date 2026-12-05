@@ -18,8 +18,10 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -50,6 +52,7 @@ class RelayPushService : Service() {
     @Volatile private var lastOfflineReason: String = "已启动 · 等待连线"
     @Volatile private var lastTransitionKey: String = ""
     @Volatile private var lastTransitionAtMs: Long = 0L
+    @Volatile private var lastRemoteDiagUploadAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -835,6 +838,27 @@ class RelayPushService : Service() {
         try {
             val root = JSONObject(rawJson)
             val evType = root.optString("type")
+            if (evType == "read_sync") {
+                val data = root.optJSONObject("data") ?: return
+                val rawEid = data.optString("entity_id", "")
+                val eid = if (rawEid == "P_owner") "owner:inbox" else rawEid
+                if (eid.isNotEmpty()) {
+                    clearNotificationsForEntity(this, eid)
+                }
+                return
+            }
+            if (evType == "request_client_logs") {
+                if (!isAppForeground) {
+                    val data = root.optJSONObject("data")
+                    handleRemoteDiagnosticFetchInBackground(
+                        requestId = data?.optString("request_id", "").orEmpty(),
+                        targetDeviceId = data?.optString("target_device_id", "").orEmpty(),
+                        targetPlatform = data?.optString("target_platform", "").orEmpty(),
+                        reason = data?.optString("reason", "").orEmpty(),
+                    )
+                }
+                return
+            }
             if (evType != "message" && evType != "owner_notification") return
             val data = root.optJSONObject("data") ?: return
             val originKind = data.optString("origin_kind", "")
@@ -893,9 +917,89 @@ class RelayPushService : Service() {
             val notif = builder.build()
 
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(notifCounter.incrementAndGet(), notif)
+            val notifId = if (entityId.isNotEmpty()) {
+                notificationIdForEntity(entityId)
+            } else {
+                notifCounter.incrementAndGet()
+            }
+            nm.notify(notifId, notif)
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("WARN", "PushSvc", "maybeNotifyIncoming failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun handleRemoteDiagnosticFetchInBackground(
+        requestId: String,
+        targetDeviceId: String,
+        targetPlatform: String,
+        reason: String,
+    ) {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastRemoteDiagUploadAtMs < 15_000L) return
+        if (targetPlatform.isNotBlank() && !targetPlatform.equals("android", ignoreCase = true)) return
+        val myDeviceId = CatLinkDiagLogger.resolveDeviceId(this)
+        if (targetDeviceId.isNotBlank() && targetDeviceId != myDeviceId) return
+        val port = localBridgePort
+        if (port <= 0) return
+        val cfg = store.loadConnectionConfig()
+        if (cfg.authToken.isBlank()) return
+        lastRemoteDiagUploadAtMs = nowMs
+
+        val uploadReason = when {
+            requestId.isNotBlank() -> "remote_fetch_$requestId"
+            reason.isNotBlank() -> reason
+            else -> "remote_fetch_bg"
+        }
+        Thread({
+            try {
+                val reportStr = CatLinkDiagLogger.buildReportJson(
+                    reason = uploadReason,
+                    versionName = BuildConfig.VERSION_NAME,
+                    versionCode = BuildConfig.VERSION_CODE,
+                    sdkInt = Build.VERSION.SDK_INT,
+                    model = Build.MODEL ?: "Android",
+                    deviceId = myDeviceId,
+                )
+                val report = JSONObject(reportStr)
+                val payload = JSONObject()
+                    .put("device_id", myDeviceId)
+                    .put("platform", "android")
+                    .put("app_version", BuildConfig.VERSION_NAME)
+                    .put("version_code", BuildConfig.VERSION_CODE)
+                    .put("os", "Android API ${Build.VERSION.SDK_INT}")
+                    .put("sdk", Build.VERSION.SDK_INT)
+                    .put("model", Build.MODEL ?: "Android")
+                    .put("reason", uploadReason)
+                    .put("has_crash", report.optBoolean("has_pending_crash", false))
+                    .put("crash_trace", report.optString("crash_trace", "").ifBlank { JSONObject.NULL })
+                    .put("logs", report.optString("logs", "(empty diagnostic buffer)"))
+                    .put(
+                        "extra",
+                        JSONObject()
+                            .put("source", "android_bg_service")
+                            .put("request_id", requestId)
+                            .put("connection_state", JSONObject(getConnectionStateJson()))
+                            .put("collected_at_ms", System.currentTimeMillis())
+                    )
+                val mediaType = "application/json; charset=utf-8".toMediaType()
+                val req = Request.Builder()
+                    .url("http://127.0.0.1:$port/api/v1/diagnostics/client-logs")
+                    .header("Authorization", "Bearer ${cfg.authToken}")
+                    .post(payload.toString().toRequestBody(mediaType))
+                    .build()
+                val client = OkHttpClient.Builder()
+                    .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    CatLinkDiagLogger.log("INFO", "Diag", "Remote bg diag upload HTTP ${resp.code} reason=$uploadReason")
+                }
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "Diag", "Remote bg diag upload failed: ${t.javaClass.simpleName}")
+            }
+        }, "catlink-bg-diag-upload").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -920,6 +1024,28 @@ class RelayPushService : Service() {
 
         private const val CHANNEL_SERVICE = "catlink_service"
         private const val NOTIF_ID_SERVICE = 1001
+        private const val NOTIF_ID_ENTITY_BASE = 20000
+
+        fun notificationIdForEntity(entityId: String): Int {
+            val normalized = if (entityId == "P_owner") "owner:inbox" else entityId.trim()
+            return NOTIF_ID_ENTITY_BASE + (normalized.hashCode() and 0x0fffffff)
+        }
+
+        fun clearNotificationsForEntity(context: Context, entityId: String) {
+            val clean = entityId.trim()
+            if (clean.isEmpty()) return
+            try {
+                val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
+                nm.cancel(notificationIdForEntity(clean))
+                if (clean == "owner:inbox") {
+                    nm.cancel(notificationIdForEntity("P_owner"))
+                } else if (clean == "P_owner") {
+                    nm.cancel(notificationIdForEntity("owner:inbox"))
+                }
+            } catch (_: Exception) {
+            }
+        }
 
         fun ensureNotificationChannels(context: Context) {
             val appCtx = context.applicationContext
