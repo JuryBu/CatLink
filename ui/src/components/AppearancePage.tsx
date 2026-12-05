@@ -43,6 +43,7 @@ import { formatBeijingClock, formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { LivePreviewSandbox } from "./LivePreviewSandbox";
 import { WallpaperCropModal } from "./WallpaperCropModal";
+import { computeWallpaperTargetAspect } from "../utils/wallpaperAspect";
 
 export interface AppearancePageProps {
   personalization: UiPersonalization;
@@ -378,13 +379,7 @@ export function AppearancePage({
 
   const getCropAspectForTarget = (target: WallpaperTargetKind): number => {
     if (typeof window === "undefined") return 9 / 19.5;
-    const vw = Math.max(320, window.innerWidth);
-    const vh = Math.max(480, window.innerHeight);
-    if (vw < 768) {
-      return Math.max(0.42, Math.min(0.75, vw / vh));
-    }
-    if (target === "messages") return 0.62;
-    return Math.max(1.0, Math.min(1.85, vw / vh));
+    return computeWallpaperTargetAspect(target, window.innerWidth, window.innerHeight);
   };
 
   const updateScheduleField = (field: "light_start" | "warm_dark_start" | "midnight_start", value: string) => {

@@ -51,6 +51,7 @@ import {
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { WallpaperCropModal } from "./WallpaperCropModal";
+import { computeWallpaperTargetAspect } from "../utils/wallpaperAspect";
 
 export interface RightDrawerProps {
   mode: "session" | "cloud";
@@ -266,8 +267,8 @@ export function RightDrawer({
   };
 
   const chatWallpaperAspect =
-    typeof window !== "undefined" && window.innerWidth < 768
-      ? Math.max(0.42, Math.min(0.75, window.innerWidth / Math.max(1, window.innerHeight)))
+    typeof window !== "undefined"
+      ? computeWallpaperTargetAspect("chat", window.innerWidth, window.innerHeight)
       : 1.45;
 
   const handleSync = async () => {

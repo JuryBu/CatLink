@@ -51,7 +51,7 @@ export function WallpaperCropModal({
   const maskId = useId();
   const safeAspect = useMemo(() => {
     const raw = Number.isFinite(targetAspect) && targetAspect > 0 ? targetAspect : 9 / 19.5;
-    return clamp(raw, 0.38, 2.5);
+    return clamp(raw, 0.24, 2.5);
   }, [targetAspect]);
 
   const [objectUrl, setObjectUrl] = useState<string>("");
@@ -474,7 +474,11 @@ export function WallpaperCropModal({
           onPointerCancel={handlePointerEnd}
           className="relative w-full overflow-hidden rounded-[20px] select-none touch-none shadow-inner shrink"
           style={{
-            height: isWideTarget ? "min(48dvh, 330px)" : "min(52dvh, 410px)",
+            height: isWideTarget
+              ? "min(48dvh, 330px)"
+              : safeAspect < 0.45
+                ? "min(58dvh, 460px)"
+                : "min(52dvh, 410px)",
             minHeight: "220px",
             background: "#070b14",
             cursor: dragging ? "grabbing" : naturalSize ? "grab" : "default",
@@ -656,7 +660,7 @@ export function WallpaperCropModal({
               {overlayMode === "list" && (
                 <div className="flex flex-col gap-1.5 h-full">
                   <div
-                    className="rounded-full px-2.5 py-1 text-[9px] opacity-85"
+                    className="rounded-full px-2 py-1 text-[9px] opacity-85 truncate"
                     style={{
                       background: "rgba(var(--surface-rgb), 0.56)",
                       backdropFilter: "blur(6px)",
@@ -669,7 +673,7 @@ export function WallpaperCropModal({
                   {[0, 1, 2].map((row) => (
                     <div
                       key={row}
-                      className="rounded-xl px-2 py-1.5 flex items-center gap-2"
+                      className="rounded-xl px-1.5 py-1.5 flex items-center gap-1.5 min-w-0"
                       style={{
                         background: "rgba(var(--surface-rgb), 0.54)",
                         backdropFilter: "blur(6px)",
@@ -677,10 +681,10 @@ export function WallpaperCropModal({
                         color: "var(--text-primary)",
                       }}
                     >
-                      <div className="w-6 h-6 rounded-full bg-white/75 shrink-0" />
+                      <div className="w-5 h-5 rounded-full bg-white/75 shrink-0" />
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="h-2 w-16 rounded-full bg-current opacity-40" />
-                        <div className="h-1.5 w-24 max-w-full rounded-full bg-current opacity-25" />
+                        <div className="h-2 w-2/3 rounded-full bg-current opacity-40" />
+                        <div className="h-1.5 w-4/5 rounded-full bg-current opacity-25" />
                       </div>
                     </div>
                   ))}
