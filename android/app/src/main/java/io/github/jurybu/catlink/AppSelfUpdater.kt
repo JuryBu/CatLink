@@ -79,6 +79,15 @@ object AppSelfUpdater {
         if (trimmedUrl.any { it.isWhitespace() }) {
             return Result.failure(IllegalArgumentException("更新包下载地址包含非法空白字符"))
         }
+        if (trimmedUrl.contains('\\')) {
+            return Result.failure(IllegalArgumentException("更新包下载地址包含非法反斜杠字符"))
+        }
+        if (!trimmedUrl.startsWith("https://", ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("更新包仅允许通过 HTTPS 协议下载"))
+        }
+        if (trimmedUrl.startsWith("https:///", ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("更新包下载地址缺少有效主机名"))
+        }
 
         val uri = try {
             URI(trimmedUrl)
@@ -88,6 +97,13 @@ object AppSelfUpdater {
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme != "https") {
             return Result.failure(IllegalArgumentException("更新包仅允许通过 HTTPS 协议下载"))
+        }
+        if (uri.rawUserInfo != null) {
+            return Result.failure(IllegalArgumentException("更新包下载地址不允许包含认证凭据"))
+        }
+        val uriHost = uri.host?.trim().orEmpty()
+        if (uri.rawAuthority.isNullOrBlank() || uriHost.isEmpty() || uriHost == ".") {
+            return Result.failure(IllegalArgumentException("更新包下载地址缺少有效主机名"))
         }
 
         val parsedUrl = trimmedUrl.toHttpUrlOrNull()

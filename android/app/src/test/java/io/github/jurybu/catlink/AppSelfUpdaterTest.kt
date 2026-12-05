@@ -62,6 +62,24 @@ class AppSelfUpdaterTest {
         )
         assertTrue(
             AppSelfUpdater.validateUpdateRequest(
+                "https://:443/missing-host.apk",
+                validShaLower,
+            ).isFailure,
+        )
+        assertTrue(
+            AppSelfUpdater.validateUpdateRequest(
+                "https:example.com/catlink.apk",
+                validShaLower,
+            ).isFailure,
+        )
+        assertTrue(
+            AppSelfUpdater.validateUpdateRequest(
+                "https://\\example.com/catlink.apk",
+                validShaLower,
+            ).isFailure,
+        )
+        assertTrue(
+            AppSelfUpdater.validateUpdateRequest(
                 "https://user:pass@example.com/catlink.apk",
                 validShaLower,
             ).isFailure,
