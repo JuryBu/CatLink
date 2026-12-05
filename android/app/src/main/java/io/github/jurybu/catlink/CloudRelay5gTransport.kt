@@ -1698,6 +1698,39 @@ class CloudRelay5gTransport(
                         return
                     }
 
+                    if (op == "catlink_request_client_logs") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val reqId = meta.optString("request_id", "").trim()
+                        if (reqId.isEmpty()) return
+                        val requestedAtMs = meta.optLong("requested_at_ms", 0L)
+                        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                            authToken = authToken,
+                            op = op,
+                            entityId = "diagnostics",
+                            versionToken = reqId,
+                            payloadFields = mapOf(
+                                "target_device_id" to meta.optString("target_device_id", ""),
+                                "target_platform" to meta.optString("target_platform", ""),
+                                "reason" to meta.optString("reason", ""),
+                                "requested_at_ms" to requestedAtMs,
+                            ),
+                        )
+                        val proofProvided = meta.optString("sync_proof_v2", "")
+                        if (CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)) {
+                            onRealtimeEvent(
+                                JSONObject()
+                                    .put("type", "request_client_logs")
+                                    .put("data", meta)
+                                    .toString()
+                            )
+                        }
+                        return
+                    }
+
+                    if (originKind == "system_control") {
+                        return
+                    }
+
                     val logicalTarget = payloadObj.optJSONObject("meta")?.optString("conversation_entity", targetEntity)
                         ?.ifBlank { targetEntity } ?: targetEntity
 
