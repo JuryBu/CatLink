@@ -2082,7 +2082,7 @@ export function SettingsPage({
                     </div>
 
                     <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                      把一句话拆成两三条连发时，等待窗口内连续发送的文本会自动合并为一条送出；写完不想等时，随时点击聊天底部的「立即发送」按钮可不等倒计时直接送出。
+                      设为「关闭（0 秒）」时每条消息立刻发出；设为 1～30 秒时，纯文字发出后会先在输入框上方暂存倒计时，方便你连发多段自动合并成一条送出（带图片、文件、语音、表情包或 @ 引用默认跳过等待直接发出）。等待期间可随时点底部「立即发送」，或点「关排队」一键切回逐条即发。
                     </p>
 
                     <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">

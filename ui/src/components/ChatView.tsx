@@ -81,6 +81,7 @@ export interface ChatViewProps {
   queuedBurstPreview?: string;
   onFlushBurstQueue?: () => void;
   onCancelBurstQueue?: () => void;
+  onDisableBurstAndFlush?: () => void;
   mobileVisibleKey?: string;
   imeNonce?: number;
   presence: EntityPresenceState | null;
@@ -333,6 +334,7 @@ export function ChatView({
   queuedBurstPreview = "",
   onFlushBurstQueue,
   onCancelBurstQueue,
+  onDisableBurstAndFlush,
   mobileVisibleKey = "",
   imeNonce = 0,
   presence,
@@ -2417,13 +2419,14 @@ export function ChatView({
             </div>
           )}
 
-          {/* Burst merge queue banner with live countdown + immediate send / undo to draft */}
+          {/* Burst merge queue banner with live countdown + immediate send / undo to draft / one-click disable */}
           {queuedBurstCount > 0 && (
             <div
-              className="anim-pop glass-header-pill px-3 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]"
+              className="anim-pop glass-header-pill px-3 py-1.5 rounded-2xl flex items-center justify-between gap-1.5 flex-wrap sm:flex-nowrap text-[11.5px]"
               style={{ color: "var(--accent-strong)" }}
+              title={`当前开启了 ${Math.round(burstMergeMs / 100) / 10} 秒连发合并等待，点击「关排队」可立即发出并切回逐条即发`}
             >
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 <Layers className="w-3.5 h-3.5 shrink-0 animate-pulse" />
                 <span className="truncate font-medium">
                   合发等待({queuedBurstCount}条
@@ -2431,12 +2434,23 @@ export function ChatView({
                   {queuedBurstPreview ? `：${queuedBurstPreview}` : " · 即将发出"}
                 </span>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-1 shrink-0 ml-auto">
+                {onDisableBurstAndFlush && (
+                  <button
+                    type="button"
+                    onClick={onDisableBurstAndFlush}
+                    title="立刻发出当前消息，并关闭连发等待（之后每条立即发送）"
+                    className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer hover:bg-black/10 whitespace-nowrap"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    关排队
+                  </button>
+                )}
                 {onCancelBurstQueue && (
                   <button
                     type="button"
                     onClick={onCancelBurstQueue}
-                    className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer hover:bg-black/10"
+                    className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer hover:bg-black/10 whitespace-nowrap"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     回草稿
@@ -2446,7 +2460,7 @@ export function ChatView({
                   <button
                     type="button"
                     onClick={onFlushBurstQueue}
-                    className="spring-btn px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer"
+                    className="spring-btn px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer whitespace-nowrap"
                     style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                   >
                     立即发送

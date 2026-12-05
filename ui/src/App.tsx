@@ -263,6 +263,7 @@ export function App() {
   const messagesByEntityRef = useRef<Record<string, CleanMessageView[]>>(messagesByEntity);
   const lastProfileSyncedAtRef = useRef<number | null>(lastProfileSyncedAtMs);
   const updateCheckResultRef = useRef<UpdateCheckResult | null>(updateCheckResult);
+  const updateProgressRef = useRef<UpdateProgressEvent | null>(updateProgress);
   const manualUpdateCheckedRef = useRef(false);
   const lastAutoUpdateCheckRef = useRef(0);
   const lastForegroundSyncRef = useRef(0);
@@ -284,6 +285,7 @@ export function App() {
   messagesByEntityRef.current = messagesByEntity;
   lastProfileSyncedAtRef.current = lastProfileSyncedAtMs;
   updateCheckResultRef.current = updateCheckResult;
+  updateProgressRef.current = updateProgress;
   connectedRef.current = connected;
 
   // Install global frontend error hooks once and confirm Android Web OTA boot health
@@ -340,6 +342,15 @@ export function App() {
   const triggerSilentUpdateCheckIfDue = useCallback((minIntervalMs = 120_000) => {
     const plat = detectPlatform();
     if (plat !== "tauri" && plat !== "android") return;
+    const activePhase = updateProgressRef.current?.phase;
+    if (
+      activePhase === "downloading" ||
+      activePhase === "verifying" ||
+      activePhase === "installing" ||
+      activePhase === "reloading"
+    ) {
+      return;
+    }
     const now = Date.now();
     if (now - lastAutoUpdateCheckRef.current < minIntervalMs) return;
     lastAutoUpdateCheckRef.current = now;
@@ -643,6 +654,20 @@ export function App() {
       window.clearTimeout(timer);
     };
   }, [booted]);
+
+  // Periodic 30-minute foreground update check so long-running desktop/mobile sessions never miss a release
+  useEffect(() => {
+    if (!booted) return;
+    const platform = detectPlatform();
+    if (platform !== "tauri" && platform !== "android") return;
+    const interval = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      triggerSilentUpdateCheckIfDue(1_795_000);
+    }, 1_800_000);
+    return () => window.clearInterval(interval);
+  }, [booted, triggerSilentUpdateCheckIfDue]);
 
   const handleCheckForUpdates = useCallback(async (mirrorPrefixOverride?: string) => {
     manualUpdateCheckedRef.current = true;
@@ -2259,6 +2284,14 @@ export function App() {
     [handleUpdateDraft]
   );
 
+  const handleDisableBurstAndFlush = useCallback(
+    (eid: string) => {
+      handleFlushBurstQueue(eid);
+      updatePersonalization({ burst_merge_ms: 0 });
+    },
+    [handleFlushBurstQueue, updatePersonalization]
+  );
+
   const handleSendMessage = useCallback(
     async (payload: QueuedBurstItem) => {
       const eid = payload.target_entity_id || selectedEntityRef.current;
@@ -2724,6 +2757,9 @@ export function App() {
                   }}
                   onCancelBurstQueue={() => {
                     if (selectedEntityId) handleCancelBurstQueue(selectedEntityId);
+                  }}
+                  onDisableBurstAndFlush={() => {
+                    if (selectedEntityId) handleDisableBurstAndFlush(selectedEntityId);
                   }}
                   mobileVisibleKey={`${activeTab}:${mobileInChat ? 1 : 0}:${selectedEntityId || ""}`}
                   imeNonce={imeNonce}
