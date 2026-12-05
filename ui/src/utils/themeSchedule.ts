@@ -55,12 +55,39 @@ export function formatBeijingClock(now: Date = new Date()): string {
   return `${h}:${m} BJT`;
 }
 
+export function formatHumanElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const roundedMs = Math.round(ms);
+  if (roundedMs < 1000) return `${roundedMs}ms`;
+  if (ms < 9950) {
+    return `${(ms / 1000).toFixed(1)}秒`;
+  }
+  if (ms < 10000) {
+    return "10秒";
+  }
+  if (ms < 60000) {
+    return `${Math.floor(ms / 1000)}秒`;
+  }
+  if (ms < 3600000) {
+    const totalSecs = Math.floor(ms / 1000);
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    return `${mins}分${secs}秒`;
+  }
+  const totalMins = Math.floor(ms / 60000);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return `${hours}小时${mins}分`;
+}
+
 export interface StageSummary {
   stage: DeliveryStage;
   label: string;
   tone: "muted" | "info" | "success" | "working" | "danger";
   latencyMs: number | null;
   note: string | null;
+  isLiveTicking: boolean;
+  startedAtMs: number;
 }
 
 export const STAGE_LABELS: Record<DeliveryStage, string> = {
@@ -72,8 +99,17 @@ export const STAGE_LABELS: Record<DeliveryStage, string> = {
 };
 
 export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
+  const startedAtMs = msg.created_at_ms;
   if (!msg.states || msg.states.length === 0) {
-    return { stage: 1, label: "发送中", tone: "muted", latencyMs: null, note: null };
+    return {
+      stage: 1,
+      label: "发送中",
+      tone: "muted",
+      latencyMs: null,
+      note: null,
+      isLiveTicking: false,
+      startedAtMs,
+    };
   }
 
   let best: StateTrackEntry = msg.states[0];
@@ -91,23 +127,79 @@ export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
 
   if (best.stage === 5) {
     if (best.result === "failed") {
-      return { stage: 5, label: "处理失败", tone: "danger", latencyMs, note: best.note };
+      return {
+        stage: 5,
+        label: "处理失败",
+        tone: "danger",
+        latencyMs,
+        note: best.note,
+        isLiveTicking: false,
+        startedAtMs,
+      };
     }
     if (best.result === "processing") {
-      return { stage: 5, label: "处理中", tone: "working", latencyMs, note: best.note };
+      return {
+        stage: 5,
+        label: "处理中",
+        tone: "working",
+        latencyMs,
+        note: best.note,
+        isLiveTicking: true,
+        startedAtMs,
+      };
     }
-    return { stage: 5, label: "已处理", tone: "success", latencyMs, note: best.note };
+    return {
+      stage: 5,
+      label: "已处理",
+      tone: "success",
+      latencyMs,
+      note: best.note,
+      isLiveTicking: false,
+      startedAtMs,
+    };
   }
   if (best.stage === 4) {
-    return { stage: 4, label: "已送达对话", tone: "info", latencyMs, note: best.note };
+    return {
+      stage: 4,
+      label: "已送达对话",
+      tone: "info",
+      latencyMs,
+      note: best.note,
+      isLiveTicking: true,
+      startedAtMs,
+    };
   }
   if (best.stage === 3) {
-    return { stage: 3, label: "核心已入账", tone: "info", latencyMs, note: best.note };
+    return {
+      stage: 3,
+      label: "核心已入账",
+      tone: "info",
+      latencyMs,
+      note: best.note,
+      isLiveTicking: false,
+      startedAtMs,
+    };
   }
   if (best.stage === 2) {
-    return { stage: 2, label: "已达目标机", tone: "muted", latencyMs, note: best.note };
+    return {
+      stage: 2,
+      label: "已达目标机",
+      tone: "muted",
+      latencyMs,
+      note: best.note,
+      isLiveTicking: false,
+      startedAtMs,
+    };
   }
-  return { stage: 1, label: "已达云端", tone: "muted", latencyMs, note: best.note };
+  return {
+    stage: 1,
+    label: "已达云端",
+    tone: "muted",
+    latencyMs,
+    note: best.note,
+    isLiveTicking: false,
+    startedAtMs,
+  };
 }
 
 export function mergeMessageStateUpdate(

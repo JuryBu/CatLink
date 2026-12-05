@@ -1,4 +1,4 @@
-export const APP_FALLBACK_VERSION = "0.3.0";
+export const APP_FALLBACK_VERSION = "0.3.1";
 export const GITHUB_OWNER_REPO = "JuryBu/CatLink";
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_OWNER_REPO}/releases/latest`;
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER_REPO}/releases`;
@@ -376,10 +376,8 @@ export async function checkLatestRelease(
     const latestVersion = normalizeVersionTag(tagName || currentVersion);
     const releaseNotes = typeof release.body === "string" ? release.body.trim() : "";
     const publishedAt = typeof release.published_at === "string" ? release.published_at : undefined;
-    const releaseUrl =
-      typeof release.html_url === "string" && release.html_url.trim()
-        ? release.html_url.trim()
-        : GITHUB_RELEASES_PAGE_URL;
+    const rawHtmlUrl = typeof release.html_url === "string" ? release.html_url.trim() : "";
+    const releaseUrl = /^https:\/\//i.test(rawHtmlUrl) ? rawHtmlUrl : GITHUB_RELEASES_PAGE_URL;
     const releaseName = typeof release.name === "string" && release.name.trim() ? release.name.trim() : tagName || `v${latestVersion}`;
     const assets = Array.isArray(release.assets) ? release.assets : [];
 

@@ -2,4 +2,8 @@
     <string name="app_name">猫猫连线</string>
     <string name="notif_channel_service">后台常驻保活</string>
     <string name="notif_channel_messages">新消息与协作板提醒</string>
+    <string name="notif_channel_msg_classic">新消息提醒 · 清脆嘀嘀</string>
+    <string name="notif_channel_msg_bubble">新消息提醒 · 轻盈气泡</string>
+    <string name="notif_channel_msg_chime">新消息提醒 · 柔和风铃</string>
+    <string name="notif_channel_msg_system">新消息提醒 · 系统默认</string>
 </resources>

@@ -45,12 +45,12 @@ import {
   getFriendlyDisplayTitle,
 } from "../utils/entityHelpers";
 import {
-  compressImageFileToWallpaperDataUrl,
   estimateLocalStorageFootprintBytes,
   sanitizeRasterImageDataUrl,
 } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { WallpaperCropModal } from "./WallpaperCropModal";
 
 export interface RightDrawerProps {
   mode: "session" | "cloud";
@@ -149,6 +149,7 @@ export function RightDrawer({
   const [notice, setNotice] = useState<string | null>(null);
   const [aliasInput, setAliasInput] = useState("");
   const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
+  const [pendingWallpaperFile, setPendingWallpaperFile] = useState<File | null>(null);
 
   const entityWallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -257,23 +258,17 @@ export function RightDrawer({
     setPendingAvatarFile(file);
   };
 
-  const handlePickEntityWallpaper = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePickEntityWallpaper = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !entityId) return;
-    try {
-      const compressed = await compressImageFileToWallpaperDataUrl(file);
-      onUpdatePersonalization({
-        entity_wallpapers: {
-          ...(personalization.entity_wallpapers || {}),
-          [entityId]: compressed.dataUrl,
-        },
-      });
-      setNotice(`已设当前会话专属壁纸（${formatBytes(compressed.approxBytes)}）`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "专属壁纸导入失败");
-    }
+    setPendingWallpaperFile(file);
   };
+
+  const chatWallpaperAspect =
+    typeof window !== "undefined" && window.innerWidth < 768
+      ? Math.max(0.42, Math.min(0.75, window.innerWidth / Math.max(1, window.innerHeight)))
+      : 1.45;
 
   const handleSync = async () => {
     setBusy(true);
@@ -317,7 +312,7 @@ export function RightDrawer({
           type="file"
           accept="image/*"
           className="hidden"
-          onChange={(e) => void handlePickEntityWallpaper(e)}
+          onChange={handlePickEntityWallpaper}
         />
 
         {/* Header Dual Tabs: Session Settings + Cloud Array */}
@@ -558,9 +553,9 @@ export function RightDrawer({
                   </div>
 
                   {/* Remark Name Input + Save Button */}
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <label className="text-[11px] font-medium opacity-75 block">会话备注名</label>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0 w-full">
                       <input
                         type="text"
                         value={aliasInput}
@@ -572,7 +567,7 @@ export function RightDrawer({
                           }
                         }}
                         placeholder="给会话起个顺手的名字..."
-                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl text-[12px] outline-none selectable-text"
+                        className="flex-1 min-w-0 w-0 px-2.5 py-1.5 rounded-xl text-[12px] outline-none selectable-text"
                         style={{
                           background: "rgba(var(--surface-elevated-rgb), 0.72)",
                           border: "1px solid var(--border-subtle)",
@@ -582,7 +577,7 @@ export function RightDrawer({
                       <button
                         type="button"
                         onClick={handleSaveAlias}
-                        className="spring-btn px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium shrink-0 cursor-pointer"
+                        className="spring-btn px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium shrink-0 whitespace-nowrap cursor-pointer"
                         style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                       >
                         保存
@@ -993,7 +988,7 @@ export function RightDrawer({
                 )}
               </div>
 
-              {/* 7-Day Ring Store Metrics */}
+              {/* 90-Day Ring Store Metrics */}
               <div
                 className="p-2.5 rounded-2xl space-y-1.5"
                 style={{
@@ -1004,7 +999,7 @@ export function RightDrawer({
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-[11.5px] flex items-center gap-1.5">
                     <Database className="w-3.5 h-3.5" style={{ color: "var(--accent-strong)" }} />
-                    <span>7 天环库与缓存指标</span>
+                    <span>90 天环库与缓存指标</span>
                   </span>
                   <span className="text-[10.5px] opacity-70 tabular-nums">
                     {ringStats ? formatBytes(ringStats.totalBytes) : "--"}
@@ -1093,6 +1088,27 @@ export function RightDrawer({
             setNotice(`已更新当前对话头像（仅占 ${formatBytes(approxBytes)}）`);
           }}
           onCancel={() => setPendingAvatarFile(null)}
+        />
+      )}
+
+      {/* Interactive QQ-style per-session wallpaper crop & preview modal */}
+      {pendingWallpaperFile && entity && (
+        <WallpaperCropModal
+          file={pendingWallpaperFile}
+          title={`调整「${resolvedDisplayTitle}」聊天壁纸`}
+          targetAspect={chatWallpaperAspect}
+          previewMode="chat"
+          onConfirm={({ dataUrl, approxBytes }) => {
+            onUpdatePersonalization({
+              entity_wallpapers: {
+                ...(personalization.entity_wallpapers || {}),
+                [entity.entity_id]: dataUrl,
+              },
+            });
+            setPendingWallpaperFile(null);
+            setNotice(`已设当前会话专属壁纸（${formatBytes(approxBytes)}）`);
+          }}
+          onCancel={() => setPendingWallpaperFile(null)}
         />
       )}
     </>

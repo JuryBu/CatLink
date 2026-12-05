@@ -1,4 +1,5 @@
 import {
+  ArrowDown,
   ArrowLeft,
   AtSign,
   Bell,
@@ -70,6 +71,10 @@ export interface ChatViewProps {
   sendOnEnter: boolean;
   burstMergeMs: number;
   queuedBurstCount: number;
+  queuedBurstDeadlineMs?: number | null;
+  onFlushBurstQueue?: () => void;
+  mobileVisibleKey?: string;
+  imeNonce?: number;
   presence: EntityPresenceState | null;
   customStickers: CustomSticker[];
   loadingMore: boolean;
@@ -80,7 +85,7 @@ export interface ChatViewProps {
   ownerAvatarDataUrl: string | null;
   allEntities?: DirectoryEntity[];
   personalization?: Pick<UiPersonalization, "entity_aliases" | "resolved_titles" | "entity_avatars">;
-  buildFileUrl: (fileId: string) => string;
+  buildFileUrl: (fileId: string, variant?: "original" | "thumb") => string;
   buildEntryUrl: (bundleId: string, entryName: string) => string;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
@@ -312,6 +317,10 @@ export function ChatView({
   sendOnEnter,
   burstMergeMs,
   queuedBurstCount,
+  queuedBurstDeadlineMs = null,
+  onFlushBurstQueue,
+  mobileVisibleKey = "",
+  imeNonce = 0,
   presence,
   customStickers,
   loadingMore,
@@ -395,8 +404,18 @@ export function ChatView({
   const [recordElapsedMs, setRecordElapsedMs] = useState(0);
   const [sendingVoice, setSendingVoice] = useState(false);
 
+  // Scroll-to-bottom floating helper & burst live countdown
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [burstCountdownMs, setBurstCountdownMs] = useState(0);
+
+  const chatMainRef = useRef<HTMLElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const messageFlowRef = useRef<HTMLDivElement | null>(null);
+  const composerBarRef = useRef<HTMLDivElement | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const userScrolledUpRef = useRef<boolean>(false);
+  const stickyBottomUntilRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -427,10 +446,79 @@ export function ChatView({
   const contextRefsByEntityRef = useRef<Record<string, ContextReference[]>>(contextRefsByEntity);
   contextRefsByEntityRef.current = contextRefsByEntity;
 
-  const prevScrollAnchorRef = useRef<{ entityId: string | null; lastMsgId: string | null }>({
+  const prevScrollAnchorRef = useRef<{
+    entityId: string | null;
+    lastMsgId: string | null;
+    msgCount: number;
+    visibleKey: string;
+  }>({
     entityId: null,
     lastMsgId: null,
+    msgCount: 0,
+    visibleKey: "",
   });
+
+  const scrollToBottom = useCallback((behavior: "auto" | "smooth" = "auto") => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    isNearBottomRef.current = true;
+    userScrolledUpRef.current = false;
+    setShowScrollBottomBtn(false);
+    if (behavior === "auto") {
+      container.scrollTop = container.scrollHeight;
+      window.requestAnimationFrame(() => {
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+        }
+      });
+    } else {
+      listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, []);
+
+  const handleScrollCheck = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const distance = container.scrollHeight - container.scrollTop - container.clientHeight;
+    const near = distance <= 140;
+    isNearBottomRef.current = near;
+    if (near) {
+      userScrolledUpRef.current = false;
+    }
+    setShowScrollBottomBtn(distance > 220 && messages.length > 0);
+  }, [messages.length]);
+
+  // Track deliberate user upward scroll (wheel / touch) so viewport shrink (IME open) or async image decode never breaks sticky bottom
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) {
+        userScrolledUpRef.current = true;
+        stickyBottomUntilRef.current = 0;
+      }
+    };
+    let touchStartY = 0;
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? 0;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      const y = e.touches[0]?.clientY ?? touchStartY;
+      // Dragging finger downward scrolls toward older messages above
+      if (y - touchStartY > 18) {
+        userScrolledUpRef.current = true;
+        stickyBottomUntilRef.current = 0;
+      }
+    };
+    container.addEventListener("wheel", onWheel, { passive: true });
+    container.addEventListener("touchstart", onTouchStart, { passive: true });
+    container.addEventListener("touchmove", onTouchMove, { passive: true });
+    return () => {
+      container.removeEventListener("wheel", onWheel);
+      container.removeEventListener("touchstart", onTouchStart);
+      container.removeEventListener("touchmove", onTouchMove);
+    };
+  }, [entity?.entity_id]);
 
   const updateDraftForEntity = useCallback(
     (targetId: string, updater: string | ((prev: string) => string)) => {
@@ -592,16 +680,114 @@ export function ChatView({
     return m;
   }, [messages]);
 
-  // Scroll to bottom on conversation switch or newly appended message
+  // Measure floating bottom composer height dynamically so attachment strips / banners never cover messages
+  useEffect(() => {
+    const barEl = composerBarRef.current;
+    const mainEl = chatMainRef.current;
+    if (!barEl || !mainEl || typeof ResizeObserver === "undefined") return;
+    const syncHeight = () => {
+      const h = Math.max(88, Math.ceil(barEl.getBoundingClientRect().height + 12));
+      mainEl.style.setProperty("--composer-h", `${h}px`);
+      if (isNearBottomRef.current || Date.now() < stickyBottomUntilRef.current) {
+        const container = scrollContainerRef.current;
+        if (container) {
+          container.scrollTop = container.scrollHeight;
+        }
+      }
+    };
+    syncHeight();
+    const ro = new ResizeObserver(() => syncHeight());
+    ro.observe(barEl);
+    return () => ro.disconnect();
+  }, [entity?.entity_id]);
+
+  // Follow async image decode / height expansion while anchored to bottom (unless user manually scrolled up)
+  useEffect(() => {
+    const flowEl = messageFlowRef.current;
+    if (!flowEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (!userScrolledUpRef.current && (isNearBottomRef.current || Date.now() < stickyBottomUntilRef.current)) {
+        const container = scrollContainerRef.current;
+        if (container) {
+          container.scrollTop = container.scrollHeight;
+          setShowScrollBottomBtn(false);
+        }
+      }
+    });
+    ro.observe(flowEl);
+    return () => ro.disconnect();
+  }, [entity?.entity_id]);
+
+  // Live countdown ticker for burst-merge queue banner
+  useEffect(() => {
+    if (queuedBurstCount <= 0 || !queuedBurstDeadlineMs) {
+      setBurstCountdownMs(0);
+      return;
+    }
+    const update = () => {
+      setBurstCountdownMs(Math.max(0, queuedBurstDeadlineMs - Date.now()));
+    };
+    update();
+    const timer = window.setInterval(update, 200);
+    return () => window.clearInterval(timer);
+  }, [queuedBurstCount, queuedBurstDeadlineMs]);
+
+  // Auto-snap to bottom on conversation enter, mobile re-entry, initial hydration, or newly appended message
   useEffect(() => {
     const curEntity = entity?.entity_id ?? null;
     const curLastId = messages.length > 0 ? messages[messages.length - 1].msg_id : null;
+    const curCount = messages.length;
     const prev = prevScrollAnchorRef.current;
-    if (curEntity !== prev.entityId || (curLastId && curLastId !== prev.lastMsgId)) {
-      listEndRef.current?.scrollIntoView({ behavior: curEntity === prev.entityId ? "smooth" : "auto" });
+
+    const switchedEntity = curEntity !== prev.entityId;
+    const becameVisible = Boolean(mobileVisibleKey && mobileVisibleKey !== prev.visibleKey);
+    const initialHydrated = prev.msgCount === 0 && curCount > 0;
+    const appendedNewMsg = Boolean(curLastId && curLastId !== prev.lastMsgId);
+
+    if (switchedEntity || becameVisible || initialHydrated) {
+      userScrolledUpRef.current = false;
+      stickyBottomUntilRef.current = Date.now() + 4500;
+      scrollToBottom("auto");
+      const t = window.setTimeout(() => {
+        if (!userScrolledUpRef.current) scrollToBottom("auto");
+      }, 80);
+      prevScrollAnchorRef.current = {
+        entityId: curEntity,
+        lastMsgId: curLastId,
+        msgCount: curCount,
+        visibleKey: mobileVisibleKey,
+      };
+      return () => window.clearTimeout(t);
     }
-    prevScrollAnchorRef.current = { entityId: curEntity, lastMsgId: curLastId };
-  }, [entity?.entity_id, messages]);
+
+    if (appendedNewMsg) {
+      const lastMsg = messages[messages.length - 1];
+      const isSelfSent =
+        lastMsg?.origin_kind === "human_owner" || lastMsg?.from_peer === ownerPeerId;
+      if (isNearBottomRef.current || isSelfSent) {
+        scrollToBottom("smooth");
+      }
+    }
+
+    prevScrollAnchorRef.current = {
+      entityId: curEntity,
+      lastMsgId: curLastId,
+      msgCount: curCount,
+      visibleKey: mobileVisibleKey,
+    };
+  }, [entity?.entity_id, messages, mobileVisibleKey, ownerPeerId, scrollToBottom]);
+
+  // Keep latest message visible when Android IME keyboard opens (immune to transient layout height shrink race)
+  useEffect(() => {
+    if (!imeNonce) return;
+    if (!userScrolledUpRef.current) {
+      stickyBottomUntilRef.current = Math.max(stickyBottomUntilRef.current, Date.now() + 600);
+      const t = window.setTimeout(() => {
+        if (!userScrolledUpRef.current) scrollToBottom("smooth");
+      }, 45);
+      return () => window.clearTimeout(t);
+    }
+  }, [imeNonce, scrollToBottom]);
 
   // Smoothly scroll to bottom when live "thinking / typing / queued" bubble appears while already near bottom
   useEffect(() => {
@@ -1479,6 +1665,7 @@ export function ChatView({
 
   return (
     <main
+      ref={chatMainRef}
       className="anim-slide-in relative flex-1 w-full min-w-0 max-w-full flex flex-col h-full md:h-auto md:mb-3 md:ml-2.5 md:rounded-[22px] overflow-hidden"
       style={
         safeEntityWallpaperUrl
@@ -1545,13 +1732,13 @@ export function ChatView({
           type="button"
           onClick={onBackMobile}
           aria-label="返回会话列表"
-          className="md:hidden glass-chrome spring-btn pointer-events-auto w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+          className="md:hidden glass-header-pill spring-btn pointer-events-auto w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
         >
           <ArrowLeft className="w-[18px] h-[18px]" />
         </button>
 
         {/* Center/Main floating title capsule with crop-enabled avatar */}
-        <div className="glass-chrome pointer-events-auto flex-1 md:flex-initial min-w-0 max-w-full md:max-w-[66%] pl-1.5 pr-3 py-1.5 rounded-full flex items-center gap-2 overflow-hidden">
+        <div className="glass-header-pill pointer-events-auto flex-1 md:flex-initial min-w-0 max-w-full md:max-w-[66%] pl-1.5 pr-3 py-1.5 rounded-full flex items-center gap-2 overflow-hidden">
           <button
             type="button"
             onClick={() => avatarInputRef.current?.click()}
@@ -1619,7 +1806,7 @@ export function ChatView({
               title={`消息提醒模式：${activeNotifyMeta.label}（点击切换 4 档提醒）`}
               aria-label={`提醒设置：${activeNotifyMeta.label}`}
               aria-expanded={notifyMenuOpen}
-              className="glass-chrome spring-btn h-9 px-2.5 sm:px-3 rounded-full flex items-center justify-center gap-1 cursor-pointer shrink-0 font-medium text-[11.5px]"
+              className="glass-header-pill spring-btn h-9 px-2.5 sm:px-3 rounded-full flex items-center justify-center gap-1 cursor-pointer shrink-0 font-medium text-[11.5px]"
               style={{
                 color: activeNotifyStyle.color,
                 borderColor: activeNotifyStyle.bg,
@@ -1714,7 +1901,7 @@ export function ChatView({
             onClick={onToggleRightDrawer}
             title="通过右侧设置调整本会话备注、头像与提醒，或在左侧「外观」调全局透明度"
             aria-label="打开本会话设置"
-            className="flex glass-chrome spring-btn w-9 h-9 rounded-full items-center justify-center cursor-pointer shrink-0"
+            className="flex glass-header-pill spring-btn w-9 h-9 rounded-full items-center justify-center cursor-pointer shrink-0"
           >
             <SlidersHorizontal className="w-4 h-4" />
           </button>
@@ -1724,12 +1911,14 @@ export function ChatView({
       {/* Scrollable full-bleed chat message flow with top/bottom feather mask */}
       <div
         ref={scrollContainerRef}
-        className="catlink-chat-scroll-fade relative z-10 flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-3 md:px-5 space-y-2.5"
+        onScroll={handleScrollCheck}
+        className="catlink-chat-scroll-fade relative z-10 flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-3 md:px-5"
         style={{
-          paddingTop: "calc(72px + var(--safe-top))",
-          paddingBottom: "calc(104px + var(--safe-bottom))",
+          paddingTop: "calc(76px + var(--safe-top))",
+          paddingBottom: "calc(var(--composer-h, 108px) + 12px)",
         }}
       >
+        <div ref={messageFlowRef} className="space-y-2.5">
         {hasMoreHistory && (
           <div className="flex justify-center pt-1 pb-2">
             <button
@@ -1872,10 +2061,29 @@ export function ChatView({
         )}
 
         <div ref={listEndRef} />
+        </div>
       </div>
+
+      {/* Floating Scroll-to-Bottom Pill when reading earlier history */}
+      {showScrollBottomBtn && (
+        <button
+          type="button"
+          onClick={() => scrollToBottom("smooth")}
+          aria-label="回到底部最新消息"
+          className="anim-pop glass-header-pill spring-btn absolute right-4 z-20 px-3 py-1.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer shadow-lg"
+          style={{
+            bottom: "calc(var(--composer-h, 104px) + 10px)",
+            color: "var(--accent-strong)",
+          }}
+        >
+          <ArrowDown className="w-3.5 h-3.5" />
+          <span>回到底部</span>
+        </button>
+      )}
 
       {/* Telegram-Style Floating Translucent Bottom Composer Capsule */}
       <div
+        ref={composerBarRef}
         className="absolute bottom-0 left-0 right-0 w-full min-w-0 max-w-full z-20 px-2.5 sm:px-3 pt-1 pointer-events-none box-border"
         style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
       >
@@ -2141,23 +2349,33 @@ export function ChatView({
             </div>
           )}
 
-          {/* Burst merge queue banner */}
+          {/* Burst merge queue banner with live countdown + immediate send action */}
           {queuedBurstCount > 0 && (
             <div
-              className="anim-pop glass-chrome px-3.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]"
+              className="anim-pop glass-header-pill px-3 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]"
               style={{ color: "var(--accent-strong)" }}
             >
               <div className="flex items-center gap-2 min-w-0">
                 <Layers className="w-3.5 h-3.5 shrink-0 animate-pulse" />
                 <span className="truncate font-medium">
-                  已排队连发 {queuedBurstCount} 条，将按序合并送达，不打断输入
+                  已排队 {queuedBurstCount} 条连发消息
+                  {burstCountdownMs > 0
+                    ? ` · ${(burstCountdownMs / 1000).toFixed(1)}s 后合并发出`
+                    : " · 即将发出"}
                 </span>
               </div>
-              {burstMergeMs > 0 && (
-                <span className="text-[10px] opacity-70 shrink-0">
-                  {(burstMergeMs / 1000).toFixed(1).replace(/\.0$/, "")}s 聚合窗
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onFlushBurstQueue && (
+                  <button
+                    type="button"
+                    onClick={onFlushBurstQueue}
+                    className="spring-btn px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    立即发送
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -2256,31 +2474,83 @@ export function ChatView({
             </div>
           )}
 
-          {/* Pending file uploads strip */}
+          {/* Pending file uploads strip (pending images support tap-to-zoom lightbox preview) */}
           {uploads.length > 0 && (
-            <div className="anim-pop glass-chrome px-3 py-2 rounded-2xl flex items-center gap-2 flex-wrap">
-              {uploads.map((u) => (
-                <div
-                  key={u.id}
-                  className="flex items-center gap-1.5 px-2 py-1 rounded-xl text-[11px] max-w-full"
-                  style={{ background: "rgba(var(--surface-rgb), 0.55)" }}
-                >
-                  {u.previewUrl ? (
-                    <img src={u.previewUrl} alt={u.name} className="w-6 h-6 rounded object-cover shrink-0" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span className="max-w-[120px] truncate">{u.name}</span>
-                  <span className="opacity-60 shrink-0">{formatBytes(u.bytes)}</span>
-                  <button
-                    type="button"
-                    onClick={() => removePendingUpload(entity.entity_id, u.id)}
-                    className="cursor-pointer opacity-70 hover:opacity-100 shrink-0"
+            <div className="anim-pop glass-header-pill px-3 py-2 rounded-2xl flex items-center gap-2 flex-wrap">
+              {uploads.map((u) => {
+                const previewImages = uploads
+                  .filter((item) => Boolean(item.previewUrl))
+                  .map((item) => ({
+                    url: item.previewUrl!,
+                    rawUrl: item.previewUrl!,
+                    name: item.name,
+                  }));
+                const previewIdx = u.previewUrl
+                  ? previewImages.findIndex((img) => img.url === u.previewUrl)
+                  : -1;
+                return (
+                  <div
+                    key={u.id}
+                    className="flex items-center gap-1.5 px-2 py-1 rounded-xl text-[11px] max-w-full"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.62)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
                   >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
+                    {u.previewUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (previewImages.length > 0) {
+                            setLightboxState({
+                              images: previewImages,
+                              initialIndex: Math.max(0, previewIdx),
+                            });
+                          }
+                        }}
+                        title={`点击放大预览：${u.name}`}
+                        aria-label={`放大预览待发送图片 ${u.name}`}
+                        className="relative group/pre w-9 h-9 rounded-lg overflow-hidden shrink-0 cursor-pointer ring-1 ring-black/10"
+                      >
+                        <img
+                          src={u.previewUrl}
+                          alt={u.name}
+                          className="w-full h-full object-cover transition-transform duration-150 group-hover/pre:scale-105"
+                        />
+                      </button>
+                    ) : (
+                      <FileText className="w-4 h-4 shrink-0 opacity-75" />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (u.previewUrl && previewImages.length > 0) {
+                          setLightboxState({
+                            images: previewImages,
+                            initialIndex: Math.max(0, previewIdx),
+                          });
+                        }
+                      }}
+                      className={`min-w-0 text-left ${u.previewUrl ? "cursor-pointer hover:underline" : "cursor-default"}`}
+                      title={u.previewUrl ? `点击放大预览：${u.name}` : u.name}
+                    >
+                      <span className="block max-w-[116px] truncate font-medium">{u.name}</span>
+                      <span className="block text-[10px] opacity-65">
+                        {formatBytes(u.bytes)}
+                        {u.previewUrl ? " · 点图预览" : ""}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removePendingUpload(entity.entity_id, u.id)}
+                      aria-label={`移除附件 ${u.name}`}
+                      className="p-0.5 rounded-full cursor-pointer opacity-70 hover:opacity-100 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 

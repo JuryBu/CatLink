@@ -1,0 +1,582 @@
+package io.github.jurybu.catlink
+
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Base64
+
+class CatLinkNativeHelpersTest {
+
+    @Test
+    fun pairingUriMatcherAcceptsPairAndP2AndRejectsMalformed() {
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://pair#eyJ2IjoxfQ"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://pair?code=demo"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://pair/abc"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://pair"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://p2#compact-payload-v2"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("CATLINK://P2#UPPER_CASE"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("  catlink://p2?token=demo  "))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://p2"))
+
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri(null))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri(""))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("   "))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://p2evil#abc"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://pairing#abc"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://other#abc"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("https://pair#abc"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("javascript:alert(1)"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://p2#line1\nline2"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://pair#null\u0000byte"))
+    }
+
+    @Test
+    fun soundStyleNormalizationAndChannelMapping() {
+        assertTrue(CatLinkNativeHelpers.isValidSoundStyle("classic"))
+        assertTrue(CatLinkNativeHelpers.isValidSoundStyle("bubble"))
+        assertTrue(CatLinkNativeHelpers.isValidSoundStyle("chime"))
+        assertTrue(CatLinkNativeHelpers.isValidSoundStyle("system"))
+        assertTrue(CatLinkNativeHelpers.isValidSoundStyle("  BUBBLE  "))
+
+        assertFalse(CatLinkNativeHelpers.isValidSoundStyle(null))
+        assertFalse(CatLinkNativeHelpers.isValidSoundStyle(""))
+        assertFalse(CatLinkNativeHelpers.isValidSoundStyle("unknown"))
+        assertFalse(CatLinkNativeHelpers.isValidSoundStyle("default"))
+
+        assertEquals("classic", CatLinkNativeHelpers.normalizeSoundStyle(null))
+        assertEquals("classic", CatLinkNativeHelpers.normalizeSoundStyle(""))
+        assertEquals("classic", CatLinkNativeHelpers.normalizeSoundStyle("invalid_style"))
+        assertEquals("bubble", CatLinkNativeHelpers.normalizeSoundStyle(" Bubble "))
+        assertEquals("chime", CatLinkNativeHelpers.normalizeSoundStyle("CHIME"))
+        assertEquals("system", CatLinkNativeHelpers.normalizeSoundStyle("system"))
+
+        assertEquals("catlink_msg_v2_classic", CatLinkNativeHelpers.channelIdForSoundStyle("classic"))
+        assertEquals("catlink_msg_v2_bubble", CatLinkNativeHelpers.channelIdForSoundStyle("bubble"))
+        assertEquals("catlink_msg_v2_chime", CatLinkNativeHelpers.channelIdForSoundStyle("chime"))
+        assertEquals("catlink_msg_v2_system", CatLinkNativeHelpers.channelIdForSoundStyle("system"))
+        assertEquals("catlink_msg_v2_classic", CatLinkNativeHelpers.channelIdForSoundStyle("unknown"))
+        assertEquals("catlink_msg_v2_classic", CatLinkNativeHelpers.channelIdForSoundStyle(null))
+
+        for (style in CatLinkNativeHelpers.VALID_SOUND_STYLES) {
+            assertNotEquals(
+                CatLinkNativeHelpers.LEGACY_CHANNEL_MESSAGES,
+                CatLinkNativeHelpers.channelIdForSoundStyle(style),
+            )
+        }
+    }
+
+    @Test
+    fun viewportInsetsComputesEdgeToEdgeAndImeWithoutDoublePadding() {
+        // Keyboard hidden: restore Edge-to-Edge bottom nav bar safe inset and zero WebView margin
+        val hidden = CatLinkNativeHelpers.computeViewportInsets(
+            sysTopPx = 96,
+            sysBottomPx = 72,
+            imeBottomPx = 0,
+            imeReportedVisible = false,
+            density = 3.0f,
+        )
+        assertFalse(hidden.imeVisible)
+        assertEquals(32, hidden.safeTopDp)
+        assertEquals(24, hidden.safeBottomDp)
+        assertEquals(0, hidden.imeBottomDp)
+        assertEquals(0, hidden.webViewBottomMarginPx)
+
+        // Keyboard visible: shrink WebView by exact IME pixels and zero --safe-bottom to avoid double padding
+        val shown = CatLinkNativeHelpers.computeViewportInsets(
+            sysTopPx = 96,
+            sysBottomPx = 72,
+            imeBottomPx = 840,
+            imeReportedVisible = true,
+            density = 3.0f,
+        )
+        assertTrue(shown.imeVisible)
+        assertEquals(32, shown.safeTopDp)
+        assertEquals(0, shown.safeBottomDp)
+        assertEquals(280, shown.imeBottomDp)
+        assertEquals(840, shown.webViewBottomMarginPx)
+
+        // Reported visible=true with 0px IME height is treated as hidden
+        val zeroHeight = CatLinkNativeHelpers.computeViewportInsets(
+            sysTopPx = 80,
+            sysBottomPx = 60,
+            imeBottomPx = 0,
+            imeReportedVisible = true,
+            density = 2.0f,
+        )
+        assertFalse(zeroHeight.imeVisible)
+        assertEquals(30, zeroHeight.safeBottomDp)
+        assertEquals(0, zeroHeight.webViewBottomMarginPx)
+
+        // Defensive fallback on invalid density
+        val invalidDensity = CatLinkNativeHelpers.computeViewportInsets(
+            sysTopPx = 48,
+            sysBottomPx = 24,
+            imeBottomPx = 300,
+            imeReportedVisible = true,
+            density = 0f,
+        )
+        assertTrue(invalidDensity.imeVisible)
+        assertEquals(48, invalidDensity.safeTopDp)
+        assertEquals(0, invalidDensity.safeBottomDp)
+        assertEquals(300, invalidDensity.imeBottomDp)
+        assertEquals(300, invalidDensity.webViewBottomMarginPx)
+    }
+
+    @Test
+    fun thumbUploadRouteWhitelistAndSizeBoundaryEnforcement() {
+        assertEquals(
+            "f_abc123456789",
+            LocalHttpProxyBridge.extractFileThumbUploadId("PUT", "/api/v1/files/f_abc123456789/thumb"),
+        )
+        assertEquals(
+            "a".repeat(8),
+            CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/${"a".repeat(8)}/thumb"),
+        )
+        assertEquals(
+            "z".repeat(64),
+            CatLinkNativeHelpers.extractFileThumbUploadId("put", "/api/v1/files/${"z".repeat(64)}/thumb"),
+        )
+
+        // Invalid methods
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("GET", "/api/v1/files/f_abc123456789/thumb"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("POST", "/api/v1/files/f_abc123456789/thumb"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("DELETE", "/api/v1/files/f_abc123456789/thumb"))
+
+        // Invalid IDs & traversal attempts
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/short77/thumb"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/${"a".repeat(65)}/thumb"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/../secret12/thumb"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/f_abc12345%2F../thumb"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/f_abc123456789/thumb/extra"))
+        assertNull(CatLinkNativeHelpers.extractFileThumbUploadId("PUT", "/api/v1/files/f_abc123456789"))
+
+        // Size bounds: <= 128 KiB binary, <= 192 KiB JSON
+        val path = "/api/v1/files/f_abc123456789/thumb"
+        assertTrue(CatLinkNativeHelpers.isThumbUploadAllowed("PUT", path, 1L, isJsonContent = false))
+        assertTrue(CatLinkNativeHelpers.isThumbUploadAllowed("PUT", path, 128L * 1024L, isJsonContent = false))
+        assertFalse(CatLinkNativeHelpers.isThumbUploadAllowed("PUT", path, 0L, isJsonContent = false))
+        assertFalse(CatLinkNativeHelpers.isThumbUploadAllowed("PUT", path, 128L * 1024L + 1L, isJsonContent = false))
+
+        assertTrue(CatLinkNativeHelpers.isThumbUploadAllowed("PUT", path, 192L * 1024L, isJsonContent = true))
+        assertFalse(CatLinkNativeHelpers.isThumbUploadAllowed("PUT", path, 192L * 1024L + 1L, isJsonContent = true))
+    }
+
+    @Test
+    fun thumbRpcPayloadEncodingHandlesBinaryAndJsonSafely() {
+        val rawBinary = byteArrayOf(
+            0x52, 0x49, 0x46, 0x46, 0xFF.toByte(), 0xD8.toByte(), 0x00, 0x80.toByte(), 0x57, 0x45, 0x42, 0x50
+        )
+        val encodedJsonStr = CatLinkNativeHelpers.buildThumbRpcPayloadJson(
+            rawBytes = rawBinary,
+            contentTypeHeader = "image/webp",
+        )
+        assertNotNull(encodedJsonStr)
+        val parsed = JSONObject(encodedJsonStr!!)
+        assertEquals("image/webp", parsed.getString("mime_type"))
+        assertArrayEquals(rawBinary, Base64.getDecoder().decode(parsed.getString("data_b64")))
+
+        // Explicit X-Mime-Type takes precedence over generic Content-Type
+        val explicitMimeJson = CatLinkNativeHelpers.buildThumbRpcPayloadJson(
+            rawBytes = rawBinary,
+            contentTypeHeader = "application/octet-stream",
+            explicitMimeHeader = "image/jpeg",
+        )
+        assertEquals("image/jpeg", JSONObject(explicitMimeJson!!).getString("mime_type"))
+
+        // Oversized binary (> 128 KiB) must be rejected
+        val oversized = ByteArray(128 * 1024 + 1) { 0x2A }
+        assertNull(CatLinkNativeHelpers.buildThumbRpcPayloadJson(oversized, "image/webp"))
+
+        // JSON payload passes through verbatim without double-wrapping
+        val originalJson = """{"data_b64":"AQID","mime_type":"image/webp"}"""
+        val passthrough = CatLinkNativeHelpers.buildThumbRpcPayloadJson(
+            rawBytes = originalJson.toByteArray(Charsets.UTF_8),
+            contentTypeHeader = "application/json; charset=utf-8",
+        )
+        assertEquals(originalJson, passthrough)
+    }
+
+    @Test
+    fun exportBundlePassesThroughThumbVariantOnlyWhenRequested() {
+        val thumbBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
+            nodeId = "cloud-node-a",
+            receiverPeer = "P_owner_android",
+            query = mapOf("variant" to "thumb"),
+            inlineMaxBytes = 1_200_000,
+        )
+        assertEquals("cloud-node-a", thumbBody.getString("node_id"))
+        assertEquals("P_owner_android", thumbBody.getString("receiver_peer"))
+        assertEquals(1_200_000, thumbBody.getInt("inline_max_bytes"))
+        assertEquals("thumb", thumbBody.getString("variant"))
+        assertEquals(mapOf("variant" to "thumb"), CatLinkNativeHelpers.buildExportBundleRpcQuery(mapOf("variant" to " THUMB ")))
+
+        val origBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
+            nodeId = "cloud-node-a",
+            receiverPeer = "P_owner_android",
+            query = emptyMap(),
+            inlineMaxBytes = 1_200_000,
+        )
+        assertFalse(origBody.has("variant"))
+        assertTrue(CatLinkNativeHelpers.buildExportBundleRpcQuery(emptyMap()).isEmpty())
+
+        val ignoredVariantBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
+            nodeId = "cloud-node-a",
+            receiverPeer = "P_owner_android",
+            query = mapOf("variant" to "original"),
+            inlineMaxBytes = 1_200_000,
+        )
+        assertFalse(ignoredVariantBody.has("variant"))
+        assertTrue(CatLinkNativeHelpers.buildExportBundleRpcQuery(mapOf("variant" to "original")).isEmpty())
+    }
+
+    @Test
+    fun networkRouteDecisionSkipsLanOnCellularAndPrefersLanOnWifi() {
+        // 1. Pure cellular 5G: skip LAN WebSocket and route straight to 5G even while 5G is reconnecting
+        assertTrue(
+            CatLinkNativeHelpers.shouldSkipLanWebSocket(
+                hasWifiTransport = false,
+                hasCellularTransport = true,
+                hasCloud5gConfigured = true,
+            )
+        )
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.CLOUD_5G,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = false,
+                hasCellularTransport = true,
+                lanWsConnected = false,
+                cloud5gConnected = true,
+                hasHttpEndpoints = true,
+                hasCloudRpcEndpoints = true,
+            ),
+        )
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.CLOUD_5G,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = false,
+                hasCellularTransport = true,
+                lanWsConnected = false,
+                cloud5gConnected = false,
+                hasHttpEndpoints = true,
+                hasCloudRpcEndpoints = true,
+            ),
+        )
+        // Pure cellular without 5G configured must keep HTTP fallback enabled
+        assertFalse(
+            CatLinkNativeHelpers.shouldSkipLanWebSocket(
+                hasWifiTransport = false,
+                hasCellularTransport = true,
+                hasCloud5gConfigured = false,
+            )
+        )
+
+        // 2. Wi-Fi available and LAN WebSocket online: prefer LAN direct HTTP even if 5G is also online
+        assertFalse(
+            CatLinkNativeHelpers.shouldSkipLanWebSocket(
+                hasWifiTransport = true,
+                hasCellularTransport = true,
+                hasCloud5gConfigured = true,
+            )
+        )
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.LAN_HTTP,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = true,
+                hasCellularTransport = true,
+                lanWsConnected = true,
+                cloud5gConnected = true,
+                hasHttpEndpoints = true,
+                hasCloudRpcEndpoints = true,
+            ),
+        )
+
+        // 3. Wi-Fi available, LAN offline, 5G online: failover to 5G
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.CLOUD_5G,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = true,
+                hasCellularTransport = false,
+                lanWsConnected = false,
+                cloud5gConnected = true,
+                hasHttpEndpoints = true,
+                hasCloudRpcEndpoints = true,
+            ),
+        )
+
+        // 4. Wi-Fi available, both offline: try LAN first (which can fast-failover)
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.LAN_HTTP,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = true,
+                hasCellularTransport = false,
+                lanWsConnected = false,
+                cloud5gConnected = false,
+                hasHttpEndpoints = true,
+                hasCloudRpcEndpoints = true,
+            ),
+        )
+
+        // 5. No endpoints configured at all
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.NONE,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = false,
+                hasCellularTransport = false,
+                lanWsConnected = false,
+                cloud5gConnected = false,
+                hasHttpEndpoints = false,
+                hasCloudRpcEndpoints = false,
+            ),
+        )
+    }
+
+    @Test
+    fun diagRedactionScrubsBearerTokensAndSecretsWithoutBreakingStructure() {
+        val fakeBearer = "tok_" + "a1b2c3d4".repeat(4)
+        val fakeSecret = "cls_" + "9f8e7d6c".repeat(4)
+        val raw = buildString {
+            append("Header: Bearer ").append(fakeBearer).append(" ")
+            append("url=/api/v1/ws?token=").append(fakeBearer)
+            append("&cluster_secret=").append(fakeSecret).append(" ")
+            append("""json={"auth_token":"$fakeBearer","cluster_secret":"$fakeSecret","ok":true} """)
+            append("kv authToken=").append(fakeBearer).append(" clusterSecret:").append(fakeSecret)
+        }
+        val redacted = CatLinkNativeHelpers.redactSensitiveText(raw, preserveNewlines = false)
+        assertFalse(redacted.contains(fakeBearer))
+        assertFalse(redacted.contains(fakeSecret))
+        assertTrue(redacted.contains("Bearer [REDACTED]"))
+        assertTrue(redacted.contains("token=[REDACTED]"))
+        assertTrue(redacted.contains("cluster_secret=[REDACTED]"))
+        assertTrue(redacted.contains("\"auth_token\":\"[REDACTED]\""))
+        assertTrue(redacted.contains("\"cluster_secret\":\"[REDACTED]\""))
+        assertTrue(redacted.contains("\"ok\":true"))
+
+        // Single-line mode strips newlines and caps line length
+        val multiline = "line1\nline2\r\n" + "x".repeat(700)
+        val singleLine = CatLinkNativeHelpers.redactSensitiveText(multiline, preserveNewlines = false)
+        assertFalse(singleLine.contains('\n'))
+        assertFalse(singleLine.contains('\r'))
+        assertTrue(singleLine.length <= CatLinkNativeHelpers.MAX_DIAG_LINE_LEN)
+        assertTrue(singleLine.endsWith("..."))
+
+        // Multiline mode preserves crash stack newlines
+        val stack = "java.lang.IllegalStateException: auth_token=$fakeBearer\n\tat Main.run(Main.kt:10)"
+        val cleanStack = CatLinkNativeHelpers.redactSensitiveText(stack, preserveNewlines = true)
+        assertTrue(cleanStack.contains('\n'))
+        assertFalse(cleanStack.contains(fakeBearer))
+        assertTrue(cleanStack.contains("auth_token=[REDACTED]"))
+    }
+
+    @Test
+    fun diagRingBufferTruncationAndReportCapEnforceByteBoundsAndValidUtf8() {
+        val maxBytes = CatLinkNativeHelpers.DIAG_LOG_MAX_BYTES
+        val keepBytes = CatLinkNativeHelpers.DIAG_LOG_KEEP_BYTES
+
+        // Exact max boundary (256 KiB) must not truncate
+        val exact = ByteArray(maxBytes) { 'a'.code.toByte() }
+        val exactOut = CatLinkNativeHelpers.truncateUtf8Tail(exact, maxBytes, keepBytes)
+        assertEquals(maxBytes, exactOut.size)
+
+        // Exceeding 256 KiB must trim to <= 160 KiB keeping the newest tail lines without UTF-8 corruption
+        val sb = StringBuilder()
+        var idx = 0
+        while (sb.length < 300_000) {
+            sb.append("[2026-12-05T06:00:00.000Z] [INFO] [NetMon] 网络切换日志条目_").append(idx).append('\n')
+            idx++
+        }
+        val oversizedBytes = sb.toString().toByteArray(Charsets.UTF_8)
+        assertTrue(oversizedBytes.size > maxBytes)
+        val trimmedBytes = CatLinkNativeHelpers.truncateUtf8Tail(oversizedBytes, maxBytes, keepBytes)
+        assertTrue(trimmedBytes.size in 1..keepBytes)
+        val trimmedText = String(trimmedBytes, Charsets.UTF_8)
+        assertFalse(trimmedText.contains('\uFFFD'))
+        assertTrue(trimmedText.contains("网络切换日志条目_${idx - 1}"))
+        assertFalse(trimmedText.contains("网络切换日志条目_0\n"))
+
+        // Head truncation for crash traces preserves valid UTF-8 and stays <= 64 KiB
+        val hugeCrash = "CrashHeader: 状态异常\n" + "异常堆栈中文行_".repeat(5000)
+        val trimmedCrash = CatLinkNativeHelpers.truncateUtf8Head(hugeCrash, CatLinkNativeHelpers.CRASH_LOG_MAX_BYTES)
+        assertTrue(trimmedCrash.toByteArray(Charsets.UTF_8).size <= CatLinkNativeHelpers.CRASH_LOG_MAX_BYTES)
+        assertFalse(trimmedCrash.contains('\uFFFD'))
+        assertTrue(trimmedCrash.startsWith("CrashHeader:"))
+
+        // Full diagnostic report JSON must stay <= 384 KiB and contain all required schema fields
+        val secretMarker = "sec_" + "1234abcd".repeat(4)
+        val hugeLogs = ("[INFO] [Proxy] 诊断日志 Bearer $secretMarker\n").repeat(8000)
+        val reportJson = CatLinkNativeHelpers.buildDiagnosticReportJson(
+            deviceId = "and_testdevice01",
+            appVersion = "0.3.1",
+            versionCode = 4,
+            sdkInt = 35,
+            model = "TestPhone",
+            reason = "manual_sync",
+            hasPendingCrash = true,
+            crashTrace = "$hugeCrash auth_token=$secretMarker",
+            logs = hugeLogs,
+        )
+        val reportBytes = reportJson.toByteArray(Charsets.UTF_8)
+        assertTrue(
+            "Report JSON (${reportBytes.size}B) must be <= ${CatLinkNativeHelpers.DIAG_REPORT_MAX_BYTES}B",
+            reportBytes.size <= CatLinkNativeHelpers.DIAG_REPORT_MAX_BYTES,
+        )
+        assertFalse(reportJson.contains(secretMarker))
+
+        val parsed = JSONObject(reportJson)
+        assertEquals("and_testdevice01", parsed.getString("device_id"))
+        assertEquals("android", parsed.getString("platform"))
+        assertEquals("0.3.1", parsed.getString("app_version"))
+        assertEquals(4, parsed.getInt("version_code"))
+        assertEquals(35, parsed.getInt("sdk"))
+        assertEquals("TestPhone", parsed.getString("model"))
+        assertEquals("manual_sync", parsed.getString("reason"))
+        assertTrue(parsed.getBoolean("has_pending_crash"))
+        assertTrue(parsed.getString("crash_trace").isNotEmpty())
+        assertTrue(parsed.getString("logs").isNotEmpty())
+    }
+
+    @Test
+    fun pairingUriRedactionScrubsP2AndPairPayloads() {
+        val rawP2 = "catlink://p2#eyJ2IjoyLCJ0IjoiZGVtb190b2tlbl85OTkifQ"
+        val rawPair = "CATLINK://PAIR?token=demo_secret_123&mode=lan"
+        val line = "Opened $rawP2 and \"$rawPair\" plus catlink://other/keep"
+        val redacted = CatLinkNativeHelpers.redactSensitiveText(line, preserveNewlines = false)
+        assertFalse(redacted.contains("eyJ2Ijoy"))
+        assertFalse(redacted.contains("demo_secret_123"))
+        assertTrue(redacted.contains("Opened catlink://[REDACTED] and \"catlink://[REDACTED]\""))
+        assertTrue(redacted.contains("catlink://other/keep"))
+    }
+
+    @Test
+    fun powerSaveHeartbeatTimingAdaptsBetweenForegroundAndBackground() {
+        val fg = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(backgroundPowerSave = false)
+        assertEquals(25_000L, fg.pingIntervalMs)
+        assertEquals(60_000L, fg.pongTimeoutMs)
+        assertEquals(60_000, fg.readIdleTimeoutMs)
+
+        val bg = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(backgroundPowerSave = true)
+        assertEquals(60_000L, bg.pingIntervalMs)
+        assertEquals(135_000L, bg.pongTimeoutMs)
+        assertEquals(135_000, bg.readIdleTimeoutMs)
+    }
+
+    @Test
+    fun backgroundKeepAliveTaskRemovedAndPowerSavePolicies() {
+        // Default backgroundKeepAlive=false: graceful exit on swipe-away, START_NOT_STICKY
+        assertTrue(CatLinkNativeHelpers.shouldShutdownOnTaskRemoved(backgroundKeepAlive = false))
+        assertFalse(CatLinkNativeHelpers.shouldUseStickyService(backgroundKeepAlive = false))
+
+        // Explicit opt-in backgroundKeepAlive=true: stay alive on swipe-away, START_STICKY
+        assertFalse(CatLinkNativeHelpers.shouldShutdownOnTaskRemoved(backgroundKeepAlive = true))
+        assertTrue(CatLinkNativeHelpers.shouldUseStickyService(backgroundKeepAlive = true))
+
+        // Wi-Fi + LAN WS online pauses redundant 5G tunnel
+        assertTrue(CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport = true, lanWsConnected = true))
+        assertFalse(CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport = true, lanWsConnected = false))
+        assertFalse(CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport = false, lanWsConnected = true))
+        assertFalse(CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport = false, lanWsConnected = false))
+
+        // Zero-spin offline check
+        assertTrue(CatLinkNativeHelpers.isNetworkCompletelyOffline(false, false, 0L))
+        assertFalse(CatLinkNativeHelpers.isNetworkCompletelyOffline(true, false, 0L))
+        assertFalse(CatLinkNativeHelpers.isNetworkCompletelyOffline(false, true, 0L))
+        assertFalse(CatLinkNativeHelpers.isNetworkCompletelyOffline(false, false, 42L))
+    }
+
+    @Test
+    fun staleNetworkLostGuardPreventsKillingNewCellularNetwork() {
+        // Wi-Fi lost after default network already transitioned to 5G handle=200: must ignore
+        assertTrue(
+            CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(
+                lostHandle = 100L,
+                newHandle = 200L,
+                prevActiveHandle = 200L,
+            )
+        )
+        // Completely offline (newHandle == 0): must not ignore
+        assertFalse(
+            CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(
+                lostHandle = 100L,
+                newHandle = 0L,
+                prevActiveHandle = 100L,
+            )
+        )
+        // Default network just switched in onLost before onAvailable updated prevActiveHandle: must transition
+        assertFalse(
+            CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(
+                lostHandle = 100L,
+                newHandle = 200L,
+                prevActiveHandle = 100L,
+            )
+        )
+        // Lost handle equals active handle: must transition
+        assertFalse(
+            CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(
+                lostHandle = 200L,
+                newHandle = 200L,
+                prevActiveHandle = 200L,
+            )
+        )
+    }
+
+    @Test
+    fun foregroundNotificationSuppressionAndLocalBridgeDownloadHelpers() {
+        assertTrue(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(true, true))
+        assertFalse(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(true, false))
+        assertFalse(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(false, true))
+        assertFalse(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(false, false))
+
+        val port = 43210
+        assertTrue(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://127.0.0.1:$port/api/v1/files/f_abc123?token=demo123", port))
+        assertTrue(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://127.0.0.1:$port/api/v1/bundles/b_1/entries/doc.pdf?token=demo", port))
+        assertFalse(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://127.0.0.1:${port + 1}/api/v1/files/f_abc123?token=demo", port))
+        assertFalse(CatLinkNativeHelpers.isLocalBridgeFileUrl("https://127.0.0.1:$port/api/v1/files/f_abc123?token=demo", port))
+        assertFalse(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://198.51.100.10:$port/api/v1/files/f_abc123?token=demo", port))
+        assertFalse(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://127.0.0.1:$port/api/v1/status", port))
+        assertFalse(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://127.0.0.1:$port/api/v1/files/f_abc123", 0))
+
+        assertEquals(
+            "demo_tok_77",
+            CatLinkNativeHelpers.extractQueryToken("http://127.0.0.1:$port/api/v1/files/f_1?variant=thumb&token=demo_tok_77")
+        )
+        assertEquals(
+            "http://127.0.0.1:$port/api/v1/files/f_1",
+            CatLinkNativeHelpers.stripTokenQueryParam("http://127.0.0.1:$port/api/v1/files/f_1?token=demo_tok_77")
+        )
+        assertEquals(
+            "http://127.0.0.1:$port/api/v1/files/f_1?variant=thumb#top",
+            CatLinkNativeHelpers.stripTokenQueryParam("http://127.0.0.1:$port/api/v1/files/f_1?token=demo_tok_77&variant=thumb#top")
+        )
+
+        assertEquals(
+            "测试+1.png",
+            CatLinkNativeHelpers.resolveDownloadFileName(
+                contentDisposition = "attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95%2B1.png",
+                urlPath = "/api/v1/files/f_1",
+                mimeType = "image/png",
+            )
+        )
+        val sanitizedTraversal = CatLinkNativeHelpers.resolveDownloadFileName(
+            contentDisposition = "attachment; filename=\"../../report.pdf\"",
+            urlPath = "/api/v1/files/f_1",
+            mimeType = "application/pdf",
+        )
+        assertFalse(sanitizedTraversal.contains(".."))
+        assertFalse(sanitizedTraversal.contains("/"))
+        assertFalse(sanitizedTraversal.contains("\\"))
+        assertTrue(sanitizedTraversal.endsWith("report.pdf"))
+        assertEquals(
+            "f_123456.jpg",
+            CatLinkNativeHelpers.resolveDownloadFileName(
+                contentDisposition = null,
+                urlPath = "/api/v1/files/f_123456",
+                mimeType = "image/jpeg",
+            )
+        )
+    }
+}

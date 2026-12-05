@@ -192,17 +192,69 @@ body,
   box-shadow: 0 10px 30px rgba(10, 22, 46, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.55);
 }
 
-/* Soft feathering masks so scrolled text gracefully fades before reaching floating pills (zero bleed-through overlap) */
+/* Higher-legibility frosted header & composer capsule so scrolled messages never bleed through title text */
+.glass-header-pill {
+  background: rgba(var(--surface-rgb), max(var(--chrome-alpha), 0.86));
+  backdrop-filter: blur(max(var(--glass-blur), 22px)) saturate(1.55);
+  -webkit-backdrop-filter: blur(max(var(--glass-blur), 22px)) saturate(1.55);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 8px 26px rgba(12, 26, 52, 0.13), inset 0 1px 0 rgba(255, 255, 255, 0.62);
+}
+
+/* Soft feathering masks so scrolled text gracefully fades before reaching floating pills & system status bar */
 @media (max-width: 767px) {
   .catlink-mobile-list-fade {
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 92px), transparent calc(100% - 14px));
-    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 92px), transparent calc(100% - 14px));
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 96px - var(--safe-bottom)),
+      transparent calc(100% - 22px - var(--safe-bottom))
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 96px - var(--safe-bottom)),
+      transparent calc(100% - 22px - var(--safe-bottom))
+    );
+  }
+
+  .catlink-mobile-page-fade {
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent var(--safe-top),
+      #000 calc(var(--safe-top) + 18px),
+      #000 calc(100% - 96px - var(--safe-bottom)),
+      transparent calc(100% - 22px - var(--safe-bottom))
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent var(--safe-top),
+      #000 calc(var(--safe-top) + 18px),
+      #000 calc(100% - 96px - var(--safe-bottom)),
+      transparent calc(100% - 22px - var(--safe-bottom))
+    );
   }
 }
 
 .catlink-chat-scroll-fade {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 92px), transparent calc(100% - 12px));
-  mask-image: linear-gradient(to bottom, transparent 0px, #000 58px, #000 calc(100% - 92px), transparent calc(100% - 12px));
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent calc(var(--safe-top) + 54px),
+    #000 calc(var(--safe-top) + 84px),
+    #000 calc(100% - var(--composer-h, 96px) - 8px),
+    transparent calc(100% - var(--composer-h, 96px) + 26px)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent calc(var(--safe-top) + 54px),
+    #000 calc(var(--safe-top) + 84px),
+    #000 calc(100% - var(--composer-h, 96px) - 8px),
+    transparent calc(100% - var(--composer-h, 96px) + 26px)
+  );
 }
 
 .glass-sidebar {

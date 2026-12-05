@@ -431,7 +431,9 @@ export function ConversationList({
     setWorkspaceFilter("all");
   };
 
-  const listWallpaperDataUrl = sanitizeRasterImageDataUrl(personalization.list_wallpaper_data_url);
+  const listWallpaperDataUrl = sanitizeRasterImageDataUrl(
+    personalization.page_wallpapers?.messages || personalization.list_wallpaper_data_url
+  );
   const entityAvatars = personalization.entity_avatars || {};
   const pinnedSet = useMemo(
     () => new Set(personalization.pinned_entities || []),

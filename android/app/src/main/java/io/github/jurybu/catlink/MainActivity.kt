@@ -2,14 +2,21 @@ package io.github.jurybu.catlink
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -19,26 +26,49 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var rootLayout: FrameLayout
     private lateinit var webView: WebView
     private lateinit var store: RelayConfigStore
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingAudioPermRequest: PermissionRequest? = null
+    private var pendingWebPermRequest: PermissionRequest? = null
+    private var pendingWebPermResources: List<String> = emptyList()
     private var pendingTargetEntity: String? = null
     private var pendingPairingUri: String? = null
     private var safeTopDp: Int = 0
     private var safeBottomDp: Int = 0
+    private var imeBottomDp: Int = 0
+    private var lastImeVisible: Boolean? = null
+    private var lastImeBottomPx: Int = -1
+    private val realtimeEventListener: (String) -> Unit = { rawJson ->
+        emitToJs(rawJson)
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.GetMultipleContents()
@@ -51,15 +81,28 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    private val audioPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val req = pendingAudioPermRequest
-        pendingAudioPermRequest = null
+    private val webPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val req = pendingWebPermRequest
+        val resources = pendingWebPermResources
+        pendingWebPermRequest = null
+        pendingWebPermResources = emptyList()
         if (req != null) {
             try {
-                if (granted) {
-                    req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                val grantedResources = resources.filter { res ->
+                    when (res) {
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ||
+                                results[Manifest.permission.RECORD_AUDIO] == true
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED ||
+                                results[Manifest.permission.CAMERA] == true
+                        else -> false
+                    }
+                }
+                if (grantedResources.isNotEmpty()) {
+                    req.grant(grantedResources.toTypedArray())
                 } else {
                     req.deny()
                 }
@@ -71,6 +114,12 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CatLinkDiagLogger.init(this)
+        CatLinkDiagLogger.log(
+            "INFO",
+            "MainActivity",
+            "onCreate version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) sdk=${Build.VERSION.SDK_INT}"
+        )
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -78,7 +127,7 @@ class MainActivity : ComponentActivity() {
         store = RelayConfigStore(this)
         AppSelfUpdater.cleanupOldUpdateFilesAsync(applicationContext.cacheDir)
         pendingTargetEntity = intent?.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
-        intent?.dataString?.takeIf { it.startsWith("catlink://pair", ignoreCase = true) }?.let {
+        intent?.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let {
             pendingPairingUri = it
         }
 
@@ -116,8 +165,24 @@ class MainActivity : ComponentActivity() {
                 ): Boolean {
                     val u = request?.url ?: return false
                     if (u.host == "appassets.androidplatform.net") return false
+                    val uriStr = u.toString()
+                    if (CatLinkNativeHelpers.isSupportedPairingUri(uriStr)) {
+                        emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
+                        return true
+                    }
                     if (u.scheme.equals("catlink", ignoreCase = true)) {
-                        emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(u.toString())}}}""")
+                        return true
+                    }
+                    if (CatLinkNativeHelpers.isLocalBridgeFileUrl(uriStr, RelayPushService.localBridgePort)) {
+                        downloadLocalBridgeFileSecurely(uriStr, null, null)
+                        return true
+                    }
+                    val scheme = u.scheme?.lowercase(Locale.ROOT).orEmpty()
+                    if (scheme != "http" && scheme != "https") {
+                        return true
+                    }
+                    if (CatLinkNativeHelpers.isLoopbackHost(u.host) && u.getQueryParameter("token") != null) {
+                        CatLinkDiagLogger.log("WARN", "MainActivity", "Blocked external handoff of loopback URL with token")
                         return true
                     }
                     return try {
@@ -131,7 +196,21 @@ class MainActivity : ComponentActivity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     injectSafeAreaCss()
-                    ViewCompat.requestApplyInsets(webView)
+                    if (::rootLayout.isInitialized) {
+                        ViewCompat.requestApplyInsets(rootLayout)
+                    }
+                    if (lastImeVisible == true && lastImeBottomPx > 0) {
+                        val payload = JSONObject()
+                            .put("type", "ime_changed")
+                            .put(
+                                "data",
+                                JSONObject()
+                                    .put("visible", true)
+                                    .put("height_dp", imeBottomDp)
+                            )
+                            .toString()
+                        emitToJs(payload)
+                    }
                     pendingTargetEntity?.let { entity ->
                         if (entity.isNotBlank()) {
                             emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
@@ -142,19 +221,42 @@ class MainActivity : ComponentActivity() {
                         emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
                         pendingPairingUri = null
                     }
+                    if (RelayPushService.localBridgePort <= 0) {
+                        ensureForegroundService()
+                    }
+                    RelayPushService.replayStatusToUi()
                 }
             }
-            setDownloadListener { url, _, _, _, _ ->
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                if (CatLinkNativeHelpers.isLocalBridgeFileUrl(url, RelayPushService.localBridgePort)) {
+                    downloadLocalBridgeFileSecurely(url, contentDisposition, mimeType)
+                    return@setDownloadListener
+                }
+                val parsed = try {
+                    Uri.parse(url)
                 } catch (_: Exception) {
+                    null
+                }
+                val scheme = parsed?.scheme?.lowercase(Locale.ROOT).orEmpty()
+                if (parsed != null &&
+                    (scheme == "http" || scheme == "https") &&
+                    !(CatLinkNativeHelpers.isLoopbackHost(parsed.host) && parsed.getQueryParameter("token") != null)
+                ) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                    } catch (_: Exception) {
+                    }
                 }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest?) {
                     val req = request ?: return
-                    val wantsAudio = req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                    if (!wantsAudio) {
+                    val requested = req.resources ?: emptyArray()
+                    val supportedResources = requested.filter {
+                        it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
+                            it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                    }
+                    if (supportedResources.isEmpty()) {
                         try { req.deny() } catch (_: Exception) {}
                         return
                     }
@@ -163,21 +265,34 @@ class MainActivity : ComponentActivity() {
                             try { req.deny() } catch (_: Exception) {}
                             return@runOnUiThread
                         }
-                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
-                            == PackageManager.PERMISSION_GRANTED
+                        val neededPerms = mutableListOf<String>()
+                        if (supportedResources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) &&
+                            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                            != PackageManager.PERMISSION_GRANTED
                         ) {
-                            try { req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) } catch (_: Exception) {}
+                            neededPerms.add(Manifest.permission.RECORD_AUDIO)
+                        }
+                        if (supportedResources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) &&
+                            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA)
+                            != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            neededPerms.add(Manifest.permission.CAMERA)
+                        }
+                        if (neededPerms.isEmpty()) {
+                            try { req.grant(supportedResources.toTypedArray()) } catch (_: Exception) {}
                         } else {
-                            try { pendingAudioPermRequest?.deny() } catch (_: Exception) {}
-                            pendingAudioPermRequest = req
-                            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            try { pendingWebPermRequest?.deny() } catch (_: Exception) {}
+                            pendingWebPermRequest = req
+                            pendingWebPermResources = supportedResources
+                            webPermLauncher.launch(neededPerms.toTypedArray())
                         }
                     }
                 }
 
                 override fun onPermissionRequestCanceled(request: PermissionRequest?) {
-                    if (request != null && pendingAudioPermRequest === request) {
-                        pendingAudioPermRequest = null
+                    if (request != null && pendingWebPermRequest === request) {
+                        pendingWebPermRequest = null
+                        pendingWebPermResources = emptyList()
                     }
                 }
 
@@ -200,20 +315,70 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        setContentView(webView)
+        rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#16181D"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
 
-        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            val density = resources.displayMetrics.density
-            safeTopDp = (bars.top / density).toInt()
-            safeBottomDp = (bars.bottom / density).toInt()
+        setContentView(rootLayout)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeBars = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeReportedVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val state = CatLinkNativeHelpers.computeViewportInsets(
+                sysTopPx = sysBars.top,
+                sysBottomPx = sysBars.bottom,
+                imeBottomPx = imeBars.bottom,
+                imeReportedVisible = imeReportedVisible,
+                density = resources.displayMetrics.density,
+            )
+
+            safeTopDp = state.safeTopDp
+            safeBottomDp = state.safeBottomDp
+            imeBottomDp = state.imeBottomDp
+
+            val lp = webView.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null && lp.bottomMargin != state.webViewBottomMarginPx) {
+                lp.bottomMargin = state.webViewBottomMarginPx
+                webView.layoutParams = lp
+            }
+
             injectSafeAreaCss()
+
+            val imeChanged = (lastImeVisible != state.imeVisible) ||
+                (lastImeBottomPx != state.webViewBottomMarginPx)
+            if (imeChanged) {
+                lastImeVisible = state.imeVisible
+                lastImeBottomPx = state.webViewBottomMarginPx
+                val payload = JSONObject()
+                    .put("type", "ime_changed")
+                    .put(
+                        "data",
+                        JSONObject()
+                            .put("visible", state.imeVisible)
+                            .put("height_dp", state.imeBottomDp)
+                    )
+                    .toString()
+                emitToJs(payload)
+            }
             insets
         }
+        ViewCompat.requestApplyInsets(rootLayout)
 
-        RelayPushService.onRealtimeEvent = { rawJson ->
-            emitToJs(rawJson)
-        }
+        RelayPushService.registerRealtimeListener(realtimeEventListener)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -236,7 +401,7 @@ class MainActivity : ComponentActivity() {
         if (!entity.isNullOrBlank()) {
             emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
         }
-        intent.dataString?.takeIf { it.startsWith("catlink://pair", ignoreCase = true) }?.let { uriStr ->
+        intent.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let { uriStr ->
             emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
         }
     }
@@ -245,6 +410,7 @@ class MainActivity : ComponentActivity() {
         val js = """
             document.documentElement.style.setProperty('--safe-top', '${safeTopDp}px');
             document.documentElement.style.setProperty('--safe-bottom', '${safeBottomDp}px');
+            document.documentElement.style.setProperty('--ime-bottom', '${imeBottomDp}px');
         """.trimIndent()
         if (::webView.isInitialized) {
             webView.post { webView.evaluateJavascript(js, null) }
@@ -253,7 +419,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        RelayPushService.isAppForeground = true
+        if (::webView.isInitialized) {
+            webView.onResume()
+        }
+        RelayPushService.setAppForegroundState(this, true)
+        if (RelayPushService.localBridgePort <= 0) {
+            ensureForegroundService()
+        }
+        RelayPushService.replayStatusToUi()
         if (AppSelfUpdater.hasPendingInstall() && AppSelfUpdater.canInstallPackages(this)) {
             AppSelfUpdater.resumePendingInstall(this) { progress ->
                 emitUpdateProgress(progress)
@@ -263,16 +436,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        RelayPushService.isAppForeground = false
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        RelayPushService.setAppForegroundState(this, false)
     }
 
     override fun onDestroy() {
-        try { pendingAudioPermRequest?.deny() } catch (_: Exception) {}
-        pendingAudioPermRequest = null
+        try { pendingWebPermRequest?.deny() } catch (_: Exception) {}
+        pendingWebPermRequest = null
+        pendingWebPermResources = emptyList()
         try { filePathCallback?.onReceiveValue(null) } catch (_: Exception) {}
         filePathCallback = null
-        RelayPushService.onRealtimeEvent = null
-        webView.destroy()
+        RelayPushService.unregisterRealtimeListener(realtimeEventListener)
+        if (::rootLayout.isInitialized) {
+            rootLayout.removeAllViews()
+        }
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
         super.onDestroy()
     }
 
@@ -280,7 +462,12 @@ class MainActivity : ComponentActivity() {
         try {
             val intent = Intent(this, RelayPushService::class.java)
             ContextCompat.startForegroundService(this, intent)
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log(
+                "WARN",
+                "MainActivity",
+                "ensureForegroundService failed: ${t.javaClass.simpleName}: ${t.message}"
+            )
         }
     }
 
@@ -299,11 +486,188 @@ class MainActivity : ComponentActivity() {
         runOnUiThread {
             if (::webView.isInitialized && !isDestroyed) {
                 webView.evaluateJavascript(
-                    "window.__catlinkNativeEvent && window.__catlinkNativeEvent($quoted);",
+                    "(function(raw){if(window.__catlinkNativeEvent){window.__catlinkNativeEvent(raw);}else{window.__catlinkPendingEvents=window.__catlinkPendingEvents||[];window.__catlinkPendingEvents.push(raw);}})($quoted);",
                     null
                 )
             }
         }
+    }
+
+    private fun showAppToast(message: String, duration: Int = Toast.LENGTH_SHORT) {
+        val appCtx = applicationContext
+        Handler(Looper.getMainLooper()).post {
+            try {
+                Toast.makeText(appCtx, message, duration).show()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun downloadLocalBridgeFileSecurely(
+        rawUrl: String,
+        contentDisposition: String?,
+        hintMimeType: String?,
+    ) {
+        val bridgePort = RelayPushService.localBridgePort
+        val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        if (!CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, bridgePort)) {
+            CatLinkDiagLogger.log("WARN", "Download", "Rejected non-local bridge download URL")
+            return
+        }
+        val bearerToken = store.loadConnectionConfig().authToken.trim()
+            .ifBlank { CatLinkNativeHelpers.extractQueryToken(rawUrl) }
+        val appCtx = applicationContext
+        showAppToast("正在下载文件...", Toast.LENGTH_SHORT)
+
+        localDownloadExecutor.execute {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(cleanUrl)
+                    .get()
+                if (bearerToken.isNotEmpty()) {
+                    reqBuilder.header("Authorization", "Bearer $bearerToken")
+                }
+                localDownloadClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: throw IOException("响应体为空")
+                    val resolvedMime = resp.header("Content-Type")
+                        ?.substringBefore(';')
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: hintMimeType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "application/octet-stream"
+                    val headerDisposition = resp.header("Content-Disposition") ?: contentDisposition
+                    val urlPath = try {
+                        Uri.parse(cleanUrl).path
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val fileName = CatLinkNativeHelpers.resolveDownloadFileName(
+                        contentDisposition = headerDisposition,
+                        urlPath = urlPath,
+                        mimeType = resolvedMime,
+                    )
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val resolver = appCtx.contentResolver
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                            put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/CatLink")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IOException("无法创建系统下载条目")
+                        try {
+                            resolver.openOutputStream(itemUri)?.use { out ->
+                                body.byteStream().use { input ->
+                                    copyStreamBounded(input, out, MAX_LOCAL_DOWNLOAD_BYTES)
+                                }
+                                out.flush()
+                            } ?: throw IOException("无法打开下载输出流")
+                            val readyValues = ContentValues().apply {
+                                put(MediaStore.Downloads.IS_PENDING, 0)
+                            }
+                            resolver.update(itemUri, readyValues, null, null)
+                        } catch (t: Throwable) {
+                            try {
+                                resolver.delete(itemUri, null, null)
+                            } catch (_: Exception) {
+                            }
+                            throw t
+                        }
+                        CatLinkDiagLogger.log("INFO", "Download", "Saved file via MediaStore: $fileName")
+                        showAppToast("已保存到 Downloads/CatLink/$fileName", Toast.LENGTH_LONG)
+                    } else {
+                        val dlDir = File(appCtx.cacheDir, "downloads")
+                        if (!dlDir.exists()) {
+                            dlDir.mkdirs()
+                        }
+                        val outFile = resolveUniqueFile(dlDir, fileName)
+                        var ok = false
+                        try {
+                            FileOutputStream(outFile, false).use { fos ->
+                                body.byteStream().use { input ->
+                                    copyStreamBounded(input, fos, MAX_LOCAL_DOWNLOAD_BYTES)
+                                }
+                                fos.flush()
+                            }
+                            ok = true
+                        } finally {
+                            if (!ok) {
+                                try {
+                                    if (outFile.exists()) outFile.delete()
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                        val contentUri = FileProvider.getUriForFile(
+                            appCtx,
+                            "${appCtx.packageName}.fileprovider",
+                            outFile,
+                        )
+                        CatLinkDiagLogger.log("INFO", "Download", "Saved file to cache/FileProvider: ${outFile.name}")
+                        showAppToast("已下载: ${outFile.name}", Toast.LENGTH_SHORT)
+                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(contentUri, resolvedMime)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        try {
+                            appCtx.startActivity(viewIntent)
+                        } catch (_: Exception) {
+                            try {
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = resolvedMime
+                                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                val chooser = Intent.createChooser(shareIntent, "打开或保存文件").apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                appCtx.startActivity(chooser)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "Download",
+                    "Local file download failed: ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+                )
+                showAppToast("下载失败: ${t.message ?: "请稍后重试"}", Toast.LENGTH_SHORT)
+            }
+        }
+    }
+
+    private fun copyStreamBounded(input: InputStream, output: OutputStream, maxBytes: Long): Long {
+        val buf = ByteArray(65_536)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n > 0) {
+                total += n.toLong()
+                if (total > maxBytes) {
+                    throw IOException("文件大小超过安全下载上限")
+                }
+                output.write(buf, 0, n)
+            }
+        }
+        return total
+    }
+
+    private fun resolveUniqueFile(dir: File, desiredName: String): File {
+        val candidate = File(dir, desiredName)
+        if (!candidate.exists()) return candidate
+        val dot = desiredName.lastIndexOf('.')
+        val stem = if (dot > 0) desiredName.substring(0, dot) else desiredName
+        val ext = if (dot > 0) desiredName.substring(dot) else ""
+        return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
     private fun emitUpdateProgress(progress: JSONObject) {
@@ -327,16 +691,88 @@ class MainActivity : ComponentActivity() {
         fun saveConnectionConfig(json: String): String {
             val previous = store.loadConnectionConfig()
             val saved = store.saveConnectionConfig(json)
-            if (hasTransportConfigChanged(previous, saved)) {
+            val changed = hasTransportConfigChanged(previous, saved)
+            CatLinkDiagLogger.log("INFO", "JsBridge", "saveConnectionConfig changed=$changed")
+            if (changed) {
                 try {
-                    val reload = Intent(this@MainActivity, RelayPushService::class.java).apply {
+                    val intent = Intent(this@MainActivity, RelayPushService::class.java).apply {
                         action = RelayPushService.ACTION_RELOAD_CONFIG
                     }
-                    ContextCompat.startForegroundService(this@MainActivity, reload)
-                } catch (_: Exception) {
+                    ContextCompat.startForegroundService(this@MainActivity, intent)
+                } catch (t: Throwable) {
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "JsBridge",
+                        "saveConnectionConfig startForegroundService failed: ${t.javaClass.simpleName}: ${t.message}"
+                    )
                 }
             }
             return saved.toJsonString()
+        }
+
+        @JavascriptInterface
+        fun getBackgroundKeepAlive(): Boolean = store.loadBackgroundKeepAlive()
+
+        @JavascriptInterface
+        fun setBackgroundKeepAlive(enabled: Boolean): Boolean {
+            val saved = store.saveBackgroundKeepAlive(enabled)
+            CatLinkDiagLogger.log("INFO", "JsBridge", "setBackgroundKeepAlive=$saved")
+            if (RelayPushService.localBridgePort > 0) {
+                try {
+                    val intent = Intent(this@MainActivity, RelayPushService::class.java).apply {
+                        action = RelayPushService.ACTION_SYNC_KEEP_ALIVE
+                    }
+                    startService(intent)
+                } catch (_: Throwable) {
+                }
+            }
+            return saved
+        }
+
+        @JavascriptInterface
+        fun getConnectionStateJson(): String = RelayPushService.getConnectionStateJson()
+
+        @JavascriptInterface
+        fun forceReconnect(reason: String?): Boolean {
+            val cleanReason = reason?.trim().orEmpty().ifBlank { "js_manual" }
+            CatLinkDiagLogger.log("INFO", "JsBridge", "forceReconnect requested: $cleanReason")
+            return try {
+                val intent = Intent(this@MainActivity, RelayPushService::class.java).apply {
+                    action = RelayPushService.ACTION_FORCE_RECONNECT
+                    putExtra(RelayPushService.EXTRA_RECONNECT_REASON, cleanReason)
+                }
+                ContextCompat.startForegroundService(this@MainActivity, intent)
+                true
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "JsBridge",
+                    "forceReconnect failed: ${t.javaClass.simpleName}: ${t.message}"
+                )
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun getDiagnosticReportJson(reason: String?): String {
+            val cleanReason = reason?.trim().orEmpty().ifBlank { "manual" }
+            val deviceId = CatLinkDiagLogger.resolveDeviceId(this@MainActivity)
+            return CatLinkDiagLogger.buildReportJson(
+                reason = cleanReason,
+                versionName = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE,
+                sdkInt = Build.VERSION.SDK_INT,
+                model = Build.MODEL ?: "unknown",
+                deviceId = deviceId,
+            )
+        }
+
+        @JavascriptInterface
+        fun markCrashReportUploaded(): Boolean = CatLinkDiagLogger.markCrashUploaded()
+
+        @JavascriptInterface
+        fun appendClientLog(level: String?, tag: String?, message: String?) {
+            CatLinkDiagLogger.log(level.orEmpty(), tag.orEmpty(), message.orEmpty())
         }
 
         private fun hasTransportConfigChanged(prev: ConnectionConfig, next: ConnectionConfig): Boolean {
@@ -347,7 +783,7 @@ class MainActivity : ComponentActivity() {
             for (i in prev.endpoints.indices) {
                 val a = prev.endpoints[i]
                 val b = next.endpoints[i]
-                if (a.url != b.url || a.sni != b.sni || a.certSha256 != b.certSha256 || a.mode != b.mode) {
+                if (a.url != b.url || a.sni != b.sni || a.certSha256 != b.certSha256 || a.mode != b.mode || a.nodeId != b.nodeId) {
                     return true
                 }
             }
@@ -430,6 +866,102 @@ class MainActivity : ComponentActivity() {
             return AppSelfUpdater.resumePendingInstall(this@MainActivity) { progress ->
                 emitUpdateProgress(progress)
             }.toString()
+        }
+
+        @JavascriptInterface
+        fun readClipboardText(): String {
+            if (isDestroyed) return ""
+            val readAction: () -> String = {
+                try {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = cm?.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                        clip.getItemAt(0)?.coerceToText(this@MainActivity)?.toString().orEmpty()
+                    } else {
+                        ""
+                    }
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return readAction()
+            }
+            val result = AtomicReference("")
+            val latch = CountDownLatch(1)
+            runOnUiThread {
+                try {
+                    result.set(readAction())
+                } finally {
+                    latch.countDown()
+                }
+            }
+            try {
+                latch.await(1500L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            return result.get().orEmpty()
+        }
+
+        @JavascriptInterface
+        fun getNotificationSoundStyle(): String = store.loadSoundStyle()
+
+        @JavascriptInterface
+        fun setNotificationSoundStyle(style: String): String {
+            val saved = if (CatLinkNativeHelpers.isValidSoundStyle(style)) {
+                store.saveSoundStyle(style)
+            } else {
+                store.loadSoundStyle()
+            }
+            try {
+                RelayPushService.ensureNotificationChannels(this@MainActivity)
+            } catch (_: Exception) {
+            }
+            return saved
+        }
+
+        @JavascriptInterface
+        fun openNotificationChannelSettings() {
+            runOnUiThread {
+                try {
+                    RelayPushService.ensureNotificationChannels(this@MainActivity)
+                    val channelId = CatLinkNativeHelpers.channelIdForSoundStyle(store.loadSoundStyle())
+                    val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        putExtra(Settings.EXTRA_CHANNEL_ID, channelId)
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    try {
+                        val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        }
+                        startActivity(fallback)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_LOCAL_DOWNLOAD_BYTES = 128L * 1024L * 1024L
+
+        private val localDownloadExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "catlink-local-download").apply {
+                isDaemon = true
+            }
+        }
+
+        private val localDownloadClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(300, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
         }
     }
 }

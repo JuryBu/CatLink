@@ -183,6 +183,12 @@ export interface BackendStorageStats {
     budget_bytes: number;
     tracked_items?: number;
   };
+  chat_thumbs?: {
+    bytes: number;
+    files?: number;
+    budget_bytes: number;
+    tracked_items?: number;
+  };
 }
 
 export interface BoardPostItem {
@@ -310,6 +316,10 @@ export interface ThemeSchedule {
   midnight_start: string;
 }
 
+export type PageWallpaperSlot = "messages" | "chat" | "contacts" | "settings";
+
+export type NotificationSoundPreset = "classic" | "bubble" | "chime" | "custom" | "system";
+
 export interface UiPersonalization {
   theme_mode: ThemeMode;
   theme_schedule: ThemeSchedule;
@@ -318,6 +328,8 @@ export interface UiPersonalization {
   custom_wallpaper_name: string | null;
   /** Optional separate wallpaper for the conversation list column; null = unified full-bleed */
   list_wallpaper_data_url: string | null;
+  /** Optional per-page custom wallpapers (messages list, chat stage, contacts/boards, settings/appearance) */
+  page_wallpapers?: Partial<Record<PageWallpaperSlot, string>>;
   /** Per-conversation custom wallpaper overrides (entity_id -> dataUrl) */
   entity_wallpapers: Record<string, string>;
   /** Per-conversation / board custom avatar overrides (entity_id -> compressed square dataUrl) */
@@ -357,6 +369,9 @@ export interface UiPersonalization {
   /** Global notification & chat behavior settings */
   global_notify_mode: "normal" | "dnd";
   sound_enabled: boolean;
+  sound_preset?: NotificationSoundPreset;
+  custom_sound_data_url?: string | null;
+  custom_sound_name?: string | null;
   show_notif_preview: boolean;
   send_on_enter: boolean;
   burst_merge_ms: number;
@@ -393,6 +408,7 @@ export interface OwnerProfileSyncPayload {
   compact_bubbles: boolean;
   global_notify_mode: "normal" | "dnd";
   sound_enabled: boolean;
+  sound_preset?: NotificationSoundPreset;
   send_on_enter: boolean;
   burst_merge_ms: number;
 }
@@ -405,6 +421,7 @@ export interface StoredAppState {
 export interface PairingQrPayload {
   version?: number;
   uri?: string;
+  compact_uri?: string;
   payload?: Record<string, unknown>;
   endpoints?: RelayEndpointConfig[];
   auth_token?: string;
@@ -426,6 +443,7 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   custom_wallpaper_data_url: null,
   custom_wallpaper_name: null,
   list_wallpaper_data_url: null,
+  page_wallpapers: {},
   entity_wallpapers: {},
   entity_avatars: {},
   entity_aliases: {},
@@ -452,6 +470,9 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   owner_avatar_data_url: null,
   global_notify_mode: "normal",
   sound_enabled: true,
+  sound_preset: "classic",
+  custom_sound_data_url: null,
+  custom_sound_name: null,
   show_notif_preview: true,
   send_on_enter: true,
   burst_merge_ms: 2000,

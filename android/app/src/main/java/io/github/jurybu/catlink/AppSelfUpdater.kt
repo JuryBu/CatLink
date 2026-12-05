@@ -263,34 +263,44 @@ object AppSelfUpdater {
             if (apkFile != null) {
                 pendingApkFile.compareAndSet(apkFile, null)
             }
+            val msg = "没有待安装的更新包"
             return JSONObject()
                 .put("ok", false)
-                .put("error", "没有待安装的更新包")
+                .put("error", msg)
+                .put("message", msg)
         }
 
         val appContext = context.applicationContext
         if (!canInstallPackages(appContext)) {
             triggerSystemInstaller(appContext, apkFile, pendingVersionTag, onProgress)
+            val msg = "请开启「允许安装未知应用」权限，开启后返回自动安装"
             return JSONObject()
                 .put("ok", false)
                 .put("need_permission", true)
-                .put("error", "请开启「允许安装未知应用」权限，开启后返回自动安装")
+                .put("error", msg)
+                .put("message", msg)
         }
 
         if (!pendingApkFile.compareAndSet(apkFile, null)) {
+            val msg = "安装请求正在处理中"
             return JSONObject()
                 .put("ok", false)
-                .put("error", "安装请求正在处理中")
+                .put("error", msg)
+                .put("message", msg)
         }
 
         val launched = triggerSystemInstaller(appContext, apkFile, pendingVersionTag, onProgress)
         return if (launched) {
-            JSONObject().put("ok", true)
+            JSONObject()
+                .put("ok", true)
+                .put("message", "已校验通过，正在调起系统覆盖安装...")
         } else {
             pendingApkFile.compareAndSet(null, apkFile)
+            val msg = "调起系统安装器失败"
             JSONObject()
                 .put("ok", false)
-                .put("error", "调起系统安装器失败")
+                .put("error", msg)
+                .put("message", msg)
         }
     }
 

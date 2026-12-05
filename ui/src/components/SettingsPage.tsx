@@ -6,51 +6,58 @@ import {
   Camera,
   Check,
   CheckCheck,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
   Cloud,
   CloudOff,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
-  Globe,
+  FileText,
   HardDrive,
   Image as ImageIcon,
   Inbox,
   Keyboard,
   Link2,
-  Lock,
+  Maximize2,
   Mic,
-  Monitor,
   MoonStar,
+  Music,
   Plus,
   QrCode,
   RefreshCw,
+  ScanLine,
   Shield,
   ShieldCheck,
   Sliders,
-  Smartphone,
   Sparkles,
   Timer,
   Trash2,
   Type,
+  Upload,
   UserCircle2,
   Volume2,
   Wifi,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from "react";
 import {
   detectPlatform,
+  getAndroidBackgroundKeepAlive,
+  getAndroidConnectionState,
+  openAndroidNotificationSettings,
   playSoftNotificationChime,
   readLocalGatewayBootstrap,
+  readNativeClipboardText,
+  setAndroidBackgroundKeepAlive,
+  syncAndroidNotificationSound,
   type AppRuntimeInfo,
 } from "../api/platform";
 import type {
   BackendStorageStats,
   ConnectionProfile,
+  NotificationSoundPreset,
   NotifyMode,
   PairingQrPayload,
   RelayEndpointConfig,
@@ -58,19 +65,23 @@ import type {
   UiPersonalization,
 } from "../api/types";
 import { NOTIFY_MODE_META } from "../utils/entityHelpers";
-import { mergePairingIntoConnection, parseCatLinkPairingInput } from "../utils/pairing";
 import {
-  estimateLocalStorageFootprintBytes,
-  sanitizeRasterImageDataUrl,
-} from "../utils/storageBudget";
+  buildCompactPairingUri,
+  mergePairingIntoConnection,
+  parseCatLinkPairingInput,
+} from "../utils/pairing";
+import {
+  SOUND_PRESET_LIST,
+  sanitizeCustomAudioDataUrl,
+} from "../utils/soundEffects";
+import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
-import {
-  GITHUB_RELEASES_PAGE_URL,
-  isValidMirrorPrefix,
-  type UpdateCheckResult,
-  type UpdateProgressEvent,
-} from "../utils/updater";
+import type { UpdateCheckResult, UpdateProgressEvent } from "../utils/updater";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { PairingQrModal, PairingQrSvg } from "./PairingQrModal";
+import { QrScannerModal } from "./QrScannerModal";
+import { SettingsStorageSection } from "./settings/SettingsStorageSection";
+import { SettingsUpdatesSection } from "./settings/SettingsUpdatesSection";
 
 export type SettingsSectionId =
   | "connection"
@@ -96,13 +107,15 @@ export interface SettingsPageProps {
   updateProgress: UpdateProgressEvent | null;
   initialSection?: SettingsSectionId;
   sectionNavNonce?: number;
-  onSaveConnection: (next: ConnectionProfile) => Promise<void>;
+  onSaveConnection: (next: ConnectionProfile, options?: { forceReconnect?: boolean }) => Promise<void>;
+  onForceReconnect?: (reason?: string) => Promise<void>;
+  onSyncDiagnosticLogs?: (note?: string) => Promise<{ ok: boolean; message: string }>;
   onUpdatePersonalization: (
     patch: Partial<UiPersonalization>,
     opts?: { skipCloudSync?: boolean }
   ) => void;
   onTriggerProfileSync: () => Promise<void>;
-  onClearMemoryCache: () => Promise<void>;
+  onClearMemoryCache: (options?: { clearUploads?: boolean }) => Promise<void>;
   onClearAllLocalMessages: () => void;
   onFetchPairingQr: () => Promise<PairingQrPayload | null>;
   onCheckForUpdates: (mirrorPrefixOverride?: string) => Promise<void>;
@@ -163,11 +176,15 @@ const SECTIONS: Array<{
 ];
 
 const BURST_OPTIONS: Array<{ ms: number; label: string; tag: string; desc: string }> = [
-  { ms: 0, label: "关闭聚合", tag: "逐条即发", desc: "每按一次发送立刻单独投递" },
-  { ms: 1500, label: "1.5 秒", tag: "敏捷", desc: "适合短句快速连发合并" },
-  { ms: 2000, label: "2.0 秒", tag: "推荐", desc: "自然停顿即发，防打碎回复" },
-  { ms: 3500, label: "3.5 秒", tag: "宽松", desc: "边想边发多行说明更从容" },
+  { ms: 0, label: "关闭", tag: "即发", desc: "每条立刻单独投递" },
+  { ms: 2000, label: "2 秒", tag: "敏捷", desc: "适合短句快速连发" },
+  { ms: 5000, label: "5 秒", tag: "均衡", desc: "边打字边补充刚好" },
+  { ms: 10000, label: "10 秒", tag: "从容", desc: "多段思考自然合并" },
+  { ms: 15000, label: "15 秒", tag: "长思考", desc: "组织长文多条补充" },
 ];
+
+const MAX_BURST_SECONDS = 30;
+const MAX_CUSTOM_SOUND_FILE_BYTES = 1_200_000;
 
 const FONT_QUICK_PRESETS: Array<{ pct: number; label: string }> = [
   { pct: 90, label: "小 90%" },
@@ -229,19 +246,42 @@ const PREVIEW_THEME_VARS: Record<ResolvedTheme, Record<string, string>> = {
   },
 };
 
-const DEFAULT_TEMP_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
-const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024;
-
-function formatBudgetMiB(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
-  const mib = bytes / (1024 * 1024);
-  if (mib >= 1024 && Math.abs(mib / 1024 - Math.round(mib / 1024)) < 0.01) {
-    return `${Math.round(mib / 1024)} GiB`;
+function summarizeEndpointCompact(ep: RelayEndpointConfig): {
+  badge: string;
+  badgeColor: string;
+  badgeBg: string;
+  title: string;
+  hostText: string;
+  hasPin: boolean;
+} {
+  const isCloud = ep.mode === "cloud_rpc" || Boolean(ep.node_id);
+  let hostText = ep.url || "未填写地址";
+  try {
+    const parsed = new URL(ep.url);
+    hostText = parsed.host || ep.url;
+  } catch {
+    // keep raw text
   }
-  if (Math.abs(mib - Math.round(mib)) < 0.01) {
-    return `${Math.round(mib)} MiB`;
+  const hasPin = Boolean((ep.cert_sha256 || "").trim());
+  if (isCloud) {
+    return {
+      badge: "双云 443",
+      badgeColor: "#8b5cf6",
+      badgeBg: "rgba(139, 92, 246, 0.14)",
+      title: ep.label || (ep.node_id ? `云节点 ${ep.node_id}` : "云中继节点"),
+      hostText,
+      hasPin,
+    };
   }
-  return `${mib.toFixed(1)} MiB`;
+  const isHttps = /^https:/i.test(ep.url);
+  return {
+    badge: isHttps ? "局域网 TLS" : "本机直连",
+    badgeColor: isHttps ? "var(--ok)" : "var(--accent-strong)",
+    badgeBg: isHttps ? "rgba(16, 185, 129, 0.14)" : "var(--accent-soft)",
+    title: ep.label || (isHttps ? "局域网加密直连" : "本机网关"),
+    hostText,
+    hasPin,
+  };
 }
 
 function formatSyncTimestamp(tsMs: number | null | undefined): string {
@@ -252,42 +292,6 @@ function formatSyncTimestamp(tsMs: number | null | undefined): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const min = String(d.getMinutes()).padStart(2, "0");
   return `${mm}-${dd} ${hh}:${min}`;
-}
-
-function formatReleaseDate(iso: string | undefined): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const d = new Date(ms);
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
-}
-
-function getRuntimePlatformBadge(info: AppRuntimeInfo): { label: string; detail: string } {
-  if (info.platform === "tauri") {
-    const osName =
-      info.os === "macos"
-        ? "macOS 桌面版"
-        : info.os === "linux"
-          ? "Linux 桌面版"
-          : "Windows 桌面版";
-    const archPart = info.arch ? ` · ${info.arch}` : "";
-    return { label: osName, detail: `Tauri 桌面客户端${archPart}` };
-  }
-  if (info.platform === "android") {
-    const extras: string[] = [];
-    if (info.sdk) extras.push(`API ${info.sdk}`);
-    if (info.model) extras.push(info.model);
-    return {
-      label: "Android 通用版",
-      detail: extras.length > 0 ? extras.join(" · ") : "安卓原生客户端",
-    };
-  }
-  return { label: "网页预览端", detail: "浏览器运行环境" };
 }
 
 export function SettingsPage({
@@ -307,6 +311,8 @@ export function SettingsPage({
   initialSection = "connection",
   sectionNavNonce,
   onSaveConnection,
+  onForceReconnect,
+  onSyncDiagnosticLogs,
   onUpdatePersonalization,
   onTriggerProfileSync,
   onClearMemoryCache,
@@ -329,8 +335,20 @@ export function SettingsPage({
   const [authToken, setAuthToken] = useState(connection.auth_token);
   const [showToken, setShowToken] = useState(false);
   const [savingConn, setSavingConn] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [syncingDiag, setSyncingDiag] = useState(false);
+  const [hasPendingAndroidCrash, setHasPendingAndroidCrash] = useState(() =>
+    Boolean(getAndroidConnectionState()?.has_pending_crash)
+  );
+  const [androidKeepAlive, setAndroidKeepAlive] = useState(() => getAndroidBackgroundKeepAlive());
+  const [endpointsExpanded, setEndpointsExpanded] = useState(false);
+  const [manualInputExpanded, setManualInputExpanded] = useState(false);
   const [importText, setImportText] = useState("");
   const [pairingText, setPairingText] = useState<string | null>(null);
+  const [pairingSummary, setPairingSummary] = useState<string>("");
+  const [loadingQr, setLoadingQr] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
   // Profile & crop modal states
@@ -338,31 +356,22 @@ export function SettingsPage({
   const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
   const [syncingProfile, setSyncingProfile] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const customSoundInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Notifications & storage feedback states
+  // Notifications & general feedback states
   const [chimePulse, setChimePulse] = useState(false);
-  const [clearingCache, setClearingCache] = useState(false);
-  const [confirmClearMessages, setConfirmClearMessages] = useState(false);
+  const [burstCustomSecDraft, setBurstCustomSecDraft] = useState(() =>
+    String(Math.round((personalization.burst_merge_ms / 1000) * 10) / 10)
+  );
   const [tip, setTip] = useState<string | null>(null);
 
-  // Updates mirror local draft
-  const [mirrorDraft, setMirrorDraft] = useState(personalization.update_mirror_prefix || "");
-  const [mirrorExpanded, setMirrorExpanded] = useState(() =>
-    Boolean((personalization.update_mirror_prefix || "").trim())
-  );
-
   useEffect(() => {
-    setMirrorDraft(personalization.update_mirror_prefix || "");
-  }, [personalization.update_mirror_prefix]);
+    setBurstCustomSecDraft(String(Math.round((personalization.burst_merge_ms / 1000) * 10) / 10));
+  }, [personalization.burst_merge_ms]);
 
   useEffect(() => {
     setActiveSection(initialSection);
-    setConfirmClearMessages(false);
   }, [initialSection, sectionNavNonce]);
-
-  useEffect(() => {
-    setConfirmClearMessages(false);
-  }, [activeSection]);
 
   useEffect(() => {
     if (connection.endpoints.length > 0) {
@@ -374,6 +383,11 @@ export function SettingsPage({
   useEffect(() => {
     setDisplayNameDraft(personalization.owner_display_name || "主人");
   }, [personalization.owner_display_name]);
+
+  const isAndroidUnpaired =
+    platform === "android" &&
+    !connected &&
+    (connection.endpoints.length === 0 || !connection.auth_token.trim());
 
   const batteryIgnored =
     platform === "android" && window.CatLinkAndroid
@@ -392,11 +406,14 @@ export function SettingsPage({
           label: (e.label || "").trim(),
         }))
         .filter((e) => e.url.length > 0);
-      await onSaveConnection({
-        ...connection,
-        endpoints: cleaned,
-        auth_token: authToken.trim(),
-      });
+      await onSaveConnection(
+        {
+          ...connection,
+          endpoints: cleaned,
+          auth_token: authToken.trim(),
+        },
+        { forceReconnect: true }
+      );
       setTip("连接配置已保存并立即重新建立链路");
     } finally {
       setSavingConn(false);
@@ -419,52 +436,161 @@ export function SettingsPage({
       ];
       setEndpoints(nextEps);
       setAuthToken(info.auth_token);
-      await onSaveConnection({
-        ...connection,
-        endpoints: nextEps,
-        auth_token: info.auth_token,
-      });
+      await onSaveConnection(
+        {
+          ...connection,
+          endpoints: nextEps,
+          auth_token: info.auth_token,
+        },
+        { forceReconnect: true }
+      );
       setTip("已自动载入本机私有网关配置并建立直连");
     } else {
       setTip("未检测到本地自动引导文件，可手动填入网关地址（如 http://127.0.0.1:19800）与令牌");
     }
   };
 
+  const handleImportPairingRaw = useCallback(
+    async (rawInput: string) => {
+      const raw = rawInput.trim();
+      if (!raw) return;
+      try {
+        const parsed = parseCatLinkPairingInput(raw);
+        const nextConn = mergePairingIntoConnection(connection, parsed);
+        setEndpoints(nextConn.endpoints);
+        setAuthToken(nextConn.auth_token);
+        await onSaveConnection(nextConn, { forceReconnect: true });
+        setImportText("");
+        setTip(`配对导入成功（${nextConn.endpoints.length} 条链路），正在建立加密连接`);
+      } catch (err) {
+        setTip(
+          err instanceof Error
+            ? err.message
+            : "配对串格式不正确，请扫描电脑端二维码或粘贴 catlink://p2 配对口令"
+        );
+      }
+    },
+    [connection, onSaveConnection]
+  );
+
   const handleImportPairing = async () => {
-    const raw = importText.trim();
-    if (!raw) return;
+    await handleImportPairingRaw(importText);
+  };
+
+  const handlePasteClipboardPairing = async () => {
+    const clip = await readNativeClipboardText();
+    if (!clip.trim()) {
+      setManualInputExpanded(true);
+      setTip("剪贴板里还没有配对口令，请先在电脑端点击复制或在下方粘贴");
+      return;
+    }
+    setImportText(clip.trim());
+    await handleImportPairingRaw(clip);
+  };
+
+  const handleGeneratePairing = useCallback(
+    async (silent = false) => {
+      setLoadingQr(true);
+      try {
+        const qr = await onFetchPairingQr();
+        if (qr) {
+          let compactVal = typeof qr.compact_uri === "string" ? qr.compact_uri.trim() : "";
+          let summaryText = "";
+          if (!compactVal) {
+            const rawStr = qr.uri || qr.qr_text || JSON.stringify(qr);
+            try {
+              const parsed = parseCatLinkPairingInput(rawStr);
+              compactVal = buildCompactPairingUri({
+                auth_token: parsed.auth_token,
+                cluster_secret: parsed.cluster_secret,
+                owner_peer_id: parsed.owner_peer_id,
+                endpoints: parsed.endpoints,
+              });
+              const lanCount = parsed.endpoints.filter((e) => e.mode !== "cloud_rpc" && !e.node_id).length;
+              const cloudCount = parsed.endpoints.length - lanCount;
+              summaryText = `已自动封装 ${lanCount} 条局域网直连 + ${cloudCount} 条双云 443 加密通道`;
+            } catch {
+              compactVal = rawStr;
+            }
+          } else {
+            try {
+              const parsed = parseCatLinkPairingInput(compactVal);
+              const lanCount = parsed.endpoints.filter((e) => e.mode !== "cloud_rpc" && !e.node_id).length;
+              const cloudCount = parsed.endpoints.length - lanCount;
+              summaryText = `已自动封装 ${lanCount} 条局域网直连 + ${cloudCount} 条双云 443 加密通道`;
+            } catch {
+              summaryText = "包含局域网直连、双云 443 指纹与访问令牌";
+            }
+          }
+          setPairingText(compactVal);
+          setPairingSummary(summaryText);
+          if (!silent) {
+            setTip("已生成最新手机扫码配对二维码（自动剔除虚拟网卡并压缩为紧凑码）");
+          }
+        } else if (!silent) {
+          try {
+            const compactFallback = buildCompactPairingUri({
+              auth_token: authToken,
+              cluster_secret: connection.cluster_secret,
+              owner_peer_id: connection.owner_peer_id,
+              endpoints,
+            });
+            setPairingText(compactFallback);
+            setPairingSummary(`当前已保存的 ${endpoints.length} 条链路`);
+            setTip("已导出当前连接紧凑配对二维码，用手机扫一扫即可配对");
+          } catch {
+            const fallback = JSON.stringify(
+              {
+                version: 1,
+                endpoints,
+                auth_token: authToken,
+                cluster_secret: connection.cluster_secret,
+                owner_peer_id: connection.owner_peer_id,
+              },
+              null,
+              2
+            );
+            setPairingText(fallback);
+            setPairingSummary("");
+            setTip("已导出当前连接配对串，复制到手机端一键导入即可");
+          }
+        }
+      } finally {
+        setLoadingQr(false);
+      }
+    },
+    [authToken, connection.cluster_secret, connection.owner_peer_id, endpoints, onFetchPairingQr]
+  );
+
+  // Desktop automatically prepares the compact QR code whenever viewing the Connection tab while online
+  useEffect(() => {
+    if (platform === "android") return;
+    if (activeSection !== "connection" || !connected || pairingText) return;
+    void handleGeneratePairing(true);
+  }, [activeSection, connected, handleGeneratePairing, pairingText, platform]);
+
+  const handleForceReconnectClick = async () => {
+    if (!onForceReconnect) return;
+    setReconnecting(true);
     try {
-      const parsed = parseCatLinkPairingInput(raw);
-      const nextConn = mergePairingIntoConnection(connection, parsed);
-      setEndpoints(nextConn.endpoints);
-      setAuthToken(nextConn.auth_token);
-      await onSaveConnection(nextConn);
-      setImportText("");
-      setTip(`配对导入成功（${nextConn.endpoints.length} 条链路），正在建立加密连接`);
-    } catch (err) {
-      setTip(err instanceof Error ? err.message : "配对串格式不正确，请粘贴 catlink://pair/v1 链接或 JSON");
+      await onForceReconnect("settings_manual");
+      setTip("已断开旧链路并触发立即重连（会自动优先探测当前最快通路）");
+    } finally {
+      window.setTimeout(() => setReconnecting(false), 900);
     }
   };
 
-  const handleGeneratePairing = async () => {
-    const qr = await onFetchPairingQr();
-    if (qr) {
-      setPairingText(qr.uri || qr.qr_text || JSON.stringify(qr, null, 2));
-      setTip("已生成手机端 3 秒配对串（包含双云 443 指纹与局域网直连地址）");
-    } else {
-      const fallback = JSON.stringify(
-        {
-          version: 1,
-          endpoints,
-          auth_token: authToken,
-          cluster_secret: connection.cluster_secret,
-          owner_peer_id: connection.owner_peer_id,
-        },
-        null,
-        2
-      );
-      setPairingText(fallback);
-      setTip("已导出当前连接配对串，复制到手机端一键导入即可");
+  const handleSyncDiagClick = async () => {
+    if (!onSyncDiagnosticLogs) return;
+    setSyncingDiag(true);
+    try {
+      const res = await onSyncDiagnosticLogs("manual_settings");
+      setTip(res.message);
+      if (res.ok) {
+        setHasPendingAndroidCrash(false);
+      }
+    } finally {
+      setSyncingDiag(false);
     }
   };
 
@@ -479,10 +605,64 @@ export function SettingsPage({
     }
   };
 
-  const handleTestChime = () => {
-    playSoftNotificationChime();
+  const activeSoundPreset: NotificationSoundPreset = personalization.sound_preset || "classic";
+
+  const handleTestChime = (overridePreset?: NotificationSoundPreset, overrideCustomUrl?: string | null) => {
+    const targetPreset = overridePreset ?? activeSoundPreset;
+    const targetCustom = overrideCustomUrl !== undefined ? overrideCustomUrl : personalization.custom_sound_data_url;
+    playSoftNotificationChime(targetPreset, targetCustom, { bypassThrottle: true });
     setChimePulse(true);
     window.setTimeout(() => setChimePulse(false), 550);
+  };
+
+  const handleSelectSoundPreset = (preset: NotificationSoundPreset) => {
+    onUpdatePersonalization({ sound_preset: preset });
+    syncAndroidNotificationSound(preset);
+    if (preset !== "system") {
+      handleTestChime(preset);
+    }
+    if (preset === "custom" && !sanitizeCustomAudioDataUrl(personalization.custom_sound_data_url)) {
+      setTip("已切到自定义提示音，请在下方选择一段本地短音频（MP3/WAV/OGG/M4A）");
+    }
+  };
+
+  const handleCustomSoundSelected = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > MAX_CUSTOM_SOUND_FILE_BYTES) {
+      setTip("自定义提示音文件不能超过 1.2 MB，请选用短提示音片段");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawUrl = typeof reader.result === "string" ? reader.result : "";
+      const safe = sanitizeCustomAudioDataUrl(rawUrl);
+      if (!safe) {
+        setTip("音频格式暂不支持，请选择 MP3、WAV、OGG 或 M4A 短音频");
+        return;
+      }
+      onUpdatePersonalization(
+        {
+          sound_preset: "custom",
+          custom_sound_data_url: safe,
+          custom_sound_name: file.name,
+        },
+        { skipCloudSync: true }
+      );
+      handleTestChime("custom", safe);
+      setTip(`已载入自定义提示音「${file.name}」并试听`);
+    };
+    reader.onerror = () => setTip("读取本地音频文件失败，请重试");
+    reader.readAsDataURL(file);
+  };
+
+  const handleApplyBurstSeconds = (rawSeconds: number) => {
+    if (!Number.isFinite(rawSeconds)) return;
+    const clampedSec = Math.max(0, Math.min(MAX_BURST_SECONDS, Math.round(rawSeconds * 2) / 2));
+    const ms = Math.round(clampedSec * 1000);
+    setBurstCustomSecDraft(String(clampedSec));
+    onUpdatePersonalization({ burst_merge_ms: ms });
   };
 
   const handleAvatarSelected = (e: ChangeEvent<HTMLInputElement>) => {
@@ -510,109 +690,6 @@ export function SettingsPage({
       setSyncingProfile(false);
     }
   };
-
-  const handleClearCache = async () => {
-    setClearingCache(true);
-    try {
-      await onClearMemoryCache();
-      setTip("已释放内存图片 LRU 与网关临时预览缓存（文件传输助手独立空间已自动保护）");
-    } finally {
-      setClearingCache(false);
-    }
-  };
-
-  // Storage donut telemetry breakdown
-  const storageSummary = useMemo(() => {
-    const localConfigBytes = estimateLocalStorageFootprintBytes();
-    const memImgBytes = Math.max(0, imageCacheBytes);
-    const ringBytes = Math.max(0, backendStorage?.ring_store?.totalBytes ?? 0);
-    const uploadBytes = Math.max(0, backendStorage?.uploads_cache?.bytes ?? 0);
-    const bundleBytes = Math.max(0, backendStorage?.bundle_preview_cache?.bytes ?? 0);
-    const gatewayCacheBytes = uploadBytes + bundleBytes;
-    const rawTempBudget =
-      (backendStorage?.uploads_cache?.budget_bytes ?? 0) +
-      (backendStorage?.bundle_preview_cache?.budget_bytes ?? 0);
-    const tempCacheBudgetBytes =
-      rawTempBudget > 0 ? rawTempBudget : DEFAULT_TEMP_CACHE_BUDGET_BYTES;
-
-    const transferBytes = Math.max(0, backendStorage?.transfer_store?.bytes ?? 0);
-    const rawTransferBudget = backendStorage?.transfer_store?.budget_bytes ?? 0;
-    const transferBudgetBytes =
-      rawTransferBudget > 0 ? rawTransferBudget : DEFAULT_TRANSFER_BUDGET_BYTES;
-    const transferFiles =
-      backendStorage?.transfer_store?.files ?? backendStorage?.transfer_store?.tracked_items;
-
-    const totalBytes =
-      localConfigBytes + memImgBytes + ringBytes + gatewayCacheBytes + transferBytes;
-
-    type StorageSegment = {
-      id: string;
-      label: string;
-      bytes: number;
-      color: string;
-      detail: string;
-      budgetBytes?: number;
-      protectedBadge?: string;
-      quotaBadge?: string;
-    };
-
-    const segments: StorageSegment[] = [
-      {
-        id: "transfer_store",
-        label: "文件传输助手独立空间",
-        bytes: transferBytes,
-        color: "#10b981",
-        budgetBytes: transferBudgetBytes,
-        protectedBadge: "清缓存自动保护",
-        detail: `已用 ${formatBytes(transferBytes)} / ${formatBudgetMiB(transferBudgetBytes)}${
-          transferFiles !== undefined ? `（${transferFiles} 项）` : ""
-        } · 清理临时缓存时自动保护，绝不误删`,
-      },
-      {
-        id: "gateway_cache",
-        label: "网关临时附件与预览缓存",
-        bytes: gatewayCacheBytes,
-        color: "#8b5cf6",
-        budgetBytes: tempCacheBudgetBytes,
-        quotaBadge: `临时上限 ${formatBudgetMiB(tempCacheBudgetBytes)} · 可清理`,
-        detail:
-          backendStorage?.uploads_cache || backendStorage?.bundle_preview_cache
-            ? `上传 ${formatBytes(uploadBytes)} + 预览 ${formatBytes(bundleBytes)} · 临时缓存按 ${formatBudgetMiB(tempCacheBudgetBytes)} 自动轮换回收`
-            : `临时文件按 ${formatBudgetMiB(tempCacheBudgetBytes)} 上限自动轮换回收，随时可一键清理`,
-      },
-      {
-        id: "ring",
-        label: "网关 7 天消息环库",
-        bytes: ringBytes,
-        color: "#f59e0b",
-        detail: backendStorage?.ring_store
-          ? `${backendStorage.ring_store.envelopes} 条消息 · ${backendStorage.ring_store.stateTracks} 条状态跟踪`
-          : "连接网关后显示 7 天滚动环库大小",
-      },
-      {
-        id: "memory",
-        label: "内存图片 LRU 缓存",
-        bytes: memImgBytes,
-        color: "#06b6d4",
-        detail: "双层 LRU 自动淘汰（气泡缩略图 64 张 / 24 MB + 灯箱原图 6 张 / 48 MB），退出即释放",
-      },
-      {
-        id: "local",
-        label: "本机配置与壁纸头像",
-        bytes: localConfigBytes,
-        color: "#2f9bf4",
-        detail: "本地设置、自定义壁纸与裁剪头像（均自动压缩）",
-      },
-    ];
-
-    return {
-      totalBytes,
-      tempCacheBudgetBytes,
-      transferBytes,
-      transferBudgetBytes,
-      segments,
-    };
-  }, [imageCacheBytes, backendStorage]);
 
   const fontScalePct = Math.round(personalization.font_scale * 100);
   const fontPxPreview = Math.round(14 * personalization.font_scale);
@@ -661,39 +738,11 @@ export function SettingsPage({
   const ownerName = personalization.owner_display_name?.trim() || "主人";
   const ownerInitial = ownerName.slice(0, 1).toUpperCase();
   const hasUpdateAvailable = updateCheckResult?.status === "available";
-  const isUpdateBusy =
-    updateProgress !== null &&
-    (updateProgress.phase === "downloading" ||
-      updateProgress.phase === "verifying" ||
-      updateProgress.phase === "installing");
-  const runtimePlatformBadge = getRuntimePlatformBadge(appRuntimeInfo);
   const savedMirrorPrefix = (personalization.update_mirror_prefix || "").trim();
-  const mirrorDraftTrimmed = mirrorDraft.trim();
-  const mirrorDraftValid = isValidMirrorPrefix(mirrorDraftTrimmed);
-  const mirrorDirty = mirrorDraftTrimmed !== savedMirrorPrefix;
-
-  const handleSaveMirrorPrefix = () => {
-    if (!mirrorDraftValid) {
-      setTip("下载加速镜像前缀必须是合法的 https:// 地址（或留空以直连 GitHub）");
-      return;
-    }
-    onUpdatePersonalization({ update_mirror_prefix: mirrorDraftTrimmed }, { skipCloudSync: true });
-    setTip(
-      mirrorDraftTrimmed
-        ? "下载加速镜像前缀已保存，立即生效"
-        : "已恢复直连 GitHub 官方下载通道"
-    );
-  };
-
-  const handleClearMirrorPrefix = () => {
-    setMirrorDraft("");
-    onUpdatePersonalization({ update_mirror_prefix: "" }, { skipCloudSync: true });
-    setTip("已清空镜像前缀，恢复直连 GitHub");
-  };
 
   return (
     <main
-      className="flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 pb-28 md:pb-8 min-w-0"
+      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 pb-28 md:pb-8 min-w-0"
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <input
@@ -702,6 +751,13 @@ export function SettingsPage({
         accept="image/*"
         className="hidden"
         onChange={handleAvatarSelected}
+      />
+      <input
+        ref={customSoundInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={handleCustomSoundSelected}
       />
 
       {pendingAvatarFile && (
@@ -714,6 +770,25 @@ export function SettingsPage({
             setTip(`我的气泡头像已更新（裁剪压缩后仅占 ${formatBytes(res.approxBytes)}）`);
           }}
           onCancel={() => setPendingAvatarFile(null)}
+        />
+      )}
+
+      {qrModalOpen && pairingText && (
+        <PairingQrModal
+          value={pairingText}
+          endpointSummary={pairingSummary || undefined}
+          expiresHint="自动剔除虚拟网卡 · 手机扫一扫即可完成加密配对"
+          onClose={() => setQrModalOpen(false)}
+        />
+      )}
+
+      {scannerOpen && (
+        <QrScannerModal
+          onScanned={(text) => {
+            setScannerOpen(false);
+            void handleImportPairingRaw(text);
+          }}
+          onClose={() => setScannerOpen(false)}
         />
       )}
 
@@ -877,254 +952,605 @@ export function SettingsPage({
             {/* ==================== 1. CONNECTION & MULTI-CLOUD PAIRING ==================== */}
             {activeSection === "connection" && (
               <>
-                {/* Platform Quick Actions / Status Card */}
+                {/* Android Unpaired Minimal 2-Step Onboarding Card */}
+                {isAndroidUnpaired && (
+                  <section
+                    className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3.5"
+                    style={{ border: "1.5px solid var(--accent)" }}
+                  >
+                    <div className="space-y-1">
+                      <div className="text-[15px] font-bold flex items-center gap-2">
+                        <QrCode className="w-5 h-5 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span>2 步连上电脑猫猫连线</span>
+                      </div>
+                      <p className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                        打开电脑端「设置 → 连线配对」，用手机扫一下屏幕上的配对二维码，或一键粘贴剪贴板里的配对口令即可自动完成加密配对。
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setScannerOpen(true)}
+                        className="spring-btn py-3 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                      >
+                        <ScanLine className="w-4 h-4 shrink-0" />
+                        <span>扫一扫电脑二维码</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handlePasteClipboardPairing()}
+                        className="glass-chrome spring-btn py-3 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                        style={{ color: "var(--accent-strong)" }}
+                      >
+                        <ClipboardPaste className="w-4 h-4 shrink-0" />
+                        <span>一键粘贴剪贴板配对</span>
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setManualInputExpanded((v) => !v)}
+                      className="text-[11.5px] opacity-75 hover:opacity-100 flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>{manualInputExpanded ? "收起手动粘贴框" : "或者手动粘贴配对口令"}</span>
+                      {manualInputExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    {manualInputExpanded && (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                        <input
+                          type="text"
+                          value={importText}
+                          onChange={(e) => setImportText(e.target.value)}
+                          placeholder="粘贴 catlink://p2#... 配对口令"
+                          className="flex-1 min-w-0 px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12px]"
+                          style={{ color: "var(--text-primary)" }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleImportPairing()}
+                          className="spring-btn px-4 py-2 rounded-full text-[12px] font-semibold cursor-pointer shrink-0"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          立即配对
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Desktop Prominent Compact QR Pairing Card */}
+                {platform !== "android" && (
+                  <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="min-w-0">
+                        <h2 className="text-[14px] font-semibold flex items-center gap-1.5">
+                          <QrCode className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                          <span>手机扫码 1 秒配对</span>
+                        </h2>
+                        <p className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                          已自动精简虚拟网卡并压缩为超低密度二维码，支持手机端「扫一扫」或系统相机直扫
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={loadingQr}
+                        onClick={() => void handleGeneratePairing(false)}
+                        className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loadingQr ? "animate-spin" : ""}`} />
+                        <span>{pairingText ? "刷新二维码" : "生成配对二维码"}</span>
+                      </button>
+                    </div>
+
+                    {pairingText ? (
+                      <div className="flex flex-col sm:flex-row items-center gap-4 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setQrModalOpen(true)}
+                          title="点击放大展示清晰大二维码"
+                          className="group relative cursor-pointer shrink-0 rounded-[22px] transition-transform hover:scale-[1.015]"
+                        >
+                          <PairingQrSvg value={pairingText} size={172} ecc="L" border={2} />
+                        </button>
+
+                        <div className="flex-1 min-w-0 w-full space-y-2.5 text-center sm:text-left">
+                          <div className="text-[12.5px] font-semibold">
+                            打开手机猫猫连线 → 扫一扫即连
+                          </div>
+                          <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                            {pairingSummary || "内置本机局域网加密直连 + 双云 443 证书指纹与访问令牌，手机切换 Wi-Fi 与 5G 自动无感续联。"}
+                          </p>
+                          <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setQrModalOpen(true)}
+                              className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                            >
+                              <Maximize2 className="w-3.5 h-3.5" />
+                              <span>放大二维码</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void copyPairing()}
+                              className="glass-chrome spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+                              style={{ color: "var(--accent-strong)" }}
+                            >
+                              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                              <span>{copied ? "已复制口令" : "复制配对口令"}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className="p-3.5 rounded-2xl text-[12px] flex items-center justify-between gap-3 flex-wrap"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.42)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        <span>
+                          {connected
+                            ? "点击右上角「生成配对二维码」即可生成手机扫码配对码。"
+                            : "请先完成本机网关连接，连线后即可一键生成手机扫码二维码。"}
+                        </span>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Platform Quick Actions / Self-Heal & Diagnostics Sync Card */}
                 <section className="glass-panel rounded-[24px] p-4 space-y-3">
                   <div className="flex items-center justify-between gap-3 flex-wrap">
                     <div className="min-w-0">
                       <h2 className="text-[14px] font-semibold flex items-center gap-1.5">
                         <Wifi className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                        <span>连线诊断与本机发现</span>
+                        <span>连线诊断与自愈工具</span>
                       </h2>
                       <p className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                        支持局域网毫秒直连与多云 443 加密通道自动故障切换
+                        Wi-Fi 与 5G 切换自动断旧重连；遇到网络波动可一键强重连或同步日志到本机排查
                       </p>
                     </div>
+                  </div>
+
+                  {/* Action Pill Row: Force Reconnect + Sync Diag Logs + Auto Detect */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {onForceReconnect && (
+                      <button
+                        type="button"
+                        disabled={reconnecting}
+                        onClick={() => void handleForceReconnectClick()}
+                        className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${reconnecting ? "animate-spin" : ""}`} />
+                        <span>{reconnecting ? "正在重连…" : "立即重新连接"}</span>
+                      </button>
+                    )}
+
+                    {onSyncDiagnosticLogs && (
+                      <button
+                        type="button"
+                        disabled={syncingDiag}
+                        onClick={() => void handleSyncDiagClick()}
+                        className="glass-chrome spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span>{syncingDiag ? "正在同步日志…" : "同步诊断日志到电脑"}</span>
+                        {hasPendingAndroidCrash && (
+                          <span
+                            className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
+                            style={{ background: "rgba(229, 153, 24, 0.22)", color: "var(--warn)" }}
+                          >
+                            含闪退栈
+                          </span>
+                        )}
+                      </button>
+                    )}
+
                     {platform === "tauri" && (
                       <button
                         type="button"
                         onClick={() => void handleAutoDetectDesktop()}
                         className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
+                        <Wifi className="w-3.5 h-3.5" />
                         <span>自动读取本机网关</span>
                       </button>
                     )}
                   </div>
 
-                  {/* Android Battery Optimization Keep-Alive Guide */}
+                  {/* Android Background Power & Exit Policy + Battery Guide */}
                   {platform === "android" && (
-                    <div
-                      className="p-3.5 rounded-2xl flex items-center justify-between gap-3 flex-wrap"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.45)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div className="space-y-0.5 min-w-0">
-                        <div className="font-semibold text-[12.5px] flex items-center gap-1.5">
-                          <BatteryCharging className="w-4 h-4 shrink-0" style={{ color: "var(--ok)" }} />
-                          <span>安卓后台保活与锁屏秒收提醒</span>
-                        </div>
-                        <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-                          电池优化白名单：{batteryIgnored ? "已放行（锁屏可即时收信）" : "未放行，锁屏后可能延迟收信"}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => window.CatLinkAndroid?.openBatteryOptimizationSettings()}
-                        className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
-                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                    <div className="space-y-2.5">
+                      <div
+                        className="p-3.5 rounded-2xl flex items-center justify-between gap-3"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.45)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
                       >
-                        去放行保活
-                      </button>
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-semibold text-[12.5px]">划掉后台卡片后保持常驻守护</div>
+                          <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                            {androidKeepAlive
+                              ? "已开启：多任务划掉后仍在后台保活收信（可随时在通知栏点「断开退出」）"
+                              : "默认关闭（省电推荐）：多任务划掉即干净退出并关闭状态栏守护，不霸占后台"}
+                          </div>
+                        </div>
+                        <TogglePill
+                          checked={androidKeepAlive}
+                          onChange={(nextVal) => {
+                            const saved = setAndroidBackgroundKeepAlive(nextVal);
+                            setAndroidKeepAlive(saved);
+                            setTip(
+                              saved
+                                ? "已开启后台常驻守护（划掉后台卡片仍持续收信，可在通知栏一键断开退出）"
+                                : "已设为划掉后台卡片即干净退出（更省电，不常驻状态栏）"
+                            );
+                          }}
+                        />
+                      </div>
+
+                      <div
+                        className="p-3.5 rounded-2xl flex items-center justify-between gap-3 flex-wrap"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.45)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-semibold text-[12.5px] flex items-center gap-1.5">
+                            <BatteryCharging className="w-4 h-4 shrink-0" style={{ color: "var(--ok)" }} />
+                            <span>安卓后台保活与锁屏秒收提醒</span>
+                          </div>
+                          <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                            电池优化白名单：{batteryIgnored ? "已放行（锁屏可即时收信）" : "未放行，锁屏后可能延迟收信"}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => window.CatLinkAndroid?.openBatteryOptimizationSettings()}
+                          className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          去放行保活
+                        </button>
+                      </div>
                     </div>
                   )}
                 </section>
 
-                {/* Endpoint List & Bearer Token */}
-                <section className="glass-panel rounded-[24px] p-4 space-y-3.5">
+                {/* Collapsible Compact Endpoint List & Bearer Token */}
+                <section className="glass-panel rounded-[24px] p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-[13.5px] font-semibold">网关与双云 443 端点列表</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEndpoints((prev) => [
-                          ...prev,
-                          { url: "", sni: "catrelay-v1.internal", cert_sha256: "", label: "备用云节点" },
-                        ])
-                      }
-                      className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>新增节点</span>
-                    </button>
-                  </div>
-
-                  <div className="space-y-2.5">
-                    {endpoints.map((ep, idx) => (
-                      <div
-                        key={idx}
-                        className="p-3 rounded-2xl space-y-2"
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[13.5px] font-semibold">
+                        {isAndroidUnpaired ? "高级：手动填写节点与令牌" : "网关与双云 443 端点列表"}
+                      </span>
+                      <span
+                        className="px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums shrink-0"
                         style={{
-                          background: "rgba(var(--surface-rgb), 0.42)",
-                          border: "1px solid var(--border-subtle)",
+                          background: "rgba(var(--surface-rgb), 0.55)",
+                          color: "var(--text-secondary)",
                         }}
                       >
-                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                          <input
-                            type="text"
-                            value={ep.label || ""}
-                            onChange={(e) =>
-                              setEndpoints((prev) =>
-                                prev.map((item, i) => (i === idx ? { ...item, label: e.target.value } : item))
-                              )
-                            }
-                            placeholder="备注名（如 局域网 / 云节点443）"
-                            className="w-full sm:w-36 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[12px] min-w-0"
-                            style={{ color: "var(--text-primary)" }}
-                          />
-                          <div className="flex items-center gap-2 flex-1 min-w-0">
-                            <input
-                              type="text"
-                              value={ep.url}
-                              onChange={(e) =>
-                                setEndpoints((prev) =>
-                                  prev.map((item, i) => (i === idx ? { ...item, url: e.target.value } : item))
-                                )
-                              }
-                              placeholder="http://127.0.0.1:19800 或 https://<云IP>:443"
-                              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[12px]"
-                              style={{ color: "var(--text-primary)" }}
-                            />
-                            {endpoints.length > 1 && (
-                              <button
-                                type="button"
-                                aria-label="删除节点"
-                                onClick={() => setEndpoints((prev) => prev.filter((_, i) => i !== idx))}
-                                className="p-1.5 rounded-xl opacity-70 hover:opacity-100 cursor-pointer shrink-0"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <input
-                            type="text"
-                            value={ep.sni || ""}
-                            onChange={(e) =>
-                              setEndpoints((prev) =>
-                                prev.map((item, i) => (i === idx ? { ...item, sni: e.target.value } : item))
-                              )
-                            }
-                            placeholder="可选 TLS SNI（如 catrelay-v1.internal）"
-                            className="w-full min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[11.5px]"
-                            style={{ color: "var(--text-primary)" }}
-                          />
-                          <input
-                            type="text"
-                            value={ep.cert_sha256 || ""}
-                            onChange={(e) =>
-                              setEndpoints((prev) =>
-                                prev.map((item, i) =>
-                                  i === idx ? { ...item, cert_sha256: e.target.value } : item
-                                )
-                              )
-                            }
-                            placeholder="可选证书 SHA-256 指纹（64 位十六进制）"
-                            className="w-full min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[11.5px] font-mono"
-                            style={{ color: "var(--text-primary)" }}
-                          />
-                        </div>
-                      </div>
-                    ))}
+                        共 {endpoints.length} 个
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {endpointsExpanded && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEndpoints((prev) => [
+                              ...prev,
+                              { url: "", sni: "catrelay-v1.internal", cert_sha256: "", label: "备用云节点" },
+                            ])
+                          }
+                          className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>新增</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEndpointsExpanded((v) => !v)}
+                        className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                        style={{ color: "var(--accent-strong)" }}
+                      >
+                        <span>{endpointsExpanded ? "收起列表" : "展开编辑"}</span>
+                        {endpointsExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </div>
 
-                  {/* Bearer Token */}
-                  <div className="space-y-1.5">
-                    <label className="text-[12px] font-medium flex items-center gap-1.5">
-                      <Shield className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
-                      <span>访问令牌（Bearer Token · 仅存本机私有存储区）</span>
-                    </label>
-                    <div className="flex items-center gap-2">
+                  {/* Compact Collapsed Preview (top 2 nodes only) */}
+                  {!endpointsExpanded && !isAndroidUnpaired && (
+                    <div className="space-y-2">
+                      {endpoints.slice(0, 2).map((ep, idx) => {
+                        const info = summarizeEndpointCompact(ep);
+                        return (
+                          <div
+                            key={`${ep.url}-${idx}`}
+                            className="px-3 py-2 rounded-2xl flex items-center justify-between gap-2 min-w-0"
+                            style={{
+                              background: "rgba(var(--surface-rgb), 0.42)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0"
+                                style={{ background: info.badgeBg, color: info.badgeColor }}
+                              >
+                                {info.badge}
+                              </span>
+                              <span className="text-[12px] font-medium truncate">{info.title}</span>
+                              <span
+                                className="text-[11px] font-mono opacity-65 truncate hidden sm:inline"
+                                title={ep.url}
+                              >
+                                {info.hostText}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-[11px] font-mono opacity-65 truncate max-w-[130px] sm:hidden">
+                                {info.hostText}
+                              </span>
+                              {info.hasPin && (
+                                <ShieldCheck
+                                  className="w-3.5 h-3.5 shrink-0"
+                                  style={{ color: "var(--ok)" }}
+                                  aria-label="已锁定证书指纹"
+                                />
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {endpoints.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setEndpointsExpanded(true)}
+                          className="w-full py-2 px-3 rounded-2xl text-[11.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-opacity hover:opacity-100 opacity-85"
+                          style={{
+                            background: "rgba(var(--surface-rgb), 0.34)",
+                            border: "1px dashed var(--border-subtle)",
+                            color: "var(--accent-strong)",
+                          }}
+                        >
+                          <span>其余 {endpoints.length - 2} 个节点已折叠 · 点击展开查看或编辑全部</span>
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {!endpointsExpanded && isAndroidUnpaired && (
+                    <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      推荐使用上方「扫一扫电脑二维码」自动配置，无需手填地址与令牌；如需手动调试可点右上角「展开编辑」。
+                    </p>
+                  )}
+
+                  {/* Full Editable Node List + Token Form (when expanded) */}
+                  {endpointsExpanded && (
+                    <div className="space-y-3 pt-1">
+                      <div className="space-y-2.5">
+                        {endpoints.map((ep, idx) => (
+                          <div
+                            key={idx}
+                            className="p-3 rounded-2xl space-y-2"
+                            style={{
+                              background: "rgba(var(--surface-rgb), 0.42)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="text"
+                                value={ep.label || ""}
+                                onChange={(e) =>
+                                  setEndpoints((prev) =>
+                                    prev.map((item, i) => (i === idx ? { ...item, label: e.target.value } : item))
+                                  )
+                                }
+                                placeholder="备注名（如 局域网 / 云节点443）"
+                                className="w-full sm:w-36 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[12px] min-w-0"
+                                style={{ color: "var(--text-primary)" }}
+                              />
+                              <div className="flex items-center gap-2 flex-1 min-w-0">
+                                <input
+                                  type="text"
+                                  value={ep.url}
+                                  onChange={(e) =>
+                                    setEndpoints((prev) =>
+                                      prev.map((item, i) => (i === idx ? { ...item, url: e.target.value } : item))
+                                    )
+                                  }
+                                  placeholder="http://127.0.0.1:19800 或 https://<云IP>:443"
+                                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[12px]"
+                                  style={{ color: "var(--text-primary)" }}
+                                />
+                                {endpoints.length > 1 && (
+                                  <button
+                                    type="button"
+                                    aria-label="删除节点"
+                                    onClick={() => setEndpoints((prev) => prev.filter((_, i) => i !== idx))}
+                                    className="p-1.5 rounded-xl opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <input
+                                type="text"
+                                value={ep.sni || ""}
+                                onChange={(e) =>
+                                  setEndpoints((prev) =>
+                                    prev.map((item, i) => (i === idx ? { ...item, sni: e.target.value } : item))
+                                  )
+                                }
+                                placeholder="可选 TLS SNI（如 catrelay-v1.internal）"
+                                className="w-full min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[11.5px]"
+                                style={{ color: "var(--text-primary)" }}
+                              />
+                              <input
+                                type="text"
+                                value={ep.cert_sha256 || ""}
+                                onChange={(e) =>
+                                  setEndpoints((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, cert_sha256: e.target.value } : item
+                                    )
+                                  )
+                                }
+                                placeholder="可选证书 SHA-256 指纹（64 位十六进制）"
+                                className="w-full min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 outline-none text-[11.5px] font-mono"
+                                style={{ color: "var(--text-primary)" }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Bearer Token */}
+                      <div className="space-y-1.5">
+                        <label className="text-[12px] font-medium flex items-center gap-1.5">
+                          <Shield className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                          <span>访问令牌（Bearer Token · 仅存本机私有存储区）</span>
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type={showToken ? "text" : "password"}
+                            value={authToken}
+                            onChange={(e) => setAuthToken(e.target.value)}
+                            placeholder="填入本机网关或云阵列访问令牌"
+                            className="flex-1 min-w-0 px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12.5px] font-mono"
+                            style={{ color: "var(--text-primary)" }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowToken((v) => !v)}
+                            aria-label={showToken ? "隐藏令牌" : "显示令牌"}
+                            className="glass-chrome spring-btn p-2 rounded-xl cursor-pointer shrink-0"
+                          >
+                            {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end pt-1">
+                        <button
+                          type="button"
+                          disabled={savingConn}
+                          onClick={() => void handleSaveConnectionForm()}
+                          className="spring-btn px-5 py-2 rounded-full text-[12.5px] font-semibold cursor-pointer disabled:opacity-60"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          {savingConn ? "正在保存并重连…" : "保存连接并重连"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                {/* Pairing Re-Import / Scan Card (shown when paired on Android or always on Desktop) */}
+                {!isAndroidUnpaired && (
+                  <section className="glass-panel rounded-[24px] p-4 space-y-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
+                        <ScanLine className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                        <span>{platform === "android" ? "重新扫码 / 粘贴导入配对" : "导入配对口令 / 备用导出"}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {platform === "android" && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setScannerOpen(true)}
+                              className="spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                            >
+                              <ScanLine className="w-3.5 h-3.5" />
+                              <span>扫一扫配对</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handlePasteClipboardPairing()}
+                              className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              <ClipboardPaste className="w-3.5 h-3.5" />
+                              <span>粘贴剪贴板</span>
+                            </button>
+                          </>
+                        )}
+                        {connected && platform === "android" && (
+                          <button
+                            type="button"
+                            onClick={() => void handleGeneratePairing(false)}
+                            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer shrink-0"
+                          >
+                            分享给另一台设备
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {pairingText && platform === "android" && (
+                      <div className="flex flex-col items-center gap-2.5 pt-1">
+                        <PairingQrSvg value={pairingText} size={180} ecc="L" border={2} />
+                        <button
+                          type="button"
+                          onClick={() => void copyPairing()}
+                          className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                        >
+                          {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copied ? "已复制到剪贴板" : "复制紧凑配对口令"}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2">
                       <input
-                        type={showToken ? "text" : "password"}
-                        value={authToken}
-                        onChange={(e) => setAuthToken(e.target.value)}
-                        placeholder="填入本机网关或云阵列访问令牌"
-                        className="flex-1 min-w-0 px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12.5px] font-mono"
+                        type="text"
+                        value={importText}
+                        onChange={(e) => setImportText(e.target.value)}
+                        placeholder="粘贴 catlink://p2#... 或 catlink://pair/v1 配对链接一键导入…"
+                        className="flex-1 min-w-0 px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12px]"
                         style={{ color: "var(--text-primary)" }}
                       />
                       <button
                         type="button"
-                        onClick={() => setShowToken((v) => !v)}
-                        aria-label={showToken ? "隐藏令牌" : "显示令牌"}
-                        className="glass-chrome spring-btn p-2 rounded-xl cursor-pointer shrink-0"
+                        onClick={() => void handleImportPairing()}
+                        className="spring-btn px-4 py-2 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
+                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                       >
-                        {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        一键导入并重连
                       </button>
                     </div>
-                  </div>
-
-                  <div className="flex justify-end pt-1">
-                    <button
-                      type="button"
-                      disabled={savingConn}
-                      onClick={() => void handleSaveConnectionForm()}
-                      className="spring-btn px-5 py-2 rounded-full text-[12.5px] font-semibold cursor-pointer disabled:opacity-60"
-                      style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                    >
-                      {savingConn ? "正在保存并重连…" : "保存连接并重连"}
-                    </button>
-                  </div>
-                </section>
-
-                {/* 3-Second Mobile Pairing Import / Export */}
-                <section className="glass-panel rounded-[24px] p-4 space-y-3">
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
-                      <QrCode className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                      <span>手机 3 秒一键配对（导入 / 导出）</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleGeneratePairing()}
-                      className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer shrink-0"
-                    >
-                      导出配对配置串
-                    </button>
-                  </div>
-
-                  <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    在桌面端导出包含局域网直连、双云 443 证书指纹与访问令牌的配对串，在手机端粘贴即可 3 秒完成加密配对。
-                  </p>
-
-                  {pairingText && (
-                    <div className="space-y-2">
-                      <pre className="p-3 rounded-2xl bg-black/20 text-[11px] font-mono overflow-x-auto max-h-40 selectable-text">
-                        {pairingText}
-                      </pre>
-                      <button
-                        type="button"
-                        onClick={() => void copyPairing()}
-                        className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
-                      >
-                        {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copied ? "已复制到剪贴板" : "复制配对串"}</span>
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      value={importText}
-                      onChange={(e) => setImportText(e.target.value)}
-                      placeholder="粘贴 catlink://pair/v1 配对链接或 JSON，一键导入…"
-                      className="flex-1 min-w-0 px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12px]"
-                      style={{ color: "var(--text-primary)" }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleImportPairing()}
-                      className="spring-btn px-4 py-2 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
-                      style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                    >
-                      一键导入
-                    </button>
-                  </div>
-                </section>
+                  </section>
+                )}
               </>
             )}
 
@@ -1228,41 +1654,141 @@ export function SettingsPage({
                     </div>
                   </div>
 
-                  {/* Sound + Preview Toggles */}
-                  <div className="space-y-2.5 pt-1 border-t border-[var(--border-subtle)]">
+                  {/* Sound + Multi-Preset Picker + Custom Audio + Preview Toggles */}
+                  <div className="space-y-3 pt-1 border-t border-[var(--border-subtle)]">
                     <div
-                      className="p-3.5 rounded-2xl flex items-center justify-between gap-3 flex-wrap"
+                      className="p-3.5 rounded-2xl space-y-3"
                       style={{
                         background: "rgba(var(--surface-rgb), 0.42)",
                         border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[12.5px] font-semibold flex items-center gap-1.5">
-                          <Volume2 className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
-                          <span>新消息清脆提示音</span>
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[12.5px] font-semibold flex items-center gap-1.5">
+                            <Volume2 className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                            <span>新消息提示音风格（清脆明显）</span>
+                          </div>
+                          <div className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                            支持经典清脆双嘀、水滴气泡、双音风铃或本地短音频，安卓锁屏通知频道自动同步
+                          </div>
                         </div>
-                        <div className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                          收到重要会话消息时播放柔和轻音，不刺耳不扰人
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleTestChime()}
+                            className={`glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer ${
+                              chimePulse ? "scale-95" : ""
+                            }`}
+                            style={{ color: "var(--accent-strong)" }}
+                          >
+                            <Volume2 className={`w-3.5 h-3.5 ${chimePulse ? "animate-pulse" : ""}`} />
+                            <span>试听一声</span>
+                          </button>
+                          <TogglePill
+                            checked={personalization.sound_enabled}
+                            onChange={(v) => onUpdatePersonalization({ sound_enabled: v })}
+                          />
                         </div>
                       </div>
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={handleTestChime}
-                          className={`glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer ${
-                            chimePulse ? "scale-95" : ""
-                          }`}
-                          style={{ color: "var(--accent-strong)" }}
-                        >
-                          <Volume2 className={`w-3.5 h-3.5 ${chimePulse ? "animate-pulse" : ""}`} />
-                          <span>试听一声</span>
-                        </button>
-                        <TogglePill
-                          checked={personalization.sound_enabled}
-                          onChange={(v) => onUpdatePersonalization({ sound_enabled: v })}
-                        />
-                      </div>
+
+                      {personalization.sound_enabled && (
+                        <>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                            {SOUND_PRESET_LIST.map((preset) => {
+                              const active = activeSoundPreset === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => handleSelectSoundPreset(preset.id)}
+                                  className="spring-btn text-left p-2.5 rounded-xl cursor-pointer space-y-0.5"
+                                  style={{
+                                    background: active
+                                      ? "rgba(var(--surface-rgb), 0.72)"
+                                      : "rgba(var(--surface-rgb), 0.34)",
+                                    border: active
+                                      ? "1.5px solid var(--accent)"
+                                      : "1px solid var(--border-subtle)",
+                                  }}
+                                >
+                                  <div className="text-[12px] font-semibold truncate">{preset.label}</div>
+                                  <div className="text-[10.5px] leading-snug opacity-75 line-clamp-2">
+                                    {preset.description}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {activeSoundPreset === "custom" && (
+                            <div
+                              className="p-3 rounded-xl flex items-center justify-between gap-2.5 flex-wrap"
+                              style={{
+                                background: "rgba(var(--surface-rgb), 0.45)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Music className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                                <span className="text-[11.5px] truncate">
+                                  {personalization.custom_sound_name
+                                    ? `当前音频：${personalization.custom_sound_name}`
+                                    : "尚未导入本地短音频（MP3/WAV/OGG/M4A ≤ 1.2 MB）"}
+                                </span>
+                              </div>
+                              {platform === "android" && (
+                                <div className="w-full text-[10.5px] opacity-70">
+                                  提示：自定义音频用于应用内前台提醒；安卓锁屏/后台通知栏会自动使用经典清脆双嘀，也可点下方进入系统通知铃声设置。
+                                </div>
+                              )}
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => customSoundInputRef.current?.click()}
+                                  className="spring-btn px-3 py-1 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer"
+                                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                                >
+                                  <Upload className="w-3 h-3" />
+                                  <span>选择音频</span>
+                                </button>
+                                {personalization.custom_sound_data_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onUpdatePersonalization(
+                                        { custom_sound_data_url: null, custom_sound_name: null, sound_preset: "classic" },
+                                        { skipCloudSync: true }
+                                      );
+                                      syncAndroidNotificationSound("classic");
+                                      setTip("已移除自定义音频并切回经典清脆双嘀");
+                                    }}
+                                    className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11px] cursor-pointer"
+                                  >
+                                    清除
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          {platform === "android" && (
+                            <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                              <span className="text-[11px] opacity-75">
+                                锁屏/后台通知铃声也可直接去系统通知频道单独微调音量与震动
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openAndroidNotificationSettings()}
+                                className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+                                style={{ color: "var(--accent-strong)" }}
+                              >
+                                系统通知铃声设置
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
 
                     <div
@@ -1536,28 +2062,30 @@ export function SettingsPage({
                     </div>
                   </div>
 
-                  {/* Burst Merge Window */}
-                  <div className="space-y-2.5 pt-2 border-t border-[var(--border-subtle)]">
+                  {/* Burst Merge Window (Wide Presets + 0..30s Custom Slider & Numeric Input) */}
+                  <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="text-[13px] font-semibold flex items-center gap-1.5">
                         <Timer className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                        <span>连发短窗聚合时间（防打碎模型回复）</span>
+                        <span>连发聚合等待时间（自由设定 0～30 秒）</span>
                       </div>
                       <span
-                        className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                        className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums"
                         style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                       >
                         {personalization.burst_merge_ms <= 0
-                          ? "已关闭"
-                          : `${(personalization.burst_merge_ms / 1000).toFixed(1)} 秒短窗`}
+                          ? "已关闭（逐条即发）"
+                          : `${(personalization.burst_merge_ms / 1000).toFixed(
+                              personalization.burst_merge_ms % 1000 === 0 ? 0 : 1
+                            )} 秒聚合窗`}
                       </span>
                     </div>
 
                     <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                      习惯把一句话拆成两三条连发时，系统会在短窗内将连续消息自动聚合成一条完整上下文再投递给 AI 对话，避免模型抢答或把回复拆得支离破碎。
+                      把一句话拆成两三条连发时，等待窗口内连续发送的文本会自动合并为一条送出；写完不想等时，随时点击聊天底部的「立即发送」按钮可不等倒计时直接送出。
                     </p>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                       {BURST_OPTIONS.map((opt) => {
                         const active = personalization.burst_merge_ms === opt.ms;
                         return (
@@ -1576,7 +2104,7 @@ export function SettingsPage({
                             }}
                           >
                             <div className="flex items-center justify-between gap-1">
-                              <span className="text-[12.5px] font-semibold">{opt.label}</span>
+                              <span className="text-[12px] font-semibold">{opt.label}</span>
                               <span
                                 className="text-[10px] px-1.5 py-0.5 rounded-full shrink-0"
                                 style={{
@@ -1593,6 +2121,56 @@ export function SettingsPage({
                           </button>
                         );
                       })}
+                    </div>
+
+                    {/* Custom 0..30s Fine-Grained Slider + Direct Numeric Input */}
+                    <div
+                      className="p-3 rounded-2xl space-y-2"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.4)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[12px] font-medium">自定义等待秒数（0～{MAX_BURST_SECONDS} 秒）</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={0}
+                            max={MAX_BURST_SECONDS}
+                            step={0.5}
+                            value={burstCustomSecDraft}
+                            onChange={(e) => {
+                              setBurstCustomSecDraft(e.target.value);
+                              const num = Number(e.target.value);
+                              if (e.target.value.trim() !== "" && Number.isFinite(num)) {
+                                handleApplyBurstSeconds(num);
+                              }
+                            }}
+                            onBlur={() => {
+                              const num = Number(burstCustomSecDraft);
+                              handleApplyBurstSeconds(Number.isFinite(num) ? num : 0);
+                            }}
+                            aria-label="自定义连发聚合秒数"
+                            className="w-16 px-2 py-1 rounded-xl bg-black/5 outline-none text-[12px] text-center font-semibold tabular-nums"
+                            style={{ color: "var(--text-primary)" }}
+                          />
+                          <span className="text-[11.5px] opacity-75">秒</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[10.5px] opacity-65 shrink-0">0s</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={MAX_BURST_SECONDS}
+                          step={0.5}
+                          value={Math.min(MAX_BURST_SECONDS, Math.max(0, personalization.burst_merge_ms / 1000))}
+                          onChange={(e) => handleApplyBurstSeconds(Number(e.target.value))}
+                          className="flex-1 accent-[var(--accent)] cursor-pointer"
+                        />
+                        <span className="text-[10.5px] opacity-65 shrink-0">{MAX_BURST_SECONDS}s</span>
+                      </div>
                     </div>
                   </div>
 
@@ -1850,778 +2428,30 @@ export function SettingsPage({
 
             {/* ==================== 5. STORAGE SPACE & ZERO JUNK ==================== */}
             {activeSection === "storage" && (
-              <>
-                <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div>
-                      <h2 className="text-[14px] font-semibold flex items-center gap-1.5">
-                        <HardDrive className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                        <span>存储空间分布与零垃圾管理</span>
-                      </h2>
-                      <p className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                        全链路严格实行有界 LRU 封顶与 7 天环库滚动，绝不产生失控磁盘垃圾
-                      </p>
-                    </div>
-                    <span
-                      className="px-3 py-1 rounded-full text-[11.5px] font-semibold"
-                      style={{ background: "rgba(18, 184, 134, 0.14)", color: "var(--ok)" }}
-                    >
-                      轻量化健康运行
-                    </span>
-                  </div>
-
-                  {/* QQ-Style SVG Donut Storage Dashboard */}
-                  <div className="flex flex-col sm:flex-row items-center gap-5 sm:gap-6 min-w-0">
-                    <StorageDonutGauge
-                      totalBytes={storageSummary.totalBytes}
-                      segments={storageSummary.segments}
-                    />
-
-                    {/* Breakdown Legend Cards */}
-                    <div className="flex-1 w-full min-w-0 grid grid-cols-1 gap-2.5">
-                      {storageSummary.segments.map((seg) => {
-                        const isTransferSeg = seg.id === "transfer_store";
-                        const hasBudget = Boolean(seg.budgetBytes && seg.budgetBytes > 0);
-                        const sharePct =
-                          storageSummary.totalBytes > 0
-                            ? Math.round((seg.bytes / storageSummary.totalBytes) * 100)
-                            : 0;
-                        const quotaPctRaw = hasBudget
-                          ? (seg.bytes / seg.budgetBytes!) * 100
-                          : sharePct;
-                        const barPct = Math.min(100, Math.max(0, quotaPctRaw));
-                        const quotaPctLabel =
-                          quotaPctRaw > 0 && quotaPctRaw < 1 ? "<1%" : `${Math.round(barPct)}%`;
-                        const displayPctText = hasBudget
-                          ? `占配额 ${quotaPctLabel}`
-                          : `占当前占用 ${sharePct}%`;
-
-                        return (
-                          <div
-                            key={seg.id}
-                            className="p-3 rounded-2xl space-y-1.5 min-w-0"
-                            style={{
-                              background: isTransferSeg
-                                ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
-                                : "rgba(var(--surface-rgb), 0.44)",
-                              border: isTransferSeg
-                                ? "1px solid rgba(20, 184, 166, 0.34)"
-                                : "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            <div className="flex items-center justify-between gap-x-2 gap-y-1 flex-wrap">
-                              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                                <span
-                                  className="w-2.5 h-2.5 rounded-full shrink-0"
-                                  style={{ background: seg.color }}
-                                />
-                                <span className="text-[12.5px] font-semibold break-words">
-                                  {seg.label}
-                                </span>
-                                {seg.protectedBadge && (
-                                  <span
-                                    className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0"
-                                    style={{
-                                      background: "rgba(16, 185, 129, 0.16)",
-                                      color: "var(--ok)",
-                                    }}
-                                  >
-                                    <ShieldCheck className="w-2.5 h-2.5" />
-                                    <span>{seg.protectedBadge}</span>
-                                  </span>
-                                )}
-                                {seg.quotaBadge && (
-                                  <span
-                                    className="inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-medium shrink-0"
-                                    style={{
-                                      background: "rgba(139, 92, 246, 0.14)",
-                                      color: "var(--text-secondary)",
-                                    }}
-                                  >
-                                    {seg.quotaBadge}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
-                                <span className="text-[12px] sm:text-[12.5px] font-bold">
-                                  {seg.budgetBytes
-                                    ? `${formatBytes(seg.bytes)} / ${formatBudgetMiB(seg.budgetBytes)}`
-                                    : formatBytes(seg.bytes)}
-                                </span>
-                                <span className="text-[10.5px] opacity-65">({displayPctText})</span>
-                              </div>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-black/10 overflow-hidden">
-                              <div
-                                className="h-full rounded-full transition-all duration-300"
-                                style={{
-                                  width: `${seg.bytes > 0 ? Math.max(4, barPct) : 0}%`,
-                                  background: isTransferSeg
-                                    ? "linear-gradient(90deg, #06b6d4 0%, #10b981 100%)"
-                                    : seg.color,
-                                }}
-                              />
-                            </div>
-                            <div className="text-[11px] opacity-75 leading-relaxed break-words">
-                              {seg.detail}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Storage Boundary Notice: Temp Cache (128 MiB) vs Transfer Assistant (512 MiB) */}
-                  <div
-                    className="p-3 rounded-2xl flex items-start gap-2 text-[11.5px] leading-relaxed min-w-0"
-                    style={{
-                      background: "rgba(16, 185, 129, 0.10)",
-                      border: "1px solid rgba(20, 184, 166, 0.26)",
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    <ShieldCheck
-                      className="w-4 h-4 shrink-0 mt-0.5"
-                      style={{ color: "var(--ok)" }}
-                    />
-                    <span className="min-w-0 break-words">
-                      <strong style={{ color: "var(--text-primary)" }}>清晰存储边界：</strong>
-                      临时附件缓存（上限 {formatBudgetMiB(storageSummary.tempCacheBudgetBytes)}）支持随时一键清理；文件传输助手独立空间（{formatBudgetMiB(storageSummary.transferBudgetBytes)}）隔离存储，清理临时缓存时自动保护，绝不误删。
-                    </span>
-                  </div>
-
-                  {/* Action Controls */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--border-subtle)]">
-                    <div
-                      className="p-3.5 rounded-2xl flex flex-col justify-between gap-3 min-w-0"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.42)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-semibold">清理图片与临时附件预览缓存</div>
-                        <p className="text-[11.5px] mt-1 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-                          立刻释放前端内存图片 LRU 与网关临时预览缓存（上限{" "}
-                          {formatBudgetMiB(storageSummary.tempCacheBudgetBytes)}），自动保护个人设置、聊天记录及{" "}
-                          {formatBudgetMiB(storageSummary.transferBudgetBytes)} 文件传输助手独立空间。
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={clearingCache}
-                        onClick={() => void handleClearCache()}
-                        className="spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                      >
-                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>{clearingCache ? "正在清理…" : "一键清理临时缓存"}</span>
-                      </button>
-                    </div>
-
-                    <div
-                      className="p-3.5 rounded-2xl flex flex-col justify-between gap-3"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.42)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div>
-                        <div className="text-[13px] font-semibold">清空当前窗口消息视图缓存</div>
-                        <p className="text-[11.5px] mt-1 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                          释放本窗口内存里已载入的消息列表（不会删除网关与云端 7 天历史，切回会话即可重新拉取）。
-                        </p>
-                      </div>
-                      {!confirmClearMessages ? (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmClearMessages(true)}
-                          className="glass-chrome spring-btn self-start px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
-                          style={{ color: "var(--danger)" }}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>清空当前窗口缓存</span>
-                        </button>
-                      ) : (
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onClearAllLocalMessages();
-                              setConfirmClearMessages(false);
-                              setTip("已清空当前窗口内存消息缓存，重新点选会话即可刷新加载");
-                            }}
-                            className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer text-white"
-                            style={{ background: "var(--danger)" }}
-                          >
-                            确认清空
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmClearMessages(false)}
-                            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
-                          >
-                            取消
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </section>
-              </>
+              <SettingsStorageSection
+                imageCacheBytes={imageCacheBytes}
+                backendStorage={backendStorage}
+                onClearMemoryCache={onClearMemoryCache}
+                onClearAllLocalMessages={onClearAllLocalMessages}
+                onNotifyTip={setTip}
+              />
             )}
 
             {/* ==================== 6. ABOUT & APP UPDATES ==================== */}
             {activeSection === "updates" && (
-              <>
-                {/* Brand Identity + Current Version + Permanent Protection Badges */}
-                <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 min-w-0">
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div
-                        className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl flex items-center justify-center shrink-0 shadow-sm"
-                        style={{
-                          background: "rgba(24, 34, 54, 0.88)",
-                          border: "1.5px solid var(--accent)",
-                        }}
-                      >
-                        <svg
-                          viewBox="0 0 36 36"
-                          className="w-8 h-8 sm:w-9 sm:h-9 shrink-0"
-                          aria-hidden="true"
-                        >
-                          <path
-                            d="M7 13L9.5 5.5L15 10.2C16.8 9.6 19.2 9.6 21 10.2L26.5 5.5L29 13C30.8 15.2 32 18 32 21C32 27.6 25.8 32 18 32C10.2 32 4 27.6 4 21C4 18 5.2 15.2 7 13Z"
-                            fill="rgba(24, 34, 54, 0.92)"
-                            stroke="var(--accent)"
-                            strokeWidth="1.6"
-                          />
-                          <circle cx="14.2" cy="21" r="3.6" fill="none" stroke="#f8be6e" strokeWidth="2.3" />
-                          <circle cx="21.8" cy="21" r="3.6" fill="none" stroke="#66d6ff" strokeWidth="2.3" />
-                        </svg>
-                      </div>
-
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <h2 className="text-[15px] sm:text-[16px] font-bold tracking-tight">
-                            猫猫连线 CatLink
-                          </h2>
-                          <span
-                            className="px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold tabular-nums shrink-0"
-                            style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
-                          >
-                            v{appRuntimeInfo.version}
-                          </span>
-                        </div>
-                        <div
-                          className="text-[11.5px] flex items-center gap-1.5 flex-wrap"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          {appRuntimeInfo.platform === "android" ? (
-                            <Smartphone className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                          ) : (
-                            <Monitor className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                          )}
-                          <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                            {runtimePlatformBadge.label}
-                          </span>
-                          <span className="opacity-70">· {runtimePlatformBadge.detail}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={checkingUpdate || isUpdateBusy}
-                      onClick={() =>
-                        void onCheckForUpdates(mirrorDraftValid ? mirrorDraftTrimmed : savedMirrorPrefix)
-                      }
-                      className="spring-btn self-start sm:self-center max-w-full px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
-                      style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${checkingUpdate ? "animate-spin" : ""}`} />
-                      <span>{checkingUpdate ? "正在检查更新…" : "立即检查更新"}</span>
-                    </button>
-                  </div>
-
-                  {/* Permanent Overwrite Update Safety Protection Badges */}
-                  <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border-subtle)]">
-                    <span
-                      className="inline-flex items-center gap-1.5 max-w-full px-3 py-1 rounded-full text-[11px] font-semibold"
-                      style={{
-                        background: "rgba(16, 185, 129, 0.13)",
-                        color: "var(--ok)",
-                        border: "1px solid rgba(16, 185, 129, 0.24)",
-                      }}
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                      <span className="break-words">永久覆盖更新保护 · SHA-256 强制验签</span>
-                    </span>
-                    <span
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.5)",
-                        border: "1px solid var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <Sparkles className="w-3 h-3 shrink-0" style={{ color: "var(--accent)" }} />
-                      <span>自动清理旧安装包</span>
-                    </span>
-                    <span
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.5)",
-                        border: "1px solid var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <Lock className="w-3 h-3 shrink-0" style={{ color: "var(--accent)" }} />
-                      <span>升级保留网关配对与全部偏好</span>
-                    </span>
-                  </div>
-                </section>
-
-                {/* Live Native Download / Verify / Permission / Install Progress Card */}
-                {updateProgress && (
-                  <section
-                    className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3"
-                    style={{
-                      border:
-                        updateProgress.phase === "error"
-                          ? "1.5px solid rgba(229, 72, 77, 0.45)"
-                          : updateProgress.phase === "need_install_permission"
-                            ? "1.5px solid rgba(229, 153, 24, 0.48)"
-                            : updateProgress.phase === "installing"
-                              ? "1.5px solid rgba(18, 184, 134, 0.48)"
-                              : "1.5px solid var(--accent)",
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="text-[13.5px] font-semibold flex items-center gap-1.5 min-w-0">
-                        {updateProgress.phase === "error" ? (
-                          <AlertCircle className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
-                        ) : updateProgress.phase === "verifying" ? (
-                          <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: "#8b5cf6" }} />
-                        ) : updateProgress.phase === "need_install_permission" ? (
-                          <Shield className="w-4 h-4 shrink-0" style={{ color: "var(--warn)" }} />
-                        ) : updateProgress.phase === "installing" ? (
-                          <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: "var(--ok)" }} />
-                        ) : (
-                          <Download className="w-4 h-4 shrink-0 animate-bounce" style={{ color: "var(--accent)" }} />
-                        )}
-                        <span className="truncate">
-                          {updateProgress.phase === "downloading"
-                            ? "正在下载安装包"
-                            : updateProgress.phase === "verifying"
-                              ? "正在核验 SHA-256 指纹"
-                              : updateProgress.phase === "need_install_permission"
-                                ? "需要授予安装未知应用权限"
-                                : updateProgress.phase === "installing"
-                                  ? "验签通过，正在拉起覆盖安装"
-                                  : "自动更新未完成"}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0 tabular-nums text-[11.5px] font-semibold">
-                        {updateProgress.phase === "downloading" && (
-                          <span style={{ color: "var(--accent-strong)" }}>
-                            {Math.round(updateProgress.percent)}%
-                          </span>
-                        )}
-                        {(updateProgress.phase === "downloading" || updateProgress.phase === "verifying") &&
-                          updateProgress.total_bytes > 0 && (
-                            <span style={{ color: "var(--text-secondary)" }}>
-                              {formatBytes(updateProgress.downloaded_bytes)} /{" "}
-                              {formatBytes(updateProgress.total_bytes)}
-                            </span>
-                          )}
-                      </div>
-                    </div>
-
-                    {/* Smooth Progress Bar */}
-                    {updateProgress.phase !== "error" && (
-                      <div className="h-2.5 rounded-full bg-black/10 overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all duration-300 ${
-                            updateProgress.phase === "verifying" || updateProgress.phase === "installing"
-                              ? "animate-pulse"
-                              : ""
-                          }`}
-                          style={{
-                            width: `${
-                              updateProgress.phase === "downloading"
-                                ? Math.min(100, Math.max(4, updateProgress.percent))
-                                : 100
-                            }%`,
-                            background:
-                              updateProgress.phase === "verifying"
-                                ? "linear-gradient(90deg, #6366f1 0%, #38bdf8 100%)"
-                                : updateProgress.phase === "need_install_permission"
-                                  ? "linear-gradient(90deg, #f59e0b 0%, #fbbf24 100%)"
-                                  : updateProgress.phase === "installing"
-                                    ? "linear-gradient(90deg, #10b981 0%, #34d399 100%)"
-                                    : "linear-gradient(90deg, var(--accent) 0%, #38bdf8 100%)",
-                          }}
-                        />
-                      </div>
-                    )}
-
-                    <p className="text-[12px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-                      {updateProgress.message ||
-                        (updateProgress.phase === "downloading"
-                          ? "正在下载最新版本安装包，请保持网络连接…"
-                          : updateProgress.phase === "verifying"
-                            ? "下载完成，正在逐字节比对 SHA-256 安全摘要…"
-                            : updateProgress.phase === "need_install_permission"
-                              ? "请在系统弹出的权限页面允许「猫猫连线」安装未知来源应用，开启后返回点击下方按钮即可继续安装。"
-                              : updateProgress.phase === "installing"
-                                ? "正在执行安全覆盖安装，完成后将自动保留原有配对与偏好。"
-                                : "下载或校验过程中遇到异常，请检查网络或镜像前缀后重试。")}
-                    </p>
-
-                    {updateProgress.phase === "need_install_permission" && (
-                      <div className="flex items-center gap-2 flex-wrap pt-1">
-                        <button
-                          type="button"
-                          onClick={onResumeAndroidInstall}
-                          className="spring-btn max-w-full px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
-                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>已开启权限，继续安装</span>
-                        </button>
-                      </div>
-                    )}
-
-                    {updateProgress.phase === "error" && (
-                      <div className="flex items-center gap-2 flex-wrap pt-1">
-                        {updateCheckResult?.status === "available" &&
-                          updateCheckResult.asset &&
-                          updateCheckResult.sha256VerifiedAvailable && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void onStartSelfUpdate(
-                                  mirrorDraftValid ? mirrorDraftTrimmed : savedMirrorPrefix
-                                )
-                              }
-                              className="spring-btn px-4 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
-                              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                            >
-                              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                              <span>重试下载更新</span>
-                            </button>
-                          )}
-                        <button
-                          type="button"
-                          onClick={onDismissUpdateProgress}
-                          className="glass-chrome spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
-                        >
-                          收起提示
-                        </button>
-                      </div>
-                    )}
-                  </section>
-                )}
-
-                {/* Release Check Result Card */}
-                <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
-                      <Sparkles className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
-                      <span>版本检查结果</span>
-                    </div>
-                    {updateCheckResult?.checkedAtMs && (
-                      <span className="text-[11px] opacity-65 tabular-nums">
-                        最近检查：{formatSyncTimestamp(updateCheckResult.checkedAtMs)}
-                      </span>
-                    )}
-                  </div>
-
-                  {!updateCheckResult && checkingUpdate && (
-                    <div
-                      className="p-4 rounded-2xl flex items-center gap-3 text-[12px]"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.42)",
-                        border: "1px solid var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <RefreshCw className="w-4 h-4 animate-spin shrink-0" style={{ color: "var(--accent)" }} />
-                      <span>正在连接 GitHub 查询最新版本与 SHA-256 校验清单…</span>
-                    </div>
-                  )}
-
-                  {!updateCheckResult && !checkingUpdate && (
-                    <div
-                      className="p-4 rounded-2xl text-[12px] leading-relaxed"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.42)",
-                        border: "1px solid var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      尚未执行版本检查。点击上方「立即检查更新」即可检测 GitHub 最新正式版本并自动准备安全验签。
-                    </div>
-                  )}
-
-                  {updateCheckResult?.status === "up_to_date" && (
-                    <div
-                      className="p-4 rounded-2xl space-y-2.5"
-                      style={{
-                        background: "rgba(18, 184, 134, 0.10)",
-                        border: "1px solid rgba(18, 184, 134, 0.28)",
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span
-                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[12px] font-semibold"
-                          style={{ background: "rgba(18, 184, 134, 0.18)", color: "var(--ok)" }}
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>已是最新版本</span>
-                        </span>
-                        <a
-                          href={updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:underline"
-                          style={{ color: "var(--accent-strong)" }}
-                        >
-                          <span>查看 GitHub 发布页</span>
-                          <ExternalLink className="w-3 h-3 shrink-0" />
-                        </a>
-                      </div>
-                      <p className="text-[12px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-                        {updateCheckResult.message}
-                      </p>
-                    </div>
-                  )}
-
-                  {updateCheckResult?.status === "error" && (
-                    <div
-                      className="p-4 rounded-2xl space-y-2.5"
-                      style={{
-                        background: "rgba(229, 153, 24, 0.10)",
-                        border: "1px solid rgba(229, 153, 24, 0.30)",
-                      }}
-                    >
-                      <div className="flex items-center gap-1.5 text-[12.5px] font-semibold" style={{ color: "var(--warn)" }}>
-                        <AlertCircle className="w-4 h-4 shrink-0" />
-                        <span>暂未获取到最新版本号</span>
-                      </div>
-                      <p className="text-[12px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-                        {updateCheckResult.message}
-                      </p>
-                    </div>
-                  )}
-
-                  {updateCheckResult?.status === "available" && (
-                    <div
-                      className="p-4 rounded-2xl space-y-3.5"
-                      style={{
-                        background:
-                          "linear-gradient(135deg, rgba(47, 155, 244, 0.10) 0%, rgba(56, 189, 248, 0.06) 100%)",
-                        border: "1px solid rgba(56, 189, 248, 0.36)",
-                      }}
-                    >
-                      <div className="flex items-start justify-between gap-3 flex-wrap">
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{
-                                background: "#38bdf8",
-                                boxShadow: "0 0 8px rgba(56, 189, 248, 0.75)",
-                              }}
-                            />
-                            <span className="text-[14px] font-bold">
-                              发现新版本 v{updateCheckResult.latestVersion}
-                            </span>
-                            {updateCheckResult.asset && updateCheckResult.asset.sizeBytes > 0 && (
-                              <span
-                                className="px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums"
-                                style={{
-                                  background: "rgba(var(--surface-rgb), 0.65)",
-                                  color: "var(--text-secondary)",
-                                }}
-                              >
-                                {formatBytes(updateCheckResult.asset.sizeBytes)}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11.5px] flex items-center gap-2 flex-wrap" style={{ color: "var(--text-secondary)" }}>
-                            {updateCheckResult.publishedAt && (
-                              <span>发布时间：{formatReleaseDate(updateCheckResult.publishedAt)}</span>
-                            )}
-                            {updateCheckResult.asset?.name && (
-                              <span className="font-mono text-[11px] break-all">
-                                · {updateCheckResult.asset.name}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <a
-                          href={updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0"
-                          style={{ color: "var(--accent-strong)" }}
-                        >
-                          <span>Release 详情</span>
-                          <ExternalLink className="w-3 h-3 shrink-0" />
-                        </a>
-                      </div>
-
-                      {/* Release Notes */}
-                      <div
-                        className="p-3 rounded-xl max-h-56 overflow-y-auto text-[12px] leading-relaxed whitespace-pre-wrap break-words selectable-text"
-                        style={{
-                          background: "rgba(var(--surface-rgb), 0.56)",
-                          border: "1px solid var(--border-subtle)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        {updateCheckResult.releaseNotes || "本次更新包含体验打磨与稳定性改进。"}
-                      </div>
-
-                      {/* SHA-256 Transparency Chip */}
-                      {updateCheckResult.asset?.sha256 && (
-                        <div
-                          className="text-[11px] font-mono flex items-center gap-1.5 min-w-0"
-                          style={{ color: "var(--text-secondary)" }}
-                          title={`SHA-256: ${updateCheckResult.asset.sha256}`}
-                        >
-                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
-                          <span className="truncate">
-                            SHA-256: {updateCheckResult.asset.sha256.slice(0, 16)}…
-                            {updateCheckResult.asset.sha256.slice(-12)}
-                          </span>
-                        </div>
-                      )}
-
-                      {/* Primary Install Action */}
-                      <div className="flex items-center justify-between gap-3 flex-wrap pt-1">
-                        <span className="text-[11.5px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-                          {updateCheckResult.message}
-                        </span>
-
-                        {appRuntimeInfo.platform !== "web" &&
-                        updateCheckResult.asset &&
-                        updateCheckResult.sha256VerifiedAvailable ? (
-                          <button
-                            type="button"
-                            disabled={isUpdateBusy}
-                            onClick={() =>
-                              void onStartSelfUpdate(
-                                mirrorDraftValid ? mirrorDraftTrimmed : savedMirrorPrefix
-                              )
-                            }
-                            className="spring-btn max-w-full px-5 py-2 rounded-full text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
-                            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                          >
-                            <Download className="w-4 h-4 shrink-0" />
-                            <span>{isUpdateBusy ? "正在更新中…" : "自动下载并更新"}</span>
-                          </button>
-                        ) : (
-                          <a
-                            href={updateCheckResult.releaseUrl || GITHUB_RELEASES_PAGE_URL}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="spring-btn px-4 py-2 rounded-full text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0"
-                            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                          >
-                            <span>前往 GitHub 下载</span>
-                            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                          </a>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </section>
-
-                {/* Optional Download Acceleration Mirror Prefix (Collapsible) */}
-                <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3">
-                  <button
-                    type="button"
-                    onClick={() => setMirrorExpanded((v) => !v)}
-                    className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
-                  >
-                    <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                      <Globe className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
-                      <span className="text-[13px] font-semibold">下载加速镜像前缀（可选）</span>
-                      <span
-                        className="px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0"
-                        style={{
-                          background: savedMirrorPrefix
-                            ? "var(--accent-soft)"
-                            : "rgba(var(--surface-rgb), 0.5)",
-                          color: savedMirrorPrefix ? "var(--accent-strong)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {savedMirrorPrefix ? "已启用镜像加速" : "默认直连 GitHub"}
-                      </span>
-                    </div>
-                    <span className="opacity-70 shrink-0">
-                      {mirrorExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                    </span>
-                  </button>
-
-                  {mirrorExpanded && (
-                    <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
-                      <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                        默认留空将直连 GitHub 官方下载通道；若国内网络下载较慢，可填入合法的{" "}
-                        <code className="font-mono">https://</code> 镜像前缀（如{" "}
-                        <code className="font-mono">https://ghfast.top/</code>），仅保存在本机，保存即生效。无论是否使用镜像，安装前都会强制验证官方 SHA-256 指纹。
-                      </p>
-
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="url"
-                          value={mirrorDraft}
-                          onChange={(e) => setMirrorDraft(e.target.value)}
-                          placeholder="留空直连 GitHub，例如 https://ghfast.top/"
-                          className="flex-1 min-w-0 w-full px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12px] font-mono"
-                          style={{
-                            color: "var(--text-primary)",
-                            border: mirrorDraftValid
-                              ? "1px solid transparent"
-                              : "1px solid var(--danger)",
-                          }}
-                        />
-                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                          <button
-                            type="button"
-                            disabled={!mirrorDraftValid || !mirrorDirty}
-                            onClick={handleSaveMirrorPrefix}
-                            className="spring-btn px-4 py-2 rounded-full text-[12px] font-semibold cursor-pointer disabled:opacity-50"
-                            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                          >
-                            保存生效
-                          </button>
-                          {(savedMirrorPrefix || mirrorDraftTrimmed) && (
-                            <button
-                              type="button"
-                              onClick={handleClearMirrorPrefix}
-                              className="glass-chrome spring-btn px-3.5 py-2 rounded-full text-[12px] font-medium cursor-pointer"
-                            >
-                              恢复直连
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {!mirrorDraftValid && (
-                        <div className="text-[11px]" style={{ color: "var(--danger)" }}>
-                          请输入合法的 https:// 镜像前缀（例如 https://ghfast.top/），不能使用 http:// 或包含空格。
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
-              </>
+              <SettingsUpdatesSection
+                appRuntimeInfo={appRuntimeInfo}
+                updateCheckResult={updateCheckResult}
+                checkingUpdate={checkingUpdate}
+                updateProgress={updateProgress}
+                savedMirrorPrefix={savedMirrorPrefix}
+                onUpdatePersonalization={onUpdatePersonalization}
+                onCheckForUpdates={onCheckForUpdates}
+                onStartSelfUpdate={onStartSelfUpdate}
+                onResumeAndroidInstall={onResumeAndroidInstall}
+                onDismissUpdateProgress={onDismissUpdateProgress}
+                onNotifyTip={setTip}
+              />
             )}
           </div>
         </div>
@@ -2651,110 +2481,5 @@ function TogglePill({
         style={{ transform: checked ? "translateX(20px)" : "translateX(0px)" }}
       />
     </button>
-  );
-}
-
-function StorageDonutGauge({
-  totalBytes,
-  segments,
-}: {
-  totalBytes: number;
-  segments: Array<{ id: string; label: string; bytes: number; color: string }>;
-}) {
-  const size = 188;
-  const strokeWidth = 20;
-  const radius = (size - strokeWidth) / 2;
-  const circumference = 2 * Math.PI * radius;
-
-  // Build non-overlapping arc segments with slight visual minimum slice when > 0
-  let accumulated = 0;
-  const arcs =
-    totalBytes > 0
-      ? segments
-          .filter((s) => s.bytes > 0)
-          .map((s) => {
-            const fraction = s.bytes / totalBytes;
-            const length = Math.max(4, fraction * circumference);
-            const offset = accumulated;
-            accumulated += length;
-            return {
-              ...s,
-              length,
-              offset,
-            };
-          })
-      : [];
-
-  // Normalize if visual min-slice pushed accumulated slightly over circumference
-  const normFactor = accumulated > circumference ? circumference / accumulated : 1;
-
-  return (
-    <div className="relative flex items-center justify-center shrink-0" style={{ width: size, height: size }}>
-      <svg
-        width={size}
-        height={size}
-        viewBox={`0 0 ${size} ${size}`}
-        className="-rotate-90 drop-shadow-sm"
-        aria-label="存储占用环形图"
-      >
-        {/* Background Track */}
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke="rgba(128, 148, 178, 0.22)"
-          strokeWidth={strokeWidth}
-        />
-
-        {arcs.length === 0 ? (
-          <circle
-            cx={size / 2}
-            cy={size / 2}
-            r={radius}
-            fill="none"
-            stroke="var(--ok)"
-            strokeWidth={strokeWidth}
-            strokeDasharray={`${circumference * 0.24} ${circumference}`}
-            strokeLinecap="round"
-            opacity={0.7}
-          />
-        ) : (
-          arcs.map((arc) => {
-            const dashLen = Math.max(2, arc.length * normFactor - (arcs.length > 1 ? 2.5 : 0));
-            const dashOffset = -(arc.offset * normFactor);
-            return (
-              <circle
-                key={arc.id}
-                cx={size / 2}
-                cy={size / 2}
-                r={radius}
-                fill="none"
-                stroke={arc.color}
-                strokeWidth={strokeWidth}
-                strokeDasharray={`${dashLen} ${circumference}`}
-                strokeDashoffset={dashOffset}
-                strokeLinecap="butt"
-                style={{ transition: "stroke-dasharray 0.35s ease, stroke-dashoffset 0.35s ease" }}
-              />
-            );
-          })
-        )}
-      </svg>
-
-      {/* Center Readout */}
-      <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6">
-        <span className="text-[10.5px] opacity-70">当前总占用</span>
-        <span className="text-[18px] font-bold tracking-tight tabular-nums mt-0.5">
-          {formatBytes(totalBytes)}
-        </span>
-        <span
-          className="text-[10px] font-medium px-2 py-0.5 rounded-full mt-1"
-          style={{ background: "rgba(18, 184, 134, 0.14)", color: "var(--ok)" }}
-        >
-          自动封顶回收
-        </span>
-      </div>
-    </div>
   );
 }

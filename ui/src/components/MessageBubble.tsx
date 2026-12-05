@@ -6,7 +6,6 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
-  Copy,
   Download,
   FileText,
   FolderSync,
@@ -33,16 +32,17 @@ import {
   formatMachineName,
   parseEntityCoordinates,
 } from "../utils/entityHelpers";
-import { parseMessageBlocks } from "../utils/markdownLite";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import {
   STAGE_LABELS,
   formatBytes,
+  formatHumanElapsed,
   formatShortTime,
   summarizeMessageStage,
   type StageSummary,
 } from "../utils/themeSchedule";
 import type { LightboxImageItem } from "./ImageLightboxModal";
+import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface MessageBubbleProps {
   message: CleanMessageView;
@@ -57,7 +57,7 @@ export interface MessageBubbleProps {
   ownerAvatarDataUrl: string | null;
   expandedTrack: boolean;
   copiedKey: string | null;
-  buildFileUrl: (fileId: string) => string;
+  buildFileUrl: (fileId: string, variant?: "original" | "thumb") => string;
   buildEntryUrl: (bundleId: string, entryName: string) => string;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   onClickEntityAvatar: () => void;
@@ -250,7 +250,7 @@ export function MessageBubble({
   entityAvatarDataUrl,
   ownerAvatarDataUrl,
   expandedTrack,
-  copiedKey,
+  copiedKey: _copiedKey,
   buildFileUrl,
   buildEntryUrl,
   loadCachedImageUrl,
@@ -262,6 +262,7 @@ export function MessageBubble({
   onJumpToEntity,
 }: MessageBubbleProps): JSX.Element {
   const stageSummary = useMemo(() => summarizeMessageStage(message), [message]);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const sticker = useMemo(() => extractStickerMeta(message.meta), [message.meta]);
   const voiceMeta = useMemo(() => extractVoiceMeta(message.meta), [message.meta]);
   const mentions = useMemo(() => extractMentions(message.meta), [message.meta]);
@@ -271,6 +272,39 @@ export function MessageBubble({
     message.target_entity === TRANSFER_ENTITY_ID ||
     message.meta?.logical_entity === TRANSFER_ENTITY_ID ||
     message.meta?.conversation_entity === TRANSFER_ENTITY_ID;
+
+  // Live 1s elapsed timer while message is delivered / processing (auto-stops after 2h to save battery)
+  useEffect(() => {
+    if (!isOut || isTransferMessage || !stageSummary.isLiveTicking) return;
+    if (Date.now() - stageSummary.startedAtMs > 2 * 60 * 60 * 1000) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setLiveNowMs(now);
+      if (now - stageSummary.startedAtMs > 2 * 60 * 60 * 1000) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isOut, isTransferMessage, stageSummary.isLiveTicking, stageSummary.startedAtMs]);
+
+  const displayElapsedMs = useMemo(() => {
+    if (stageSummary.isLiveTicking && !isTransferMessage) {
+      return Math.max(stageSummary.latencyMs ?? 0, Math.max(0, liveNowMs - stageSummary.startedAtMs));
+    }
+    return stageSummary.latencyMs;
+  }, [
+    isTransferMessage,
+    liveNowMs,
+    stageSummary.isLiveTicking,
+    stageSummary.latencyMs,
+    stageSummary.startedAtMs,
+  ]);
+
+  const displayElapsedLabel = useMemo(
+    () => (displayElapsedMs != null ? formatHumanElapsed(displayElapsedMs) : ""),
+    [displayElapsedMs]
+  );
 
   const isInterruptedMidTurn = useMemo(() => {
     if (Boolean(message.meta?.interrupted_mid_turn)) return true;
@@ -298,14 +332,21 @@ export function MessageBubble({
       }
 
       const matchesVoiceMeta = Boolean(voiceMeta?.file_id && voiceMeta.file_id === att.file_id);
-      const rawUrl = buildFileUrl(att.file_id);
+      const rawUrl = buildFileUrl(att.file_id, "original");
+      const isLikelyImage =
+        att.kind === "image" ||
+        (typeof att.mime_type === "string" &&
+          att.mime_type.toLowerCase().startsWith("image/") &&
+          !att.mime_type.toLowerCase().includes("svg")) ||
+        IMAGE_EXT_RE.test(att.name || "");
+      const thumbUrl = isLikelyImage && !matchesVoiceMeta ? buildFileUrl(att.file_id, "thumb") : rawUrl;
       unified.push({
         key: `f_${att.file_id}`,
         fileId: att.file_id,
         name: att.name || (matchesVoiceMeta ? "语音消息.webm" : "附件"),
         bytes: att.bytes || 0,
         mime: att.mime_type || (matchesVoiceMeta ? voiceMeta?.mime_type : undefined),
-        url: rawUrl,
+        url: thumbUrl,
         rawUrl,
         kind: matchesVoiceMeta ? "voice" : att.kind,
         durationMs: att.duration_ms ?? (matchesVoiceMeta ? voiceMeta?.duration_ms : undefined),
@@ -396,7 +437,7 @@ export function MessageBubble({
     return filtered.join("\n").trim();
   }, [message.body, sticker, voices.length]);
 
-  const blocks = useMemo(() => parseMessageBlocks(effectiveBody), [effectiveBody]);
+  const hasEffectiveBody = effectiveBody.length > 0;
 
   // Pure sticker mode: borderless clean sticker presentation when there is no extra body/attachments/refs
   const isPureSticker =
@@ -426,7 +467,7 @@ export function MessageBubble({
 
   const stageTooltipText = useMemo(() => {
     const lines: string[] = [];
-    const lat = stageSummary.latencyMs != null ? ` (${stageSummary.latencyMs}ms)` : "";
+    const lat = displayElapsedLabel ? ` (${displayElapsedLabel})` : "";
     lines.push(`当前状态：${stageSummary.label}${lat}`);
     if (stageSummary.note) {
       lines.push(`备注：${stageSummary.note}`);
@@ -440,7 +481,7 @@ export function MessageBubble({
     }
     lines.push("点击展开五段送达详情");
     return lines.join("\n");
-  }, [stageSummary, stateByStage]);
+  }, [displayElapsedLabel, stageSummary, stateByStage]);
 
   const senderTitle = message.sender_display?.title || entityTitle || message.from_peer;
   const ownerInitial = (ownerDisplayName || "我").trim().slice(0, 1).toUpperCase();
@@ -739,77 +780,21 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Clean Markdown body */}
-          {blocks.length > 0 && (
-            <div className="selectable-text space-y-1.5 catlink-scaled-msg break-words">
-              {blocks.map((block, idx) =>
-                block.type === "code" ? (
-                  <div
-                    key={idx}
-                    className="rounded-xl overflow-hidden text-[0.88em] my-1 max-w-full"
-                    style={{
-                      background: "rgba(12, 18, 30, 0.78)",
-                      color: "#e6f1ff",
-                      border: "1px solid rgba(255,255,255,0.12)",
-                    }}
-                  >
-                    <div className="flex items-center justify-between px-2.5 py-1 bg-white/5 text-[0.86em]">
-                      <span className="opacity-70">{block.lang || "code"}</span>
-                      <button
-                        type="button"
-                        onClick={() => onCopyCode(`${message.msg_id}_${idx}`, block.content)}
-                        className="flex items-center gap-1 opacity-80 hover:opacity-100 cursor-pointer"
-                      >
-                        <Copy className="w-3 h-3" />
-                        <span>{copiedKey === `${message.msg_id}_${idx}` ? "已复制" : "复制"}</span>
-                      </button>
-                    </div>
-                    <pre className="p-2.5 overflow-x-auto m-0 font-mono whitespace-pre">
-                      <code>{block.content}</code>
-                    </pre>
-                  </div>
-                ) : (
-                  <p key={idx} className="m-0 whitespace-pre-wrap">
-                    {block.runs.map((run, rIdx) => {
-                      if (run.type === "bold") return <strong key={rIdx}>{run.text}</strong>;
-                      if (run.type === "code") {
-                        return (
-                          <code
-                            key={rIdx}
-                            className="px-1.5 py-0.5 rounded-md text-[0.88em] font-mono"
-                            style={{ background: "rgba(128, 148, 178, 0.22)" }}
-                          >
-                            {run.text}
-                          </code>
-                        );
-                      }
-                      if (run.type === "link") {
-                        return (
-                          <a
-                            key={rIdx}
-                            href={run.href}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="underline decoration-dotted break-all"
-                            style={{ color: "var(--accent-strong)" }}
-                          >
-                            {run.label}
-                          </a>
-                        );
-                      }
-                      return <span key={rIdx}>{run.text}</span>;
-                    })}
-                  </p>
-                )
-              )}
-            </div>
+          {/* Clean Safe Markdown body */}
+          {hasEffectiveBody && (
+            <MarkdownMessage
+              content={effectiveBody}
+              compact={compactBubbles}
+              className="catlink-scaled-msg"
+              onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
+            />
           )}
 
           {/* Adaptive Multi-Image Grid (1: natural aspect max-h-300px, 2: 2-col, 3+: compact 2/3-col grid) */}
           {images.length > 0 && (
             <AdaptiveImageGrid
               images={images}
-              hasTopGap={blocks.length > 0 || Boolean(sticker)}
+              hasTopGap={hasEffectiveBody || Boolean(sticker)}
               autoDownloadMedia={autoDownloadMedia}
               loadCachedImageUrl={loadCachedImageUrl}
               onOpenLightbox={onOpenLightbox}
@@ -818,7 +803,7 @@ export function MessageBubble({
 
           {/* Voice Message Bars (QQ/WeChat style rounded bar with live waveform & audio playback) */}
           {voices.length > 0 && (
-            <div className={`${blocks.length > 0 || images.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full`}>
+            <div className={`${hasEffectiveBody || images.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full`}>
               {voices.map((v) => (
                 <VoiceMessageBar
                   key={v.key}
@@ -836,7 +821,7 @@ export function MessageBubble({
           {files.length > 0 && (
             <div
               className={`${
-                blocks.length > 0 || images.length > 0 || voices.length > 0 ? "mt-2" : ""
+                hasEffectiveBody || images.length > 0 || voices.length > 0 ? "mt-2" : ""
               } space-y-1.5`}
             >
               {files.map((item) => (
@@ -939,9 +924,9 @@ export function MessageBubble({
                   }}
                 >
                   <StageTickIcon summary={stageSummary} />
-                  <span>
+                  <span className="tabular-nums">
                     {stageSummary.label}
-                    {stageSummary.latencyMs != null ? ` ${stageSummary.latencyMs}ms` : ""}
+                    {displayElapsedLabel ? ` ${displayElapsedLabel}` : ""}
                   </span>
                 </button>
               ))}
@@ -962,7 +947,7 @@ export function MessageBubble({
                       entry.note ? `\n说明：${entry.note}` : ""
                     }${
                       entry.updated_at_ms >= message.created_at_ms
-                        ? `\n耗时：${entry.updated_at_ms - message.created_at_ms}ms`
+                        ? `\n耗时：${formatHumanElapsed(entry.updated_at_ms - message.created_at_ms)}`
                         : ""
                     }`
                   : reached
@@ -1067,13 +1052,13 @@ function AdaptiveImageGrid({
 
   useEffect(() => {
     for (const img of images) {
-      const rawUrl = (img.rawUrl || img.url || "").trim();
-      if (!rawUrl) continue;
+      const bubbleUrl = (img.url || img.rawUrl || "").trim();
+      if (!bubbleUrl) continue;
       if (!autoDownloadMedia && !manualLoadedMap[img.key]) continue;
-      const reqSig = `${img.key}|${rawUrl}`;
+      const reqSig = `${img.key}|${bubbleUrl}`;
       if (requestedKeysRef.current.has(reqSig)) continue;
       requestedKeysRef.current.add(reqSig);
-      void loadCachedImageUrl(rawUrl)
+      void loadCachedImageUrl(bubbleUrl)
         .then((resolved) => {
           if (!mountedRef.current) return;
           if (resolved) {
@@ -1104,10 +1089,10 @@ function AdaptiveImageGrid({
   };
 
   const handleRetryFailedImg = (item: UnifiedAttachment) => {
-    const rawUrl = (item.rawUrl || item.url || "").trim();
-    if (!rawUrl) return;
+    const bubbleUrl = (item.url || item.rawUrl || "").trim();
+    if (!bubbleUrl) return;
     thumbRetryCountRef.current[item.key] = 0;
-    requestedKeysRef.current.delete(`${item.key}|${rawUrl}`);
+    requestedKeysRef.current.delete(`${item.key}|${bubbleUrl}`);
     setLoadFailedMap((prev) => {
       const copy = { ...prev };
       delete copy[item.key];
@@ -1123,7 +1108,7 @@ function AdaptiveImageGrid({
       delete copy[item.key];
       return copy;
     });
-    void loadCachedImageUrl(rawUrl)
+    void loadCachedImageUrl(bubbleUrl)
       .then((resolved) => {
         if (!mountedRef.current) return;
         if (resolved) {
@@ -1140,32 +1125,32 @@ function AdaptiveImageGrid({
   };
 
   const resolveImgSrc = (item: UnifiedAttachment): string | null => {
-    const rawFallback = (item.rawUrl || item.url || "").trim();
+    const rawFallback = (item.url || item.rawUrl || "").trim();
     if (!rawFallback) return null;
     if (fallbackRawMap[item.key]) return rawFallback;
     return resolvedMap[item.key] || null;
   };
 
   const handleImgError = (item: UnifiedAttachment) => {
-    const rawFallback = (item.rawUrl || item.url || "").trim();
-    if (!rawFallback) {
+    const bubbleUrl = (item.url || item.rawUrl || "").trim();
+    if (!bubbleUrl) {
       setLoadFailedMap((prev) => ({ ...prev, [item.key]: true }));
       return;
     }
 
     const prevCachedUrl = resolvedMap[item.key];
     // If a cached thumbnail blob: URL failed (e.g. LRU-evicted), try re-fetching a fresh thumbnail once
-    // before falling back to full rawUrl so thumbnail memory optimization stays intact.
+    // before falling back to direct URL so thumbnail memory optimization stays intact.
     if (!fallbackRawMap[item.key] && (thumbRetryCountRef.current[item.key] || 0) === 0) {
       thumbRetryCountRef.current[item.key] = 1;
-      requestedKeysRef.current.delete(`${item.key}|${rawFallback}`);
+      requestedKeysRef.current.delete(`${item.key}|${bubbleUrl}`);
       setResolvedMap((prev) => {
         if (!(item.key in prev)) return prev;
         const copy = { ...prev };
         delete copy[item.key];
         return copy;
       });
-      void loadCachedImageUrl(rawFallback)
+      void loadCachedImageUrl(bubbleUrl)
         .then((refreshed) => {
           if (!mountedRef.current) return;
           if (refreshed && refreshed !== prevCachedUrl) {
@@ -1200,7 +1185,7 @@ function AdaptiveImageGrid({
     );
     const items: LightboxImageItem[] = validImages.map((img) => {
       const originalRawUrl = (img.rawUrl || img.url || "").trim();
-      const cachedThumbUrl = resolvedMap[img.key] || originalRawUrl;
+      const cachedThumbUrl = resolvedMap[img.key] || img.url || originalRawUrl;
       return {
         url: cachedThumbUrl,
         rawUrl: originalRawUrl,

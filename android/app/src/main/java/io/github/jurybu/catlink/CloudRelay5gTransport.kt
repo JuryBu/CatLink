@@ -10,9 +10,11 @@ import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -25,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -50,6 +53,7 @@ data class DownloadedFileResult(
     val inlineBytes: ByteArray? = null,
     val tempFile: File? = null,
     val errorBodyJson: String? = null,
+    val variant: String = "",
 ) : Closeable {
     override fun close() {
         val f = tempFile ?: return
@@ -126,6 +130,8 @@ class CloudRelay5gTransport(
 
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
+    private val reconnectRequested = AtomicBoolean(false)
+    private val ioThreadRef = AtomicReference<Thread?>(null)
     private val writeLock = Any()
     private val pendingRpcs = ConcurrentHashMap<String, CompletableFuture<RpcHttpResponse>>()
     private val pendingBundleOps = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
@@ -136,10 +142,18 @@ class CloudRelay5gTransport(
     private val bundleTransferSemaphore = Semaphore(MAX_CONCURRENT_BUNDLE_TRANSFERS, true)
     private val pingSeq = AtomicLong(0)
     private val lastPongAtMs = AtomicLong(0L)
+    private val lastPingSentAtMs = AtomicLong(0L)
+    private val statusProbeInFlight = AtomicBoolean(false)
     private val random = SecureRandom()
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val pingExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val pingScheduleLock = Any()
+    private val scheduledPingFuture = AtomicReference<ScheduledFuture<*>?>(null)
+    private val cursorLock = Any()
     private var endpointCursor = 0
+
+    @Volatile
+    var backgroundPowerSave: Boolean = false
 
     @Volatile
     private var socket: SSLSocket? = null
@@ -162,35 +176,171 @@ class CloudRelay5gTransport(
 
     fun gatewayPeerId(): String = gatewayPeerId
 
+    fun setPowerSaveMode(enabled: Boolean) {
+        val changed = backgroundPowerSave != enabled
+        backgroundPowerSave = enabled
+        val timing = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(enabled)
+        try {
+            socket?.soTimeout = timing.readIdleTimeoutMs
+        } catch (_: Exception) {
+        }
+        if (changed && running.get()) {
+            CatLinkDiagLogger.log(
+                "INFO",
+                "Relay5G",
+                "PowerSave mode updated: background=$enabled ping=${timing.pingIntervalMs}ms pongTimeout=${timing.pongTimeoutMs}ms"
+            )
+            val now = System.currentTimeMillis()
+            val lastPing = lastPingSentAtMs.get()
+            val nextDelay = if (lastPing > 0L) {
+                val minDelay = if (enabled) 5_000L else 1_000L
+                (timing.pingIntervalMs - (now - lastPing)).coerceIn(minDelay, timing.pingIntervalMs)
+            } else {
+                timing.pingIntervalMs
+            }
+            rescheduleHeartbeat(nextDelay)
+        }
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        val initialTiming = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(backgroundPowerSave)
+        CatLinkDiagLogger.log(
+            "INFO",
+            "Relay5G",
+            "Starting 5G transport (endpoints=${endpoints.size} background=$backgroundPowerSave ping=${initialTiming.pingIntervalMs}ms)"
+        )
         ioExecutor.execute { connectAndReadLoop() }
-        pingExecutor.scheduleAtFixedRate({
-            if (connected.get()) {
+        rescheduleHeartbeat(initialTiming.pingIntervalMs)
+    }
+
+    private fun rescheduleHeartbeat(delayMs: Long) {
+        synchronized(pingScheduleLock) {
+            scheduledPingFuture.getAndSet(null)?.cancel(false)
+            if (!running.get() || pingExecutor.isShutdown) return
+            val safeDelay = delayMs.coerceAtLeast(1_000L)
+            try {
+                val next = pingExecutor.schedule(
+                    Runnable { runHeartbeatTick() },
+                    safeDelay,
+                    TimeUnit.MILLISECONDS,
+                )
+                scheduledPingFuture.set(next)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun runHeartbeatTick() {
+        if (!running.get()) return
+        val timing = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(backgroundPowerSave)
+        var nextDelayMs = timing.pingIntervalMs
+        if (connected.get()) {
+            val now = System.currentTimeMillis()
+            val lastPong = lastPongAtMs.get()
+            if (lastPong > 0L && now - lastPong > timing.pongTimeoutMs) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "Relay5G",
+                    "PONG timeout (${now - lastPong}ms > ${timing.pongTimeoutMs}ms), closing zombie socket"
+                )
+                closeActiveSocket("pong_timeout")
+                rescheduleHeartbeat(timing.pingIntervalMs)
+                return
+            }
+            val lastPing = lastPingSentAtMs.get()
+            val elapsedSincePing = if (lastPing > 0L) now - lastPing else timing.pingIntervalMs
+            if (elapsedSincePing >= timing.pingIntervalMs - 500L) {
                 try {
                     val ping = JSONObject()
                         .put("seq", pingSeq.incrementAndGet())
-                        .put("client_ts_ms", System.currentTimeMillis())
+                        .put("client_ts_ms", now)
                         .toString()
                     sendFrame(FRAME_PING, ping.toByteArray(Charsets.UTF_8))
-                } catch (_: Exception) {
+                    lastPingSentAtMs.set(now)
+                } catch (e: Throwable) {
+                    if (e is OutOfMemoryError) throw e
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "Relay5G",
+                        "PING failed: ${e.javaClass.simpleName}: ${e.message ?: "write_error"}"
+                    )
+                    closeActiveSocket("ping_failed")
                 }
+            } else {
+                nextDelayMs = (timing.pingIntervalMs - elapsedSincePing).coerceAtLeast(1_000L)
             }
-        }, 25, 25, TimeUnit.SECONDS)
+        }
+        rescheduleHeartbeat(nextDelayMs)
+    }
+
+    private fun currentEndpointIndex(): Int {
+        if (endpoints.isEmpty()) return 0
+        synchronized(cursorLock) {
+            return ((endpointCursor % endpoints.size) + endpoints.size) % endpoints.size
+        }
+    }
+
+    private fun advanceEndpointCursor() {
+        if (endpoints.size <= 1) return
+        synchronized(cursorLock) {
+            endpointCursor = (endpointCursor + 1) % endpoints.size
+        }
+    }
+
+    fun forceReconnect(reason: String) {
+        if (!running.get()) return
+        val cleanReason = reason.trim().ifBlank { "manual" }
+        if (endpoints.size > 1) {
+            advanceEndpointCursor()
+        }
+        CatLinkDiagLogger.log(
+            "INFO",
+            "Relay5G",
+            "forceReconnect requested: $cleanReason (nextCursor=${currentEndpointIndex()})"
+        )
+        reconnectRequested.set(true)
+        closeActiveSocket("force_reconnect:$cleanReason")
+        ioThreadRef.get()?.interrupt()
+    }
+
+    private fun closeSocketInstance(sock: SSLSocket?) {
+        if (sock == null) return
+        if (socket === sock) {
+            socket = null
+            outStream = null
+        }
+        try {
+            sock.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeActiveSocket(reason: String) {
+        val wasConnected = connected.getAndSet(false)
+        currentNodeId = ""
+        currentEndpointUrl = ""
+        val oldSock = socket
+        socket = null
+        outStream = null
+        if (wasConnected || oldSock != null) {
+            CatLinkDiagLogger.log("WARN", "Relay5G", "Closing active socket: $reason")
+        }
+        try {
+            oldSock?.close()
+        } catch (_: Exception) {
+        }
     }
 
     fun stop() {
         running.set(false)
-        connected.set(false)
-        currentNodeId = ""
-        currentEndpointUrl = ""
-        try {
-            socket?.close()
-        } catch (_: Exception) {
+        reconnectRequested.set(false)
+        synchronized(pingScheduleLock) {
+            scheduledPingFuture.getAndSet(null)?.cancel(false)
         }
-        socket = null
-        outStream = null
+        closeActiveSocket("stop")
         failAllInflight(IllegalStateException("5G cloud transport closed"))
+        ioThreadRef.get()?.interrupt()
         pingExecutor.shutdownNow()
         ioExecutor.shutdownNow()
     }
@@ -309,6 +459,14 @@ class CloudRelay5gTransport(
                 maybeUpdateGatewayPeerIdFromStatus(resp.bodyJson)
             }
             return resp
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Relay5G",
+                "RPC $upperMethod $path failed: ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+            )
+            throw t
         } finally {
             pendingRpcs.remove(reqId, future)
         }
@@ -484,6 +642,14 @@ class CloudRelay5gTransport(
                 bodyJson = importBody.toString(),
                 timeoutMs = dynamicTimeoutMs,
             )
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Relay5G",
+                "5G upload failed (scope=$scope bytes=$contentLength): ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+            )
+            throw t
         } finally {
             try {
                 if (tempEncFile.exists()) tempEncFile.delete()
@@ -509,15 +675,18 @@ class CloudRelay5gTransport(
             throw IllegalStateException("双云 443 加密通道尚未就绪")
         }
         val targetNodeId = currentNodeId
-        val reqBody = JSONObject()
-            .put("node_id", targetNodeId)
-            .put("receiver_peer", peerId)
-            .put("inline_max_bytes", INLINE_MAX_BYTES)
+        val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
+            nodeId = targetNodeId,
+            receiverPeer = peerId,
+            query = query,
+            inlineMaxBytes = INLINE_MAX_BYTES,
+        )
+        val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
 
         val rpcResp = dispatchRpc(
             method = "POST",
             path = "/api/v1/files/$fileId/export-bundle",
-            query = emptyMap(),
+            query = rpcQuery,
             bodyJson = reqBody.toString(),
             timeoutMs = 120_000L,
         )
@@ -550,6 +719,8 @@ class CloudRelay5gTransport(
             .ifBlank { data.optString("filename", "download.bin") }
         val contentType = data.optString("mime_type", "")
             .ifBlank { data.optString("mime", "application/octet-stream") }
+        val responseVariant = data.optString("variant", "").trim()
+            .ifBlank { root.optString("variant", "").trim() }
         val expectedPlainSha256 = data.optString("plain_sha256", "")
             .ifBlank { data.optString("sha256", "") }
             .trim()
@@ -577,6 +748,7 @@ class CloudRelay5gTransport(
                 fileName = fileName,
                 contentLength = plainBytes.size.toLong(),
                 inlineBytes = plainBytes,
+                variant = responseVariant,
             )
         }
 
@@ -663,7 +835,16 @@ class CloudRelay5gTransport(
                 fileName = fileName,
                 contentLength = decStats.plainTotalBytes,
                 tempFile = tempPlainFile,
+                variant = responseVariant,
             )
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Relay5G",
+                "5G bundle download failed (bundle=$bundleId): ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+            )
+            throw t
         } finally {
             try {
                 if (tempEncFile.exists()) tempEncFile.delete()
@@ -701,6 +882,11 @@ class CloudRelay5gTransport(
                 if (cachedId == targetNodeId) {
                     exactCached.add(ep)
                 }
+                continue
+            }
+            val cfgNodeId = ep.nodeId.trim()
+            if (cfgNodeId.isNotEmpty() && cfgNodeId.equals(targetNodeId, ignoreCase = true)) {
+                exactCached.add(ep)
                 continue
             }
             val lbl = ep.label.trim()
@@ -1105,10 +1291,12 @@ class CloudRelay5gTransport(
         // 4. Read 0x03 AUTH_OK
         val (okType, okBytes) = readFrame(input)
         if (okType != FRAME_AUTH_OK) {
+            CatLinkDiagLogger.log("ERROR", "Relay5G", "Handshake rejected on ${ep.label.ifBlank { "node" }} (frame=$okType)")
             throw SecurityException("Auth rejected (frame=$okType): ${String(okBytes, Charsets.UTF_8)}")
         }
         val authOk = JSONObject(String(okBytes, Charsets.UTF_8))
         if (!authOk.optBoolean("ok", true)) {
+            CatLinkDiagLogger.log("ERROR", "Relay5G", "Handshake auth ok=false on ${ep.label.ifBlank { "node" }}")
             throw SecurityException("Auth rejected: $authOk")
         }
         val authNodeId = authOk.optString("node_id", "").trim()
@@ -1119,12 +1307,16 @@ class CloudRelay5gTransport(
     }
 
     private fun refreshGatewayPeerIdAsync() {
+        if (!running.get() || !connected.get()) return
+        if (!statusProbeInFlight.compareAndSet(false, true)) return
         Thread({
             try {
                 if (running.get() && connected.get()) {
                     dispatchRpc("GET", "/api/v1/status", emptyMap(), null, timeoutMs = 10_000L)
                 }
             } catch (_: Exception) {
+            } finally {
+                statusProbeInFlight.set(false)
             }
         }, "catlink-5g-status-probe").apply {
             isDaemon = true
@@ -1133,69 +1325,141 @@ class CloudRelay5gTransport(
 
     private fun connectAndReadLoop() {
         if (endpoints.isEmpty()) return
-        var backoffMs = 2000L
-        while (running.get()) {
-            val currentEp = endpoints[endpointCursor % endpoints.size]
-            try {
-                val uri = URI(currentEp.url)
-                val host = uri.host ?: throw IllegalArgumentException("Invalid endpoint host")
-                val port = if (uri.port > 0) uri.port else 443
-                val sslSock = openPinnedSocket(currentEp, host, port)
-                socket = sslSock
-                val input = DataInputStream(BufferedInputStream(sslSock.inputStream, BUNDLE_WIRE_CHUNK_BYTES))
-                val output = sslSock.outputStream
-                outStream = output
-
-                val negotiatedNodeId = performClientAuthHandshake(
-                    input = input,
-                    output = output,
-                    ep = currentEp,
-                    host = host,
-                    port = port,
-                    subscribedEntities = listOf(ownerEntity),
-                    useWriteLock = true,
-                )
-                endpointNodeIds[currentEp.url] = negotiatedNodeId
-                currentEndpointUrl = currentEp.url
-                currentNodeId = negotiatedNodeId
-
-                // Enforce 65s read idle timeout paired with 25s PING/PONG so silent drops auto-failover
-                sslSock.soTimeout = READ_IDLE_TIMEOUT_MS
-                lastPongAtMs.set(System.currentTimeMillis())
-
-                connected.set(true)
-                backoffMs = 2000L
-                onConnectionState(true, "${currentEp.label.ifBlank { currentNodeId }} 5G加密直连")
-                refreshGatewayPeerIdAsync()
-
-                // 5. Frame dispatch loop
-                while (running.get()) {
-                    val (fType, fPayload) = readFrame(input)
-                    handleIncomingFrame(fType, fPayload)
+        ioThreadRef.set(Thread.currentThread())
+        var backoffMs = INITIAL_BACKOFF_MS
+        try {
+            while (running.get()) {
+                if (reconnectRequested.compareAndSet(true, false)) {
+                    backoffMs = INITIAL_BACKOFF_MS
                 }
-            } catch (e: Exception) {
-                connected.set(false)
-                currentNodeId = ""
-                currentEndpointUrl = ""
+                // Clear any stale interrupt flag left by forceReconnect before opening a fresh socket
+                if (running.get()) {
+                    Thread.interrupted()
+                }
+                val epIdx = currentEndpointIndex()
+                val currentEp = endpoints[epIdx]
+                val epLabel = currentEp.label.ifBlank { currentEp.nodeId.ifBlank { "cloud_node_$epIdx" } }
+                var currentSock: SSLSocket? = null
                 try {
-                    socket?.close()
-                } catch (_: Exception) {
+                    val uri = URI(currentEp.url)
+                    val host = uri.host ?: throw IllegalArgumentException("Invalid endpoint host")
+                    val port = if (uri.port > 0) uri.port else 443
+                    val sslSock = openPinnedSocket(currentEp, host, port) { created ->
+                        currentSock = created
+                        socket = created
+                    }
+                    currentSock = sslSock
+                    socket = sslSock
+                    if (!running.get()) {
+                        throw IOException("transport stopped")
+                    }
+                    val input = DataInputStream(BufferedInputStream(sslSock.inputStream, BUNDLE_WIRE_CHUNK_BYTES))
+                    val output = sslSock.outputStream
+                    outStream = output
+
+                    val negotiatedNodeId = performClientAuthHandshake(
+                        input = input,
+                        output = output,
+                        ep = currentEp,
+                        host = host,
+                        port = port,
+                        subscribedEntities = listOf(ownerEntity),
+                        useWriteLock = true,
+                    )
+                    if (!running.get()) {
+                        throw IOException("transport stopped")
+                    }
+                    endpointNodeIds[currentEp.url] = negotiatedNodeId
+                    currentEndpointUrl = currentEp.url
+                    currentNodeId = negotiatedNodeId
+
+                    // Adaptive foreground/background read idle timeout paired with dynamic PING/PONG
+                    val timing = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(backgroundPowerSave)
+                    sslSock.soTimeout = timing.readIdleTimeoutMs
+                    val connectedAt = System.currentTimeMillis()
+                    lastPongAtMs.set(connectedAt)
+                    lastPingSentAtMs.set(connectedAt)
+
+                    connected.set(true)
+                    backoffMs = INITIAL_BACKOFF_MS
+                    rescheduleHeartbeat(timing.pingIntervalMs)
+                    CatLinkDiagLogger.log("INFO", "Relay5G", "Connected node=$negotiatedNodeId label=$epLabel")
+                    onConnectionState(true, "${currentEp.label.ifBlank { currentNodeId }} 5G加密直连")
+                    refreshGatewayPeerIdAsync()
+
+                    // 5. Frame dispatch loop
+                    while (running.get()) {
+                        val (fType, fPayload) = try {
+                            readFrame(input)
+                        } catch (ste: SocketTimeoutException) {
+                            val curTiming = CatLinkNativeHelpers.resolveCloud5gHeartbeatTiming(backgroundPowerSave)
+                            val sincePong = System.currentTimeMillis() - lastPongAtMs.get()
+                            if (running.get() && sincePong < curTiming.pongTimeoutMs) {
+                                try {
+                                    sslSock.soTimeout = curTiming.readIdleTimeoutMs
+                                } catch (_: Exception) {
+                                }
+                                continue
+                            }
+                            throw ste
+                        }
+                        handleIncomingFrame(fType, fPayload)
+                    }
+                } catch (t: Throwable) {
+                    if (t is OutOfMemoryError) throw t
+                    connected.set(false)
+                    currentNodeId = ""
+                    currentEndpointUrl = ""
+                    val oldSock = socket
+                    socket = null
+                    outStream = null
+                    closeSocketInstance(oldSock)
+                    closeSocketInstance(currentSock)
+                    currentSock = null
+                    failAllInflight(IllegalStateException("5G cloud connection interrupted: ${t.message ?: "disconnected"}", t))
+                    if (!running.get()) break
+
+                    val forced = reconnectRequested.compareAndSet(true, false)
+                    // Clear interrupt flag if running is still true so subsequent connect/sleep is not aborted
+                    Thread.interrupted()
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "Relay5G",
+                        "Disconnected from $epLabel (forced=$forced): ${t.javaClass.simpleName}: ${t.message ?: "disconnected"}"
+                    )
+
+                    if (forced) {
+                        backoffMs = INITIAL_BACKOFF_MS
+                        onConnectionState(false, "网络切换，正在重连双云...")
+                        try {
+                            Thread.sleep(150L)
+                        } catch (_: InterruptedException) {
+                            if (!running.get()) break
+                            reconnectRequested.set(false)
+                        }
+                        continue
+                    }
+
+                    if (endpoints.size > 1) {
+                        advanceEndpointCursor()
+                    }
+                    onConnectionState(false, "双云切换重连中 (${t.message ?: "网络波动"})")
+                    try {
+                        Thread.sleep(backoffMs)
+                    } catch (_: InterruptedException) {
+                        if (!running.get()) break
+                        // Woken up by forceReconnect() during backoff sleep; reset backoff and retry immediately
+                        reconnectRequested.set(false)
+                        backoffMs = INITIAL_BACKOFF_MS
+                        continue
+                    }
+                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                } finally {
+                    closeSocketInstance(currentSock)
                 }
-                socket = null
-                outStream = null
-                failAllInflight(IllegalStateException("5G cloud connection interrupted: ${e.message ?: "disconnected"}", e))
-                if (!running.get()) break
-                if (endpoints.size > 1) {
-                    endpointCursor = (endpointCursor + 1) % endpoints.size
-                }
-                onConnectionState(false, "双云切换重连中 (${e.message ?: "网络波动"})")
-                try {
-                    Thread.sleep(backoffMs)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
             }
+        } finally {
+            ioThreadRef.compareAndSet(Thread.currentThread(), null)
         }
     }
 
@@ -1471,7 +1735,12 @@ class CloudRelay5gTransport(
         }
     }
 
-    private fun openPinnedSocket(ep: RelayEndpoint, host: String, port: Int): SSLSocket {
+    private fun openPinnedSocket(
+        ep: RelayEndpoint,
+        host: String,
+        port: Int,
+        onSocketCreated: ((SSLSocket) -> Unit)? = null,
+    ): SSLSocket {
         val expectedPin = ConnectionConfig.normalizeSha256(ep.certSha256)
         val isPinned = expectedPin.length == 64
         val tm: X509TrustManager = if (isPinned) {
@@ -1491,24 +1760,33 @@ class CloudRelay5gTransport(
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf<TrustManager>(tm), random)
         val sock = ctx.socketFactory.createSocket() as SSLSocket
-        val sni = ep.sni.trim()
-        val params = sock.sslParameters
-        var paramsModified = false
-        if (!isPinned) {
-            params.endpointIdentificationAlgorithm = "HTTPS"
-            paramsModified = true
+        try {
+            onSocketCreated?.invoke(sock)
+            val sni = ep.sni.trim()
+            val params = sock.sslParameters
+            var paramsModified = false
+            if (!isPinned) {
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                paramsModified = true
+            }
+            if (sni.isNotEmpty()) {
+                params.serverNames = listOf(SNIHostName(sni))
+                paramsModified = true
+            }
+            if (paramsModified) {
+                sock.sslParameters = params
+            }
+            sock.connect(InetSocketAddress(host, port), 8000)
+            sock.soTimeout = HANDSHAKE_TIMEOUT_MS
+            sock.startHandshake()
+            return sock
+        } catch (t: Throwable) {
+            try {
+                sock.close()
+            } catch (_: Exception) {
+            }
+            throw t
         }
-        if (sni.isNotEmpty()) {
-            params.serverNames = listOf(SNIHostName(sni))
-            paramsModified = true
-        }
-        if (paramsModified) {
-            sock.sslParameters = params
-        }
-        sock.connect(InetSocketAddress(host, port), 8000)
-        sock.soTimeout = HANDSHAKE_TIMEOUT_MS
-        sock.startHandshake()
-        return sock
     }
 
     private fun writeFrameDirect(output: OutputStream, frameType: Int, payload: ByteArray) {
@@ -1520,9 +1798,20 @@ class CloudRelay5gTransport(
     private fun sendFrame(frameType: Int, payload: ByteArray) {
         val out = outStream ?: throw IllegalStateException("Socket not connected")
         val encoded = CatLinkRelayCrypto.encodeWireFrame(frameType, payload)
-        synchronized(writeLock) {
-            out.write(encoded)
-            out.flush()
+        try {
+            synchronized(writeLock) {
+                out.write(encoded)
+                out.flush()
+            }
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Relay5G",
+                "sendFrame(0x${frameType.toString(16)}) failed: ${t.javaClass.simpleName}: ${t.message ?: "write_error"}"
+            )
+            closeActiveSocket("send_frame_failed")
+            throw t
         }
     }
 
@@ -1555,7 +1844,7 @@ class CloudRelay5gTransport(
         private const val BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 30L
         private const val DOWNLOAD_QUEUE_ENQUEUE_TIMEOUT_MS = 15_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
-        private const val READ_IDLE_TIMEOUT_MS = 65_000
+        private const val INITIAL_BACKOFF_MS = 1000L
 
         private const val FRAME_SERVER_HELLO = 0x01
         private const val FRAME_CLIENT_AUTH = 0x02

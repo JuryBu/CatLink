@@ -35,7 +35,7 @@ function formatNodeState(state: string): string {
 export function DevicesPage({ connected, status, onSyncNow }: DevicesPageProps) {
   return (
     <main
-      className="flex-1 overflow-y-auto px-4 md:px-6 pb-28 md:pb-6"
+      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-4 md:px-6 pb-28 md:pb-6"
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <div className="max-w-3xl mx-auto space-y-4">
@@ -90,7 +90,7 @@ export function DevicesPage({ connected, status, onSyncNow }: DevicesPageProps) 
                 <span className="text-[11px] opacity-75">{connected ? "已认证" : "离线"}</span>
               </div>
               <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-                订阅频道：{status?.subscribed_entities?.length ?? 0} 个 ｜ 7 天环库：
+                订阅频道：{status?.subscribed_entities?.length ?? 0} 个 ｜ 90 天环库：
                 {status?.ring_stats
                   ? `${status.ring_stats.envelopes} 条 / ${formatBytes(status.ring_stats.totalBytes)}`
                   : "-"}

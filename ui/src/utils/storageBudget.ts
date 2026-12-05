@@ -337,6 +337,75 @@ export async function createBubbleThumbnailBlob(
   }
 }
 
+/**
+ * Generates a compact persistent WebP/JPEG thumbnail (<= 112 KiB) to store in the gateway's
+ * permanent `chat-thumbs/` tier so chat history never breaks even if old originals roll off LRU.
+ */
+export async function createPersistentThumbBlob(
+  blob: Blob,
+  maxBytes = 112 * 1024
+): Promise<Blob | null> {
+  if (typeof document === "undefined" || !blob.type.startsWith("image/")) {
+    return null;
+  }
+  const lower = blob.type.toLowerCase();
+  if (lower.includes("svg")) return null;
+  if (blob.size > 0 && blob.size <= 48 * 1024 && (lower.includes("webp") || lower.includes("jpeg") || lower.includes("png"))) {
+    return blob;
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("decode_failed"));
+      el.src = objectUrl;
+    });
+    const nw = img.naturalWidth || 0;
+    const nh = img.naturalHeight || 0;
+    if (nw <= 0 || nh <= 0) return null;
+
+    const attempts: Array<{ maxEdge: number; quality: number }> = [
+      { maxEdge: 720, quality: 0.8 },
+      { maxEdge: 560, quality: 0.72 },
+      { maxEdge: 420, quality: 0.64 },
+    ];
+    for (const att of attempts) {
+      const scale = Math.min(1, att.maxEdge / Math.max(nw, nh));
+      const w = Math.max(1, Math.round(nw * scale));
+      const h = Math.max(1, Math.round(nh * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const out = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob(
+          (res) => {
+            if (res && res.size > 0) resolve(res);
+            else canvas.toBlob((fb) => resolve(fb), "image/jpeg", att.quality);
+          },
+          "image/webp",
+          att.quality
+        );
+      });
+      if (out && out.size > 0 && out.size <= maxBytes) {
+        return out;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function estimateLocalStorageFootprintBytes(): number {
   if (typeof window === "undefined") return 0;
   let total = 0;

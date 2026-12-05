@@ -49,4 +49,61 @@ class RelayConfigTest {
         assertEquals("https://192.0.2.5:19843", ConnectionConfig.normalizeBaseUrl("https://192.0.2.5:19843/"))
         assertEquals("http://127.0.0.1:19800", ConnectionConfig.normalizeBaseUrl("http://127.0.0.1:19800/"))
     }
+
+    @Test
+    fun persistsEndpointNodeIdAcrossJsonRoundTrip() {
+        val raw = """
+            {
+              "endpoints": [
+                {
+                  "url": "tls://198.51.100.20:443",
+                  "sni": "catrelay-v1.internal",
+                  "cert_sha256": "${"a".repeat(64)}",
+                  "label": "Cloud Node A",
+                  "mode": "cloud_rpc",
+                  "node_id": "cloud-sh-1"
+                }
+              ],
+              "auth_token": "demo-token-456",
+              "cluster_secret": "demo-secret-789"
+            }
+        """.trimIndent()
+        val parsed = ConnectionConfig.fromJsonString(raw)
+        assertEquals(1, parsed.endpoints.size)
+        assertEquals("cloud-sh-1", parsed.endpoints[0].nodeId)
+
+        val roundTripped = ConnectionConfig.fromJsonString(parsed.toJsonString())
+        assertEquals(1, roundTripped.endpoints.size)
+        assertEquals("cloud-sh-1", roundTripped.endpoints[0].nodeId)
+        assertEquals("cloud_rpc", roundTripped.endpoints[0].mode)
+    }
+
+    @Test
+    fun extractsLightNotifyPrefsFromUiJsonWithSafeDefaults() {
+        val uiJson = """
+            {
+              "global_notify_mode": "dnd",
+              "sound_enabled": false,
+              "show_notif_preview": false,
+              "entity_notify_modes": {
+                "L_board_alpha": "quiet",
+                "P_agent_beta": "notify"
+              },
+              "custom_wallpaper_data_url": "data:image/png;base64,AAAA"
+            }
+        """.trimIndent()
+        val prefs = RelayConfigStore.extractLightNotifyPrefsFromUiJson(uiJson)
+        assertEquals("dnd", prefs.globalNotifyMode)
+        assertFalse(prefs.soundEnabled)
+        assertFalse(prefs.showPreview)
+        assertEquals("quiet", prefs.entityNotifyModeFor("L_board_alpha"))
+        assertEquals("notify", prefs.entityNotifyModeFor("P_agent_beta"))
+        assertEquals("notify", prefs.entityNotifyModeFor("P_unknown"))
+
+        val defaults = RelayConfigStore.extractLightNotifyPrefsFromUiJson("{not-valid-json")
+        assertEquals("normal", defaults.globalNotifyMode)
+        assertTrue(defaults.soundEnabled)
+        assertTrue(defaults.showPreview)
+        assertEquals("notify", defaults.entityNotifyModeFor("L_any"))
+    }
 }

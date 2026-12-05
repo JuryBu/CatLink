@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CatLinkGatewayClient, looksLikeRawConversationId, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
+  getAndroidDiagnosticReport,
   getAppRuntimeInfo,
   listenDesktopTrayActions,
   listenDesktopUpdateProgress,
   loadStoredState,
+  markAndroidCrashReportUploaded,
   notifyActiveEntityToNative,
   playSoftNotificationChime,
   pushDesktopNotification,
@@ -13,10 +15,16 @@ import {
   resumePendingAndroidInstall,
   saveStoredState,
   startNativeSelfUpdate,
+  syncAndroidNotificationSound,
   syncSystemStatusBar,
   syncTrayStatus,
   type AppRuntimeInfo,
 } from "./api/platform";
+import {
+  appendDiagLog,
+  formatFrontendDiagLogs,
+  installGlobalFrontendErrorHooks,
+} from "./utils/diagLog";
 import {
   DEFAULT_CONNECTION_PROFILE,
   DEFAULT_PERSONALIZATION,
@@ -43,6 +51,7 @@ import { ChatView } from "./components/ChatView";
 import { ContactsView } from "./components/ContactsView";
 import { ConversationList } from "./components/ConversationList";
 import { DevicesPage } from "./components/DevicesPage";
+import { ORIGINAL_EVICTED_SENTINEL } from "./components/ImageLightboxModal";
 import { NavRail, type MainNavTab } from "./components/NavRail";
 import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage";
@@ -58,6 +67,7 @@ import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pa
 import {
   BoundedObjectUrlCache,
   createBubbleThumbnailBlob,
+  createPersistentThumbBlob,
   sanitizeRasterImageDataUrl,
 } from "./utils/storageBudget";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
@@ -109,6 +119,7 @@ function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPay
     compact_bubbles: p.compact_bubbles,
     global_notify_mode: p.global_notify_mode,
     sound_enabled: p.sound_enabled,
+    sound_preset: p.sound_preset,
     send_on_enter: p.send_on_enter,
     burst_merge_ms: p.burst_merge_ms,
   };
@@ -183,6 +194,8 @@ export function App() {
     seq: number;
   } | null>(null);
   const [queuedBurstCountByEntity, setQueuedBurstCountByEntity] = useState<Record<string, number>>({});
+  const [queuedBurstDeadlineByEntity, setQueuedBurstDeadlineByEntity] = useState<Record<string, number>>({});
+  const [imeNonce, setImeNonce] = useState(0);
   const [imageCacheBytes, setImageCacheBytes] = useState(0);
   const [backendStorage, setBackendStorage] = useState<BackendStorageStats | null>(null);
   const [profileSyncStatus, setProfileSyncStatus] = useState<"synced" | "syncing" | "local_only" | "error">(
@@ -220,7 +233,11 @@ export function App() {
   const lastProfileSyncedAtRef = useRef<number | null>(lastProfileSyncedAtMs);
   const updateCheckResultRef = useRef<UpdateCheckResult | null>(updateCheckResult);
   const manualUpdateCheckedRef = useRef(false);
-  const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null }>>(
+  const lastForegroundSyncRef = useRef(0);
+  const connectedRef = useRef(false);
+  const autoCrashUploadedRef = useRef(false);
+  const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
+  const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null; deadlineMs: number }>>(
     new Map()
   );
 
@@ -232,6 +249,13 @@ export function App() {
   messagesByEntityRef.current = messagesByEntity;
   lastProfileSyncedAtRef.current = lastProfileSyncedAtMs;
   updateCheckResultRef.current = updateCheckResult;
+  connectedRef.current = connected;
+
+  // Install global frontend error hooks once for remote diagnostic log collection
+  useEffect(() => {
+    installGlobalFrontendErrorHooks();
+    appendDiagLog("INFO", "BOOT", `platform=${detectPlatform()} version=${APP_FALLBACK_VERSION}`);
+  }, []);
 
   const resolvedTheme = useMemo(
     () => resolveThemeBySchedule(personalization.theme_mode, personalization.theme_schedule, new Date(clockTick)),
@@ -254,9 +278,18 @@ export function App() {
     syncSystemStatusBar(resolvedTheme);
   }, [resolvedTheme, personalization]);
 
-  // 15s clock check & stale presence auto-idle guard (preserves header subtitle metadata)
+  // Sync Android native notification channel sound style whenever preset changes
+  useEffect(() => {
+    if (!booted) return;
+    syncAndroidNotificationSound(personalization.sound_preset || "classic");
+  }, [booted, personalization.sound_preset]);
+
+  // 15s clock check & stale presence auto-idle guard (skips background ticks to save battery)
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       const now = Date.now();
       setClockTick(now);
       setPresenceByEntity((prev) => {
@@ -382,7 +415,7 @@ export function App() {
     };
   }, []);
 
-  const clearAllCaches = useCallback(async () => {
+  const clearAllCaches = useCallback(async (options?: { clearUploads?: boolean }) => {
     for (const ctrl of imageAbortControllersRef.current) {
       try {
         ctrl.abort();
@@ -398,7 +431,7 @@ export function App() {
     inFlightOrigImagesRef.current.clear();
     setImageCacheBytes(0);
     if (clientRef.current?.hasCredentials()) {
-      await clientRef.current.clearBackendCache();
+      await clientRef.current.clearBackendCache(options);
       const nextStats = await clientRef.current.fetchStorageStats();
       if (nextStats) setBackendStorage(nextStats);
     }
@@ -611,11 +644,11 @@ export function App() {
     };
   }, [clearAllCaches, updatePersonalization]);
 
-  const loadCachedImageUrl = useCallback(async (rawUrl: string): Promise<string> => {
-    if (!rawUrl) return "";
-    const existing = imageCacheRef.current.get(rawUrl);
+  const loadCachedImageUrl = useCallback(async (bubbleUrl: string): Promise<string> => {
+    if (!bubbleUrl) return "";
+    const existing = imageCacheRef.current.get(bubbleUrl);
     if (existing) return existing;
-    const inflight = inFlightImagesRef.current.get(rawUrl);
+    const inflight = inFlightImagesRef.current.get(bubbleUrl);
     if (inflight) return inflight;
 
     const promise = (async () => {
@@ -623,16 +656,64 @@ export function App() {
       imageAbortControllersRef.current.add(controller);
       const timer = window.setTimeout(() => controller.abort(), 60_000);
       try {
-        const resp = await fetch(rawUrl, { signal: controller.signal });
-        if (!resp.ok) return "";
-        const origBlob = await resp.blob();
-        const { blob: thumbBlob, downscaled } = await createBubbleThumbnailBlob(origBlob, 960, 0.88);
-        const objUrl = imageCacheRef.current.put(rawUrl, thumbBlob);
-        if (!downscaled) {
-          unscaledImageUrlsRef.current.add(rawUrl);
-        } else {
-          unscaledImageUrlsRef.current.delete(rawUrl);
+        const isThumbReq = /[?&]variant=thumb(?:&|$)/i.test(bubbleUrl);
+        let resp = await fetch(bubbleUrl, { signal: controller.signal });
+        let usedFallbackOriginal = false;
+
+        if (!resp.ok && isThumbReq && (resp.status === 404 || resp.status === 410)) {
+          const fallbackUrl = bubbleUrl
+            .replace(/([?&])variant=thumb(&?)/i, (_m, sep: string, tail: string) =>
+              sep === "?" && tail ? "?" : tail ? sep : ""
+            )
+            .replace(/[?&]$/, "");
+          if (fallbackUrl && fallbackUrl !== bubbleUrl) {
+            resp = await fetch(fallbackUrl, { signal: controller.signal });
+            usedFallbackOriginal = resp.ok;
+          }
         }
+        if (!resp.ok) return "";
+        const fetchedBlob = await resp.blob();
+
+        // If server already returned a compact persistent thumbnail, store directly to avoid double re-encoding
+        const serverVariant = resp.headers.get("x-catlink-variant") || "";
+        const alreadyCompactThumb =
+          (isThumbReq && !usedFallbackOriginal && fetchedBlob.size <= 320 * 1024) ||
+          serverVariant === "thumb";
+
+        let objUrl: string;
+        if (alreadyCompactThumb) {
+          objUrl = imageCacheRef.current.put(bubbleUrl, fetchedBlob);
+          unscaledImageUrlsRef.current.delete(bubbleUrl);
+        } else {
+          const { blob: thumbBlob, downscaled } = await createBubbleThumbnailBlob(fetchedBlob, 960, 0.88);
+          objUrl = imageCacheRef.current.put(bubbleUrl, thumbBlob);
+          const strippedBaseUrl = bubbleUrl
+            .replace(/([?&])variant=thumb(&?)/i, (_m, sep: string, tail: string) =>
+              sep === "?" && tail ? "?" : tail ? sep : ""
+            )
+            .replace(/[?&]$/, "");
+          if (!downscaled) {
+            unscaledImageUrlsRef.current.add(bubbleUrl);
+            if (strippedBaseUrl) unscaledImageUrlsRef.current.add(strippedBaseUrl);
+          } else {
+            unscaledImageUrlsRef.current.delete(bubbleUrl);
+            if (strippedBaseUrl) unscaledImageUrlsRef.current.delete(strippedBaseUrl);
+          }
+          // Opportunistically backfill persistent server thumbnail for older images (best-effort, idempotent)
+          if (usedFallbackOriginal) {
+            const fidMatch = /\/api\/v1\/files\/([^/?#]+)/.exec(bubbleUrl);
+            const fid = fidMatch ? decodeURIComponent(fidMatch[1]) : "";
+            if (fid && !backfilledThumbIdsRef.current.has(fid) && clientRef.current) {
+              backfilledThumbIdsRef.current.add(fid);
+              void createPersistentThumbBlob(fetchedBlob)
+                .then((pThumb) => (pThumb ? clientRef.current?.uploadFileThumbnail(fid, pThumb) : false))
+                .catch(() => {
+                  // ignore best-effort backfill errors
+                });
+            }
+          }
+        }
+
         setImageCacheBytes(
           imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
         );
@@ -642,10 +723,10 @@ export function App() {
       } finally {
         window.clearTimeout(timer);
         imageAbortControllersRef.current.delete(controller);
-        inFlightImagesRef.current.delete(rawUrl);
+        inFlightImagesRef.current.delete(bubbleUrl);
       }
     })();
-    inFlightImagesRef.current.set(rawUrl, promise);
+    inFlightImagesRef.current.set(bubbleUrl, promise);
     return promise;
   }, []);
 
@@ -654,7 +735,10 @@ export function App() {
     const existing = origImageCacheRef.current.get(rawUrl);
     if (existing) return existing;
     if (unscaledImageUrlsRef.current.has(rawUrl)) {
-      const cachedFull = imageCacheRef.current.get(rawUrl);
+      const thumbKey = rawUrl.includes("variant=thumb")
+        ? rawUrl
+        : `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}variant=thumb`;
+      const cachedFull = imageCacheRef.current.get(rawUrl) || imageCacheRef.current.get(thumbKey);
       if (cachedFull) return cachedFull;
     }
     const inflight = inFlightOrigImagesRef.current.get(rawUrl);
@@ -666,7 +750,20 @@ export function App() {
       const timer = window.setTimeout(() => controller.abort(), 90_000);
       try {
         const resp = await fetch(rawUrl, { signal: controller.signal });
-        if (!resp.ok) return "";
+        if (resp.status === 410) {
+          return ORIGINAL_EVICTED_SENTINEL;
+        }
+        if (!resp.ok) {
+          try {
+            const errText = await resp.text();
+            if (/ORIGINAL_EVICTED/i.test(errText)) {
+              return ORIGINAL_EVICTED_SENTINEL;
+            }
+          } catch {
+            // ignore
+          }
+          return "";
+        }
         const origBlob = await resp.blob();
         const objUrl = origImageCacheRef.current.put(rawUrl, origBlob);
         setImageCacheBytes(
@@ -685,11 +782,30 @@ export function App() {
     return promise;
   }, []);
 
-  const handleSaveConnection = useCallback(async (next: ConnectionProfile) => {
-    setConnection(next);
-    await saveStoredState({ connection: next, personalization: personalizationRef.current });
-    clientRef.current?.updateProfile(next);
-  }, []);
+  const handleSaveConnection = useCallback(
+    async (next: ConnectionProfile, options?: { forceReconnect?: boolean }) => {
+      const prev = connectionRef.current;
+      const transportChanged =
+        prev.auth_token.trim() !== next.auth_token.trim() ||
+        (prev.cluster_secret || "").trim() !== (next.cluster_secret || "").trim() ||
+        JSON.stringify(prev.endpoints) !== JSON.stringify(next.endpoints);
+      setConnection(next);
+      await saveStoredState(
+        { connection: next, personalization: personalizationRef.current },
+        { forceReconnect: Boolean(options?.forceReconnect) }
+      );
+      if (options?.forceReconnect) {
+        // On Android, when transport config changed, MainActivity.saveConnectionConfig already dispatches one ACTION_RELOAD_CONFIG;
+        // only issue a single explicit forceReconnect when re-importing identical config or on desktop/web.
+        if (detectPlatform() !== "android" || !transportChanged) {
+          clientRef.current?.updateProfile(next, { forceReconnect: true });
+        }
+      } else {
+        clientRef.current?.updateProfile(next);
+      }
+    },
+    []
+  );
 
   const applyRemoteProfile = useCallback(
     (remote: OwnerProfileSyncPayload) => {
@@ -755,6 +871,7 @@ export function App() {
           compact_bubbles: remote.compact_bubbles ?? cur.compact_bubbles,
           global_notify_mode: remote.global_notify_mode ?? cur.global_notify_mode,
           sound_enabled: remote.sound_enabled ?? cur.sound_enabled,
+          sound_preset: remote.sound_preset ?? cur.sound_preset,
           send_on_enter: remote.send_on_enter ?? cur.send_on_enter,
           burst_merge_ms: remote.burst_merge_ms ?? cur.burst_merge_ms,
           profile_updated_at_ms: remoteTs,
@@ -976,6 +1093,93 @@ export function App() {
     [cacheResolvedTitleFromMessage]
   );
 
+  const handleForceReconnect = useCallback(
+    async (reason = "manual") => {
+      const client = clientRef.current;
+      if (!client) return;
+      client.forceReconnect(reason);
+      window.setTimeout(() => {
+        if (clientRef.current === client && client.hasCredentials()) {
+          void refreshDirectoryAndStatus(client);
+          const curEid = selectedEntityRef.current;
+          if (curEid) {
+            void loadMessagesForEntity(curEid);
+          }
+        }
+      }, 1200);
+    },
+    [loadMessagesForEntity, refreshDirectoryAndStatus]
+  );
+
+  const handleSyncDiagnosticLogs = useCallback(
+    async (note?: string): Promise<{ ok: boolean; message: string }> => {
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) {
+        return { ok: false, message: "当前尚未连接网关，连上网关后可一键将诊断日志同步到本机电脑" };
+      }
+      const runtime = await getAppRuntimeInfo();
+      const nativeReport = getAndroidDiagnosticReport(note || "manual_sync");
+      const crashTrace = nativeReport?.crash_trace || nativeReport?.last_crash || null;
+      const endpointSummary = connectionRef.current.endpoints.map((ep) => ({
+        label: ep.label || "",
+        mode: ep.mode || "http",
+        node_id: ep.node_id || undefined,
+        scheme: /^https:/i.test(ep.url) ? "https" : "http",
+        has_pin: Boolean(ep.cert_sha256),
+      }));
+      const sections: string[] = [];
+      if (nativeReport?.logs && nativeReport.logs.trim()) {
+        sections.push("=== ANDROID NATIVE LOGS ===\n" + nativeReport.logs.trim());
+      }
+      const feLogs = formatFrontendDiagLogs();
+      if (feLogs) {
+        sections.push("=== FRONTEND LOGS ===\n" + feLogs);
+      }
+      let combinedLogs = sections.join("\n\n");
+      const MAX_LOGS_CHARS = 340_000;
+      if (combinedLogs.length > MAX_LOGS_CHARS) {
+        combinedLogs = "...(older logs truncated)\n" + combinedLogs.slice(combinedLogs.length - MAX_LOGS_CHARS);
+      }
+      const payload: Record<string, unknown> = {
+        device_id: nativeReport?.device_id || `${runtime.platform}_local`,
+        platform: runtime.platform,
+        app_version: runtime.version,
+        version_code: runtime.versionCode ?? nativeReport?.version_code ?? null,
+        os: runtime.os || (runtime.platform === "android" ? `Android API ${runtime.sdk ?? "?"}` : "web"),
+        sdk: runtime.sdk ?? nativeReport?.sdk ?? null,
+        model: runtime.model || nativeReport?.model || null,
+        reason: note || "manual_sync",
+        has_crash: Boolean(nativeReport?.has_pending_crash || crashTrace),
+        crash_trace: crashTrace,
+        logs: combinedLogs || "(empty diagnostic buffer)",
+        extra: {
+          connected: connectedRef.current,
+          connection_detail: connectionDetail,
+          endpoint_count: endpointSummary.length,
+          endpoints_summary: endpointSummary,
+          native_connection_state: nativeReport?.connection_state || null,
+          collected_at_ms: Date.now(),
+        },
+      };
+      const res = await client.uploadDiagnosticLogs(payload);
+      if (res.ok) {
+        if (nativeReport?.has_pending_crash) {
+          markAndroidCrashReportUploaded();
+        }
+        const fileTag = res.saved_file ? `（已存为 ${res.saved_file}）` : "";
+        return {
+          ok: true,
+          message: `诊断与网络日志已同步到本机电脑${fileTag}`,
+        };
+      }
+      return {
+        ok: false,
+        message: res.error || "诊断日志上传失败，请稍后重试",
+      };
+    },
+    [connectionDetail]
+  );
+
   // Manage gateway client lifecycle & realtime WebSocket events
   useEffect(() => {
     if (!booted) return;
@@ -987,6 +1191,61 @@ export function App() {
       setConnectionDetail(detail);
       if (isOk) {
         void refreshDirectoryAndStatus(client);
+        const curEid = selectedEntityRef.current;
+        if (curEid) {
+          void loadMessagesForEntity(curEid);
+        }
+        // Auto-upload any unuploaded Android crash stack silently once connection is healthy
+        if (!autoCrashUploadedRef.current && detectPlatform() === "android") {
+          const nativeReport = getAndroidDiagnosticReport("auto_crash_upload");
+          const crashTrace = nativeReport?.crash_trace || nativeReport?.last_crash || null;
+          if (nativeReport?.has_pending_crash || crashTrace) {
+            autoCrashUploadedRef.current = true;
+            const autoSections: string[] = [];
+            if (nativeReport?.logs && nativeReport.logs.trim()) {
+              autoSections.push("=== ANDROID NATIVE LOGS ===\n" + nativeReport.logs.trim());
+            }
+            const feLogs = formatFrontendDiagLogs();
+            if (feLogs) {
+              autoSections.push("=== FRONTEND LOGS ===\n" + feLogs);
+            }
+            let autoLogs = autoSections.join("\n\n");
+            if (autoLogs.length > 340_000) {
+              autoLogs = "...(older logs truncated)\n" + autoLogs.slice(autoLogs.length - 340_000);
+            }
+            void client
+              .uploadDiagnosticLogs({
+                device_id: nativeReport?.device_id || "android_local",
+                platform: "android",
+                app_version: nativeReport?.app_version || nativeReport?.version || APP_FALLBACK_VERSION,
+                version_code: nativeReport?.version_code ?? null,
+                os: `Android API ${nativeReport?.sdk ?? "?"}`,
+                sdk: nativeReport?.sdk ?? null,
+                model: nativeReport?.model || null,
+                reason: "auto_crash_upload",
+                has_crash: true,
+                crash_trace: crashTrace,
+                logs: autoLogs || "(auto crash upload)",
+                extra: {
+                  connected: true,
+                  connection_detail: detail,
+                  native_connection_state: nativeReport?.connection_state || null,
+                  collected_at_ms: Date.now(),
+                },
+              })
+              .then((res) => {
+                if (res.ok) {
+                  markAndroidCrashReportUploaded();
+                  appendDiagLog("INFO", "DIAG", "auto-uploaded pending Android crash report");
+                } else {
+                  autoCrashUploadedRef.current = false;
+                }
+              })
+              .catch(() => {
+                autoCrashUploadedRef.current = false;
+              });
+          }
+        }
       }
     });
 
@@ -1139,7 +1398,10 @@ export function App() {
             ? msg.body || "收到一条新附件消息"
             : "收到一条新消息";
           if (personalizationRef.current.sound_enabled) {
-            playSoftNotificationChime();
+            playSoftNotificationChime(
+              personalizationRef.current.sound_preset,
+              personalizationRef.current.custom_sound_data_url
+            );
           }
           void pushDesktopNotification(title, bodyText);
         }
@@ -1293,9 +1555,7 @@ export function App() {
           try {
             const parsed = parseCatLinkPairingInput(d.uri);
             const nextConn = mergePairingIntoConnection(connectionRef.current, parsed);
-            setConnection(nextConn);
-            void saveStoredState({ connection: nextConn, personalization: personalizationRef.current });
-            client.updateProfile(nextConn);
+            void handleSaveConnection(nextConn, { forceReconnect: true });
             setActiveTab("messages");
           } catch {
             setSettingsSection("connection");
@@ -1307,6 +1567,11 @@ export function App() {
         const normalized = normalizeUpdateProgress(ev.data);
         if (normalized) {
           setUpdateProgress(normalized);
+        }
+      } else if (ev.type === "ime_changed" && ev.data) {
+        const d = ev.data as { visible?: boolean };
+        if (d.visible) {
+          setImeNonce((n) => n + 1);
         }
       }
     });
@@ -1334,20 +1599,97 @@ export function App() {
     connection.endpoints,
     connection.auth_token,
     refreshDirectoryAndStatus,
+    loadMessagesForEntity,
     cacheResolvedTitleFromMessage,
     applyRemoteProfile,
     updatePersonalization,
+    handleSaveConnection,
   ]);
+
+  // Catch up active conversation & directory whenever app returns to foreground or network recovers
+  useEffect(() => {
+    if (!booted) return;
+    let onlineFallbackTimer: number | null = null;
+    const handleResumeSync = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastForegroundSyncRef.current < 2000) return;
+      lastForegroundSyncRef.current = now;
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) return;
+      if (!connectedRef.current) {
+        appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
+        client.forceReconnect("foreground_resume");
+      }
+      void refreshDirectoryAndStatus(client);
+      const curEid = selectedEntityRef.current;
+      if (curEid) {
+        void loadMessagesForEntity(curEid);
+      }
+    };
+    const handleOnline = () => {
+      appendDiagLog("INFO", "NET", "browser/system online event fired");
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) return;
+      if (detectPlatform() === "android") {
+        // On Android, native ConnectivityManager.NetworkCallback drives the primary instant transition;
+        // only fall back to JS forceReconnect if still disconnected after 1.5s to avoid double-resetting 5G.
+        if (onlineFallbackTimer !== null) window.clearTimeout(onlineFallbackTimer);
+        onlineFallbackTimer = window.setTimeout(() => {
+          onlineFallbackTimer = null;
+          if (clientRef.current === client && !connectedRef.current) {
+            client.forceReconnect("android_online_fallback");
+          }
+          if (clientRef.current === client) {
+            void refreshDirectoryAndStatus(client);
+            const curEid = selectedEntityRef.current;
+            if (curEid) void loadMessagesForEntity(curEid);
+          }
+        }, 1500);
+        return;
+      }
+      client.forceReconnect("system_online");
+      window.setTimeout(() => {
+        if (clientRef.current === client) {
+          void refreshDirectoryAndStatus(client);
+          const curEid = selectedEntityRef.current;
+          if (curEid) void loadMessagesForEntity(curEid);
+        }
+      }, 900);
+    };
+    const handleOffline = () => {
+      appendDiagLog("WARN", "NET", "browser/system offline event fired");
+    };
+    document.addEventListener("visibilitychange", handleResumeSync);
+    window.addEventListener("focus", handleResumeSync);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      if (onlineFallbackTimer !== null) window.clearTimeout(onlineFallbackTimer);
+      document.removeEventListener("visibilitychange", handleResumeSync);
+      window.removeEventListener("focus", handleResumeSync);
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [booted, loadMessagesForEntity, refreshDirectoryAndStatus]);
 
   // Load messages whenever selected entity changes
   useEffect(() => {
     if (!selectedEntityId) return;
-    notifyActiveEntityToNative(selectedEntityId);
     setEntities((prev) =>
       prev.map((e) => (e.entity_id === selectedEntityId ? { ...e, unread_count: 0 } : e))
     );
     void loadMessagesForEntity(selectedEntityId);
   }, [selectedEntityId, loadMessagesForEntity]);
+
+  // Keep Android native active-entity suppression strictly aligned with whether the user is actively viewing that chat
+  useEffect(() => {
+    const viewingChat =
+      (activeTab === "messages" || activeTab === "boards") &&
+      Boolean(selectedEntityId) &&
+      (detectPlatform() !== "android" || mobileInChat);
+    notifyActiveEntityToNative(viewingChat && selectedEntityId ? selectedEntityId : "");
+  }, [activeTab, mobileInChat, selectedEntityId]);
 
   // Refresh live backend storage stats when opening Settings or Appearance so transfer/cache quotas are always up-to-date
   useEffect(() => {
@@ -1671,6 +2013,24 @@ export function App() {
     [loadMessagesForEntity, updatePersonalization]
   );
 
+  const handleFlushBurstQueue = useCallback(
+    (eid: string) => {
+      const curQ = burstQueuesRef.current.get(eid);
+      if (!curQ || curQ.items.length === 0) return;
+      if (curQ.timer !== null) window.clearTimeout(curQ.timer);
+      burstQueuesRef.current.delete(eid);
+      setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+      setQueuedBurstDeadlineByEntity((prev) => {
+        if (!(eid in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[eid];
+        return copy;
+      });
+      void dispatchSendBatch(eid, curQ.items, true);
+    },
+    [dispatchSendBatch]
+  );
+
   const handleSendMessage = useCallback(
     async (payload: QueuedBurstItem) => {
       const eid = payload.target_entity_id || selectedEntityRef.current;
@@ -1692,6 +2052,12 @@ export function App() {
           const flushed = [...existingQueue.items, payload];
           burstQueuesRef.current.delete(eid);
           setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+          setQueuedBurstDeadlineByEntity((prev) => {
+            if (!(eid in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[eid];
+            return copy;
+          });
           await dispatchSendBatch(eid, flushed, false);
         } else {
           await dispatchSendBatch(eid, [payload], false);
@@ -1699,15 +2065,24 @@ export function App() {
         return;
       }
 
-      const q = burstQueuesRef.current.get(eid) || { items: [], timer: null };
+      const deadlineMs = Date.now() + mergeMs;
+      const q = burstQueuesRef.current.get(eid) || { items: [], timer: null, deadlineMs };
       q.items.push(payload);
+      q.deadlineMs = deadlineMs;
       if (q.timer !== null) window.clearTimeout(q.timer);
       const batchCount = q.items.length;
       setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: batchCount }));
+      setQueuedBurstDeadlineByEntity((prev) => ({ ...prev, [eid]: deadlineMs }));
       q.timer = window.setTimeout(() => {
         const curQ = burstQueuesRef.current.get(eid);
         burstQueuesRef.current.delete(eid);
         setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+        setQueuedBurstDeadlineByEntity((prev) => {
+          if (!(eid in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[eid];
+          return copy;
+        });
         if (curQ && curQ.items.length > 0) {
           void dispatchSendBatch(eid, curQ.items, true);
         }
@@ -1718,7 +2093,8 @@ export function App() {
   );
 
   const buildFileUrl = useCallback(
-    (fid: string) => (clientRef.current ? clientRef.current.buildFileUrl(fid) : ""),
+    (fid: string, variant?: "original" | "thumb") =>
+      clientRef.current ? clientRef.current.buildFileUrl(fid, variant) : "",
     []
   );
 
@@ -1895,7 +2271,21 @@ export function App() {
       options?: { scope?: "uploads" | "transfer" }
     ) => {
       if (!clientRef.current) throw new Error("网关未初始化");
-      return clientRef.current.uploadFile(file, explicitName, options);
+      const uploaded = await clientRef.current.uploadFile(file, explicitName, options);
+      const mime = (uploaded.mime_type || file.type || "").toLowerCase();
+      const fname = explicitName || uploaded.name || "";
+      const isRasterImg =
+        (mime.startsWith("image/") && !mime.includes("svg")) ||
+        /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(fname);
+      if (isRasterImg && uploaded.file_id && clientRef.current) {
+        const client = clientRef.current;
+        void createPersistentThumbBlob(file)
+          .then((thumbBlob) => (thumbBlob ? client.uploadFileThumbnail(uploaded.file_id, thumbBlob) : false))
+          .catch(() => {
+            // best-effort persistent thumbnail upload never blocks message send
+          });
+      }
+      return uploaded;
     },
     []
   );
@@ -1908,10 +2298,40 @@ export function App() {
   }, []);
 
   const safeGlobalWallpaper = sanitizeRasterImageDataUrl(personalization.custom_wallpaper_data_url);
-  const wallpaperClass =
-    personalization.wallpaper_preset === "custom" && safeGlobalWallpaper
-      ? ""
-      : `catlink-wp-${personalization.wallpaper_preset === "custom" ? "sky-mist" : personalization.wallpaper_preset}`;
+  const safePageWallpapers = personalization.page_wallpapers || {};
+  const activeRouteBackdropWallpaper = useMemo(() => {
+    if (activeTab === "contacts") {
+      const wp = sanitizeRasterImageDataUrl(safePageWallpapers.contacts);
+      if (wp) return wp;
+    } else if (activeTab === "settings" || activeTab === "appearance" || activeTab === "devices") {
+      const wp = sanitizeRasterImageDataUrl(safePageWallpapers.settings);
+      if (wp) return wp;
+    } else if (activeTab === "messages" || activeTab === "boards") {
+      // Only use messages-list wallpaper as full-window backdrop on narrow mobile list view;
+      // on wide desktop 2-pane mode, ConversationList renders its own list wallpaper so clicking a chat never flashes the backdrop.
+      const isNarrowViewport = typeof window !== "undefined" && window.innerWidth < 768;
+      if (isNarrowViewport && !mobileInChat) {
+        const wp = sanitizeRasterImageDataUrl(
+          safePageWallpapers.messages || personalization.list_wallpaper_data_url
+        );
+        if (wp) return wp;
+      }
+    }
+    return personalization.wallpaper_preset === "custom" ? safeGlobalWallpaper : null;
+  }, [
+    activeTab,
+    mobileInChat,
+    personalization.list_wallpaper_data_url,
+    personalization.wallpaper_preset,
+    safeGlobalWallpaper,
+    safePageWallpapers.contacts,
+    safePageWallpapers.messages,
+    safePageWallpapers.settings,
+  ]);
+
+  const wallpaperClass = activeRouteBackdropWallpaper
+    ? ""
+    : `catlink-wp-${personalization.wallpaper_preset === "custom" ? "sky-mist" : personalization.wallpaper_preset}`;
 
   const isChatMode = activeTab === "messages" || activeTab === "boards";
 
@@ -1923,13 +2343,23 @@ export function App() {
     ? (sendingCountByEntity[selectedEntityId] || 0) > 0
     : false;
 
+  const resolvedChatWallpaper = useMemo(() => {
+    if (selectedEntityId) {
+      const perSession = sanitizeRasterImageDataUrl(personalization.entity_wallpapers[selectedEntityId]);
+      if (perSession) return perSession;
+    }
+    const pageChat = sanitizeRasterImageDataUrl(safePageWallpapers.chat);
+    if (pageChat) return pageChat;
+    return null;
+  }, [personalization.entity_wallpapers, safePageWallpapers.chat, selectedEntityId]);
+
   return (
     <div className={`relative w-full h-full flex flex-col overflow-hidden ${wallpaperClass}`}>
-      {/* Full-Bleed Edge-to-Edge Custom Wallpaper Layer */}
-      {personalization.wallpaper_preset === "custom" && safeGlobalWallpaper && (
+      {/* Full-Bleed Edge-to-Edge Custom / Per-Page Wallpaper Layer */}
+      {activeRouteBackdropWallpaper && (
         <div
           className="absolute inset-0 bg-cover bg-center pointer-events-none"
-          style={{ backgroundImage: `url("${safeGlobalWallpaper}")` }}
+          style={{ backgroundImage: `url("${activeRouteBackdropWallpaper}")` }}
         />
       )}
 
@@ -2036,6 +2466,14 @@ export function App() {
                   queuedBurstCount={
                     selectedEntityId ? queuedBurstCountByEntity[selectedEntityId] || 0 : 0
                   }
+                  queuedBurstDeadlineMs={
+                    selectedEntityId ? queuedBurstDeadlineByEntity[selectedEntityId] ?? null : null
+                  }
+                  onFlushBurstQueue={() => {
+                    if (selectedEntityId) handleFlushBurstQueue(selectedEntityId);
+                  }}
+                  mobileVisibleKey={`${activeTab}:${mobileInChat ? 1 : 0}:${selectedEntityId || ""}`}
+                  imeNonce={imeNonce}
                   presence={selectedEntityId ? presenceByEntity[selectedEntityId] || null : null}
                   customStickers={personalization.custom_stickers || []}
                   loadingMore={loadingMore}
@@ -2044,11 +2482,7 @@ export function App() {
                   sendError={selectedEntityId ? sendErrorByEntity[selectedEntityId] || null : null}
                   recoveredDraft={recoveredDraft}
                   onClearSendError={handleClearSendError}
-                  entityWallpaperDataUrl={
-                    selectedEntityId
-                      ? sanitizeRasterImageDataUrl(personalization.entity_wallpapers[selectedEntityId])
-                      : null
-                  }
+                  entityWallpaperDataUrl={resolvedChatWallpaper}
                   entityAvatarDataUrl={
                     selectedEntityId
                       ? sanitizeRasterImageDataUrl(personalization.entity_avatars?.[selectedEntityId])
@@ -2247,6 +2681,8 @@ export function App() {
               initialSection={settingsSection}
               sectionNavNonce={sectionNavNonce}
               onSaveConnection={handleSaveConnection}
+              onForceReconnect={handleForceReconnect}
+              onSyncDiagnosticLogs={handleSyncDiagnosticLogs}
               onUpdatePersonalization={updatePersonalization}
               onTriggerProfileSync={async () => {
                 await pushProfileSyncNow(personalizationRef.current);

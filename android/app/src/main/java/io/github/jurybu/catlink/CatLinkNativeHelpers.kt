@@ -1,0 +1,574 @@
+package io.github.jurybu.catlink
+
+import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
+import java.util.Base64
+import java.util.Locale
+import kotlin.math.ceil
+
+/**
+ * Pure Kotlin helpers with zero Android Framework dependencies so every routing,
+ * URI matching, notification channel policy, viewport insets calculation, and 5G
+ * thumbnail payload rule can be thoroughly unit-tested on a plain JVM.
+ */
+object CatLinkNativeHelpers {
+
+    const val SOUND_STYLE_CLASSIC = "classic"
+    const val SOUND_STYLE_BUBBLE = "bubble"
+    const val SOUND_STYLE_CHIME = "chime"
+    const val SOUND_STYLE_SYSTEM = "system"
+    const val DEFAULT_SOUND_STYLE = SOUND_STYLE_CLASSIC
+
+    val VALID_SOUND_STYLES: Set<String> = setOf(
+        SOUND_STYLE_CLASSIC,
+        SOUND_STYLE_BUBBLE,
+        SOUND_STYLE_CHIME,
+        SOUND_STYLE_SYSTEM,
+    )
+
+    const val LEGACY_CHANNEL_MESSAGES = "catlink_messages"
+    const val CHANNEL_MESSAGES_CLASSIC = "catlink_msg_v2_classic"
+    const val CHANNEL_MESSAGES_BUBBLE = "catlink_msg_v2_bubble"
+    const val CHANNEL_MESSAGES_CHIME = "catlink_msg_v2_chime"
+    const val CHANNEL_MESSAGES_SYSTEM = "catlink_msg_v2_system"
+
+    const val MAX_THUMB_UPLOAD_BYTES = 128L * 1024L
+    const val MAX_THUMB_JSON_BODY_BYTES = 192L * 1024L
+
+    const val DIAG_LOG_MAX_BYTES = 256 * 1024
+    const val DIAG_LOG_KEEP_BYTES = 160 * 1024
+    const val CRASH_LOG_MAX_BYTES = 64 * 1024
+    const val DIAG_REPORT_MAX_BYTES = 384 * 1024
+    const val MAX_DIAG_LINE_LEN = 512
+
+    const val CLOUD_5G_FOREGROUND_PING_INTERVAL_MS = 25_000L
+    const val CLOUD_5G_FOREGROUND_PONG_TIMEOUT_MS = 60_000L
+    const val CLOUD_5G_FOREGROUND_READ_IDLE_TIMEOUT_MS = 60_000
+
+    const val CLOUD_5G_BACKGROUND_PING_INTERVAL_MS = 60_000L
+    const val CLOUD_5G_BACKGROUND_PONG_TIMEOUT_MS = 135_000L
+    const val CLOUD_5G_BACKGROUND_READ_IDLE_TIMEOUT_MS = 135_000
+
+    private val PAIRING_URI_REGEX = Regex(
+        "^catlink://(?:pair|p2)(?:$|[/#?].*)$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val PAIRING_URI_SECRET_REGEX = Regex(
+        "catlink://(?:p2|pair)[^\\s\"'<>]+",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val THUMB_PUT_PATH_REGEX = Regex(
+        "^/api/v1/files/([a-zA-Z0-9_-]{8,64})/thumb$"
+    )
+
+    private val BEARER_TOKEN_REGEX = Regex(
+        "Bearer\\s+[A-Za-z0-9._~+/=-]{6,}",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val QUERY_SECRET_REGEX = Regex(
+        "([?&](?:token|auth_token|access_token|secret|cluster_secret|hmac|signature|password)=)[^&\\s\"'<>]+",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val JSON_SECRET_REGEX = Regex(
+        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|hmac|password|secret|token)\"\\s*:\\s*\")[^\"]*(\")",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val KV_SECRET_REGEX = Regex(
+        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|hmac|password)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    enum class TransportRouteDecision {
+        LAN_HTTP,
+        CLOUD_5G,
+        NONE,
+    }
+
+    data class ViewportInsetsState(
+        val safeTopDp: Int,
+        val safeBottomDp: Int,
+        val imeBottomDp: Int,
+        val webViewBottomMarginPx: Int,
+        val imeVisible: Boolean,
+    )
+
+    data class HeartbeatTiming(
+        val pingIntervalMs: Long,
+        val pongTimeoutMs: Long,
+        val readIdleTimeoutMs: Int,
+    )
+
+    fun resolveCloud5gHeartbeatTiming(backgroundPowerSave: Boolean): HeartbeatTiming =
+        if (backgroundPowerSave) {
+            HeartbeatTiming(
+                pingIntervalMs = CLOUD_5G_BACKGROUND_PING_INTERVAL_MS,
+                pongTimeoutMs = CLOUD_5G_BACKGROUND_PONG_TIMEOUT_MS,
+                readIdleTimeoutMs = CLOUD_5G_BACKGROUND_READ_IDLE_TIMEOUT_MS,
+            )
+        } else {
+            HeartbeatTiming(
+                pingIntervalMs = CLOUD_5G_FOREGROUND_PING_INTERVAL_MS,
+                pongTimeoutMs = CLOUD_5G_FOREGROUND_PONG_TIMEOUT_MS,
+                readIdleTimeoutMs = CLOUD_5G_FOREGROUND_READ_IDLE_TIMEOUT_MS,
+            )
+        }
+
+    fun shouldShutdownOnTaskRemoved(backgroundKeepAlive: Boolean): Boolean = !backgroundKeepAlive
+
+    fun shouldUseStickyService(backgroundKeepAlive: Boolean): Boolean = backgroundKeepAlive
+
+    fun shouldPauseCloud5gForLan(
+        hasWifiTransport: Boolean,
+        lanWsConnected: Boolean,
+    ): Boolean = hasWifiTransport && lanWsConnected
+
+    fun isNetworkCompletelyOffline(
+        hasWifiTransport: Boolean,
+        hasCellularTransport: Boolean,
+        activeNetworkHandle: Long,
+    ): Boolean = !hasWifiTransport && !hasCellularTransport && activeNetworkHandle == 0L
+
+    fun shouldIgnoreStaleNetworkLost(
+        lostHandle: Long,
+        newHandle: Long,
+        prevActiveHandle: Long,
+    ): Boolean = newHandle != 0L && newHandle == prevActiveHandle && lostHandle != newHandle
+
+    fun shouldSuppressNativeNotificationInForeground(
+        isAppForeground: Boolean,
+        hasRealtimeListeners: Boolean,
+    ): Boolean = isAppForeground && hasRealtimeListeners
+
+    fun isLoopbackHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+    }
+
+    fun isLocalBridgeFileUrl(rawUrl: String?, localBridgePort: Int): Boolean {
+        if (rawUrl.isNullOrBlank() || localBridgePort <= 0) return false
+        return try {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme != "http") return false
+            if (uri.host != "127.0.0.1" || uri.port != localBridgePort) return false
+            val path = uri.rawPath.orEmpty()
+            (path.startsWith("/api/v1/files/") && path.length > "/api/v1/files/".length) ||
+                (path.startsWith("/api/v1/bundles/") && path.length > "/api/v1/bundles/".length)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun extractQueryToken(rawUrl: String?): String {
+        if (rawUrl.isNullOrBlank()) return ""
+        return try {
+            val rawQuery = URI(rawUrl.trim()).rawQuery ?: return ""
+            for (pair in rawQuery.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val key = URLDecoder.decode(pair.substring(0, eq), "UTF-8").trim()
+                if (key.equals("token", ignoreCase = true)) {
+                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
+                }
+            }
+            ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun stripTokenQueryParam(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        val hashIdx = trimmed.indexOf('#')
+        val withoutFrag = if (hashIdx >= 0) trimmed.substring(0, hashIdx) else trimmed
+        val frag = if (hashIdx >= 0) trimmed.substring(hashIdx) else ""
+        val qIdx = withoutFrag.indexOf('?')
+        if (qIdx < 0) return trimmed
+        val base = withoutFrag.substring(0, qIdx)
+        val rawQuery = withoutFrag.substring(qIdx + 1)
+        val kept = rawQuery.split('&').filter { pair ->
+            if (pair.isEmpty()) return@filter false
+            val eq = pair.indexOf('=')
+            val keyRaw = if (eq >= 0) pair.substring(0, eq) else pair
+            val key = try {
+                URLDecoder.decode(keyRaw, "UTF-8").trim()
+            } catch (_: Exception) {
+                keyRaw.trim()
+            }
+            !key.equals("token", ignoreCase = true)
+        }
+        return if (kept.isEmpty()) "$base$frag" else "$base?${kept.joinToString("&")}$frag"
+    }
+
+    fun resolveDownloadFileName(
+        contentDisposition: String?,
+        urlPath: String?,
+        mimeType: String? = null,
+    ): String {
+        val rawCandidate = extractFilenameFromDisposition(contentDisposition)
+            ?: extractFilenameFromUrlPath(urlPath)
+            ?: "catlink_download"
+        val cleaned = sanitizeFileName(rawCandidate).ifBlank { "catlink_download" }
+        if (cleaned.contains('.')) return cleaned
+        val ext = guessExtensionForMime(mimeType)
+        return if (ext.isNotEmpty()) "$cleaned.$ext" else cleaned
+    }
+
+    private fun extractFilenameFromDisposition(cd: String?): String? {
+        if (cd.isNullOrBlank()) return null
+        val extMatch = Regex("filename\\*\\s*=\\s*(?:UTF-8''|utf-8'')?\"?([^;\"\\r\\n]+)\"?", RegexOption.IGNORE_CASE)
+            .find(cd)
+        if (extMatch != null) {
+            val raw = extMatch.groupValues[1].trim()
+            val decoded = try {
+                URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+            } catch (_: Exception) {
+                raw
+            }
+            if (decoded.isNotBlank()) return decoded
+        }
+        val plainMatch = Regex("filename\\s*=\\s*(?:\"([^\"]+)\"|([^;\\r\\n]+))", RegexOption.IGNORE_CASE)
+            .find(cd)
+        if (plainMatch != null) {
+            val raw = plainMatch.groupValues[1].ifBlank { plainMatch.groupValues[2] }.trim()
+            if (raw.isNotBlank()) return raw
+        }
+        return null
+    }
+
+    private fun extractFilenameFromUrlPath(urlPath: String?): String? {
+        if (urlPath.isNullOrBlank()) return null
+        val seg = urlPath.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
+        if (seg.isBlank()) return null
+        return try {
+            URLDecoder.decode(seg.replace("+", "%2B"), "UTF-8").trim().ifBlank { null }
+        } catch (_: Exception) {
+            seg.trim().ifBlank { null }
+        }
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val stripped = raw
+            .replace('\\', '_')
+            .replace('/', '_')
+            .replace("..", "_")
+            .replace(Regex("[\\u0000-\\u001F\\u007F:*?\"<>|]"), "_")
+            .trim()
+            .trim('.')
+        return if (stripped.length > 120) stripped.take(120) else stripped
+    }
+
+    private fun guessExtensionForMime(mimeType: String?): String {
+        val clean = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return when (clean) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "application/pdf" -> "pdf"
+            "text/plain" -> "txt"
+            "application/zip" -> "zip"
+            "audio/mpeg" -> "mp3"
+            "audio/mp4", "audio/m4a" -> "m4a"
+            "audio/ogg" -> "ogg"
+            "video/mp4" -> "mp4"
+            else -> ""
+        }
+    }
+
+    fun isSupportedPairingUri(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+        return PAIRING_URI_REGEX.matches(trimmed)
+    }
+
+    fun isValidSoundStyle(raw: String?): Boolean {
+        val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return clean in VALID_SOUND_STYLES
+    }
+
+    fun normalizeSoundStyle(raw: String?): String {
+        val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return if (clean in VALID_SOUND_STYLES) clean else DEFAULT_SOUND_STYLE
+    }
+
+    fun channelIdForSoundStyle(style: String?): String = when (normalizeSoundStyle(style)) {
+        SOUND_STYLE_BUBBLE -> CHANNEL_MESSAGES_BUBBLE
+        SOUND_STYLE_CHIME -> CHANNEL_MESSAGES_CHIME
+        SOUND_STYLE_SYSTEM -> CHANNEL_MESSAGES_SYSTEM
+        else -> CHANNEL_MESSAGES_CLASSIC
+    }
+
+    fun computeViewportInsets(
+        sysTopPx: Int,
+        sysBottomPx: Int,
+        imeBottomPx: Int,
+        imeReportedVisible: Boolean,
+        density: Float,
+    ): ViewportInsetsState {
+        val safeDensity = if (density.isFinite() && density > 0f) density.toDouble() else 1.0
+        val clampedSysTop = maxOf(0, sysTopPx)
+        val clampedSysBottom = maxOf(0, sysBottomPx)
+        val clampedImeBottom = maxOf(0, imeBottomPx)
+        val imeVisible = imeReportedVisible && clampedImeBottom > 0
+
+        val safeTopDp = ceil(clampedSysTop / safeDensity).toInt()
+        val navBarDp = ceil(clampedSysBottom / safeDensity).toInt()
+        val imeDp = if (imeVisible) ceil(clampedImeBottom / safeDensity).toInt() else 0
+
+        return ViewportInsetsState(
+            safeTopDp = safeTopDp,
+            safeBottomDp = if (imeVisible) 0 else navBarDp,
+            imeBottomDp = imeDp,
+            webViewBottomMarginPx = if (imeVisible) clampedImeBottom else 0,
+            imeVisible = imeVisible,
+        )
+    }
+
+    fun extractFileThumbUploadId(method: String, pathOnly: String): String? {
+        if (!method.equals("PUT", ignoreCase = true)) return null
+        if (pathOnly.contains("..") || pathOnly.contains('\\')) return null
+        val match = THUMB_PUT_PATH_REGEX.matchEntire(pathOnly) ?: return null
+        return match.groupValues[1].ifBlank { null }
+    }
+
+    fun isThumbUploadAllowed(
+        method: String,
+        pathOnly: String,
+        contentLength: Long,
+        isJsonContent: Boolean = false,
+    ): Boolean {
+        if (extractFileThumbUploadId(method, pathOnly) == null) return false
+        val maxAllowed = if (isJsonContent) MAX_THUMB_JSON_BODY_BYTES else MAX_THUMB_UPLOAD_BYTES
+        return contentLength in 1L..maxAllowed
+    }
+
+    fun buildThumbRpcPayloadJson(
+        rawBytes: ByteArray,
+        contentTypeHeader: String,
+        explicitMimeHeader: String = "",
+    ): String? {
+        if (rawBytes.isEmpty()) return null
+        val isJson = contentTypeHeader.lowercase(Locale.ROOT).contains("application/json")
+        if (isJson) {
+            if (rawBytes.size.toLong() > MAX_THUMB_JSON_BODY_BYTES) return null
+            return String(rawBytes, Charsets.UTF_8)
+        }
+        if (rawBytes.size.toLong() > MAX_THUMB_UPLOAD_BYTES) return null
+        val mime = explicitMimeHeader.trim()
+            .ifBlank { contentTypeHeader.substringBefore(';').trim() }
+            .ifBlank { "image/webp" }
+        return JSONObject()
+            .put("data_b64", Base64.getEncoder().encodeToString(rawBytes))
+            .put("mime_type", mime)
+            .toString()
+    }
+
+    fun normalizeFileVariant(query: Map<String, String>): String? {
+        val raw = query["variant"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return if (raw == "thumb") "thumb" else null
+    }
+
+    fun buildExportBundleRequestBody(
+        nodeId: String,
+        receiverPeer: String,
+        query: Map<String, String>,
+        inlineMaxBytes: Int,
+    ): JSONObject {
+        val reqBody = JSONObject()
+            .put("node_id", nodeId)
+            .put("receiver_peer", receiverPeer)
+            .put("inline_max_bytes", inlineMaxBytes)
+        if (normalizeFileVariant(query) == "thumb") {
+            reqBody.put("variant", "thumb")
+        }
+        return reqBody
+    }
+
+    fun buildExportBundleRpcQuery(query: Map<String, String>): Map<String, String> =
+        if (normalizeFileVariant(query) == "thumb") mapOf("variant" to "thumb") else emptyMap()
+
+    fun shouldSkipLanWebSocket(
+        hasWifiTransport: Boolean,
+        hasCellularTransport: Boolean,
+        hasCloud5gConfigured: Boolean = true,
+    ): Boolean = hasCloud5gConfigured && !hasWifiTransport && hasCellularTransport
+
+    fun selectBridgeRoute(
+        hasWifiTransport: Boolean,
+        hasCellularTransport: Boolean,
+        lanWsConnected: Boolean,
+        cloud5gConnected: Boolean,
+        hasHttpEndpoints: Boolean,
+        hasCloudRpcEndpoints: Boolean,
+    ): TransportRouteDecision {
+        // Without Wi-Fi, route directly to cloud 5G endpoints whenever available
+        if (!hasWifiTransport && hasCloudRpcEndpoints) {
+            return TransportRouteDecision.CLOUD_5G
+        }
+        // On Wi-Fi with LAN WebSocket online, prefer direct LAN HTTP
+        if (hasWifiTransport && lanWsConnected && hasHttpEndpoints) {
+            return TransportRouteDecision.LAN_HTTP
+        }
+        // When LAN is offline but 5G cloud tunnel is online, route via 5G
+        if (!lanWsConnected && cloud5gConnected && hasCloudRpcEndpoints) {
+            return TransportRouteDecision.CLOUD_5G
+        }
+        // Fallback while connecting on Wi-Fi or non-cellular networks
+        if (hasHttpEndpoints && !shouldSkipLanWebSocket(hasWifiTransport, hasCellularTransport, hasCloudRpcEndpoints)) {
+            return TransportRouteDecision.LAN_HTTP
+        }
+        if (hasCloudRpcEndpoints) {
+            return TransportRouteDecision.CLOUD_5G
+        }
+        if (hasHttpEndpoints) {
+            return TransportRouteDecision.LAN_HTTP
+        }
+        return TransportRouteDecision.NONE
+    }
+
+    fun redactSensitiveText(raw: String?, preserveNewlines: Boolean = false): String {
+        if (raw.isNullOrEmpty()) return ""
+        var s = PAIRING_URI_SECRET_REGEX.replace(raw, "catlink://[REDACTED]")
+        s = BEARER_TOKEN_REGEX.replace(s, "Bearer [REDACTED]")
+        s = QUERY_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]" }
+        s = JSON_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]${m.groupValues[2]}" }
+        s = KV_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]" }
+        if (!preserveNewlines) {
+            s = s.replace('\r', ' ')
+                .replace('\n', ' ')
+                .replace('\u0000', ' ')
+                .trim()
+            if (s.length > MAX_DIAG_LINE_LEN) {
+                s = s.substring(0, MAX_DIAG_LINE_LEN - 3) + "..."
+            }
+        } else {
+            s = s.replace('\u0000', ' ')
+        }
+        return s
+    }
+
+    fun truncateUtf8Tail(
+        bytes: ByteArray,
+        maxBytes: Int = DIAG_LOG_MAX_BYTES,
+        keepTailBytes: Int = DIAG_LOG_KEEP_BYTES,
+    ): ByteArray {
+        if (maxBytes <= 0) return ByteArray(0)
+        if (bytes.size <= maxBytes) return bytes
+        val targetKeep = keepTailBytes.coerceIn(1, maxBytes)
+        var start = (bytes.size - targetKeep).coerceAtLeast(0)
+        // Advance past any UTF-8 continuation byte (10xxxxxx) so we never split a multi-byte character
+        while (start < bytes.size && (bytes[start].toInt() and 0xC0) == 0x80) {
+            start++
+        }
+        // Align to the next newline within a small lookahead window for clean log lines
+        val maxLookahead = minOf(bytes.size, start + 512)
+        var newlineIdx = -1
+        for (i in start until maxLookahead) {
+            if (bytes[i] == '\n'.code.toByte()) {
+                newlineIdx = i
+                break
+            }
+        }
+        if (newlineIdx >= start && newlineIdx + 1 < bytes.size && (bytes.size - (newlineIdx + 1)) >= targetKeep / 2) {
+            start = newlineIdx + 1
+        }
+        return if (start >= bytes.size) ByteArray(0) else bytes.copyOfRange(start, bytes.size)
+    }
+
+    fun truncateUtf8Head(text: String, maxBytes: Int = CRASH_LOG_MAX_BYTES): String {
+        if (maxBytes <= 0 || text.isEmpty()) return ""
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return text
+        val suffix = "\n...(truncated)"
+        val suffixBytes = suffix.toByteArray(Charsets.UTF_8)
+        val budget = maxBytes - suffixBytes.size
+        if (budget <= 0) {
+            var end = maxBytes
+            if (end < bytes.size && (bytes[end].toInt() and 0xC0) == 0x80) {
+                while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) {
+                    end--
+                }
+            }
+            return String(bytes, 0, end, Charsets.UTF_8)
+        }
+        var end = budget
+        if (end < bytes.size && (bytes[end].toInt() and 0xC0) == 0x80) {
+            while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) {
+                end--
+            }
+        }
+        return String(bytes, 0, end, Charsets.UTF_8) + suffix
+    }
+
+    fun buildDiagnosticReportJson(
+        deviceId: String,
+        appVersion: String,
+        versionCode: Int,
+        sdkInt: Int,
+        model: String,
+        reason: String,
+        hasPendingCrash: Boolean,
+        crashTrace: String,
+        logs: String,
+        maxReportBytes: Int = DIAG_REPORT_MAX_BYTES,
+    ): String {
+        val cleanReason = redactSensitiveText(reason, preserveNewlines = false).ifBlank { "manual" }
+        var cleanCrash = truncateUtf8Head(
+            redactSensitiveText(crashTrace, preserveNewlines = true),
+            CRASH_LOG_MAX_BYTES,
+        )
+        val rawRedactedLogs = redactSensitiveText(logs, preserveNewlines = true).toByteArray(Charsets.UTF_8)
+        var cleanLogs = String(
+            truncateUtf8Tail(rawRedactedLogs, DIAG_LOG_MAX_BYTES, DIAG_LOG_MAX_BYTES),
+            Charsets.UTF_8,
+        )
+
+        fun render(crashVal: String, logsVal: String): String = JSONObject()
+            .put("device_id", deviceId)
+            .put("platform", "android")
+            .put("app_version", appVersion)
+            .put("version_code", versionCode)
+            .put("sdk", sdkInt)
+            .put("model", model)
+            .put("reason", cleanReason)
+            .put("has_pending_crash", hasPendingCrash)
+            .put("crash_trace", crashVal)
+            .put("logs", logsVal)
+            .toString()
+
+        var rendered = render(cleanCrash, cleanLogs)
+        var renderedSize = rendered.toByteArray(Charsets.UTF_8).size
+        var attempts = 0
+        while (renderedSize > maxReportBytes && attempts < 10) {
+            val overflow = renderedSize - maxReportBytes
+            if (cleanLogs.isNotEmpty()) {
+                val logBytes = cleanLogs.toByteArray(Charsets.UTF_8)
+                val nextBudget = (logBytes.size - overflow - 1024).coerceAtLeast(0)
+                cleanLogs = if (nextBudget == 0) {
+                    ""
+                } else {
+                    String(truncateUtf8Tail(logBytes, nextBudget, nextBudget), Charsets.UTF_8)
+                }
+            } else if (cleanCrash.isNotEmpty()) {
+                val crashBytes = cleanCrash.toByteArray(Charsets.UTF_8)
+                val nextBudget = (crashBytes.size - overflow - 512).coerceAtLeast(0)
+                cleanCrash = if (nextBudget == 0) "" else truncateUtf8Head(cleanCrash, nextBudget)
+            } else {
+                break
+            }
+            rendered = render(cleanCrash, cleanLogs)
+            renderedSize = rendered.toByteArray(Charsets.UTF_8).size
+            attempts++
+        }
+        return rendered
+    }
+}

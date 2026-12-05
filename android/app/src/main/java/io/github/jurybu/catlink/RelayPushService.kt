@@ -8,6 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -21,6 +26,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicInteger
 
 class RelayPushService : Service() {
@@ -34,16 +40,27 @@ class RelayPushService : Service() {
     @Volatile private var lanWsConnected = false
     @Volatile private var cloud5gConnected = false
     private var activeEndpointIndex = 0
-    private var backoffMs = 2000L
+    private var backoffMs = 1000L
     private var isDestroyedFlag = false
     private val notifCounter = AtomicInteger(2000)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var activeNetworkHandle: Long = 0L
+    @Volatile private var lastLanLabel: String = ""
+    @Volatile private var lastCloud5gLabel: String = ""
+    @Volatile private var lastOfflineReason: String = "已启动 · 等待连线"
+    @Volatile private var lastTransitionKey: String = ""
+    @Volatile private var lastTransitionAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
+        CatLinkDiagLogger.init(this)
         val startupCutoffMs = System.currentTimeMillis()
         cleanupOrphanedTempFilesAsync(startupCutoffMs)
         store = RelayConfigStore(this)
         ensureChannels()
+        probeInitialNetworkState()
+        registerNetworkMonitor()
 
         localBridge = LocalHttpProxyBridge(
             endpointProvider = { resolveBridgeEndpoint() },
@@ -53,50 +70,351 @@ class RelayPushService : Service() {
             tempDirProvider = { applicationContext.cacheDir },
         ).also {
             localBridgePort = it.start()
+            CatLinkDiagLogger.log("INFO", "PushSvc", "Service created, localBridgePort=$localBridgePort")
             dispatchEventToUi("""{"type":"bridge_ready","data":{"port":$localBridgePort}}""")
         }
 
         startAsForeground("已启动 · 等待连线")
+        syncStatusSnapshot("已启动 · 等待连线")
         reconnectSoon(200L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        CatLinkDiagLogger.log("INFO", "PushSvc", "onStartCommand action=${action ?: "<null>"}")
+        when (action) {
             ACTION_RELOAD_CONFIG -> {
+                mainHandler.removeCallbacks(pauseCloud5gRunnable)
                 clearClientCache()
                 activeEndpointIndex = 0
-                backoffMs = 2000L
+                backoffMs = 1000L
                 closeActiveWs()
                 stopCloud5g()
+                lastOfflineReason = "正在加载新配置..."
+                syncStatusSnapshot(lastOfflineReason)
+                updateServiceStatus(lastOfflineReason)
+                replayStatusToUi()
                 reconnectSoon(150L)
             }
+            ACTION_FORCE_RECONNECT -> {
+                val reason = intent?.getStringExtra(EXTRA_RECONNECT_REASON)?.ifBlank { "force_reconnect" }
+                    ?: "force_reconnect"
+                CatLinkDiagLogger.log("INFO", "PushSvc", "ACTION_FORCE_RECONNECT reason=$reason")
+                mainHandler.removeCallbacks(pauseCloud5gRunnable)
+                probeInitialNetworkState()
+                clearClientCache()
+                activeEndpointIndex = 0
+                backoffMs = 1000L
+                closeActiveWs()
+                val existing5g = cloud5gTransport
+                if (existing5g != null) {
+                    cloud5gConnected = false
+                    existing5g.forceReconnect(reason)
+                }
+                lastOfflineReason = "正在重新连线..."
+                syncStatusSnapshot(lastOfflineReason)
+                updateServiceStatus(lastOfflineReason)
+                replayStatusToUi()
+                reconnectSoon(150L)
+            }
+            ACTION_ENSURE_CHANNELS -> {
+                ensureChannels()
+            }
+            ACTION_SYNC_KEEP_ALIVE -> {
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "PushSvc",
+                    "Synced keep-alive policy: backgroundKeepAlive=${store.loadBackgroundKeepAlive()}"
+                )
+            }
             ACTION_STOP -> {
-                stopSelf()
+                shutdownGracefully("user_stop")
                 return START_NOT_STICKY
             }
+            null -> {
+                // Re-invoked while running (e.g., Activity resumed/recreated): replay live state and kick if offline
+                replayStatusToUi()
+                if (!lanWsConnected && !cloud5gConnected) {
+                    probeInitialNetworkState()
+                    if (!CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                        backoffMs = 1000L
+                        cloud5gTransport?.forceReconnect("service_resume")
+                        reconnectSoon(150L)
+                    }
+                }
+            }
         }
-        return START_STICKY
+        return if (CatLinkNativeHelpers.shouldUseStickyService(store.loadBackgroundKeepAlive())) {
+            START_STICKY
+        } else {
+            START_NOT_STICKY
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val keepAlive = store.loadBackgroundKeepAlive()
+        CatLinkDiagLogger.log("INFO", "PushSvc", "onTaskRemoved backgroundKeepAlive=$keepAlive")
+        if (CatLinkNativeHelpers.shouldShutdownOnTaskRemoved(keepAlive)) {
+            shutdownGracefully("task_removed")
+        }
+    }
+
+    private fun shutdownGracefully(reason: String) {
+        if (isDestroyedFlag) return
+        isDestroyedFlag = true
+        CatLinkDiagLogger.log("INFO", "PushSvc", "shutdownGracefully reason=$reason")
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        mainHandler.removeCallbacksAndMessages(null)
+        unregisterNetworkMonitor()
+        closeActiveWs()
+        stopCloud5g()
+        clearClientCache()
+        try {
+            localBridge?.stop()
+        } catch (_: Exception) {
+        }
+        localBridge = null
+        localBridgePort = 0
+        snapshotConnected = false
+        snapshotLanConnected = false
+        snapshotCloud5gConnected = false
+        snapshotMode = "offline"
+        snapshotLabel = "后台服务已停止"
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIF_ID_SERVICE)
+        } catch (_: Exception) {
+        }
+        stopSelf()
     }
 
     override fun onDestroy() {
         isDestroyedFlag = true
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterNetworkMonitor()
         closeActiveWs()
         stopCloud5g()
         clearClientCache()
         localBridge?.stop()
+        localBridge = null
         localBridgePort = 0
+        snapshotConnected = false
+        snapshotLanConnected = false
+        snapshotCloud5gConnected = false
+        snapshotMode = "offline"
+        snapshotLabel = "后台服务已停止"
+        CatLinkDiagLogger.log("INFO", "PushSvc", "Service destroyed")
         super.onDestroy()
+    }
+
+    private fun onAppForegroundChanged(foreground: Boolean) {
+        val powerSave = !foreground
+        cloud5gTransport?.setPowerSaveMode(powerSave)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun resolveBridgeEndpoint(): RelayEndpoint? {
-        if (!lanWsConnected && cloud5gConnected) {
-            val cloudEp = store.loadConnectionConfig().cloudRpcEndpoints().firstOrNull()
-            if (cloudEp != null) return cloudEp
+    private fun probeInitialNetworkState() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val active = cm.activeNetwork
+            val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+            activeNetworkHandle = active?.networkHandle ?: 0L
+            hasWifiTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            hasCellularTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+            CatLinkDiagLogger.log(
+                "INFO",
+                "NetMon",
+                "Network probe: handle=$activeNetworkHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+            )
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "NetMon", "Network probe failed: ${t.javaClass.simpleName}: ${t.message}")
         }
-        return currentHttpEndpoint() ?: currentEndpoint()
+    }
+
+    private fun registerNetworkMonitor() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = network.networkHandle
+                    val prevHandle = activeNetworkHandle
+                    val caps = try {
+                        cm.getNetworkCapabilities(network)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val prevWifi = hasWifiTransport
+                    if (caps != null) {
+                        hasWifiTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        hasCellularTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    }
+                    val wifiFlipped = caps != null && hasWifiTransport != prevWifi
+                    val handleChanged = prevHandle != 0L && prevHandle != handle
+                    activeNetworkHandle = handle
+                    CatLinkDiagLogger.log(
+                        "INFO",
+                        "NetMon",
+                        "onAvailable handle=$handle prev=$prevHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                    )
+                    if (handleChanged || wifiFlipped || (!lanWsConnected && !cloud5gConnected)) {
+                        handleNetworkTransition("net_available")
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    val lostHandle = network.networkHandle
+                    val prevActiveHandle = activeNetworkHandle
+                    val currentActive = try {
+                        cm.activeNetwork
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val currentCaps = try {
+                        if (currentActive != null) cm.getNetworkCapabilities(currentActive) else null
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val newHandle = currentActive?.networkHandle ?: 0L
+                    hasWifiTransport = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    hasCellularTransport = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+                    activeNetworkHandle = newHandle
+                    if (CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(lostHandle, newHandle, prevActiveHandle)) {
+                        CatLinkDiagLogger.log(
+                            "INFO",
+                            "NetMon",
+                            "onLost ignored stale network lost=$lostHandle activeNow=$newHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                        )
+                        return
+                    }
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "NetMon",
+                        "onLost lost=$lostHandle activeNow=$newHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                    )
+                    handleNetworkTransition("net_lost")
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    val handle = network.networkHandle
+                    val prevHandle = activeNetworkHandle
+                    val prevWifi = hasWifiTransport
+                    val prevCell = hasCellularTransport
+                    val newWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    val newCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    hasWifiTransport = newWifi
+                    hasCellularTransport = newCell
+                    activeNetworkHandle = handle
+                    val handleChanged = prevHandle != 0L && prevHandle != handle
+                    val wifiFlipped = newWifi != prevWifi
+                    if (handleChanged || wifiFlipped) {
+                        CatLinkDiagLogger.log(
+                            "INFO",
+                            "NetMon",
+                            "onCapabilitiesChanged handle=$handle wifi=$prevWifi->$newWifi cell=$prevCell->$newCell"
+                        )
+                        handleNetworkTransition(if (wifiFlipped) "wifi_changed_$newWifi" else "net_handle_changed")
+                    } else if (newCell != prevCell) {
+                        CatLinkDiagLogger.log(
+                            "INFO",
+                            "NetMon",
+                            "onCapabilitiesChanged cell=$prevCell->$newCell wifi=$newWifi"
+                        )
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "NetMon", "registerDefaultNetworkCallback failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "NetMon", "unregisterNetworkCallback failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun handleNetworkTransition(reason: String) {
+        mainHandler.post {
+            if (isDestroyedFlag) return@post
+            val now = System.currentTimeMillis()
+            val key = "$hasWifiTransport|$hasCellularTransport|$activeNetworkHandle"
+            if (reason != "net_lost" && key == lastTransitionKey && now - lastTransitionAtMs < 350L) {
+                return@post
+            }
+            lastTransitionKey = key
+            lastTransitionAtMs = now
+            mainHandler.removeCallbacks(pauseCloud5gRunnable)
+            CatLinkDiagLogger.log(
+                "INFO",
+                "NetMon",
+                "handleNetworkTransition reason=$reason wifi=$hasWifiTransport cell=$hasCellularTransport handle=$activeNetworkHandle"
+            )
+            if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                mainHandler.removeCallbacks(connectRunnable)
+                closeActiveWs()
+                stopCloud5g()
+                clearClientCache()
+                lastOfflineReason = "当前无网络连接，恢复后自动重连"
+                syncStatusSnapshot(lastOfflineReason)
+                updateServiceStatus(lastOfflineReason)
+                dispatchEventToUi(buildNativeStatusEventJson(reasonOverride = "no_network"))
+                CatLinkDiagLogger.log("INFO", "NetMon", "Completely offline; paused reconnect loops until onAvailable")
+                return@post
+            }
+            cloud5gConnected = false
+            cloud5gTransport?.forceReconnect(reason)
+            closeActiveWs()
+            clearClientCache()
+            backoffMs = 1000L
+            lastOfflineReason = "网络切换，正在重连..."
+            syncStatusSnapshot(lastOfflineReason)
+            updateServiceStatus(lastOfflineReason)
+            dispatchEventToUi(buildNativeStatusEventJson())
+            if (hasWifiTransport) {
+                activeEndpointIndex = 0
+                reconnectSoon(250L)
+            } else {
+                reconnectSoon(250L)
+            }
+        }
+    }
+
+    private fun resolveBridgeEndpoint(): RelayEndpoint? {
+        val cfg = store.loadConnectionConfig()
+        val httpList = cfg.httpEndpoints()
+        val cloudList = cfg.cloudRpcEndpoints()
+        return when (
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = hasWifiTransport,
+                hasCellularTransport = hasCellularTransport,
+                lanWsConnected = lanWsConnected,
+                cloud5gConnected = cloud5gConnected,
+                hasHttpEndpoints = httpList.isNotEmpty(),
+                hasCloudRpcEndpoints = cloudList.isNotEmpty(),
+            )
+        ) {
+            CatLinkNativeHelpers.TransportRouteDecision.CLOUD_5G -> cloudList.firstOrNull()
+            CatLinkNativeHelpers.TransportRouteDecision.LAN_HTTP -> currentHttpEndpoint() ?: currentEndpoint()
+            CatLinkNativeHelpers.TransportRouteDecision.NONE -> null
+        }
     }
 
     private fun cleanupOrphanedTempFilesAsync(cutoffMs: Long) {
@@ -149,15 +467,23 @@ class RelayPushService : Service() {
     }
 
     private fun clearClientCache() {
-        for (client in clientCache.values) {
-            try {
-                client.dispatcher.cancelAll()
-                client.connectionPool.evictAll()
-                client.dispatcher.executorService.shutdown()
-            } catch (_: Exception) {
-            }
+        val old = ArrayList<OkHttpClient>()
+        val keys = clientCache.keys.toList()
+        for (k in keys) {
+            clientCache.remove(k)?.let { old.add(it) }
         }
-        clientCache.clear()
+        if (old.isEmpty()) return
+        Thread({
+            for (client in old) {
+                try {
+                    client.dispatcher.cancelAll()
+                    client.connectionPool.evictAll()
+                } catch (_: Exception) {
+                }
+            }
+        }, "catlink-okhttp-cleanup").apply {
+            isDaemon = true
+        }.start()
     }
 
     private fun getOrCreateClient(ep: RelayEndpoint): OkHttpClient {
@@ -166,24 +492,11 @@ class RelayPushService : Service() {
     }
 
     private fun ensureChannels() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val serviceCh = NotificationChannel(
-            CHANNEL_SERVICE,
-            getString(R.string.notif_channel_service),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            setShowBadge(false)
+        try {
+            ensureNotificationChannels(this)
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "PushSvc", "ensureChannels failed: ${t.javaClass.simpleName}: ${t.message}")
         }
-        val msgCh = NotificationChannel(
-            CHANNEL_MESSAGES,
-            getString(R.string.notif_channel_messages),
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            enableVibration(true)
-            setShowBadge(true)
-        }
-        nm.createNotificationChannel(serviceCh)
-        nm.createNotificationChannel(msgCh)
     }
 
     private fun buildServiceNotification(statusText: String): Notification {
@@ -196,6 +509,15 @@ class RelayPushService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val stopIntent = Intent(this, RelayPushService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            101,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_notif_catlink)
             .setContentTitle("猫猫连线 CatLink")
@@ -203,21 +525,57 @@ class RelayPushService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
+            .addAction(0, "断开退出", stopPi)
             .build()
     }
 
     private fun startAsForeground(statusText: String) {
-        val notif = buildServiceNotification(statusText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID_SERVICE, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID_SERVICE, notif)
+        try {
+            val notif = buildServiceNotification(statusText)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID_SERVICE, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID_SERVICE, notif)
+            }
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("ERROR", "PushSvc", "startAsForeground failed: ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
     private fun updateServiceStatus(statusText: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID_SERVICE, buildServiceNotification(statusText))
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID_SERVICE, buildServiceNotification(statusText))
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "PushSvc", "updateServiceStatus failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun syncStatusSnapshot(fallbackOfflineText: String? = null) {
+        if (!fallbackOfflineText.isNullOrBlank()) {
+            lastOfflineReason = fallbackOfflineText
+        }
+        val lanOk = lanWsConnected
+        val c5gOk = cloud5gConnected
+        snapshotLanConnected = lanOk
+        snapshotCloud5gConnected = c5gOk
+        when {
+            lanOk -> {
+                snapshotConnected = true
+                snapshotMode = "lan"
+                snapshotLabel = lastLanLabel.ifBlank { "局域网直连" }
+            }
+            c5gOk -> {
+                snapshotConnected = true
+                snapshotMode = "cloud_5g"
+                snapshotLabel = lastCloud5gLabel.ifBlank { "双云 5G 加密直连" }
+            }
+            else -> {
+                snapshotConnected = false
+                snapshotMode = "offline"
+                snapshotLabel = lastOfflineReason.ifBlank { "正在重连..." }
+            }
+        }
     }
 
     private fun closeActiveWs() {
@@ -237,18 +595,28 @@ class RelayPushService : Service() {
 
     private val connectRunnable = Runnable { connectWebSocket() }
 
-    private fun connectWebSocket() {
-        if (isDestroyedFlag) return
-        val cfg = store.loadConnectionConfig()
-        if (cfg.endpoints.isEmpty() || cfg.authToken.isBlank()) {
-            updateServiceStatus("待配对 · 请粘贴配对串或填入网关")
-            dispatchEventToUi("""{"type":"native_status","data":{"connected":false,"reason":"not_configured"}}""")
-            return
+    private val pauseCloud5gRunnable = Runnable {
+        if (isDestroyedFlag) return@Runnable
+        if (CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected) && cloud5gTransport != null) {
+            CatLinkDiagLogger.log("INFO", "PushSvc", "LAN WS stable on Wi-Fi; pausing redundant 5G tunnel to save battery")
+            stopCloud5g()
+            syncStatusSnapshot()
+            dispatchEventToUi(buildNativeStatusEventJson())
         }
+    }
 
-        // Start 5G dual-cloud TCP 443 encrypted transport with full node list for automatic failover
+    private fun ensureCloud5gStarted(cfg: ConnectionConfig): Boolean {
+        if (isDestroyedFlag) return false
         val cloudNodes = cfg.cloudRpcEndpoints()
-        if (cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank() && cloud5gTransport == null) {
+        val hasCloud5gConfigured = cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank()
+        if (!hasCloud5gConfigured) return false
+        if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+            return false
+        }
+        if (CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
+            return true
+        }
+        if (cloud5gTransport == null) {
             var createdRef: CloudRelay5gTransport? = null
             val transport = CloudRelay5gTransport(
                 endpoints = cloudNodes,
@@ -264,16 +632,74 @@ class RelayPushService : Service() {
                 onConnectionState = { isOk, detail ->
                     if (createdRef != null && cloud5gTransport === createdRef) {
                         cloud5gConnected = isOk
+                        if (isOk) {
+                            lastCloud5gLabel = detail
+                        } else {
+                            lastOfflineReason = detail
+                        }
+                        syncStatusSnapshot(if (isOk) null else detail)
                         if (!lanWsConnected) {
                             updateServiceStatus(if (isOk) "已连线 · $detail" else detail)
-                            dispatchEventToUi("""{"type":"native_status","data":{"connected":$isOk,"label":${JSONObject.quote(detail)}}}""")
+                            dispatchEventToUi(buildNativeStatusEventJson())
                         }
                     }
                 }
             )
+            transport.backgroundPowerSave = !isAppForeground
             createdRef = transport
             cloud5gTransport = transport
             transport.start()
+        }
+        return true
+    }
+
+    private fun connectWebSocket() {
+        if (isDestroyedFlag) return
+        val cfg = store.loadConnectionConfig()
+        if (cfg.endpoints.isEmpty() || cfg.authToken.isBlank()) {
+            lastOfflineReason = "待配对 · 请粘贴配对串或填入网关"
+            syncStatusSnapshot(lastOfflineReason)
+            updateServiceStatus(lastOfflineReason)
+            dispatchEventToUi(buildNativeStatusEventJson(reasonOverride = "not_configured"))
+            return
+        }
+
+        if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+            probeInitialNetworkState()
+            if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                mainHandler.removeCallbacks(connectRunnable)
+                mainHandler.removeCallbacks(pauseCloud5gRunnable)
+                closeActiveWs()
+                stopCloud5g()
+                lastOfflineReason = "当前无网络连接，恢复后自动重连"
+                syncStatusSnapshot(lastOfflineReason)
+                updateServiceStatus(lastOfflineReason)
+                dispatchEventToUi(buildNativeStatusEventJson(reasonOverride = "no_network"))
+                CatLinkDiagLogger.log("INFO", "PushSvc", "No active network; skipping reconnect until onAvailable")
+                return
+            }
+        }
+
+        // Start 5G dual-cloud TCP 443 encrypted transport unless LAN WS is already stably online on Wi-Fi
+        val cloudNodes = cfg.cloudRpcEndpoints()
+        val hasCloud5gConfigured = cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank()
+        if (hasCloud5gConfigured && !CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
+            ensureCloud5gStarted(cfg)
+        }
+
+        // Pure cellular 5G optimization: skip LAN WebSocket probing when Wi-Fi is off and 5G is configured
+        if (CatLinkNativeHelpers.shouldSkipLanWebSocket(hasWifiTransport, hasCellularTransport, hasCloud5gConfigured)) {
+            mainHandler.removeCallbacks(pauseCloud5gRunnable)
+            closeActiveWs()
+            CatLinkDiagLogger.log("INFO", "PushSvc", "Pure cellular mode: skipping LAN WebSocket, using 5G transport")
+            syncStatusSnapshot(if (cloud5gConnected) null else "纯流量模式 · 正在连接双云 5G...")
+            if (cloud5gConnected) {
+                updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "双云 5G 加密直连" }}")
+            } else {
+                updateServiceStatus("纯流量模式 · 正在连接双云 5G...")
+            }
+            dispatchEventToUi(buildNativeStatusEventJson())
+            return
         }
 
         val ep = currentHttpEndpoint()
@@ -281,62 +707,119 @@ class RelayPushService : Service() {
             return
         }
 
+        // Avoid leaking an older WebSocket instance before opening a fresh one
+        closeActiveWs()
+
         val wsBase = ep.url
             .replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "wss://")
             .replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "ws://")
             .trimEnd('/')
         val wsUrl = "$wsBase/api/v1/ws"
 
-        val req = Request.Builder()
-            .url(wsUrl)
-            .header("Authorization", "Bearer ${cfg.authToken}")
-            .build()
+        try {
+            val req = Request.Builder()
+                .url(wsUrl)
+                .header("Authorization", "Bearer ${cfg.authToken}")
+                .build()
 
-        if (!cloud5gConnected) {
-            updateServiceStatus("正在连接 ${ep.label.ifBlank { "云阵列" }}...")
+            if (!cloud5gConnected) {
+                val connectingText = "正在连接 ${ep.label.ifBlank { "云阵列" }}..."
+                syncStatusSnapshot(connectingText)
+                updateServiceStatus(connectingText)
+            }
+            activeWs = getOrCreateClient(ep).newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (activeWs !== webSocket) return
+                    lanWsConnected = true
+                    backoffMs = 1000L
+                    val label = ep.label.ifBlank { "双云阵列" }
+                    lastLanLabel = label
+                    CatLinkDiagLogger.log("INFO", "LanWS", "Connected label=$label")
+                    syncStatusSnapshot()
+                    updateServiceStatus("已连线 · $label 实时守护中")
+                    dispatchEventToUi(buildNativeStatusEventJson(extraEndpoint = ep.url))
+                    if (CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected) && cloud5gTransport != null) {
+                        mainHandler.removeCallbacks(pauseCloud5gRunnable)
+                        mainHandler.postDelayed(pauseCloud5gRunnable, 1500L)
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (activeWs !== webSocket) return
+                    dispatchEventToUi(text)
+                    maybeNotifyIncoming(text)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (activeWs !== webSocket) return
+                    mainHandler.removeCallbacks(pauseCloud5gRunnable)
+                    activeWs = null
+                    lanWsConnected = false
+                    CatLinkDiagLogger.log("WARN", "LanWS", "Closed code=$code reason=$reason")
+                    scheduleFailoverReconnect("连接已断开 ($code)")
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (activeWs !== webSocket) return
+                    mainHandler.removeCallbacks(pauseCloud5gRunnable)
+                    activeWs = null
+                    lanWsConnected = false
+                    CatLinkDiagLogger.log("WARN", "LanWS", "Failure: ${t.javaClass.simpleName}: ${t.message ?: "network"}")
+                    scheduleFailoverReconnect("重试中 · ${t.message ?: "网络波动"}")
+                }
+            })
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            activeWs = null
+            lanWsConnected = false
+            CatLinkDiagLogger.log("WARN", "LanWS", "newWebSocket failed: ${t.javaClass.simpleName}: ${t.message ?: "init_error"}")
+            scheduleFailoverReconnect("重试中 · ${t.message ?: "连接初始化失败"}")
         }
-        activeWs = getOrCreateClient(ep).newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (activeWs !== webSocket) return
-                lanWsConnected = true
-                backoffMs = 2000L
-                val label = ep.label.ifBlank { "双云阵列" }
-                updateServiceStatus("已连线 · $label 实时守护中")
-                dispatchEventToUi("""{"type":"native_status","data":{"connected":true,"endpoint":${JSONObject.quote(ep.url)},"label":${JSONObject.quote(label)}}}""")
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (activeWs !== webSocket) return
-                dispatchEventToUi(text)
-                maybeNotifyIncoming(text)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWs !== webSocket) return
-                activeWs = null
-                lanWsConnected = false
-                scheduleFailoverReconnect("连接已断开 ($code)")
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (activeWs !== webSocket) return
-                activeWs = null
-                lanWsConnected = false
-                scheduleFailoverReconnect("重试中 · ${t.message ?: "网络波动"}")
-            }
-        })
     }
 
     private fun scheduleFailoverReconnect(statusText: String) {
         if (isDestroyedFlag) return
-        val httpList = store.loadConnectionConfig().httpEndpoints()
+        mainHandler.removeCallbacks(pauseCloud5gRunnable)
+        if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+            probeInitialNetworkState()
+            if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                mainHandler.removeCallbacks(connectRunnable)
+                stopCloud5g()
+                lastOfflineReason = "当前无网络连接，恢复后自动重连"
+                syncStatusSnapshot(lastOfflineReason)
+                updateServiceStatus(lastOfflineReason)
+                dispatchEventToUi(buildNativeStatusEventJson(reasonOverride = "no_network"))
+                CatLinkDiagLogger.log("INFO", "PushSvc", "Offline during failover; waiting for onAvailable")
+                return
+            }
+        }
+        val cfg = store.loadConnectionConfig()
+        val hasCloud5gConfigured = cfg.cloudRpcEndpoints().isNotEmpty() && cfg.clusterSecret.isNotBlank()
+        // Immediately revive paused 5G tunnel when LAN WS drops so messaging never stalls
+        if (hasCloud5gConfigured && cloud5gTransport == null) {
+            CatLinkDiagLogger.log("INFO", "PushSvc", "LAN WS offline; reviving 5G dual-cloud transport immediately")
+            ensureCloud5gStarted(cfg)
+        }
+        if (CatLinkNativeHelpers.shouldSkipLanWebSocket(hasWifiTransport, hasCellularTransport, hasCloud5gConfigured)) {
+            syncStatusSnapshot(if (cloud5gConnected) null else "纯流量模式 · 等待 5G 通道...")
+            if (!cloud5gConnected) {
+                updateServiceStatus(snapshotLabel)
+                dispatchEventToUi(buildNativeStatusEventJson())
+            }
+            return
+        }
+        val httpList = cfg.httpEndpoints()
         if (httpList.size > 1) {
             activeEndpointIndex = (activeEndpointIndex + 1) % httpList.size
         }
+        syncStatusSnapshot(if (cloud5gConnected) null else statusText)
         // Never overwrite an active 5G dual-cloud connection with offline status when away from home LAN
         if (!cloud5gConnected) {
             updateServiceStatus(statusText)
-            dispatchEventToUi("""{"type":"native_status","data":{"connected":false,"reason":${JSONObject.quote(statusText)}}}""")
+            dispatchEventToUi(buildNativeStatusEventJson())
+        } else {
+            updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "双云 5G 加密直连" }}")
+            dispatchEventToUi(buildNativeStatusEventJson())
         }
         val delay = backoffMs
         backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
@@ -344,6 +827,9 @@ class RelayPushService : Service() {
     }
 
     private fun maybeNotifyIncoming(rawJson: String) {
+        if (CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(isAppForeground, realtimeListeners.isNotEmpty())) {
+            return
+        }
         val cfg = store.loadConnectionConfig()
         if (!cfg.notificationsEnabled) return
         try {
@@ -360,22 +846,12 @@ class RelayPushService : Service() {
             if (entityId.isNotEmpty() && cfg.mutedEntities.contains(entityId)) return
             if (isAppForeground && activeEntityInUi == entityId) return
 
-            // Respect owner's global DND, per-conversation 4-tier notify mode, and lock-screen preview privacy
-            var showPreview = true
-            try {
-                val uiPrefsRaw = store.loadUiPrefs()
-                if (uiPrefsRaw.isNotBlank()) {
-                    val uiPrefs = JSONObject(uiPrefsRaw)
-                    if (uiPrefs.optString("global_notify_mode", "normal") == "dnd") return
-                    showPreview = uiPrefs.optBoolean("show_notif_preview", true)
-                    val modesObj = uiPrefs.optJSONObject("entity_notify_modes")
-                    if (modesObj != null && entityId.isNotEmpty()) {
-                        val mode = modesObj.optString(entityId, "notify")
-                        if (mode != "notify") return
-                    }
-                }
-            } catch (_: Exception) {
-            }
+            // Read lightweight cached notification preferences without parsing multi-MB wallpaper ui_prefs JSON
+            val lightPrefs = store.loadLightNotifyPrefs()
+            if (lightPrefs.globalNotifyMode == "dnd") return
+            val showPreview = lightPrefs.showPreview
+            if (entityId.isNotEmpty() && lightPrefs.entityNotifyModeFor(entityId) != "notify") return
+            val soundEnabled = lightPrefs.soundEnabled
 
             val senderObj = data.optJSONObject("sender_display")
             val senderTitle = senderObj?.optString("title", "")?.ifBlank { fromPeer } ?: fromPeer
@@ -402,39 +878,118 @@ class RelayPushService : Service() {
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val notif = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+            val channelId = CatLinkNativeHelpers.channelIdForSoundStyle(store.loadSoundStyle())
+            val builder = NotificationCompat.Builder(this, channelId)
                 .setSmallIcon(R.drawable.ic_notif_catlink)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (soundEnabled) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
-                .build()
+            if (!soundEnabled) {
+                builder.setSilent(true)
+            }
+            val notif = builder.build()
 
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(notifCounter.incrementAndGet(), notif)
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "PushSvc", "maybeNotifyIncoming failed: ${t.javaClass.simpleName}")
         }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        CatLinkDiagLogger.log("WARN", "PushSvc", "Foreground service onTimeout startId=$startId fgsType=$fgsType")
         updateServiceStatus("后台保活已达系统配额，下次唤醒自动重连")
         stopSelf(startId)
     }
 
     private fun dispatchEventToUi(rawJson: String) {
-        onRealtimeEvent?.invoke(rawJson)
+        emitToListeners(rawJson)
     }
 
     companion object {
         const val ACTION_RELOAD_CONFIG = "io.github.jurybu.catlink.RELOAD_CONFIG"
+        const val ACTION_FORCE_RECONNECT = "io.github.jurybu.catlink.FORCE_RECONNECT"
+        const val ACTION_ENSURE_CHANNELS = "io.github.jurybu.catlink.ENSURE_CHANNELS"
+        const val ACTION_SYNC_KEEP_ALIVE = "io.github.jurybu.catlink.SYNC_KEEP_ALIVE"
         const val ACTION_STOP = "io.github.jurybu.catlink.STOP"
         const val EXTRA_TARGET_ENTITY = "target_entity"
+        const val EXTRA_RECONNECT_REASON = "reconnect_reason"
 
         private const val CHANNEL_SERVICE = "catlink_service"
-        private const val CHANNEL_MESSAGES = "catlink_messages"
         private const val NOTIF_ID_SERVICE = 1001
+
+        fun ensureNotificationChannels(context: Context) {
+            val appCtx = context.applicationContext
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+            // Remove legacy v1 channel so Android 8+ does not keep stale cached default sound
+            try {
+                nm.deleteNotificationChannel(CatLinkNativeHelpers.LEGACY_CHANNEL_MESSAGES)
+            } catch (_: Exception) {
+            }
+
+            val serviceCh = NotificationChannel(
+                CHANNEL_SERVICE,
+                appCtx.getString(R.string.notif_channel_service),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                setShowBadge(false)
+            }
+
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
+            fun buildCustomSoundChannel(channelId: String, nameResId: Int, rawResId: Int): NotificationChannel {
+                val soundUri = Uri.parse("android.resource://${appCtx.packageName}/$rawResId")
+                return NotificationChannel(
+                    channelId,
+                    appCtx.getString(nameResId),
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    enableVibration(true)
+                    setShowBadge(true)
+                    setSound(soundUri, audioAttrs)
+                }
+            }
+
+            val classicCh = buildCustomSoundChannel(
+                CatLinkNativeHelpers.CHANNEL_MESSAGES_CLASSIC,
+                R.string.notif_channel_msg_classic,
+                R.raw.catlink_ding_classic,
+            )
+            val bubbleCh = buildCustomSoundChannel(
+                CatLinkNativeHelpers.CHANNEL_MESSAGES_BUBBLE,
+                R.string.notif_channel_msg_bubble,
+                R.raw.catlink_bubble,
+            )
+            val chimeCh = buildCustomSoundChannel(
+                CatLinkNativeHelpers.CHANNEL_MESSAGES_CHIME,
+                R.string.notif_channel_msg_chime,
+                R.raw.catlink_chime,
+            )
+            val systemCh = NotificationChannel(
+                CatLinkNativeHelpers.CHANNEL_MESSAGES_SYSTEM,
+                appCtx.getString(R.string.notif_channel_msg_system),
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                enableVibration(true)
+                setShowBadge(true)
+            }
+
+            nm.createNotificationChannel(serviceCh)
+            nm.createNotificationChannel(classicCh)
+            nm.createNotificationChannel(bubbleCh)
+            nm.createNotificationChannel(chimeCh)
+            nm.createNotificationChannel(systemCh)
+        }
+
+        @Volatile
+        private var activeInstance: RelayPushService? = null
 
         @Volatile
         var localBridgePort: Int = 0
@@ -442,10 +997,99 @@ class RelayPushService : Service() {
         @Volatile
         var isAppForeground: Boolean = false
 
+        fun setAppForegroundState(@Suppress("UNUSED_PARAMETER") context: Context, foreground: Boolean) {
+            isAppForeground = foreground
+            activeInstance?.onAppForegroundChanged(foreground)
+        }
+
         @Volatile
         var activeEntityInUi: String = ""
 
         @Volatile
-        var onRealtimeEvent: ((String) -> Unit)? = null
+        var hasWifiTransport: Boolean = false
+
+        @Volatile
+        var hasCellularTransport: Boolean = false
+
+        @Volatile
+        private var snapshotConnected: Boolean = false
+
+        @Volatile
+        private var snapshotMode: String = "offline"
+
+        @Volatile
+        private var snapshotLabel: String = "初始化中..."
+
+        @Volatile
+        private var snapshotLanConnected: Boolean = false
+
+        @Volatile
+        private var snapshotCloud5gConnected: Boolean = false
+
+        private val realtimeListeners = CopyOnWriteArraySet<(String) -> Unit>()
+
+        fun registerRealtimeListener(listener: (String) -> Unit) {
+            realtimeListeners.add(listener)
+        }
+
+        fun unregisterRealtimeListener(listener: (String) -> Unit) {
+            realtimeListeners.remove(listener)
+        }
+
+        fun getConnectionStateJson(): String {
+            return JSONObject()
+                .put("connected", snapshotConnected)
+                .put("mode", snapshotMode)
+                .put("label", snapshotLabel)
+                .put("local_bridge_port", localBridgePort)
+                .put("lan_connected", snapshotLanConnected)
+                .put("cloud_5g_connected", snapshotCloud5gConnected)
+                .put("has_wifi", hasWifiTransport)
+                .put("has_cellular", hasCellularTransport)
+                .put("has_pending_crash", CatLinkDiagLogger.hasPendingCrash())
+                .toString()
+        }
+
+        fun replayStatusToUi() {
+            val port = localBridgePort
+            if (port > 0) {
+                emitToListeners("""{"type":"bridge_ready","data":{"port":$port}}""")
+            }
+            emitToListeners(buildNativeStatusEventJson())
+        }
+
+        private fun buildNativeStatusEventJson(
+            extraEndpoint: String? = null,
+            reasonOverride: String? = null,
+        ): String {
+            val connected = snapshotConnected
+            val label = snapshotLabel
+            val data = JSONObject()
+                .put("connected", connected)
+                .put("mode", snapshotMode)
+                .put("label", label)
+                .put("reason", reasonOverride ?: if (connected) "" else label)
+                .put("lan_connected", snapshotLanConnected)
+                .put("cloud_5g_connected", snapshotCloud5gConnected)
+                .put("has_wifi", hasWifiTransport)
+                .put("has_cellular", hasCellularTransport)
+            if (!extraEndpoint.isNullOrBlank()) {
+                data.put("endpoint", extraEndpoint)
+            }
+            return JSONObject()
+                .put("type", "native_status")
+                .put("data", data)
+                .toString()
+        }
+
+        private fun emitToListeners(rawJson: String) {
+            for (listener in realtimeListeners) {
+                try {
+                    listener.invoke(rawJson)
+                } catch (t: Throwable) {
+                    CatLinkDiagLogger.log("WARN", "PushSvc", "Realtime listener threw: ${t.javaClass.simpleName}")
+                }
+            }
+        }
     }
 }

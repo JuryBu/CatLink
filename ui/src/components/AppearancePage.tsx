@@ -1,5 +1,6 @@
 import {
   Camera,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -23,6 +24,7 @@ import {
   DEFAULT_THEME_SCHEDULE,
   type BackendStorageStats,
   type DirectoryEntity,
+  type PageWallpaperSlot,
   type ResolvedTheme,
   type ThemeMode,
   type UiPersonalization,
@@ -34,13 +36,13 @@ import {
   getFriendlyDisplayTitle,
 } from "../utils/entityHelpers";
 import {
-  compressImageFileToWallpaperDataUrl,
   estimateLocalStorageFootprintBytes,
   sanitizeRasterImageDataUrl,
 } from "../utils/storageBudget";
 import { formatBeijingClock, formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { LivePreviewSandbox } from "./LivePreviewSandbox";
+import { WallpaperCropModal } from "./WallpaperCropModal";
 
 export interface AppearancePageProps {
   personalization: UiPersonalization;
@@ -57,6 +59,27 @@ interface PendingAvatarCrop {
   targetLabel: string;
   file: File;
 }
+
+type WallpaperTargetKind = "global" | PageWallpaperSlot;
+
+interface PendingWallpaperCrop {
+  target: WallpaperTargetKind;
+  title: string;
+  previewMode: "chat" | "list" | "settings";
+  file: File;
+}
+
+const PAGE_WALLPAPER_SLOTS: Array<{
+  slot: PageWallpaperSlot;
+  label: string;
+  desc: string;
+  previewMode: "chat" | "list" | "settings";
+}> = [
+  { slot: "messages", label: "消息列表页", desc: "主会话列表与左侧栏背景", previewMode: "list" },
+  { slot: "chat", label: "聊天窗口页", desc: "默认对话与交流板聊天背景", previewMode: "chat" },
+  { slot: "contacts", label: "通讯录页", desc: "全机对话目录与通讯录背景", previewMode: "list" },
+  { slot: "settings", label: "设置与外观页", desc: "设置中心、外观与设备页背景", previewMode: "settings" },
+];
 
 const STYLE_PRESETS: Array<{
   id: string;
@@ -219,13 +242,18 @@ export function AppearancePage({
   const [tip, setTip] = useState<string | null>(null);
   const [avatarSearch, setAvatarSearch] = useState("");
   const [pendingCrop, setPendingCrop] = useState<PendingAvatarCrop | null>(null);
+  const [pendingWallpaperCrop, setPendingWallpaperCrop] = useState<PendingWallpaperCrop | null>(null);
   const [mobilePreviewOpen, setMobilePreviewOpen] = useState(true);
   const [mobilePreviewSticky, setMobilePreviewSticky] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
 
   const pendingTargetRef = useRef<{ id: string; label: string }>({ id: "__owner__", label: "我的头像" });
-  const globalInput = useRef<HTMLInputElement | null>(null);
-  const listInput = useRef<HTMLInputElement | null>(null);
+  const pendingWallpaperTargetRef = useRef<{
+    target: WallpaperTargetKind;
+    title: string;
+    previewMode: "chat" | "list" | "settings";
+  }>({ target: "global", title: "调整全屏通用壁纸", previewMode: "chat" });
+  const wallpaperInput = useRef<HTMLInputElement | null>(null);
   const avatarInput = useRef<HTMLInputElement | null>(null);
 
   const filteredEntities = useMemo(() => {
@@ -277,33 +305,86 @@ export function AppearancePage({
     setPendingCrop(null);
   };
 
-  const pickWallpaper = (kind: "global" | "list") => {
-    if (kind === "global") globalInput.current?.click();
-    else listInput.current?.click();
+  const pickWallpaper = (
+    target: WallpaperTargetKind,
+    title: string,
+    previewMode: "chat" | "list" | "settings"
+  ) => {
+    pendingWallpaperTargetRef.current = { target, title, previewMode };
+    wallpaperInput.current?.click();
   };
 
-  const onWallpaperFileSelected = async (
-    e: ChangeEvent<HTMLInputElement>,
-    kind: "global" | "list"
-  ) => {
+  const onWallpaperFileSelected = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    try {
-      const res = await compressImageFileToWallpaperDataUrl(file);
-      if (kind === "global") {
-        onUpdate({
-          wallpaper_preset: "custom",
-          custom_wallpaper_data_url: res.dataUrl,
-          custom_wallpaper_name: file.name,
-        });
-      } else {
-        onUpdate({ list_wallpaper_data_url: res.dataUrl });
-      }
-      setTip(`已高清压缩壁纸（${res.width}×${res.height}，仅占 ${formatBytes(res.approxBytes)}）`);
-    } catch (err) {
-      setTip(err instanceof Error ? err.message : "壁纸导入失败");
+    const meta = pendingWallpaperTargetRef.current;
+    setPendingWallpaperCrop({
+      target: meta.target,
+      title: meta.title,
+      previewMode: meta.previewMode,
+      file,
+    });
+  };
+
+  const handleWallpaperCropConfirm = (res: {
+    dataUrl: string;
+    approxBytes: number;
+    width: number;
+    height: number;
+  }) => {
+    if (!pendingWallpaperCrop) return;
+    const { target, file } = pendingWallpaperCrop;
+    if (target === "global") {
+      onUpdate({
+        wallpaper_preset: "custom",
+        custom_wallpaper_data_url: res.dataUrl,
+        custom_wallpaper_name: file.name,
+      });
+      setTip(`已应用裁剪后的全屏壁纸（${res.width}×${res.height}，仅占 ${formatBytes(res.approxBytes)}）`);
+    } else {
+      const nextPages = { ...(personalization.page_wallpapers || {}), [target]: res.dataUrl };
+      onUpdate({
+        page_wallpapers: nextPages,
+        ...(target === "messages" ? { list_wallpaper_data_url: res.dataUrl } : {}),
+      });
+      const slotName = PAGE_WALLPAPER_SLOTS.find((s) => s.slot === target)?.label || "页面";
+      setTip(`已更新「${slotName}」独立壁纸（${res.width}×${res.height}，仅占 ${formatBytes(res.approxBytes)}）`);
     }
+    setPendingWallpaperCrop(null);
+  };
+
+  const clearPageWallpaper = (slot: PageWallpaperSlot) => {
+    const nextPages = { ...(personalization.page_wallpapers || {}) };
+    delete nextPages[slot];
+    onUpdate({
+      page_wallpapers: nextPages,
+      ...(slot === "messages" ? { list_wallpaper_data_url: null } : {}),
+    });
+    const slotName = PAGE_WALLPAPER_SLOTS.find((s) => s.slot === slot)?.label || "该页面";
+    setTip(`已清除「${slotName}」独立壁纸，恢复跟随全局壁纸`);
+  };
+
+  const applyWallpaperToAllPages = (dataUrl: string, sourceLabel: string) => {
+    onUpdate({
+      wallpaper_preset: "custom",
+      custom_wallpaper_data_url: dataUrl,
+      custom_wallpaper_name: sourceLabel,
+      list_wallpaper_data_url: null,
+      page_wallpapers: {},
+    });
+    setTip(`已将「${sourceLabel}」同步应用为全部页面统一壁纸`);
+  };
+
+  const getCropAspectForTarget = (target: WallpaperTargetKind): number => {
+    if (typeof window === "undefined") return 9 / 19.5;
+    const vw = Math.max(320, window.innerWidth);
+    const vh = Math.max(480, window.innerHeight);
+    if (vw < 768) {
+      return Math.max(0.42, Math.min(0.75, vw / vh));
+    }
+    if (target === "messages") return 0.62;
+    return Math.max(1.0, Math.min(1.85, vw / vh));
   };
 
   const updateScheduleField = (field: "light_start" | "warm_dark_start" | "midnight_start", value: string) => {
@@ -327,7 +408,14 @@ export function AppearancePage({
   );
 
   const safeCustomWallpaperUrl = sanitizeRasterImageDataUrl(personalization.custom_wallpaper_data_url);
-  const safeListWallpaperUrl = sanitizeRasterImageDataUrl(personalization.list_wallpaper_data_url);
+  const pageWallpaperUrls: Record<PageWallpaperSlot, string | null> = {
+    messages: sanitizeRasterImageDataUrl(
+      personalization.page_wallpapers?.messages || personalization.list_wallpaper_data_url
+    ),
+    chat: sanitizeRasterImageDataUrl(personalization.page_wallpapers?.chat),
+    contacts: sanitizeRasterImageDataUrl(personalization.page_wallpapers?.contacts),
+    settings: sanitizeRasterImageDataUrl(personalization.page_wallpapers?.settings),
+  };
   const safeOwnerAvatarUrl = sanitizeRasterImageDataUrl(personalization.owner_avatar_data_url);
 
   const fontScalePct = Math.round(personalization.font_scale * 100);
@@ -336,23 +424,16 @@ export function AppearancePage({
 
   return (
     <main
-      className="flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 pb-28 md:pb-8 min-w-0"
+      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 pb-28 md:pb-8 min-w-0"
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       {/* Hidden File Inputs */}
       <input
-        ref={globalInput}
+        ref={wallpaperInput}
         type="file"
         accept="image/*"
         className="hidden"
-        onChange={(e) => void onWallpaperFileSelected(e, "global")}
-      />
-      <input
-        ref={listInput}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => void onWallpaperFileSelected(e, "list")}
+        onChange={onWallpaperFileSelected}
       />
       <input
         ref={avatarInput}
@@ -373,6 +454,18 @@ export function AppearancePage({
           }
           onConfirm={handleAvatarCropConfirm}
           onCancel={() => setPendingCrop(null)}
+        />
+      )}
+
+      {/* Interactive QQ-Style Wallpaper Move & Zoom Cropper Modal */}
+      {pendingWallpaperCrop && (
+        <WallpaperCropModal
+          file={pendingWallpaperCrop.file}
+          title={pendingWallpaperCrop.title}
+          targetAspect={getCropAspectForTarget(pendingWallpaperCrop.target)}
+          previewMode={pendingWallpaperCrop.previewMode}
+          onConfirm={handleWallpaperCropConfirm}
+          onCancel={() => setPendingWallpaperCrop(null)}
         />
       )}
 
@@ -398,6 +491,7 @@ export function AppearancePage({
                 custom_wallpaper_data_url: null,
                 custom_wallpaper_name: null,
                 list_wallpaper_data_url: null,
+                page_wallpapers: {},
                 floating_chrome: DEFAULT_PERSONALIZATION.floating_chrome,
                 chrome_opacity: DEFAULT_PERSONALIZATION.chrome_opacity,
                 sidebar_opacity: DEFAULT_PERSONALIZATION.sidebar_opacity,
@@ -664,34 +758,30 @@ export function AppearancePage({
               </div>
             </section>
 
-            {/* 2. Wallpaper Studio (Full-bleed + Independent List Wallpaper) */}
-            <section className="glass-panel rounded-[24px] p-4 space-y-3">
+            {/* 2. QQ-Style Interactive Wallpaper Studio (Global + 4-Page Horizontal Swipe Customization) */}
+            <section className="glass-panel rounded-[24px] p-4 space-y-3.5">
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
-                  <ImageIcon className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                  <span>全屏贯通壁纸与列表独立壁纸</span>
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
+                    <ImageIcon className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span>壁纸工坊 · 移动缩放裁剪与分页面独立壁纸</span>
+                  </div>
+                  <p className="text-[11px] mt-0.5 opacity-70">
+                    选图后可像 QQ 一样自由拖拽缩放并叠看气泡/列表效果，支持全屏统一或分页面单独设置
+                  </p>
                 </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => pickWallpaper("global")}
-                    className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
-                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                  >
-                    <ImageIcon className="w-3.5 h-3.5" />
-                    <span>自选全屏壁纸</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => pickWallpaper("list")}
-                    className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Layers className="w-3.5 h-3.5" />
-                    <span>单独换列表壁纸</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => pickWallpaper("global", "调整全屏通用壁纸", "chat")}
+                  className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>自选并裁剪全屏壁纸</span>
+                </button>
               </div>
 
+              {/* Built-in Gradient Swatches */}
               <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                 {WALLPAPER_SWATCHES.map((sw) => {
                   const active = personalization.wallpaper_preset === sw.id;
@@ -714,86 +804,221 @@ export function AppearancePage({
                 })}
               </div>
 
-              {(safeCustomWallpaperUrl || safeListWallpaperUrl) && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                  {safeCustomWallpaperUrl && (
-                    <div
-                      className="p-2.5 rounded-2xl flex items-center justify-between gap-2 min-w-0"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.42)",
-                        border:
-                          personalization.wallpaper_preset === "custom"
-                            ? "1.5px solid var(--accent)"
-                            : "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onUpdate({ wallpaper_preset: "custom" })}
-                        className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
-                      >
-                        <img
-                          src={safeCustomWallpaperUrl}
-                          alt="自定义全屏壁纸"
-                          className="w-10 h-10 rounded-xl object-cover shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-[12px] font-medium truncate">
-                            {personalization.custom_wallpaper_name || "自定义全屏壁纸"}
-                          </div>
-                          <div className="text-[10.5px] opacity-65">
-                            {personalization.wallpaper_preset === "custom" ? "当前正在使用" : "点击恢复启用"}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdate({
-                            wallpaper_preset: "sky-mist",
-                            custom_wallpaper_data_url: null,
-                            custom_wallpaper_name: null,
-                          })
-                        }
-                        className="text-[11px] px-2 py-1 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-                        style={{ background: "rgba(var(--surface-rgb), 0.5)" }}
-                      >
-                        清除
-                      </button>
-                    </div>
-                  )}
-
-                  {safeListWallpaperUrl && (
-                    <div
-                      className="p-2.5 rounded-2xl flex items-center justify-between gap-2 min-w-0"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.42)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <img
-                          src={safeListWallpaperUrl}
-                          alt="列表独立壁纸"
-                          className="w-10 h-10 rounded-xl object-cover shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-[12px] font-medium truncate">侧栏列表独立壁纸</div>
-                          <div className="text-[10.5px] opacity-65">清除即可恢复整屏贯通</div>
-                        </div>
+              {/* Active Global Custom Wallpaper Card */}
+              {safeCustomWallpaperUrl && (
+                <div
+                  className="p-2.5 rounded-2xl flex items-center justify-between gap-2 flex-wrap"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.44)",
+                    border:
+                      personalization.wallpaper_preset === "custom"
+                        ? "1.5px solid var(--accent)"
+                        : "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onUpdate({ wallpaper_preset: "custom" })}
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <img
+                      src={safeCustomWallpaperUrl}
+                      alt="自定义全屏壁纸"
+                      className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold truncate">
+                        {personalization.custom_wallpaper_name || "自定义全屏壁纸"}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onUpdate({ list_wallpaper_data_url: null })}
-                        className="text-[11px] px-2 py-1 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-                        style={{ background: "rgba(var(--surface-rgb), 0.5)" }}
-                      >
-                        恢复贯通
-                      </button>
+                      <div className="text-[10.5px] opacity-70">
+                        {personalization.wallpaper_preset === "custom"
+                          ? "当前全局底图（未单独设图的页面均跟随此图）"
+                          : "点击恢复启用此自定义全屏壁纸"}
+                      </div>
                     </div>
-                  )}
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyWallpaperToAllPages(
+                          safeCustomWallpaperUrl,
+                          personalization.custom_wallpaper_name || "全屏壁纸"
+                        )
+                      }
+                      className="spring-btn text-[11px] px-2.5 py-1 rounded-full font-medium cursor-pointer"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                    >
+                      同步至全部页
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdate({
+                          wallpaper_preset: "sky-mist",
+                          custom_wallpaper_data_url: null,
+                          custom_wallpaper_name: null,
+                        })
+                      }
+                      className="text-[11px] px-2 py-1 rounded-full opacity-75 hover:opacity-100 cursor-pointer"
+                      style={{ background: "rgba(var(--surface-rgb), 0.5)" }}
+                    >
+                      清除
+                    </button>
+                  </div>
                 </div>
               )}
+
+              {/* 4-Page Horizontal Swipe Per-Page Independent Wallpaper Cards (QQ-Style) */}
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                    <span>分页面独立装扮（横滑预览切换）</span>
+                  </span>
+                  <span className="text-[10.5px] opacity-65">单会话专属壁纸可在聊天右上角抽屉设置</span>
+                </div>
+
+                <div className="flex gap-2.5 overflow-x-auto pb-1.5 snap-x snap-mandatory">
+                  {PAGE_WALLPAPER_SLOTS.map(({ slot, label, desc, previewMode }) => {
+                    const customSlotUrl = pageWallpaperUrls[slot];
+                    const effectiveUrl =
+                      customSlotUrl ||
+                      (personalization.wallpaper_preset === "custom" ? safeCustomWallpaperUrl : null);
+                    const fallbackCls = effectiveUrl
+                      ? ""
+                      : `catlink-wp-${personalization.wallpaper_preset === "custom" ? "sky-mist" : personalization.wallpaper_preset}`;
+
+                    return (
+                      <div
+                        key={slot}
+                        className="snap-start shrink-0 w-[168px] sm:w-[180px] rounded-2xl p-2 space-y-2 flex flex-col justify-between"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.44)",
+                          border: customSlotUrl
+                            ? "1.5px solid var(--accent)"
+                            : "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {/* Mini simulated page screen preview */}
+                        <button
+                          type="button"
+                          onClick={() => pickWallpaper(slot, `调整「${label}」独立壁纸`, previewMode)}
+                          className={`relative w-full h-[108px] rounded-xl overflow-hidden text-left cursor-pointer group ${fallbackCls}`}
+                          style={
+                            effectiveUrl
+                              ? {
+                                  backgroundImage: `url("${effectiveUrl}")`,
+                                  backgroundSize: "cover",
+                                  backgroundPosition: "center",
+                                }
+                              : undefined
+                          }
+                          title={`点击更换并裁剪「${label}」壁纸`}
+                        >
+                          <div
+                            className="absolute inset-0 pointer-events-none"
+                            style={{ background: "rgba(var(--dim-color), var(--wallpaper-dim))" }}
+                          />
+                          {/* Mini UI Wireframe Overlay */}
+                          <div className="relative z-10 h-full p-2 flex flex-col justify-between">
+                            <div className="flex items-center justify-between gap-1">
+                              <span
+                                className="px-1.5 py-0.5 rounded-full text-[9px] font-semibold backdrop-blur-md"
+                                style={{
+                                  background: "rgba(var(--surface-rgb), 0.82)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                {label}
+                              </span>
+                              {customSlotUrl && (
+                                <span
+                                  className="w-4 h-4 rounded-full flex items-center justify-center"
+                                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                                >
+                                  <Check className="w-2.5 h-2.5" />
+                                </span>
+                              )}
+                            </div>
+
+                            {previewMode === "chat" ? (
+                              <div className="space-y-1">
+                                <div
+                                  className="w-3/4 h-3.5 rounded-lg"
+                                  style={{ background: "rgba(var(--bubble-in-rgb), 0.85)" }}
+                                />
+                                <div
+                                  className="w-2/3 h-3.5 rounded-lg ml-auto"
+                                  style={{ background: "rgba(var(--bubble-out-rgb), 0.88)" }}
+                                />
+                              </div>
+                            ) : previewMode === "list" ? (
+                              <div className="space-y-1">
+                                <div
+                                  className="w-full h-3.5 rounded-lg"
+                                  style={{ background: "rgba(var(--surface-rgb), 0.78)" }}
+                                />
+                                <div
+                                  className="w-full h-3.5 rounded-lg"
+                                  style={{ background: "rgba(var(--surface-rgb), 0.65)" }}
+                                />
+                              </div>
+                            ) : (
+                              <div
+                                className="w-full h-8 rounded-lg"
+                                style={{ background: "rgba(var(--surface-elevated-rgb), 0.8)" }}
+                              />
+                            )}
+                          </div>
+                          <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-[11px] font-semibold">
+                            点击裁剪换图
+                          </div>
+                        </button>
+
+                        <div className="space-y-1.5">
+                          <div className="px-0.5">
+                            <div className="text-[11.5px] font-semibold truncate">{label}</div>
+                            <div className="text-[10px] opacity-65 truncate">
+                              {customSlotUrl ? "已设独立壁纸" : desc}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => pickWallpaper(slot, `调整「${label}」独立壁纸`, previewMode)}
+                              className="spring-btn flex-1 py-1 px-2 rounded-xl text-[10.5px] font-medium cursor-pointer text-center"
+                              style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                            >
+                              {customSlotUrl ? "重裁更换" : "独立设图"}
+                            </button>
+                            {customSlotUrl && (
+                              <button
+                                type="button"
+                                onClick={() => clearPageWallpaper(slot)}
+                                title="恢复跟随全局壁纸"
+                                className="spring-btn py-1 px-2 rounded-xl text-[10.5px] opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                                style={{ background: "rgba(var(--surface-rgb), 0.55)" }}
+                              >
+                                还原
+                              </button>
+                            )}
+                          </div>
+                          {customSlotUrl && (
+                            <button
+                              type="button"
+                              onClick={() => applyWallpaperToAllPages(customSlotUrl, label)}
+                              className="w-full py-0.5 text-[10px] opacity-75 hover:opacity-100 underline cursor-pointer text-center"
+                            >
+                              设为全部页面统一壁纸
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </section>
 
             {/* 3. 6 Independent Opacity & Glass Sliders + Font Scale Slider */}
@@ -1110,9 +1335,9 @@ export function AppearancePage({
                 <div className="text-[11.5px] mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                   本地配置与壁纸 {formatBytes(storageBytes)} · 内存图片缓存 {formatBytes(imageCacheBytes)}
                   {backendStorage
-                    ? ` · 网关缓存 ${formatBytes(backendCacheBytes)}（7 天环库 ${formatBytes(ringBytes)}）`
+                    ? ` · 网关缓存 ${formatBytes(backendCacheBytes)}（90 天环库 ${formatBytes(ringBytes)}）`
                     : "（全部受 LRU 封顶自动回收）"}
-                  {" · 传输助手独立空间已保护，一键清缓存绝不误删"}
+                  {" · 聊天缩略图与传输助手独立空间已保护，一键清缓存绝不误删"}
                 </div>
               </div>
               <button

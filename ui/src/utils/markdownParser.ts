@@ -1,0 +1,546 @@
+/**
+ * Safe, zero-dependency, linear-time Markdown parser for CatLink chat bubbles.
+ * - Zero dangerouslySetInnerHTML: produces a pure structured AST for React rendering.
+ * - Strict URL protocol allowlist (http/https only; rejects javascript:, data:, vbscript:, file:).
+ * - Strict double-tilde ~~strike~~: never corrupts single tilde `~` in natural prose/ranges.
+ */
+
+export type TableAlign = "left" | "center" | "right" | null;
+
+export type InlineNode =
+  | { type: "text"; text: string }
+  | { type: "code"; text: string }
+  | { type: "bold"; children: InlineNode[] }
+  | { type: "italic"; children: InlineNode[] }
+  | { type: "strike"; children: InlineNode[] }
+  | { type: "link"; label: string; href: string }
+  | { type: "br" };
+
+export type MarkdownBlock =
+  | { type: "heading"; level: 1 | 2 | 3; children: InlineNode[] }
+  | { type: "paragraph"; children: InlineNode[] }
+  | { type: "code"; lang: string; content: string }
+  | { type: "blockquote"; children: InlineNode[] }
+  | { type: "list"; ordered: boolean; start: number; items: InlineNode[][] }
+  | {
+      type: "table";
+      headers: InlineNode[][];
+      alignments: TableAlign[];
+      rows: InlineNode[][][];
+    };
+
+const MAX_INLINE_DEPTH = 4;
+
+/**
+ * Validates that a link target uses strictly http: or https: protocol
+ * after stripping ASCII control characters and surrounding whitespace.
+ */
+export function sanitizeSafeHref(rawHref: string): string | null {
+  if (!rawHref || typeof rawHref !== "string") return null;
+  // Reject embedded ASCII control chars (used to smuggle javascript:\n...)
+  if (/[\u0000-\u001f\u007f]/.test(rawHref)) return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (!/^https?:\/\/[^\s<>"']+$/i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function pushText(nodes: InlineNode[], text: string): void {
+  if (!text) return;
+  const prev = nodes[nodes.length - 1];
+  if (prev && prev.type === "text") {
+    prev.text += text;
+  } else {
+    nodes.push({ type: "text", text });
+  }
+}
+
+function findMatchingBracketEnd(text: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\n") return -1;
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "[") depth += 1;
+    else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingParenEnd(text: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\n") return -1;
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+const TRAILING_URL_PUNCT = new Set([
+  ".",
+  ",",
+  ";",
+  ":",
+  "!",
+  "?",
+  "，",
+  "。",
+  "；",
+  "：",
+  "！",
+  "？",
+  "、",
+  "》",
+  "】",
+  "」",
+  "』",
+  "’",
+  "”",
+  "）",
+]);
+
+function trimBareUrlCandidate(raw: string): string {
+  let s = raw;
+  while (s.length > 0) {
+    const last = s[s.length - 1];
+    if (TRAILING_URL_PUNCT.has(last)) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (s.match(/\(/g) || []).length;
+      const closes = (s.match(/\)/g) || []).length;
+      if (closes > opens) {
+        s = s.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === "]") {
+      const opens = (s.match(/\[/g) || []).length;
+      const closes = (s.match(/\]/g) || []).length;
+      if (closes > opens) {
+        s = s.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return s;
+}
+
+function isUrlBoundaryStopChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code <= 0x20 || code === 0x7f) return true;
+  if (ch === "<" || ch === ">" || ch === '"' || ch === "'" || ch === "`") return true;
+  // Stop before CJK ideographs / fullwidth punctuation commonly typed adjacent to URLs
+  if (code >= 0x2e80) return true;
+  return false;
+}
+
+export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
+  const nodes: InlineNode[] = [];
+  const len = input.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+
+    // 1. Soft line break
+    if (ch === "\n") {
+      nodes.push({ type: "br" });
+      i += 1;
+      continue;
+    }
+
+    // 2. Inline code `...`
+    if (ch === "`") {
+      const closeIdx = input.indexOf("`", i + 1);
+      if (closeIdx > i + 1) {
+        const inner = input.slice(i + 1, closeIdx);
+        if (!inner.includes("\n")) {
+          nodes.push({ type: "code", text: inner });
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      pushText(nodes, ch);
+      i += 1;
+      continue;
+    }
+
+    // 3. Bold **...**
+    if (depth < MAX_INLINE_DEPTH && ch === "*" && input[i + 1] === "*" && input[i + 2] !== "*") {
+      const nextChar = input[i + 2];
+      if (nextChar && !/\s/.test(nextChar)) {
+        let searchFrom = i + 2;
+        let closeIdx = -1;
+        while (searchFrom < len - 1) {
+          const idx = input.indexOf("**", searchFrom);
+          if (idx < 0) break;
+          if (idx > i + 2 && !/\s/.test(input[idx - 1]) && input[idx + 2] !== "*") {
+            closeIdx = idx;
+            break;
+          }
+          searchFrom = idx + 2;
+        }
+        if (closeIdx > i + 2) {
+          const inner = input.slice(i + 2, closeIdx);
+          nodes.push({ type: "bold", children: parseInlineNodes(inner, depth + 1) });
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+      pushText(nodes, "**");
+      i += 2;
+      continue;
+    }
+
+    // 4. Strikethrough ~~...~~ (STRICT double tilde: never triggers on single ~ or ~~~)
+    if (
+      depth < MAX_INLINE_DEPTH &&
+      ch === "~" &&
+      input[i + 1] === "~" &&
+      input[i + 2] !== "~" &&
+      (i === 0 || input[i - 1] !== "~")
+    ) {
+      const nextChar = input[i + 2];
+      if (nextChar && !/\s/.test(nextChar)) {
+        let searchFrom = i + 2;
+        let closeIdx = -1;
+        while (searchFrom < len - 1) {
+          const idx = input.indexOf("~~", searchFrom);
+          if (idx < 0) break;
+          if (
+            idx > i + 2 &&
+            !/\s/.test(input[idx - 1]) &&
+            input[idx - 1] !== "~" &&
+            input[idx + 2] !== "~"
+          ) {
+            closeIdx = idx;
+            break;
+          }
+          searchFrom = idx + 2;
+        }
+        if (closeIdx > i + 2) {
+          const inner = input.slice(i + 2, closeIdx);
+          nodes.push({ type: "strike", children: parseInlineNodes(inner, depth + 1) });
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+      pushText(nodes, "~~");
+      i += 2;
+      continue;
+    }
+
+    // 5. Italic *...* (requires non-space boundaries so `2 * 3 * 4` stays intact)
+    if (depth < MAX_INLINE_DEPTH && ch === "*" && input[i + 1] !== "*") {
+      const nextChar = input[i + 1];
+      if (nextChar && !/\s/.test(nextChar) && nextChar !== "\n") {
+        let closeIdx = -1;
+        for (let j = i + 1; j < len; j++) {
+          if (input[j] === "\n") break;
+          if (input[j] === "*") {
+            if (input[j + 1] === "*") {
+              j += 1;
+              continue;
+            }
+            if (j > i + 1 && !/\s/.test(input[j - 1])) {
+              closeIdx = j;
+              break;
+            }
+          }
+        }
+        if (closeIdx > i + 1) {
+          const inner = input.slice(i + 1, closeIdx);
+          nodes.push({ type: "italic", children: parseInlineNodes(inner, depth + 1) });
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      pushText(nodes, ch);
+      i += 1;
+      continue;
+    }
+
+    // 6. Markdown link [label](href)
+    if (ch === "[") {
+      const closeBracket = findMatchingBracketEnd(input, i);
+      if (closeBracket > i + 1 && input[closeBracket + 1] === "(") {
+        const closeParen = findMatchingParenEnd(input, closeBracket + 1);
+        if (closeParen > closeBracket + 2) {
+          const label = input.slice(i + 1, closeBracket);
+          const rawHref = input.slice(closeBracket + 2, closeParen).trim();
+          const safeHref = sanitizeSafeHref(rawHref);
+          if (safeHref) {
+            nodes.push({ type: "link", label, href: safeHref });
+          } else {
+            // Unsafe protocol (javascript:, data:, vbscript:, etc.) downgraded to inert text
+            pushText(nodes, label);
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+      pushText(nodes, ch);
+      i += 1;
+      continue;
+    }
+
+    // 7. Bare http:// or https:// URL
+    if (
+      (ch === "h" || ch === "H") &&
+      (input.slice(i, i + 8).toLowerCase() === "https://" ||
+        input.slice(i, i + 7).toLowerCase() === "http://")
+    ) {
+      let end = i;
+      while (end < len && !isUrlBoundaryStopChar(input[end])) {
+        end += 1;
+      }
+      const rawCandidate = input.slice(i, end);
+      const trimmedCandidate = trimBareUrlCandidate(rawCandidate);
+      const safeHref = sanitizeSafeHref(trimmedCandidate);
+      if (safeHref) {
+        nodes.push({ type: "link", label: safeHref, href: safeHref });
+        i += trimmedCandidate.length;
+        continue;
+      }
+    }
+
+    // 8. Plain text char
+    pushText(nodes, ch);
+    i += 1;
+  }
+
+  return nodes;
+}
+
+const FENCE_OPEN_RE = /^\s*(`{3,})([^\n`]*)$/;
+const HEADING_RE = /^\s*(#{1,6})\s+(.+?)\s*#*$/;
+const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
+const UL_ITEM_RE = /^\s*[-*+]\s+(.+)$/;
+const OL_ITEM_RE = /^\s*(\d+)\.\s+(.+)$/;
+const TABLE_SEP_MULTI_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+const TABLE_SEP_SINGLE_RE = /^\s*\|\s*:?-{2,}:?\s*\|\s*$/;
+
+function isTableSeparatorLine(line: string): boolean {
+  return TABLE_SEP_MULTI_RE.test(line) || TABLE_SEP_SINGLE_RE.test(line);
+}
+
+function splitTableCells(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let buf = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      buf += "|";
+      i += 1;
+      continue;
+    }
+    if (trimmed[i] === "|") {
+      cells.push(buf.trim());
+      buf = "";
+      continue;
+    }
+    buf += trimmed[i];
+  }
+  cells.push(buf.trim());
+  return cells;
+}
+
+function parseTableAlignments(sepLine: string, colCount: number): TableAlign[] {
+  const raw = splitTableCells(sepLine);
+  const aligns: TableAlign[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const cell = (raw[i] || "").trim();
+    const startsColon = cell.startsWith(":");
+    const endsColon = cell.endsWith(":");
+    if (startsColon && endsColon) aligns.push("center");
+    else if (endsColon) aligns.push("right");
+    else if (startsColon) aligns.push("left");
+    else aligns.push(null);
+  }
+  return aligns;
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false;
+  const headerLine = lines[idx];
+  const sepLine = lines[idx + 1];
+  if (!headerLine.includes("|")) return false;
+  if (!isTableSeparatorLine(sepLine)) return false;
+  return splitTableCells(headerLine).length > 0;
+}
+
+function isBlockBoundaryStart(lines: string[], idx: number): boolean {
+  const line = lines[idx];
+  if (!line.trim()) return true;
+  if (FENCE_OPEN_RE.test(line)) return true;
+  if (HEADING_RE.test(line)) return true;
+  if (BLOCKQUOTE_RE.test(line)) return true;
+  if (UL_ITEM_RE.test(line)) return true;
+  if (OL_ITEM_RE.test(line)) return true;
+  if (isTableStart(lines, idx)) return true;
+  return false;
+}
+
+export function parseMarkdown(raw: string): MarkdownBlock[] {
+  if (!raw) return [];
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Blank line
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // 1. Fenced code block ```lang ... ```
+    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    if (fenceOpen) {
+      const fenceLen = fenceOpen[1].length;
+      const lang = fenceOpen[2].trim().split(/\s+/)[0] || "";
+      const closeRe = new RegExp(`^\\s*\`{${fenceLen},}\\s*$`);
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length && closeRe.test(lines[i])) {
+        i += 1;
+      }
+      blocks.push({
+        type: "code",
+        lang,
+        content: codeLines.join("\n"),
+      });
+      continue;
+    }
+
+    // 2. Heading (# ~ ###, clamping deeper levels to 3 for compact bubbles)
+    const headingMatch = HEADING_RE.exec(line);
+    if (headingMatch) {
+      const level = Math.min(3, headingMatch[1].length) as 1 | 2 | 3;
+      blocks.push({
+        type: "heading",
+        level,
+        children: parseInlineNodes(headingMatch[2].trim()),
+      });
+      i += 1;
+      continue;
+    }
+
+    // 3. Blockquote (> ...)
+    if (BLOCKQUOTE_RE.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const qm = BLOCKQUOTE_RE.exec(lines[i]);
+        if (!qm) break;
+        quoteLines.push(qm[1]);
+        i += 1;
+      }
+      blocks.push({
+        type: "blockquote",
+        children: parseInlineNodes(quoteLines.join("\n")),
+      });
+      continue;
+    }
+
+    // 4. Table
+    if (isTableStart(lines, i)) {
+      const headerCells = splitTableCells(lines[i]);
+      const colCount = headerCells.length;
+      const alignments = parseTableAlignments(lines[i + 1], colCount);
+      const headers = headerCells.map((c) => parseInlineNodes(c));
+      i += 2;
+      const rows: InlineNode[][][] = [];
+      while (i < lines.length) {
+        const rowLine = lines[i];
+        if (!rowLine.trim() || !rowLine.includes("|")) break;
+        if (FENCE_OPEN_RE.test(rowLine) || HEADING_RE.test(rowLine)) break;
+        const rawCells = splitTableCells(rowLine);
+        const row: InlineNode[][] = [];
+        for (let c = 0; c < colCount; c++) {
+          row.push(parseInlineNodes(rawCells[c] ?? ""));
+        }
+        rows.push(row);
+        i += 1;
+      }
+      blocks.push({ type: "table", headers, alignments, rows });
+      continue;
+    }
+
+    // 5. Unordered list (- / * / +)
+    if (UL_ITEM_RE.test(line)) {
+      const items: InlineNode[][] = [];
+      while (i < lines.length) {
+        const um = UL_ITEM_RE.exec(lines[i]);
+        if (!um) break;
+        items.push(parseInlineNodes(um[1].trim()));
+        i += 1;
+      }
+      blocks.push({ type: "list", ordered: false, start: 1, items });
+      continue;
+    }
+
+    // 6. Ordered list (1. / 2. ...)
+    const olFirst = OL_ITEM_RE.exec(line);
+    if (olFirst) {
+      const start = Math.max(1, Number(olFirst[1]) || 1);
+      const items: InlineNode[][] = [];
+      while (i < lines.length) {
+        const om = OL_ITEM_RE.exec(lines[i]);
+        if (!om) break;
+        items.push(parseInlineNodes(om[2].trim()));
+        i += 1;
+      }
+      blocks.push({ type: "list", ordered: true, start, items });
+      continue;
+    }
+
+    // 7. Paragraph (preserves single soft line breaks within paragraph)
+    const paraLines: string[] = [line];
+    i += 1;
+    while (i < lines.length && !isBlockBoundaryStart(lines, i)) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push({
+      type: "paragraph",
+      children: parseInlineNodes(paraLines.join("\n")),
+    });
+  }
+
+  return blocks;
+}

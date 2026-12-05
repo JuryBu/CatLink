@@ -8,6 +8,10 @@ import {
   type UiPersonalization,
 } from "./types";
 import {
+  playNotificationSound,
+  type NotificationSoundPreset,
+} from "../utils/soundEffects";
+import {
   APP_FALLBACK_VERSION,
   isValidSha256Hex,
   normalizeUpdateProgress,
@@ -29,6 +33,17 @@ interface AndroidBridge {
   canInstallPackages?(): boolean;
   startSelfUpdate?(downloadUrl: string, expectedSha256: string, versionTag: string): string;
   resumePendingApkInstall?(): string;
+  readClipboardText?(): string;
+  getNotificationSoundStyle?(): string;
+  setNotificationSoundStyle?(style: string): string;
+  openNotificationChannelSettings?(): void;
+  getConnectionStateJson?(): string;
+  forceReconnect?(reason: string): boolean | string;
+  getDiagnosticReportJson?(reason: string): string;
+  markCrashReportUploaded?(): boolean | void;
+  appendClientLog?(level: string, tag: string, msg: string): void;
+  getBackgroundKeepAlive?(): boolean;
+  setBackgroundKeepAlive?(enabled: boolean): boolean;
 }
 
 declare global {
@@ -36,6 +51,7 @@ declare global {
     __TAURI_INTERNALS__?: unknown;
     CatLinkAndroid?: AndroidBridge;
     __catlinkNativeEvent?: (rawJson: string) => void;
+    __catlinkPendingEvents?: string[];
     __catlinkHandleBack?: () => boolean;
   }
 }
@@ -123,6 +139,8 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
     ...base,
     ...raw,
     theme_schedule: { ...base.theme_schedule, ...(raw.theme_schedule || {}) },
+    page_wallpapers:
+      raw.page_wallpapers && typeof raw.page_wallpapers === "object" ? raw.page_wallpapers : {},
     entity_wallpapers: raw.entity_wallpapers && typeof raw.entity_wallpapers === "object" ? raw.entity_wallpapers : {},
     entity_avatars: raw.entity_avatars && typeof raw.entity_avatars === "object" ? raw.entity_avatars : {},
     entity_aliases: raw.entity_aliases && typeof raw.entity_aliases === "object" ? raw.entity_aliases : {},
@@ -134,6 +152,11 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
     removed_contact_ids: Array.isArray(raw.removed_contact_ids) ? raw.removed_contact_ids : [],
     hidden_from_messages: Array.isArray(raw.hidden_from_messages) ? raw.hidden_from_messages : [],
     custom_stickers: Array.isArray(raw.custom_stickers) ? raw.custom_stickers : [],
+    sound_preset: raw.sound_preset || "classic",
+    custom_sound_data_url:
+      typeof raw.custom_sound_data_url === "string" ? raw.custom_sound_data_url : null,
+    custom_sound_name:
+      typeof raw.custom_sound_name === "string" ? raw.custom_sound_name : null,
     update_mirror_prefix:
       typeof raw.update_mirror_prefix === "string" ? raw.update_mirror_prefix : "",
   };
@@ -336,9 +359,9 @@ export function resumePendingAndroidInstall(): ResumeInstallResult {
   }
   try {
     const raw = window.CatLinkAndroid.resumePendingApkInstall();
-    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; message?: string }) : null;
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; message?: string; error?: string }) : null;
     if (parsed && typeof parsed.ok === "boolean") {
-      return { ok: parsed.ok, message: parsed.message };
+      return { ok: parsed.ok, message: parsed.message || parsed.error };
     }
     return { ok: true };
   } catch (err) {
@@ -423,7 +446,146 @@ export async function loadStoredState(): Promise<StoredAppState> {
   return { connection, personalization };
 }
 
-export async function saveStoredState(state: StoredAppState): Promise<void> {
+export interface AndroidConnectionState {
+  connected: boolean;
+  mode?: string;
+  label: string;
+  reason: string;
+  local_bridge_port?: number;
+  lan_connected?: boolean;
+  cloud_5g_connected?: boolean;
+  has_wifi?: boolean;
+  has_cellular?: boolean;
+  has_pending_crash?: boolean;
+  network_type?: string;
+  updated_at_ms?: number;
+}
+
+export interface AndroidDiagnosticReport {
+  device_id?: string;
+  platform?: string;
+  app_version?: string;
+  version?: string;
+  version_code?: number;
+  sdk?: number;
+  model?: string;
+  reason?: string;
+  connection_state?: AndroidConnectionState;
+  has_pending_crash?: boolean;
+  crash_trace?: string | null;
+  last_crash?: string | null;
+  logs?: string;
+  generated_at_ms?: number;
+}
+
+export function getAndroidConnectionState(): AndroidConnectionState | null {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getConnectionStateJson !== "function") {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getConnectionStateJson();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AndroidConnectionState>;
+    return {
+      connected: Boolean(parsed.connected),
+      mode: typeof parsed.mode === "string" ? parsed.mode : undefined,
+      label: typeof parsed.label === "string" ? parsed.label : "",
+      reason: typeof parsed.reason === "string" ? parsed.reason : "",
+      local_bridge_port: typeof parsed.local_bridge_port === "number" ? parsed.local_bridge_port : undefined,
+      lan_connected: typeof parsed.lan_connected === "boolean" ? parsed.lan_connected : undefined,
+      cloud_5g_connected: typeof parsed.cloud_5g_connected === "boolean" ? parsed.cloud_5g_connected : undefined,
+      has_wifi: typeof parsed.has_wifi === "boolean" ? parsed.has_wifi : undefined,
+      has_cellular: typeof parsed.has_cellular === "boolean" ? parsed.has_cellular : undefined,
+      has_pending_crash: typeof parsed.has_pending_crash === "boolean" ? parsed.has_pending_crash : undefined,
+      network_type:
+        typeof parsed.network_type === "string"
+          ? parsed.network_type
+          : parsed.has_wifi
+            ? "wifi"
+            : parsed.has_cellular
+              ? "cellular"
+              : undefined,
+      updated_at_ms: typeof parsed.updated_at_ms === "number" ? parsed.updated_at_ms : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function forceReconnectAndroidNative(reason = "manual"): boolean {
+  if (detectPlatform() !== "android" || !window.CatLinkAndroid) return false;
+  try {
+    if (typeof window.CatLinkAndroid.forceReconnect === "function") {
+      window.CatLinkAndroid.forceReconnect(reason);
+      return true;
+    }
+    if (lastSavedAndroidConnJson) {
+      window.CatLinkAndroid.saveConnectionConfig(lastSavedAndroidConnJson);
+      return true;
+    }
+  } catch {
+    // ignore native error
+  }
+  return false;
+}
+
+export function getAndroidDiagnosticReport(reason = "manual"): AndroidDiagnosticReport | null {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getDiagnosticReportJson !== "function") {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getDiagnosticReportJson(reason);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AndroidDiagnosticReport;
+    const connState = getAndroidConnectionState();
+    return {
+      ...parsed,
+      version: parsed.app_version || parsed.version,
+      last_crash: parsed.crash_trace || parsed.last_crash || null,
+      connection_state: parsed.connection_state || connState || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function markAndroidCrashReportUploaded(): void {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.markCrashReportUploaded !== "function") {
+    return;
+  }
+  try {
+    window.CatLinkAndroid.markCrashReportUploaded();
+  } catch {
+    // ignore
+  }
+}
+
+export function getAndroidBackgroundKeepAlive(): boolean {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getBackgroundKeepAlive !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.getBackgroundKeepAlive());
+  } catch {
+    return false;
+  }
+}
+
+export function setAndroidBackgroundKeepAlive(enabled: boolean): boolean {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.setBackgroundKeepAlive !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.setBackgroundKeepAlive(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export async function saveStoredState(
+  state: StoredAppState,
+  options?: { forceReconnect?: boolean }
+): Promise<void> {
   const platform = detectPlatform();
   try {
     window.localStorage.setItem(STORAGE_KEY_CONN, JSON.stringify(state.connection));
@@ -435,7 +597,7 @@ export async function saveStoredState(state: StoredAppState): Promise<void> {
   if (platform === "android" && window.CatLinkAndroid) {
     try {
       const nextConnJson = JSON.stringify(state.connection);
-      if (nextConnJson !== lastSavedAndroidConnJson) {
+      if (options?.forceReconnect || nextConnJson !== lastSavedAndroidConnJson) {
         window.CatLinkAndroid.saveConnectionConfig(nextConnJson);
         lastSavedAndroidConnJson = nextConnJson;
       }
@@ -484,6 +646,48 @@ export function syncSystemStatusBar(theme: ResolvedTheme): void {
   }
 }
 
+export async function readNativeClipboardText(): Promise<string> {
+  if (detectPlatform() === "android" && typeof window.CatLinkAndroid?.readClipboardText === "function") {
+    try {
+      const nativeText = window.CatLinkAndroid.readClipboardText();
+      if (typeof nativeText === "string" && nativeText.trim().length > 0) {
+        return nativeText;
+      }
+    } catch {
+      // fall through to Web Clipboard API
+    }
+  }
+  if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+export function syncAndroidNotificationSound(style: string): void {
+  if (detectPlatform() === "android" && typeof window.CatLinkAndroid?.setNotificationSoundStyle === "function") {
+    try {
+      const mapped = style === "custom" ? "classic" : style;
+      window.CatLinkAndroid.setNotificationSoundStyle(mapped);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function openAndroidNotificationSettings(): void {
+  if (detectPlatform() === "android" && typeof window.CatLinkAndroid?.openNotificationChannelSettings === "function") {
+    try {
+      window.CatLinkAndroid.openNotificationChannelSettings();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function notifyActiveEntityToNative(entityId: string): void {
   if (detectPlatform() === "android" && window.CatLinkAndroid) {
     try {
@@ -513,39 +717,10 @@ export async function pushDesktopNotification(title: string, body: string): Prom
   }
 }
 
-let sharedChimeCtx: AudioContext | null = null;
-let lastChimeAtMs = 0;
-
-export function playSoftNotificationChime(): void {
-  if (typeof window === "undefined") return;
-  const nowMs = Date.now();
-  if (nowMs - lastChimeAtMs < 400) return;
-  lastChimeAtMs = nowMs;
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!sharedChimeCtx || sharedChimeCtx.state === "closed") {
-      sharedChimeCtx = new AudioCtx();
-    }
-    if (sharedChimeCtx.state === "suspended") {
-      void sharedChimeCtx.resume();
-    }
-    const now = sharedChimeCtx.currentTime;
-    const osc = sharedChimeCtx.createOscillator();
-    const gain = sharedChimeCtx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(660, now);
-    osc.frequency.exponentialRampToValueAtTime(880, now + 0.08);
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
-    osc.connect(gain);
-    gain.connect(sharedChimeCtx.destination);
-    osc.start(now);
-    osc.stop(now + 0.19);
-  } catch {
-    // ignore autoplay restriction
-  }
+export function playSoftNotificationChime(
+  preset?: NotificationSoundPreset,
+  customDataUrl?: string | null,
+  options?: { bypassThrottle?: boolean }
+): void {
+  playNotificationSound(preset || "classic", customDataUrl || undefined, options);
 }

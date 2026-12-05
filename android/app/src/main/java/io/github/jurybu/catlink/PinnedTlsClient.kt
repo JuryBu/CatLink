@@ -74,9 +74,9 @@ object PinnedTlsClientFactory {
 
     fun buildClient(endpoint: RelayEndpoint): OkHttpClient {
         val builder = OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(120, TimeUnit.SECONDS)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(300, TimeUnit.SECONDS)
+            .writeTimeout(300, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
 
@@ -304,7 +304,21 @@ class LocalHttpProxyBridge(
             }
 
             val isUploadRoute = method == "POST" && (pathOnly == "/api/v1/files/upload" || pathOnly == "/api/v1/uploads")
+            val thumbUploadFileId = extractFileThumbUploadId(method, pathOnly)
             val downloadFileId = extractFileDownloadId(method, pathOnly)
+
+            if (thumbUploadFileId != null) {
+                val isJsonContent = headers["content-type"]?.lowercase(Locale.ROOT)?.contains("application/json") == true
+                if (contentLength <= 0L) {
+                    writeJsonError(output, 400, "Bad Request", "THUMB_INVALID", "缩略图内容不能为空")
+                    return
+                }
+                val maxThumbBytes = if (isJsonContent) MAX_THUMB_JSON_BODY_BYTES else MAX_THUMB_UPLOAD_BYTES
+                if (contentLength > maxThumbBytes) {
+                    writeJsonError(output, 413, "Payload Too Large", "THUMB_TOO_LARGE", "缩略图大小不能超过 128 KiB")
+                    return
+                }
+            }
 
             // 1. Primary 5G dual-cloud mode (cloud_rpc endpoint or no LAN HTTP endpoint)
             if (rpc5g != null && rpc5g.isConnected() && (endpoint == null || endpoint.mode == "cloud_rpc")) {
@@ -315,6 +329,22 @@ class LocalHttpProxyBridge(
                         contentLength = contentLength,
                         headers = headers,
                         queryMap = queryMap,
+                        output = output,
+                    )
+                    return
+                }
+                if (thumbUploadFileId != null) {
+                    val rawBytes = readExact(input, contentLength.toInt())
+                    if (rawBytes.size.toLong() != contentLength) {
+                        writeJsonError(output, 400, "Bad Request", "THUMB_INVALID", "缩略图请求流提前中断")
+                        return
+                    }
+                    handle5gThumbUpload(
+                        rpc5g = rpc5g,
+                        pathOnly = pathOnly,
+                        headers = headers,
+                        queryMap = queryMap,
+                        rawBytes = rawBytes,
                         output = output,
                     )
                     return
@@ -346,27 +376,43 @@ class LocalHttpProxyBridge(
                 writeJsonError(output, 503, "Service Unavailable", "UPSTREAM_UNREACHABLE", "无可用链路")
                 return
             }
+            if (endpoint.mode == "cloud_rpc") {
+                CatLinkDiagLogger.log("WARN", "Proxy", "5G channel not ready (503) for $method $pathOnly")
+                writeJsonError(output, 503, "Service Unavailable", "CLOUD_5G_CONNECTING", "双云 5G 加密通道正在重连，请稍候")
+                return
+            }
 
             // 2. LAN direct streaming mode with zero whole-body ByteArray buffering for large files
             //    and seamless 5G failover if LAN becomes unreachable before response headers are sent.
             val targetUrl = "${endpoint.url.trimEnd('/')}${if (rawPath.startsWith('/')) rawPath else "/$rawPath"}"
-            val reqBuilder = Request.Builder().url(targetUrl)
-
-            headers["authorization"]?.let { reqBuilder.header("Authorization", it) }
-            headers["x-filename"]?.let { reqBuilder.header("X-Filename", it) }
-            headers["x-file-name"]?.let { reqBuilder.header("X-Filename", it) }
-            headers["x-mime-type"]?.let { reqBuilder.header("X-Mime-Type", it) }
-            headers["x-catlink-scope"]?.let { reqBuilder.header("X-CatLink-Scope", it) }
-            headers["range"]?.let { reqBuilder.header("Range", it) }
-            headers["if-none-match"]?.let { reqBuilder.header("If-None-Match", it) }
-
             val contentType = headers["content-type"]?.toMediaTypeOrNull()
             val canFailover5g = rpc5g != null && rpc5g.isConnected()
 
             var stagedUploadFile: File? = null
             var smallBodyBytes: ByteArray? = null
+            var headersSent = false
 
             try {
+                val reqBuilder = try {
+                    Request.Builder().url(targetUrl)
+                } catch (e: IllegalArgumentException) {
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "Proxy",
+                        "Invalid upstream URL for $method $pathOnly: ${e.message ?: "bad_url"}"
+                    )
+                    writeJsonError(output, 400, "Bad Request", "INVALID_UPSTREAM_URL", "无效的网关请求地址")
+                    return
+                }
+
+                headers["authorization"]?.let { reqBuilder.header("Authorization", it) }
+                headers["x-filename"]?.let { reqBuilder.header("X-Filename", it) }
+                headers["x-file-name"]?.let { reqBuilder.header("X-Filename", it) }
+                headers["x-mime-type"]?.let { reqBuilder.header("X-Mime-Type", it) }
+                headers["x-catlink-scope"]?.let { reqBuilder.header("X-CatLink-Scope", it) }
+                headers["range"]?.let { reqBuilder.header("Range", it) }
+                headers["if-none-match"]?.let { reqBuilder.header("If-None-Match", it) }
+
                 when (method) {
                     "GET", "HEAD" -> {
                         reqBuilder.method(method, null)
@@ -409,7 +455,6 @@ class LocalHttpProxyBridge(
                     }
                 }
 
-                var headersSent = false
                 try {
                     clientProvider(endpoint).newCall(reqBuilder.build()).execute().use { resp ->
                         streamOkHttpResponse(output, method, resp) { headersSent = true }
@@ -417,6 +462,11 @@ class LocalHttpProxyBridge(
                 } catch (e: Exception) {
                     if (headersSent) return
                     if (canFailover5g && rpc5g != null) {
+                        CatLinkDiagLogger.log(
+                            "WARN",
+                            "Proxy",
+                            "LAN failed for $method $pathOnly (${e.javaClass.simpleName}: ${e.message ?: "err"}), failover to 5G"
+                        )
                         val stage = stagedUploadFile
                         if (isUploadRoute && stage != null && stage.exists()) {
                             FileInputStream(stage).use { fis ->
@@ -429,6 +479,17 @@ class LocalHttpProxyBridge(
                                     output = output,
                                 )
                             }
+                            return
+                        }
+                        if (thumbUploadFileId != null && smallBodyBytes != null) {
+                            handle5gThumbUpload(
+                                rpc5g = rpc5g,
+                                pathOnly = pathOnly,
+                                headers = headers,
+                                queryMap = queryMap,
+                                rawBytes = smallBodyBytes,
+                                output = output,
+                            )
                             return
                         }
                         if (downloadFileId != null) {
@@ -446,6 +507,13 @@ class LocalHttpProxyBridge(
                             try {
                                 val bodyStr = smallBodyBytes?.let { String(it, Charsets.UTF_8) }
                                 val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr)
+                                if (rpcResp.status >= 500) {
+                                    CatLinkDiagLogger.log(
+                                        "WARN",
+                                        "Proxy",
+                                        "5G failover RPC $method $pathOnly returned HTTP ${rpcResp.status}"
+                                    )
+                                }
                                 writeSimpleResponse(
                                     output,
                                     rpcResp.status,
@@ -454,11 +522,34 @@ class LocalHttpProxyBridge(
                                     rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
                                 )
                                 return
-                            } catch (_: Exception) {
+                            } catch (e5g: Exception) {
+                                CatLinkDiagLogger.log(
+                                    "WARN",
+                                    "Proxy",
+                                    "5G failover RPC failed (502) for $method $pathOnly: ${e5g.javaClass.simpleName}: ${e5g.message ?: "err"}"
+                                )
                             }
                         }
+                    } else {
+                        CatLinkDiagLogger.log(
+                            "WARN",
+                            "Proxy",
+                            "LAN upstream failed (502) for $method $pathOnly: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+                        )
                     }
                     writeJsonError(output, 502, "Bad Gateway", "UPSTREAM_UNREACHABLE", e.message ?: "upstream_error")
+                }
+            } catch (e: Exception) {
+                if (!headersSent) {
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "Proxy",
+                        "LAN request preparation failed (502) for $method $pathOnly: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+                    )
+                    try {
+                        writeJsonError(output, 502, "Bad Gateway", "PROXY_REQUEST_FAILED", e.message ?: "proxy_error")
+                    } catch (_: Exception) {
+                    }
                 }
             } finally {
                 stagedUploadFile?.let { f ->
@@ -512,7 +603,52 @@ class LocalHttpProxyBridge(
                 body = rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
             )
         } catch (e: Exception) {
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Proxy",
+                "5G file upload failed (502) scope=$scope bytes=$contentLength: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+            )
             writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_UPLOAD_FAILED", e.message ?: "5g_upload_error")
+        }
+    }
+
+    private fun handle5gThumbUpload(
+        rpc5g: CloudRelay5gTransport,
+        pathOnly: String,
+        headers: Map<String, String>,
+        queryMap: Map<String, String>,
+        rawBytes: ByteArray,
+        output: OutputStream,
+    ) {
+        if (rawBytes.isEmpty()) {
+            writeJsonError(output, 400, "Bad Request", "THUMB_INVALID", "缩略图内容不能为空")
+            return
+        }
+        val bodyJson = CatLinkNativeHelpers.buildThumbRpcPayloadJson(
+            rawBytes = rawBytes,
+            contentTypeHeader = headers["content-type"].orEmpty(),
+            explicitMimeHeader = headers["x-mime-type"].orEmpty(),
+        )
+        if (bodyJson == null) {
+            writeJsonError(output, 413, "Payload Too Large", "THUMB_TOO_LARGE", "缩略图大小不能超过 128 KiB")
+            return
+        }
+        try {
+            val rpcResp = rpc5g.dispatchRpc("PUT", pathOnly, queryMap, bodyJson)
+            writeSimpleResponse(
+                output = output,
+                status = rpcResp.status,
+                reason = reasonPhrase(rpcResp.status),
+                contentType = "application/json; charset=utf-8",
+                body = rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
+            )
+        } catch (e: Exception) {
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Proxy",
+                "5G thumb upload failed (502) $pathOnly: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+            )
+            writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_THUMB_UPLOAD_FAILED", e.message ?: "5g_thumb_upload_error")
         }
     }
 
@@ -611,6 +747,9 @@ class LocalHttpProxyBridge(
                     "X-Content-Type-Options" to "nosniff",
                     "Accept-Ranges" to "bytes",
                 )
+                if (dl.variant.isNotBlank()) {
+                    baseHeaders.add("X-CatLink-Variant" to dl.variant)
+                }
 
                 val rangeSpec = parseSingleByteRange(headers["range"], totalLength)
                 when (rangeSpec) {
@@ -682,6 +821,11 @@ class LocalHttpProxyBridge(
                 }
             }
         } catch (e: Exception) {
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Proxy",
+                "5G file download failed (502) $method /api/v1/files/$fileId: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+            )
             if (!headersSent) {
                 try {
                     writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_DOWNLOAD_FAILED", e.message ?: "5g_download_error")
@@ -711,6 +855,9 @@ class LocalHttpProxyBridge(
                 null
             }
             val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr)
+            if (rpcResp.status >= 500) {
+                CatLinkDiagLogger.log("WARN", "Proxy", "5G RPC $method $pathOnly returned HTTP ${rpcResp.status}")
+            }
             writeSimpleResponse(
                 output = output,
                 status = rpcResp.status,
@@ -719,6 +866,11 @@ class LocalHttpProxyBridge(
                 body = rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
             )
         } catch (e: Exception) {
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Proxy",
+                "5G RPC failed (502) $method $pathOnly: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+            )
             writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_RPC_FAILED", e.message ?: "rpc_5g_error")
         }
     }
@@ -736,6 +888,7 @@ class LocalHttpProxyBridge(
             resp.header("Accept-Ranges")?.let { add("Accept-Ranges" to it) }
             resp.header("ETag")?.let { add("ETag" to it) }
             resp.header("X-Content-Type-Options")?.let { add("X-Content-Type-Options" to it) }
+            resp.header("X-CatLink-Variant")?.let { add("X-CatLink-Variant" to it) }
         }
         val noBody = requestMethod == "HEAD" || resp.code == 204 || resp.code == 304
         val respBody = resp.body
@@ -946,7 +1099,7 @@ class LocalHttpProxyBridge(
         sb.append("Vary: Origin\r\n")
         sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\r\n")
         sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range, If-None-Match\r\n")
-        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag\r\n")
+        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-CatLink-Variant\r\n")
         sb.append("Cache-Control: no-store\r\n")
         sb.append("Connection: close\r\n")
         for ((k, v) in extraHeaders) {
@@ -992,6 +1145,7 @@ class LocalHttpProxyBridge(
         403 -> "Forbidden"
         404 -> "Not Found"
         409 -> "Conflict"
+        410 -> "Gone"
         411 -> "Length Required"
         413 -> "Payload Too Large"
         416 -> "Range Not Satisfiable"
@@ -1086,6 +1240,11 @@ class LocalHttpProxyBridge(
         private const val STREAM_BUF_BYTES = 65_536
         private const val MAX_JSON_RPC_BODY_BYTES = 2L * 1024L * 1024L
         private const val MAX_FILE_UPLOAD_BYTES = 64L * 1024L * 1024L
-        private const val SOCKET_TIMEOUT_MS = 120_000
+        private const val MAX_THUMB_UPLOAD_BYTES = CatLinkNativeHelpers.MAX_THUMB_UPLOAD_BYTES
+        private const val MAX_THUMB_JSON_BODY_BYTES = CatLinkNativeHelpers.MAX_THUMB_JSON_BODY_BYTES
+        private const val SOCKET_TIMEOUT_MS = 300_000
+
+        fun extractFileThumbUploadId(method: String, pathOnly: String): String? =
+            CatLinkNativeHelpers.extractFileThumbUploadId(method, pathOnly)
     }
 }

@@ -2,4 +2,8 @@
     <string name="app_name">CatLink</string>
     <string name="notif_channel_service">Background Connection</string>
     <string name="notif_channel_messages">Messages &amp; Boards</string>
+    <string name="notif_channel_msg_classic">Messages · Classic Ding</string>
+    <string name="notif_channel_msg_bubble">Messages · Bubble</string>
+    <string name="notif_channel_msg_chime">Messages · Soft Chime</string>
+    <string name="notif_channel_msg_system">Messages · System Default</string>
 </resources>

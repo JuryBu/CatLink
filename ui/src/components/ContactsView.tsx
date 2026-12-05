@@ -583,7 +583,7 @@ export function ContactsView({
 
   return (
     <main
-      className="catlink-mobile-list-fade flex-1 overflow-y-auto px-3 sm:px-5 md:px-6 pb-28 md:pb-6 min-w-0"
+      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-5 md:px-6 pb-28 md:pb-6 min-w-0"
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <div className="max-w-5xl mx-auto space-y-4">

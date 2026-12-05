@@ -25,6 +25,8 @@ export interface ImageLightboxModalProps {
   onClose: () => void;
 }
 
+export const ORIGINAL_EVICTED_SENTINEL = "__CATLINK_ORIGINAL_EVICTED__";
+
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 4.0;
 
@@ -66,6 +68,7 @@ export function ImageLightboxModal({
   const [fallbackRawKeys, setFallbackRawKeys] = useState<Record<number, boolean>>({});
   const [originalUrlByRaw, setOriginalUrlByRaw] = useState<Record<string, string>>({});
   const [failedOriginalRaws, setFailedOriginalRaws] = useState<Record<string, boolean>>({});
+  const [evictedOriginalRaws, setEvictedOriginalRaws] = useState<Record<string, boolean>>({});
   const [loadingOriginalRaw, setLoadingOriginalRaw] = useState<string | null>(null);
   const [imgBrokenIdx, setImgBrokenIdx] = useState<number | null>(null);
 
@@ -125,6 +128,7 @@ export function ImageLightboxModal({
       setTransform({ scale: 1, pan: { x: 0, y: 0 } });
       setFallbackRawKeys({});
       setFailedOriginalRaws({});
+      setEvictedOriginalRaws({});
       setImgBrokenIdx(null);
       brokenBlobUrlsRef.current.clear();
       retriedOriginalRawRef.current.clear();
@@ -229,8 +233,10 @@ export function ImageLightboxModal({
   const isOriginalLoading = Boolean(
     needsOriginalUpgrade && !resolvedOriginalUrl && loadingOriginalRaw === currentRawUrl
   );
+  const isOriginalEvicted = Boolean(currentRawUrl && evictedOriginalRaws[currentRawUrl]);
   const isShowingOriginal = Boolean(
     current &&
+      !isOriginalEvicted &&
       (resolvedOriginalUrl ||
         !currentRawUrl ||
         currentRawUrl === current.url ||
@@ -250,6 +256,13 @@ export function ImageLightboxModal({
     void loadOriginalImageUrl(currentRawUrl)
       .then((origUrl) => {
         if (cancelled) return;
+        if (origUrl === ORIGINAL_EVICTED_SENTINEL) {
+          // Original rolled off 512MiB LRU pool while persistent thumbnail remains intact — keep crisp thumbnail cleanly!
+          setEvictedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+          return;
+        }
         if (!origUrl || brokenBlobUrlsRef.current.has(origUrl)) {
           // Stale or empty blob URL — fall back cleanly to safe rawUrl instead of looping
           setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
@@ -300,16 +313,27 @@ export function ImageLightboxModal({
   const handleDownload = async () => {
     if (!current || downloading) return;
     const filename = current.name || `image-${safeIdx + 1}.png`;
-    // Always target 100% original image URL (never downscaled bubble thumbnail)
-    const originalHref = current.rawUrl || current.url;
-    const candidateBlobUrl =
-      resolvedOriginalUrl && !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
+    // When original rolled off 512 MiB LRU pool (410), download the crisp persistent thumbnail instead of failing on 410
+    const preferThumbHref = isOriginalEvicted ? current.url : "";
+    const originalHref = preferThumbHref || current.rawUrl || current.url;
+    const candidateBlobUrl = isOriginalEvicted
+      ? current.url.startsWith("blob:") && !brokenBlobUrlsRef.current.has(current.url)
+        ? current.url
+        : null
+      : resolvedOriginalUrl && !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
         ? resolvedOriginalUrl
         : null;
 
     // Android WebView cannot open/download synthetic blob: URLs reliably
     if (detectPlatform() === "android") {
-      triggerDirectDownload(originalHref, filename);
+      if (isOriginalEvicted && current.rawUrl) {
+        const thumbHref = current.rawUrl.includes("variant=thumb")
+          ? current.rawUrl
+          : `${current.rawUrl}${current.rawUrl.includes("?") ? "&" : "?"}variant=thumb`;
+        triggerDirectDownload(thumbHref, filename);
+      } else {
+        triggerDirectDownload(originalHref, filename);
+      }
       return;
     }
 
@@ -341,6 +365,12 @@ export function ImageLightboxModal({
         if (rawResp.ok) {
           const b = await rawResp.blob();
           if (b.size > 0) blob = b;
+        } else if (rawResp.status === 410 && current.url && current.url !== originalHref) {
+          const thumbResp = await fetch(current.url);
+          if (thumbResp.ok) {
+            const b = await thumbResp.blob();
+            if (b.size > 0) blob = b;
+          }
         }
       }
       if (blob) {
@@ -360,7 +390,7 @@ export function ImageLightboxModal({
       setDownloading(false);
     }
 
-    triggerDirectDownload(originalHref, filename);
+    triggerDirectDownload(isOriginalEvicted ? current.url : originalHref, filename);
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -704,6 +734,13 @@ export function ImageLightboxModal({
             <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-400/20 border border-sky-300/35 text-sky-200 text-[10.5px]">
               <Loader2 className="w-3 h-3 animate-spin" />
               <span>加载原图</span>
+            </span>
+          ) : isOriginalEvicted ? (
+            <span
+              title="该历史原图已按电脑原图池配额自动滚动回收，已保留常驻高清缩略图"
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-300/35 text-amber-200 text-[10.5px] font-medium"
+            >
+              <span>高清缩略图（原图已回收）</span>
             </span>
           ) : isShowingOriginal ? (
             <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400/20 border border-emerald-300/35 text-emerald-200 text-[10.5px] font-medium">

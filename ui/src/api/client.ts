@@ -1,4 +1,10 @@
-import { detectPlatform, getAndroidLocalBridgeUrl } from "./platform";
+import {
+  detectPlatform,
+  forceReconnectAndroidNative,
+  getAndroidConnectionState,
+  getAndroidLocalBridgeUrl,
+} from "./platform";
+import { appendDiagLog } from "../utils/diagLog";
 import {
   TRANSFER_ENTITY_ID,
   hostFilterToApiValue,
@@ -51,6 +57,7 @@ export interface GatewayRealtimeEvent {
     | "open_entity"
     | "open_pairing_uri"
     | "bridge_ready"
+    | "ime_changed"
     | string;
   data?: unknown;
 }
@@ -176,6 +183,7 @@ export class CatLinkGatewayClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
+  private pongDeadlineTimer: number | null = null;
   private backoffMs = 1500;
   private disposed = false;
   private listeners = new Set<(ev: GatewayRealtimeEvent) => void>();
@@ -185,7 +193,7 @@ export class CatLinkGatewayClient {
     this.profile = profile;
   }
 
-  updateProfile(profile: ConnectionProfile): void {
+  updateProfile(profile: ConnectionProfile, options?: { forceReconnect?: boolean }): void {
     const prevBase = this.getEffectiveBaseUrl();
     const prevToken = this.profile.auth_token.trim();
     const prevEndpointsSig = JSON.stringify(this.profile.endpoints);
@@ -195,11 +203,39 @@ export class CatLinkGatewayClient {
     const nextEndpointsSig = JSON.stringify(this.profile.endpoints);
     const transportChanged =
       prevBase !== nextBase || prevToken !== nextToken || prevEndpointsSig !== nextEndpointsSig;
+    if (options?.forceReconnect) {
+      this.forceReconnect("profile_updated");
+      return;
+    }
     if (detectPlatform() !== "android" && transportChanged) {
       this.disconnectWs();
       if (this.hasCredentials()) {
         this.connectRealtime();
       }
+    }
+  }
+
+  forceReconnect(reason = "manual"): void {
+    if (this.disposed) return;
+    appendDiagLog("INFO", "NET", `forceReconnect(${reason})`);
+    if (detectPlatform() === "android") {
+      this.emitConn(false, "正在重新建立加密连接...");
+      forceReconnectAndroidNative(reason);
+      window.setTimeout(() => {
+        if (this.disposed) return;
+        const st = getAndroidConnectionState();
+        if (st && (st.connected || st.label || st.reason)) {
+          this.emitConn(st.connected, st.label || st.reason);
+        }
+      }, 600);
+      return;
+    }
+    this.backoffMs = 1500;
+    this.disconnectWs();
+    if (this.hasCredentials()) {
+      this.connectRealtime();
+    } else {
+      this.emitConn(false, "未配置网关地址或令牌");
     }
   }
 
@@ -254,18 +290,43 @@ export class CatLinkGatewayClient {
     if (this.disposed) return;
 
     if (detectPlatform() === "android") {
-      window.__catlinkNativeEvent = (rawJson: string) => {
+      const handleNativeRaw = (rawJson: string) => {
         try {
           const parsed = JSON.parse(rawJson) as GatewayRealtimeEvent;
           if (parsed.type === "native_status") {
             const d = (parsed.data || {}) as { connected?: boolean; reason?: string; label?: string };
-            this.emitConn(Boolean(d.connected), d.label || d.reason || "");
+            const label = d.label || d.reason || "";
+            appendDiagLog(
+              d.connected ? "INFO" : "WARN",
+              "ANDROID_LINK",
+              `connected=${Boolean(d.connected)} detail=${label}`
+            );
+            this.emitConn(Boolean(d.connected), label);
           }
           this.emitEvent(parsed);
         } catch {
           // ignore malformed native payload
         }
       };
+      window.__catlinkNativeEvent = handleNativeRaw;
+      // Drain any early native events queued before React finished booting (e.g., notification click / deep link)
+      const pending = window.__catlinkPendingEvents;
+      if (Array.isArray(pending) && pending.length > 0) {
+        window.__catlinkPendingEvents = [];
+        for (const item of pending) {
+          if (typeof item === "string") handleNativeRaw(item);
+        }
+      }
+      // Immediately synchronize current native service connection state so Activity recreate never freezes at "初始化中..."
+      const cachedState = getAndroidConnectionState();
+      if (cachedState && (cachedState.connected || cachedState.label || cachedState.reason)) {
+        appendDiagLog(
+          "INFO",
+          "ANDROID_SYNC",
+          `hydrated connected=${cachedState.connected} detail=${cachedState.label || cachedState.reason}`
+        );
+        this.emitConn(cachedState.connected, cachedState.label || cachedState.reason);
+      }
       return;
     }
 
@@ -287,16 +348,38 @@ export class CatLinkGatewayClient {
       ws.onopen = () => {
         if (this.ws !== ws) return;
         this.backoffMs = 1500;
+        appendDiagLog("INFO", "WS", `connected to ${base}`);
         this.emitConn(true, "实时通道已连接");
+        // Send ping every 25s and arm a dedicated 12s pong timeout so background timer throttling never false-kills healthy sockets
         this.pingTimer = window.setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: "ping" }));
+          if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          try {
+            ws.send(JSON.stringify({ type: "ping" }));
+            if (this.pongDeadlineTimer === null) {
+              this.pongDeadlineTimer = window.setTimeout(() => {
+                this.pongDeadlineTimer = null;
+                if (this.ws === ws) {
+                  appendDiagLog("WARN", "WS", "pong timeout (>12s after ping), cycling socket");
+                  try {
+                    ws.close(4000, "heartbeat_timeout");
+                  } catch {
+                    // ignore close error
+                  }
+                }
+              }, 12_000);
+            }
+          } catch {
+            // ignore send error; close handler will reconnect
           }
-        }, 25000);
+        }, 25_000);
       };
 
       ws.onmessage = (msg) => {
         if (this.ws !== ws || typeof msg.data !== "string") return;
+        if (this.pongDeadlineTimer !== null) {
+          window.clearTimeout(this.pongDeadlineTimer);
+          this.pongDeadlineTimer = null;
+        }
         try {
           const parsed = JSON.parse(msg.data) as GatewayRealtimeEvent;
           this.emitEvent(parsed);
@@ -307,14 +390,16 @@ export class CatLinkGatewayClient {
 
       ws.onerror = () => {
         if (this.ws !== ws) return;
+        appendDiagLog("WARN", "WS", "socket error detected");
         this.emitConn(false, "连接波动，正在重连...");
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (this.ws !== ws) return;
         this.ws = null;
         this.clearPing();
         if (!this.disposed) {
+          appendDiagLog("WARN", "WS", `closed code=${ev.code} reason=${ev.reason || "-"} backoff=${this.backoffMs}ms`);
           this.emitConn(false, "连接断开，准备重连...");
           const delay = this.backoffMs;
           this.backoffMs = Math.min(this.backoffMs * 2, 20000);
@@ -322,6 +407,7 @@ export class CatLinkGatewayClient {
         }
       };
     } catch (err) {
+      appendDiagLog("ERROR", "WS", err instanceof Error ? err.message : "WS init failed");
       this.emitConn(false, err instanceof Error ? err.message : "WS 初始化失败");
     }
   }
@@ -330,6 +416,10 @@ export class CatLinkGatewayClient {
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongDeadlineTimer !== null) {
+      window.clearTimeout(this.pongDeadlineTimer);
+      this.pongDeadlineTimer = null;
     }
   }
 
@@ -400,9 +490,16 @@ export class CatLinkGatewayClient {
           json?.error_message ||
           json?.error_code ||
           (resp.status === 401 ? "HTTP 401 UNAUTHORIZED" : `HTTP ${resp.status}`);
+        appendDiagLog("WARN", "HTTP", `${options.method ?? "GET"} ${path.split("?")[0]} -> ${resp.status} ${msg}`);
         throw new Error(msg);
       }
       return json.data !== undefined ? json.data : (json as unknown as T);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        appendDiagLog("WARN", "HTTP_TIMEOUT", `${options.method ?? "GET"} ${path.split("?")[0]} timed out`);
+        throw new Error("请求超时，请检查网络连接");
+      }
+      throw err;
     } finally {
       window.clearTimeout(timer);
     }
@@ -839,10 +936,40 @@ export class CatLinkGatewayClient {
     }
   }
 
-  buildFileUrl(fileId: string): string {
+  async uploadFileThumbnail(fileId: string, thumbBlob: Blob): Promise<boolean> {
+    const base = this.getEffectiveBaseUrl();
+    const token = this.profile.auth_token.trim();
+    if (!base || !token || !fileId || thumbBlob.size <= 0 || thumbBlob.size > 128 * 1024) {
+      return false;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const resp = await fetch(
+        `${base}/api/v1/files/${encodeURIComponent(fileId)}/thumb`,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": thumbBlob.type || "image/webp",
+          },
+          body: thumbBlob,
+          signal: controller.signal,
+        }
+      );
+      return resp.ok;
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  buildFileUrl(fileId: string, variant?: "original" | "thumb"): string {
     const base = this.getEffectiveBaseUrl();
     const tok = encodeURIComponent(this.profile.auth_token.trim());
-    return `${base}/api/v1/files/${encodeURIComponent(fileId)}?token=${tok}`;
+    const variantParam = variant === "thumb" ? "&variant=thumb" : "";
+    return `${base}/api/v1/files/${encodeURIComponent(fileId)}?token=${tok}${variantParam}`;
   }
 
   buildBundleEntryUrl(bundleId: string, entryName: string): string {
@@ -906,11 +1033,13 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async clearBackendCache(): Promise<{ cleared_bytes: number } | null> {
+  async clearBackendCache(options?: {
+    clearUploads?: boolean;
+  }): Promise<{ cleared_bytes: number } | null> {
     try {
       return await this.requestJson<{ cleared_bytes: number }>("/api/v1/storage/clear-cache", {
         method: "POST",
-        body: {},
+        body: options?.clearUploads ? { clear_uploads: true } : {},
       });
     } catch {
       return null;
@@ -943,5 +1072,41 @@ export class CatLinkGatewayClient {
       method: "POST",
       body: payload,
     });
+  }
+
+  async uploadDiagnosticLogs(payload: Record<string, unknown>): Promise<{
+    ok: boolean;
+    saved_file?: string;
+    saved_path?: string;
+    bytes?: number;
+    error?: string;
+  }> {
+    try {
+      const data = await this.requestJson<{
+        filename?: string;
+        saved_file?: string;
+        saved_path?: string;
+        file?: string;
+        bytes?: number;
+      }>("/api/v1/diagnostics/client-logs", {
+        method: "POST",
+        body: payload,
+        timeoutMs: 20_000,
+      });
+      return {
+        ok: true,
+        saved_file: data.filename || data.saved_file || data.file,
+        saved_path: data.saved_path,
+        bytes: data.bytes,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "诊断日志上传失败");
+      return {
+        ok: false,
+        error: /404|NOT_FOUND/i.test(msg)
+          ? "当前连接的本机网关尚未开启诊断日志接收接口，请等待底座更新后再试"
+          : msg,
+      };
+    }
   }
 }

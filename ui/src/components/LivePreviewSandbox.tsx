@@ -97,9 +97,13 @@ export function LivePreviewSandbox({
   const [mode, setMode] = useState<"desktop" | "mobile">(initialMode);
 
   const safeCustomWallpaper = sanitizeRasterImageDataUrl(personalization.custom_wallpaper_data_url);
-  const safeListWallpaper = sanitizeRasterImageDataUrl(personalization.list_wallpaper_data_url);
-  const isCustomWallpaper =
-    personalization.wallpaper_preset === "custom" && Boolean(safeCustomWallpaper);
+  const safeChatWallpaper =
+    sanitizeRasterImageDataUrl(personalization.page_wallpapers?.chat) ||
+    (personalization.wallpaper_preset === "custom" ? safeCustomWallpaper : null);
+  const safeListWallpaper = sanitizeRasterImageDataUrl(
+    personalization.page_wallpapers?.messages || personalization.list_wallpaper_data_url
+  );
+  const isCustomWallpaper = Boolean(safeChatWallpaper);
   const wallpaperClass = isCustomWallpaper
     ? ""
     : `catlink-wp-${personalization.wallpaper_preset === "custom" ? "sky-mist" : personalization.wallpaper_preset}`;
@@ -193,9 +197,9 @@ export function LivePreviewSandbox({
         <div
           className={`absolute inset-0 ${wallpaperClass}`}
           style={
-            isCustomWallpaper && safeCustomWallpaper
+            safeChatWallpaper
               ? {
-                  backgroundImage: `url("${safeCustomWallpaper}")`,
+                  backgroundImage: `url("${safeChatWallpaper}")`,
                   backgroundSize: "cover",
                   backgroundPosition: "center",
                 }
@@ -473,9 +477,9 @@ export function LivePreviewSandbox({
                 <div
                   className={`absolute inset-0 ${wallpaperClass}`}
                   style={
-                    isCustomWallpaper && safeCustomWallpaper
+                    safeChatWallpaper
                       ? {
-                          backgroundImage: `url("${safeCustomWallpaper}")`,
+                          backgroundImage: `url("${safeChatWallpaper}")`,
                           backgroundSize: "cover",
                           backgroundPosition: "center",
                         }
