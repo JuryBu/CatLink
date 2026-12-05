@@ -362,6 +362,8 @@ export interface UiPersonalization {
   burst_merge_ms: number;
   auto_download_media: boolean;
   voice_to_text_enabled: boolean;
+  /** Optional HTTPS mirror prefix for GitHub release auto-update downloads (local only) */
+  update_mirror_prefix?: string;
   profile_updated_at_ms: number;
 }
 
@@ -455,6 +457,7 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   burst_merge_ms: 2000,
   auto_download_media: true,
   voice_to_text_enabled: false,
+  update_mirror_prefix: "",
   profile_updated_at_ms: 0,
 };
 

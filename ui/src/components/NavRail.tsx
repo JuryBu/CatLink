@@ -13,6 +13,7 @@ interface NavRailProps {
   activeTab: MainNavTab;
   unreadMessages: number;
   unreadBoards: number;
+  hasUpdateAvailable?: boolean;
   onSelect: (tab: MainNavTab) => void;
   hideMobileBar?: boolean;
 }
@@ -41,6 +42,7 @@ export function NavRail({
   activeTab,
   unreadMessages,
   unreadBoards,
+  hasUpdateAvailable = false,
   onSelect,
   hideMobileBar = false,
 }: NavRailProps) {
@@ -106,6 +108,17 @@ export function NavRail({
               >
                 <Icon className="w-[19px] h-[19px]" />
                 <span className="text-[10.5px] font-medium leading-tight">{label}</span>
+                {id === "settings" && hasUpdateAvailable && (
+                  <span
+                    aria-label="发现新版本可更新"
+                    title="发现新版本可更新"
+                    className="absolute top-1.5 right-2.5 w-2 h-2 rounded-full"
+                    style={{
+                      background: "#38bdf8",
+                      boxShadow: "0 0 0 2px rgba(56, 189, 248, 0.25), 0 0 8px rgba(56, 189, 248, 0.7)",
+                    }}
+                  />
+                )}
               </button>
             );
           })}
@@ -142,6 +155,17 @@ export function NavRail({
                     >
                       {badge > 99 ? "99+" : badge}
                     </span>
+                  )}
+                  {id === "settings" && hasUpdateAvailable && (
+                    <span
+                      aria-label="发现新版本可更新"
+                      title="发现新版本可更新"
+                      className="absolute top-1 right-3 w-2 h-2 rounded-full"
+                      style={{
+                        background: "#38bdf8",
+                        boxShadow: "0 0 0 2px rgba(56, 189, 248, 0.25), 0 0 8px rgba(56, 189, 248, 0.7)",
+                      }}
+                    />
                   )}
                 </button>
               );

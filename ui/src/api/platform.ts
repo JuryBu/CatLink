@@ -7,6 +7,13 @@ import {
   type ThemeMode,
   type UiPersonalization,
 } from "./types";
+import {
+  APP_FALLBACK_VERSION,
+  isValidSha256Hex,
+  normalizeUpdateProgress,
+  normalizeVersionTag,
+  type UpdateProgressEvent,
+} from "../utils/updater";
 
 interface AndroidBridge {
   getLocalBridgeBaseUrl(): string;
@@ -19,6 +26,9 @@ interface AndroidBridge {
   isIgnoringBatteryOptimizations(): boolean;
   openBatteryOptimizationSettings(): void;
   getPlatformInfo(): string;
+  canInstallPackages?(): boolean;
+  startSelfUpdate?(downloadUrl: string, expectedSha256: string, versionTag: string): string;
+  resumePendingApkInstall?(): string;
 }
 
 declare global {
@@ -39,7 +49,29 @@ export type DesktopTrayAction =
   | "open_settings"
   | "open_pairing"
   | "open_appearance"
+  | "open_updates"
   | "clear_cache";
+
+export interface AppRuntimeInfo {
+  platform: RuntimePlatform;
+  version: string;
+  versionCode?: number;
+  os?: string;
+  arch?: string;
+  sdk?: number;
+  model?: string;
+  canSelfUpdate: boolean;
+}
+
+export interface StartSelfUpdateResult {
+  started: boolean;
+  error?: string;
+}
+
+export interface ResumeInstallResult {
+  ok: boolean;
+  message?: string;
+}
 
 export interface LocalBootstrapInfo {
   found: boolean;
@@ -102,6 +134,8 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
     removed_contact_ids: Array.isArray(raw.removed_contact_ids) ? raw.removed_contact_ids : [],
     hidden_from_messages: Array.isArray(raw.hidden_from_messages) ? raw.hidden_from_messages : [],
     custom_stickers: Array.isArray(raw.custom_stickers) ? raw.custom_stickers : [],
+    update_mirror_prefix:
+      typeof raw.update_mirror_prefix === "string" ? raw.update_mirror_prefix : "",
   };
 }
 
@@ -130,6 +164,188 @@ export async function listenDesktopTrayActions(
     return unlisten;
   } catch {
     return () => {};
+  }
+}
+
+export async function listenDesktopUpdateProgress(
+  handler: (progress: UpdateProgressEvent) => void
+): Promise<() => void> {
+  if (detectPlatform() !== "tauri") return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<unknown>("catlink://update-progress", (ev) => {
+      const normalized = normalizeUpdateProgress(ev.payload);
+      if (normalized) {
+        handler(normalized);
+      }
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getAppRuntimeInfo(): Promise<AppRuntimeInfo> {
+  const platform = detectPlatform();
+
+  if (platform === "tauri") {
+    try {
+      const info = await tauriInvoke<{
+        app_name?: string;
+        version?: string;
+        os?: string;
+        arch?: string;
+        is_desktop?: boolean;
+      }>("get_platform_info");
+      return {
+        platform: "tauri",
+        version: normalizeVersionTag(info?.version || APP_FALLBACK_VERSION),
+        os: typeof info?.os === "string" ? info.os : undefined,
+        arch: typeof info?.arch === "string" ? info.arch : undefined,
+        canSelfUpdate: true,
+      };
+    } catch {
+      return {
+        platform: "tauri",
+        version: APP_FALLBACK_VERSION,
+        canSelfUpdate: true,
+      };
+    }
+  }
+
+  if (platform === "android" && window.CatLinkAndroid) {
+    try {
+      const raw = window.CatLinkAndroid.getPlatformInfo();
+      const parsed = JSON.parse(raw) as {
+        platform?: string;
+        version?: string;
+        version_code?: number;
+        sdk?: number;
+        model?: string;
+      };
+      return {
+        platform: "android",
+        version: normalizeVersionTag(parsed?.version || APP_FALLBACK_VERSION),
+        versionCode:
+          typeof parsed?.version_code === "number" && Number.isFinite(parsed.version_code)
+            ? parsed.version_code
+            : undefined,
+        sdk: typeof parsed?.sdk === "number" && Number.isFinite(parsed.sdk) ? parsed.sdk : undefined,
+        model: typeof parsed?.model === "string" ? parsed.model : undefined,
+        canSelfUpdate: typeof window.CatLinkAndroid.startSelfUpdate === "function",
+      };
+    } catch {
+      return {
+        platform: "android",
+        version: APP_FALLBACK_VERSION,
+        canSelfUpdate: typeof window.CatLinkAndroid.startSelfUpdate === "function",
+      };
+    }
+  }
+
+  return {
+    platform: "web",
+    version: APP_FALLBACK_VERSION,
+    canSelfUpdate: false,
+  };
+}
+
+export async function getAppRuntimeVersion(): Promise<string> {
+  const info = await getAppRuntimeInfo();
+  return info.version;
+}
+
+export function canAndroidInstallPackages(): boolean | null {
+  if (detectPlatform() === "android" && typeof window.CatLinkAndroid?.canInstallPackages === "function") {
+    try {
+      return Boolean(window.CatLinkAndroid.canInstallPackages());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function startNativeSelfUpdate(params: {
+  downloadUrl: string;
+  expectedSha256: string;
+  versionTag: string;
+}): Promise<StartSelfUpdateResult> {
+  const downloadUrl = params.downloadUrl.trim();
+  const expectedSha256 = params.expectedSha256.trim().toLowerCase();
+  const versionTag = params.versionTag.trim();
+
+  if (!/^https:\/\//i.test(downloadUrl)) {
+    return { started: false, error: "仅允许通过安全 HTTPS 链接下载更新包" };
+  }
+  if (!isValidSha256Hex(expectedSha256)) {
+    return { started: false, error: "缺少有效的 64 位 SHA-256 验签指纹，已中止更新" };
+  }
+
+  const platform = detectPlatform();
+  if (platform === "tauri") {
+    try {
+      await tauriInvoke("install_desktop_update", {
+        downloadUrl,
+        expectedSha256,
+        versionTag,
+      });
+      return { started: true };
+    } catch (err) {
+      return {
+        started: false,
+        error: err instanceof Error ? err.message : String(err || "桌面端更新启动失败"),
+      };
+    }
+  }
+
+  if (platform === "android" && window.CatLinkAndroid) {
+    if (typeof window.CatLinkAndroid.startSelfUpdate !== "function") {
+      return {
+        started: false,
+        error: "当前安卓客户端尚未内置应用内自动更新桥接，请前往 Release 页面下载新版 APK 覆盖安装",
+      };
+    }
+    try {
+      const raw = window.CatLinkAndroid.startSelfUpdate(downloadUrl, expectedSha256, versionTag);
+      const parsed = raw ? (JSON.parse(raw) as { started?: boolean; error?: string }) : null;
+      if (parsed && typeof parsed.started === "boolean") {
+        return { started: parsed.started, error: parsed.error };
+      }
+      return { started: true };
+    } catch (err) {
+      return {
+        started: false,
+        error: err instanceof Error ? err.message : "安卓端更新启动失败",
+      };
+    }
+  }
+
+  return {
+    started: false,
+    error: "网页预览端不支持自动覆盖安装，请前往 GitHub Release 下载桌面端或安卓端",
+  };
+}
+
+export function resumePendingAndroidInstall(): ResumeInstallResult {
+  if (detectPlatform() !== "android" || !window.CatLinkAndroid) {
+    return { ok: false, message: "当前运行端无需手动恢复 APK 安装" };
+  }
+  if (typeof window.CatLinkAndroid.resumePendingApkInstall !== "function") {
+    return { ok: false, message: "当前安卓客户端暂不支持恢复安装，请重新点击自动更新" };
+  }
+  try {
+    const raw = window.CatLinkAndroid.resumePendingApkInstall();
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; message?: string }) : null;
+    if (parsed && typeof parsed.ok === "boolean") {
+      return { ok: parsed.ok, message: parsed.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "恢复安装失败，请检查未知来源应用权限后重试",
+    };
   }
 }
 

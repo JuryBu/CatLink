@@ -2,15 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CatLinkGatewayClient, looksLikeRawConversationId, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
+  getAppRuntimeInfo,
   listenDesktopTrayActions,
+  listenDesktopUpdateProgress,
   loadStoredState,
   notifyActiveEntityToNative,
   playSoftNotificationChime,
   pushDesktopNotification,
   readLocalGatewayBootstrap,
+  resumePendingAndroidInstall,
   saveStoredState,
+  startNativeSelfUpdate,
   syncSystemStatusBar,
   syncTrayStatus,
+  type AppRuntimeInfo,
 } from "./api/platform";
 import {
   DEFAULT_CONNECTION_PROFILE,
@@ -40,7 +45,7 @@ import { ConversationList } from "./components/ConversationList";
 import { DevicesPage } from "./components/DevicesPage";
 import { NavRail, type MainNavTab } from "./components/NavRail";
 import { RightDrawer } from "./components/RightDrawer";
-import { SettingsPage } from "./components/SettingsPage";
+import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage";
 import { TitleBar } from "./components/TitleBar";
 import {
   TRANSFER_ENTITY_ID,
@@ -56,6 +61,15 @@ import {
   sanitizeRasterImageDataUrl,
 } from "./utils/storageBudget";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
+import {
+  APP_FALLBACK_VERSION,
+  applyDownloadMirror,
+  checkLatestRelease,
+  isValidSha256Hex,
+  normalizeUpdateProgress,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+} from "./utils/updater";
 
 interface QueuedBurstItem {
   target_entity_id?: string;
@@ -146,9 +160,7 @@ export function App() {
   const [clockTick, setClockTick] = useState(() => Date.now());
 
   const [activeTab, setActiveTab] = useState<MainNavTab>("messages");
-  const [settingsSection, setSettingsSection] = useState<
-    "connection" | "notifications" | "general" | "profile" | "storage"
-  >("connection");
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("connection");
   const [sectionNavNonce, setSectionNavNonce] = useState(0);
   const [inAssistantView, setInAssistantView] = useState(false);
   const [rightDrawerMode, setRightDrawerMode] = useState<"session" | "cloud">("session");
@@ -177,6 +189,17 @@ export function App() {
     "local_only"
   );
   const [lastProfileSyncedAtMs, setLastProfileSyncedAtMs] = useState<number | null>(null);
+  const [appRuntimeInfo, setAppRuntimeInfo] = useState<AppRuntimeInfo>(() => {
+    const p = detectPlatform();
+    return {
+      platform: p,
+      version: APP_FALLBACK_VERSION,
+      canSelfUpdate: p !== "web",
+    };
+  });
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
   const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 24 * 1024 * 1024));
@@ -195,6 +218,8 @@ export function App() {
   const entitiesRef = useRef<DirectoryEntity[]>(entities);
   const messagesByEntityRef = useRef<Record<string, CleanMessageView[]>>(messagesByEntity);
   const lastProfileSyncedAtRef = useRef<number | null>(lastProfileSyncedAtMs);
+  const updateCheckResultRef = useRef<UpdateCheckResult | null>(updateCheckResult);
+  const manualUpdateCheckedRef = useRef(false);
   const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null }>>(
     new Map()
   );
@@ -206,6 +231,7 @@ export function App() {
   entitiesRef.current = entities;
   messagesByEntityRef.current = messagesByEntity;
   lastProfileSyncedAtRef.current = lastProfileSyncedAtMs;
+  updateCheckResultRef.current = updateCheckResult;
 
   const resolvedTheme = useMemo(
     () => resolveThemeBySchedule(personalization.theme_mode, personalization.theme_schedule, new Date(clockTick)),
@@ -378,6 +404,165 @@ export function App() {
     }
   }, []);
 
+  // Resolve runtime app version & platform info once on startup
+  useEffect(() => {
+    let alive = true;
+    void getAppRuntimeInfo().then((info) => {
+      if (alive) {
+        setAppRuntimeInfo(info);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Listen to native desktop self-update progress events (Tauri)
+  useEffect(() => {
+    if (detectPlatform() !== "tauri") return;
+    let cancelled = false;
+    let cleanup = () => {};
+    void listenDesktopUpdateProgress((progress) => {
+      if (!cancelled) {
+        setUpdateProgress(progress);
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, []);
+
+  // Silent update check 6 seconds after boot (tauri / android only; failures stay completely silent)
+  useEffect(() => {
+    if (!booted) return;
+    const platform = detectPlatform();
+    if (platform !== "tauri" && platform !== "android") return;
+
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      if (!alive || manualUpdateCheckedRef.current) return;
+      void (async () => {
+        try {
+          const runtime = await getAppRuntimeInfo();
+          if (!alive) return;
+          setAppRuntimeInfo(runtime);
+          const result = await checkLatestRelease({
+            platform: runtime.platform,
+            currentVersion: runtime.version,
+            mirrorPrefix: personalizationRef.current.update_mirror_prefix,
+            timeoutMs: 12000,
+          });
+          if (!alive || manualUpdateCheckedRef.current) return;
+          if (result.status === "available" || result.status === "up_to_date") {
+            setUpdateCheckResult(result);
+          }
+        } catch {
+          // silent background check never surfaces errors
+        }
+      })();
+    }, 6000);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [booted]);
+
+  const handleCheckForUpdates = useCallback(async (mirrorPrefixOverride?: string) => {
+    manualUpdateCheckedRef.current = true;
+    setCheckingUpdate(true);
+    try {
+      const runtime = await getAppRuntimeInfo();
+      setAppRuntimeInfo(runtime);
+      const effectiveMirror =
+        mirrorPrefixOverride !== undefined
+          ? mirrorPrefixOverride
+          : personalizationRef.current.update_mirror_prefix;
+      const result = await checkLatestRelease({
+        platform: runtime.platform,
+        currentVersion: runtime.version,
+        mirrorPrefix: effectiveMirror,
+      });
+      setUpdateCheckResult(result);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleStartSelfUpdate = useCallback(async (mirrorPrefixOverride?: string) => {
+    const latest = updateCheckResultRef.current;
+    if (!latest || latest.status !== "available" || !latest.asset) return;
+    if (!isValidSha256Hex(latest.asset.sha256)) {
+      setUpdateProgress({
+        phase: "error",
+        percent: 0,
+        downloaded_bytes: 0,
+        total_bytes: latest.asset.sizeBytes,
+        message: "缺少有效的 64 位 SHA-256 验签指纹，已中止更新以保护安全",
+      });
+      return;
+    }
+
+    const effectiveMirror =
+      mirrorPrefixOverride !== undefined
+        ? mirrorPrefixOverride
+        : personalizationRef.current.update_mirror_prefix;
+    const downloadUrl = applyDownloadMirror(latest.asset.originalDownloadUrl, effectiveMirror);
+    const versionTag = latest.tagName || `v${latest.latestVersion}`;
+
+    setUpdateProgress({
+      phase: "downloading",
+      percent: 0,
+      downloaded_bytes: 0,
+      total_bytes: latest.asset.sizeBytes,
+      message: "正在连接下载通道并准备 SHA-256 安全校验…",
+    });
+
+    const res = await startNativeSelfUpdate({
+      downloadUrl,
+      expectedSha256: latest.asset.sha256,
+      versionTag,
+    });
+    if (!res.started) {
+      setUpdateProgress({
+        phase: "error",
+        percent: 0,
+        downloaded_bytes: 0,
+        total_bytes: latest.asset.sizeBytes,
+        message: res.error || "未能启动自动更新任务，请稍后重试",
+      });
+    }
+  }, []);
+
+  const handleResumeAndroidInstall = useCallback(() => {
+    const res = resumePendingAndroidInstall();
+    setUpdateProgress((prev) => {
+      if (res.ok) {
+        return {
+          phase: "installing",
+          percent: 100,
+          downloaded_bytes: prev?.downloaded_bytes ?? 0,
+          total_bytes: prev?.total_bytes ?? 0,
+          message: res.message || "正在拉起系统安装界面…",
+        };
+      }
+      return {
+        phase: prev?.phase === "need_install_permission" ? "need_install_permission" : "error",
+        percent: prev?.percent ?? 100,
+        downloaded_bytes: prev?.downloaded_bytes ?? 0,
+        total_bytes: prev?.total_bytes ?? 0,
+        message: res.message || "系统尚未授予安装未知应用权限，请开启权限后再次点击继续安装",
+      };
+    });
+  }, []);
+
   // Listen to enhanced Windows system tray menu actions (StrictMode safe)
   useEffect(() => {
     let cancelled = false;
@@ -397,10 +582,17 @@ export function App() {
         updatePersonalization({ theme_mode: order[(idx + 1) % order.length] });
       } else if (action === "open_appearance") {
         setActiveTab("appearance");
+        setMobileInChat(false);
+      } else if (action === "open_updates") {
+        setSettingsSection("updates");
+        setSectionNavNonce((n) => n + 1);
+        setActiveTab("settings");
+        setMobileInChat(false);
       } else if (action === "open_pairing" || action === "open_settings") {
         setSettingsSection("connection");
         setSectionNavNonce((n) => n + 1);
         setActiveTab("settings");
+        setMobileInChat(false);
       } else if (action === "clear_cache") {
         void clearAllCaches().then(() => {
           void pushDesktopNotification("猫猫连线", "已清理图片与临时附件缓存");
@@ -1111,6 +1303,11 @@ export function App() {
             setActiveTab("settings");
           }
         }
+      } else if (ev.type === "update_progress" && ev.data) {
+        const normalized = normalizeUpdateProgress(ev.data);
+        if (normalized) {
+          setUpdateProgress(normalized);
+        }
       }
     });
 
@@ -1118,6 +1315,10 @@ export function App() {
       client.connectRealtime();
       void refreshDirectoryAndStatus(client);
     } else {
+      if (detectPlatform() === "android") {
+        // Ensure Android native event bridge (update_progress / pairing URI) is mounted even before pairing
+        client.connectRealtime();
+      }
       setConnected(false);
       setConnectionDetail("待配对");
     }
@@ -1772,6 +1973,7 @@ export function App() {
             activeTab={activeTab}
             unreadMessages={unreadMessages}
             unreadBoards={unreadBoards}
+            hasUpdateAvailable={updateCheckResult?.status === "available"}
             hideMobileBar={isChatMode && mobileInChat}
             onSelect={(tab) => {
               setActiveTab(tab);
@@ -2038,6 +2240,10 @@ export function App() {
               backendStorage={backendStorage}
               profileSyncStatus={profileSyncStatus}
               lastProfileSyncedAtMs={lastProfileSyncedAtMs}
+              appRuntimeInfo={appRuntimeInfo}
+              updateCheckResult={updateCheckResult}
+              checkingUpdate={checkingUpdate}
+              updateProgress={updateProgress}
               initialSection={settingsSection}
               sectionNavNonce={sectionNavNonce}
               onSaveConnection={handleSaveConnection}
@@ -2057,6 +2263,10 @@ export function App() {
                   return null;
                 }
               }}
+              onCheckForUpdates={handleCheckForUpdates}
+              onStartSelfUpdate={handleStartSelfUpdate}
+              onResumeAndroidInstall={handleResumeAndroidInstall}
+              onDismissUpdateProgress={() => setUpdateProgress(null)}
             />
           )}
         </div>

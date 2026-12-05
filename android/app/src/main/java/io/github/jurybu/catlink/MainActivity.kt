@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
         window.navigationBarColor = Color.TRANSPARENT
 
         store = RelayConfigStore(this)
+        AppSelfUpdater.cleanupOldUpdateFilesAsync(applicationContext.cacheDir)
         pendingTargetEntity = intent?.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
         intent?.dataString?.takeIf { it.startsWith("catlink://pair", ignoreCase = true) }?.let {
             pendingPairingUri = it
@@ -253,6 +254,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         RelayPushService.isAppForeground = true
+        if (AppSelfUpdater.hasPendingInstall() && AppSelfUpdater.canInstallPackages(this)) {
+            AppSelfUpdater.resumePendingInstall(this) { progress ->
+                emitUpdateProgress(progress)
+            }
+        }
     }
 
     override fun onPause() {
@@ -291,13 +297,20 @@ class MainActivity : ComponentActivity() {
     private fun emitToJs(rawJson: String) {
         val quoted = JSONObject.quote(rawJson)
         runOnUiThread {
-            if (::webView.isInitialized) {
+            if (::webView.isInitialized && !isDestroyed) {
                 webView.evaluateJavascript(
                     "window.__catlinkNativeEvent && window.__catlinkNativeEvent($quoted);",
                     null
                 )
             }
         }
+    }
+
+    private fun emitUpdateProgress(progress: JSONObject) {
+        val envelope = JSONObject()
+        envelope.put("type", "update_progress")
+        envelope.put("data", progress)
+        emitToJs(envelope.toString())
     }
 
     inner class CatLinkJsBridge {
@@ -391,9 +404,32 @@ class MainActivity : ComponentActivity() {
             val obj = JSONObject()
             obj.put("platform", "android")
             obj.put("version", BuildConfig.VERSION_NAME)
+            obj.put("version_code", BuildConfig.VERSION_CODE)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun canInstallPackages(): Boolean = AppSelfUpdater.canInstallPackages(this@MainActivity)
+
+        @JavascriptInterface
+        fun startSelfUpdate(downloadUrl: String, expectedSha256: String, versionTag: String): String {
+            return AppSelfUpdater.startDownloadAndInstall(
+                context = this@MainActivity,
+                downloadUrl = downloadUrl,
+                expectedSha256 = expectedSha256,
+                versionTag = versionTag,
+            ) { progress ->
+                emitUpdateProgress(progress)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun resumePendingApkInstall(): String {
+            return AppSelfUpdater.resumePendingInstall(this@MainActivity) { progress ->
+                emitUpdateProgress(progress)
+            }.toString()
         }
     }
 }

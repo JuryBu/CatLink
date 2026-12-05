@@ -1,9 +1,11 @@
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::image::Image;
@@ -15,7 +17,19 @@ use tauri_plugin_notification::NotificationExt;
 const TRAY_ID: &str = "catlink-main-tray";
 const SINGLE_INSTANCE_PORT: u16 = 47831;
 const SINGLE_INSTANCE_TOKEN: &str = "CATLINK_WAKE_V1";
+const MIN_DESKTOP_UPDATE_BYTES: u64 = 512 * 1024;
+const MAX_DESKTOP_UPDATE_BYTES: u64 = 64 * 1024 * 1024;
 static CONFIG_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgressPayload {
+    phase: String,
+    percent: u8,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    message: String,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct TraySnapshot {
@@ -235,6 +249,7 @@ fn build_tray_menu<R: Runtime>(
     let sep2 = PredefinedMenuItem::separator(app)?;
     let appearance_item = MenuItem::with_id(app, "open_appearance", "外观、壁纸与实时预览", true, None::<&str>)?;
     let pairing_item = MenuItem::with_id(app, "open_pairing", "手机配对码与网关设置", true, None::<&str>)?;
+    let updates_item = MenuItem::with_id(app, "open_updates", "检查软件更新", true, None::<&str>)?;
     let clear_cache_item = MenuItem::with_id(app, "clear_cache", "立即清理图片与临时缓存", true, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "完全退出猫猫连线", true, None::<&str>)?;
@@ -251,6 +266,7 @@ fn build_tray_menu<R: Runtime>(
             &sep2,
             &appearance_item,
             &pairing_item,
+            &updates_item,
             &clear_cache_item,
             &sep3,
             &quit_item,
@@ -524,8 +540,382 @@ fn send_desktop_notification<R: Runtime>(
         .map_err(|e| format!("notification failed: {e}"))
 }
 
+fn validate_desktop_update_request(download_url: &str, expected_sha256: &str) -> Result<(String, String), String> {
+    let url = download_url.trim();
+    if !url.starts_with("https://") {
+        return Err("更新下载地址必须使用 HTTPS 加密连接".to_string());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("更新下载地址包含非法字符".to_string());
+    }
+    let after_scheme = &url["https://".len()..];
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    if host_part.is_empty() || !host_part.contains('.') || host_part.contains('@') {
+        return Err("更新下载域名格式无效".to_string());
+    }
+    let sha = expected_sha256.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("缺少有效的 64 位 SHA-256 校验码，为保障安全已拦截安装".to_string());
+    }
+    Ok((url.to_string(), sha))
+}
+
+fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_pe_and_sha256(path: &Path, expected_sha256_lower: &str) -> Result<u64, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("无法读取已下载安装包：{e}"))?;
+    let size = meta.len();
+    if size < MIN_DESKTOP_UPDATE_BYTES || size > MAX_DESKTOP_UPDATE_BYTES {
+        return Err(format!("下载文件大小异常（{size} 字节），已终止更新"));
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("无法打开已下载安装包：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut checked_header = false;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取安装包失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        if !checked_header {
+            if n < 2 || buf[0] != b'M' || buf[1] != b'Z' {
+                return Err("下载文件不是有效的 Windows 可执行程序（PE 文件头校验失败）".to_string());
+            }
+            checked_header = true;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !constant_time_hex_eq(&actual, expected_sha256_lower) {
+        return Err("安装包 SHA-256 校验不匹配，已自动删除并中止更新".to_string());
+    }
+    Ok(size)
+}
+
+fn cleanup_stale_update_artifacts() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe_path.parent() else {
+        return;
+    };
+    let Some(base_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prev_name = format!("{base_name}.prev");
+    let new_prefix = format!("{base_name}.new.");
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if name_str.eq_ignore_ascii_case(&prev_name) || name_str.starts_with(&new_prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn emit_update_progress<R: Runtime>(
+    app: &AppHandle<R>,
+    phase: &str,
+    percent: u8,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    message: impl Into<String>,
+) {
+    let _ = app.emit(
+        "catlink://update-progress",
+        UpdateProgressPayload {
+            phase: phase.to_string(),
+            percent,
+            downloaded_bytes,
+            total_bytes,
+            message: message.into(),
+        },
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let backup_exe = target_exe.with_file_name(format!(
+        "{}.prev",
+        target_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("CatLink.exe")
+    ));
+    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let pid = std::process::id();
+    let script = format!(
+        "$pidToWait = {pid}\n\
+         $target = '{target}'\n\
+         $staged = '{staged}'\n\
+         $backup = '{backup}'\n\
+         for ($i = 0; $i -lt 40; $i++) {{\n\
+           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
+           Start-Sleep -Milliseconds 500\n\
+         }}\n\
+         $swapped = $false\n\
+         for ($j = 0; $j -lt 10; $j++) {{\n\
+           try {{\n\
+             if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\n\
+             if (Test-Path -LiteralPath $target) {{ Move-Item -LiteralPath $target -Destination $backup -Force }}\n\
+             Move-Item -LiteralPath $staged -Destination $target -Force\n\
+             $swapped = $true\n\
+             break\n\
+           }} catch {{\n\
+             if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {{\n\
+               try {{ Move-Item -LiteralPath $backup -Destination $target -Force }} catch {{}}\n\
+             }}\n\
+             Start-Sleep -Milliseconds 500\n\
+           }}\n\
+         }}\n\
+         if ($swapped) {{\n\
+           Start-Process -FilePath $target\n\
+           Start-Sleep -Seconds 2\n\
+           if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\n\
+         }} else {{\n\
+           if (Test-Path -LiteralPath $staged) {{ Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }}\n\
+           if (Test-Path -LiteralPath $target) {{ Start-Process -FilePath $target }}\n\
+         }}",
+        pid = pid,
+        target = esc(target_exe),
+        staged = esc(staged_exe),
+        backup = esc(&backup_exe),
+    );
+    let encoded = encode_powershell_utf16le_base64(&script);
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("无法启动无缝替换重启助手：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_desktop_update<R: Runtime>(
+    app: AppHandle<R>,
+    download_url: String,
+    expected_sha256: String,
+    expected_bytes: Option<u64>,
+    version_tag: Option<String>,
+) -> Result<(), String> {
+    let (url, sha_lower) = validate_desktop_update_request(&download_url, &expected_sha256)?;
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有版本更新正在下载或安装中，请稍候".to_string());
+    }
+
+    let result: Result<(), String> = async {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&app, &url, &sha_lower, &expected_bytes, &version_tag);
+            return Err("当前仅 Windows 桌面端支持原地自动热替换更新".to_string());
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("无法定位当前程序路径：{e}"))?;
+            let exe_name = current_exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("CatLink.exe");
+            let staged_exe = current_exe.with_file_name(format!(
+                "{exe_name}.new.{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&staged_exe);
+
+            let total_hint = expected_bytes.unwrap_or(0);
+            let label = version_tag.unwrap_or_else(|| "最新版本".to_string());
+            emit_update_progress(
+                &app,
+                "downloading",
+                2,
+                0,
+                total_hint,
+                format!("正在后台下载 {label} 安装包..."),
+            );
+
+            let download_done = std::sync::Arc::new(AtomicBool::new(false));
+            let poller_done = download_done.clone();
+            let poller_app = app.clone();
+            let poller_staged = staged_exe.clone();
+            let poller_label = label.clone();
+            let poller_handle = std::thread::spawn(move || {
+                while !poller_done.load(Ordering::Relaxed) {
+                    if let Ok(meta) = fs::metadata(&poller_staged) {
+                        let dl = meta.len();
+                        let pct = if total_hint > 0 {
+                            ((dl.saturating_mul(92)) / total_hint).min(92) as u8
+                        } else {
+                            ((dl / (80 * 1024)).min(88) as u8).max(4)
+                        };
+                        emit_update_progress(
+                            &poller_app,
+                            "downloading",
+                            pct,
+                            dl,
+                            total_hint,
+                            format!("正在下载 {poller_label}..."),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            });
+
+            let dl_url = url.clone();
+            let dl_target = staged_exe.clone();
+            let curl_res = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("curl.exe")
+                    .args([
+                        "--fail",
+                        "--location",
+                        "--silent",
+                        "--show-error",
+                        "--connect-timeout",
+                        "20",
+                        "--max-time",
+                        "240",
+                        "--max-filesize",
+                        &MAX_DESKTOP_UPDATE_BYTES.to_string(),
+                        "--proto",
+                        "=https",
+                        "--proto-redir",
+                        "=https",
+                        "-o",
+                    ])
+                    .arg(&dl_target)
+                    .arg("--")
+                    .arg(&dl_url)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+            })
+            .await
+            .map_err(|e| format!("下载线程异常：{e}"))?;
+
+            download_done.store(true, Ordering::Relaxed);
+            let _ = poller_handle.join();
+
+            let output = match curl_res {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = fs::remove_file(&staged_exe);
+                    return Err(format!("启动系统下载组件失败：{e}"));
+                }
+            };
+            if !output.status.success() {
+                let _ = fs::remove_file(&staged_exe);
+                let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if err_msg.is_empty() {
+                    format!("下载更新包失败（退出码 {:?}）", output.status.code())
+                } else {
+                    format!("下载更新包失败：{err_msg}")
+                });
+            }
+
+            emit_update_progress(
+                &app,
+                "verifying",
+                95,
+                total_hint,
+                total_hint,
+                "下载完成，正在核验 PE 文件头与 SHA-256 完整性...",
+            );
+
+            let verify_path = staged_exe.clone();
+            let verify_sha = sha_lower.clone();
+            let verified_size = tokio::task::spawn_blocking(move || {
+                verify_pe_and_sha256(&verify_path, &verify_sha)
+            })
+            .await
+            .map_err(|e| format!("校验线程异常：{e}"))?;
+
+            let final_size = match verified_size {
+                Ok(sz) => sz,
+                Err(err) => {
+                    let _ = fs::remove_file(&staged_exe);
+                    return Err(err);
+                }
+            };
+
+            emit_update_progress(
+                &app,
+                "installing",
+                100,
+                final_size,
+                final_size,
+                format!("校验通过，正在自动替换并重启至 {label}..."),
+            );
+
+            spawn_windows_self_replace_and_restart(&current_exe, &staged_exe).inspect_err(|_| {
+                let _ = fs::remove_file(&staged_exe);
+            })?;
+
+            // Give frontend ~300ms to render 100% installing state, then remove tray icon & exit cleanly
+            let app_for_exit = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(320));
+                if let Some(tray) = app_for_exit.remove_tray_by_id(TRAY_ID) {
+                    let _ = tray.set_visible(false);
+                }
+                app_for_exit.exit(0);
+            });
+            Ok(())
+        }
+    }
+    .await;
+
+    if let Err(ref err) = result {
+        emit_update_progress(&app, "error", 0, 0, 0, err.clone());
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    cleanup_stale_update_artifacts();
+
     let single_instance_listener = match acquire_single_instance_lock() {
         SingleInstanceResult::Acquired(listener) => Some(listener),
         SingleInstanceResult::ExistingWoken => return,
@@ -584,6 +974,10 @@ pub fn run() {
                         show_main_window(app);
                         let _ = app.emit("catlink://tray-action", "open_pairing");
                     }
+                    "open_updates" => {
+                        show_main_window(app);
+                        let _ = app.emit("catlink://tray-action", "open_updates");
+                    }
                     "clear_cache" => {
                         let _ = app.emit("catlink://tray-action", "clear_cache");
                     }
@@ -624,7 +1018,8 @@ pub fn run() {
             load_user_config,
             save_user_config,
             read_local_gateway_bootstrap,
-            send_desktop_notification
+            send_desktop_notification,
+            install_desktop_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running CatLink desktop application");
@@ -657,5 +1052,53 @@ mod tests {
         assert!(build_tray_tooltip("online", 0, false).contains("双云在线"));
         assert!(build_tray_tooltip("offline", 5, true).contains("勿扰中"));
         assert!(build_tray_tooltip("offline", 5, true).contains("5 条未读"));
+    }
+
+    #[test]
+    fn update_request_validation_enforces_https_and_sha256() {
+        let valid_sha = "a".repeat(64);
+        assert!(validate_desktop_update_request(
+            "https://github.com/JuryBu/CatLink/releases/download/v0.3.0/catlink-desktop.exe",
+            &valid_sha
+        )
+        .is_ok());
+        assert!(validate_desktop_update_request(
+            "http://github.com/JuryBu/CatLink/releases/download/v0.3.0/catlink-desktop.exe",
+            &valid_sha
+        )
+        .is_err());
+        assert!(validate_desktop_update_request(
+            "https://github.com/JuryBu/CatLink/releases/download/v0.3.0/catlink-desktop.exe",
+            "short_hash"
+        )
+        .is_err());
+        assert!(validate_desktop_update_request(
+            "https://github.com/a\nb",
+            &valid_sha
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verify_pe_and_sha256_accepts_valid_and_rejects_bad_header_or_hash() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("catlink-pe-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let good_path = dir.join("good.exe");
+        let mut bytes = vec![0u8; (MIN_DESKTOP_UPDATE_BYTES + 128) as usize];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        fs::write(&good_path, &bytes).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+
+        assert_eq!(verify_pe_and_sha256(&good_path, &digest).unwrap(), bytes.len() as u64);
+        assert!(verify_pe_and_sha256(&good_path, &"0".repeat(64)).is_err());
+
+        bytes[0] = b'X';
+        fs::write(&good_path, &bytes).unwrap();
+        let bad_hdr_digest = hex::encode(Sha256::digest(&bytes));
+        assert!(verify_pe_and_sha256(&good_path, &bad_hdr_digest).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
