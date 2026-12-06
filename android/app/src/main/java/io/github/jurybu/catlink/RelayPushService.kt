@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -167,6 +168,16 @@ class RelayPushService : Service() {
         if (isDestroyedFlag) return
         isDestroyedFlag = true
         CatLinkDiagLogger.log("INFO", "PushSvc", "shutdownGracefully reason=$reason")
+        // Immediately detach foreground status first so Android 15+ FGS timeout windows never race cleanup
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIF_ID_SERVICE)
+        } catch (_: Exception) {
+        }
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -186,15 +197,6 @@ class RelayPushService : Service() {
         snapshotCloud5gConnected = false
         snapshotMode = "offline"
         snapshotLabel = "后台服务已停止"
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (_: Exception) {
-        }
-        try {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.cancel(NOTIF_ID_SERVICE)
-        } catch (_: Exception) {
-        }
         stopSelf()
     }
 
@@ -535,13 +537,15 @@ class RelayPushService : Service() {
     private fun startAsForeground(statusText: String) {
         try {
             val notif = buildServiceNotification(statusText)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID_SERVICE, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            val fgsType = if (CatLinkNativeHelpers.shouldUseRemoteMessagingFgsType(Build.VERSION.SDK_INT)) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
             } else {
-                startForeground(NOTIF_ID_SERVICE, notif)
+                0
             }
+            ServiceCompat.startForeground(this, NOTIF_ID_SERVICE, notif, fgsType)
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("ERROR", "PushSvc", "startAsForeground failed: ${t.javaClass.simpleName}: ${t.message}")
+            shutdownGracefully("fgs_start_failed")
         }
     }
 
@@ -1003,10 +1007,22 @@ class RelayPushService : Service() {
         }
     }
 
+    override fun onTimeout(startId: Int) {
+        CatLinkDiagLogger.log(
+            "WARN",
+            "PushSvc",
+            "Foreground service onTimeout(legacy) startId=$startId -> shutting down gracefully"
+        )
+        shutdownGracefully("fgs_timeout_legacy")
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
-        CatLinkDiagLogger.log("WARN", "PushSvc", "Foreground service onTimeout startId=$startId fgsType=$fgsType")
-        updateServiceStatus("后台保活已达系统配额，下次唤醒自动重连")
-        stopSelf(startId)
+        CatLinkDiagLogger.log(
+            "WARN",
+            "PushSvc",
+            "Foreground service onTimeout startId=$startId fgsType=$fgsType -> shutting down gracefully"
+        )
+        shutdownGracefully("fgs_timeout_$fgsType")
     }
 
     private fun dispatchEventToUi(rawJson: String) {

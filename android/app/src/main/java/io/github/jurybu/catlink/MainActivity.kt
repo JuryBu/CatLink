@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
     private var imeBottomDp: Int = 0
     private var lastImeVisible: Boolean? = null
     private var lastImeBottomPx: Int = -1
+    private var lastEnsureServiceAtMs: Long = 0L
     private val realtimeEventListener: (String) -> Unit = { rawJson ->
         emitToJs(rawJson)
     }
@@ -495,6 +496,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun ensureForegroundService() {
+        val nowMs = System.currentTimeMillis()
+        if (RelayPushService.localBridgePort <= 0 &&
+            CatLinkNativeHelpers.shouldThrottleServiceStart(nowMs, lastEnsureServiceAtMs)
+        ) {
+            return
+        }
+        lastEnsureServiceAtMs = nowMs
         try {
             val intent = Intent(this, RelayPushService::class.java)
             ContextCompat.startForegroundService(this, intent)

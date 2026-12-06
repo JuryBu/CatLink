@@ -123,6 +123,14 @@ object CatLinkNativeHelpers {
 
     fun shouldUseStickyService(backgroundKeepAlive: Boolean): Boolean = backgroundKeepAlive
 
+    fun shouldUseRemoteMessagingFgsType(sdkInt: Int): Boolean = sdkInt >= 34
+
+    fun shouldThrottleServiceStart(
+        nowMs: Long,
+        lastStartMs: Long,
+        minIntervalMs: Long = 1000L,
+    ): Boolean = lastStartMs > 0L && nowMs >= lastStartMs && (nowMs - lastStartMs) < minIntervalMs
+
     fun shouldPauseCloud5gForLan(
         hasWifiTransport: Boolean,
         lanWsConnected: Boolean,

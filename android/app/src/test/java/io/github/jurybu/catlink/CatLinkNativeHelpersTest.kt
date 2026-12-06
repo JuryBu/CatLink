@@ -475,6 +475,18 @@ class CatLinkNativeHelpersTest {
         assertFalse(CatLinkNativeHelpers.shouldShutdownOnTaskRemoved(backgroundKeepAlive = true))
         assertTrue(CatLinkNativeHelpers.shouldUseStickyService(backgroundKeepAlive = true))
 
+        // Foreground service type gating: remoteMessaging on Android 14+ (API 34+), 0 on Android 8-13
+        assertFalse(CatLinkNativeHelpers.shouldUseRemoteMessagingFgsType(26))
+        assertFalse(CatLinkNativeHelpers.shouldUseRemoteMessagingFgsType(33))
+        assertTrue(CatLinkNativeHelpers.shouldUseRemoteMessagingFgsType(34))
+        assertTrue(CatLinkNativeHelpers.shouldUseRemoteMessagingFgsType(35))
+
+        // Cold-start duplicate startForegroundService throttle
+        assertFalse(CatLinkNativeHelpers.shouldThrottleServiceStart(nowMs = 10_000L, lastStartMs = 0L))
+        assertTrue(CatLinkNativeHelpers.shouldThrottleServiceStart(nowMs = 10_500L, lastStartMs = 10_000L))
+        assertFalse(CatLinkNativeHelpers.shouldThrottleServiceStart(nowMs = 11_000L, lastStartMs = 10_000L))
+        assertFalse(CatLinkNativeHelpers.shouldThrottleServiceStart(nowMs = 9_900L, lastStartMs = 10_000L))
+
         // Wi-Fi + LAN WS online pauses redundant 5G tunnel
         assertTrue(CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport = true, lanWsConnected = true))
         assertFalse(CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport = true, lanWsConnected = false))
