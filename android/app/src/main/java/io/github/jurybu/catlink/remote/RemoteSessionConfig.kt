@@ -97,6 +97,8 @@ object RemoteSessionConfig {
         val relayHost: String = "",
         val relayPort: Int = 443,
         val relaySni: String = "",
+        val relayCertSha256: String = "",
+        val relayNodeId: String = "",
     ) {
         fun effectiveBitrateKbps(): Int = clampBitrateForTransport(bitrateKbps, transport)
 
@@ -126,6 +128,8 @@ object RemoteSessionConfig {
             .put("relay_host", relayHost)
             .put("relay_port", relayPort)
             .put("relay_sni", relaySni)
+            .put("relay_cert_sha256", relayCertSha256)
+            .put("relay_node_id", relayNodeId)
     }
 
     fun normalizeFps(rawFps: Int): Int =
@@ -189,6 +193,8 @@ object RemoteSessionConfig {
                 relayHost = obj.optString("relay_host", "").trim(),
                 relayPort = obj.optInt("relay_port", 443).coerceIn(1, 65535),
                 relaySni = obj.optString("relay_sni", "").trim(),
+                relayCertSha256 = obj.optString("relay_cert_sha256", "").trim().lowercase(),
+                relayNodeId = obj.optString("relay_node_id", "").trim(),
             )
         } catch (_: Exception) {
             null

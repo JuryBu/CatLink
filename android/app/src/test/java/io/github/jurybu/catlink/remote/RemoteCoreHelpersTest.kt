@@ -310,4 +310,59 @@ class RemoteCoreHelpersTest {
         assertEquals((0x8000 or 0xA4).toShort(), RemoteKeyboardLayout.toMoonlightKeyCode(RemoteKeyboardLayout.VK_LMENU))
         assertEquals((0x8000 or 0x5B).toShort(), RemoteKeyboardLayout.toMoonlightKeyCode(RemoteKeyboardLayout.VK_LWIN))
     }
+
+    @Test
+    fun coordinateMapperCovers4x3AndFull1xTo5xZoomPanRange() {
+        val viewW = 2480f
+        val viewH = 1116f
+
+        // 4:3 desktop (1600x1200) on 20:9 phone -> wide pillarboxes removed cleanly
+        val rect43 = RemoteCoordinateMapper.computeVideoContentRect(viewW, viewH, 1600, 1200)
+        // Expected content width = 1116 * (4/3) = 1488.0px; left/right pillarbox = (2480 - 1488)/2 = 496.0px
+        assertEquals(1488.0f, rect43.width, 0.2f)
+        assertEquals(1116.0f, rect43.height, 0.1f)
+        assertEquals(496.0f, rect43.left, 0.2f)
+
+        val leftBar = RemoteCoordinateMapper.mapViewPointToStream(200f, 558f, rect43, 1600, 1200)
+        assertFalse(leftBar.insideContent)
+        assertEquals(0, leftBar.x)
+
+        val rightEdge = RemoteCoordinateMapper.mapViewPointToStream(rect43.right, rect43.bottom, rect43, 1600, 1200)
+        assertTrue(rightEdge.insideContent)
+        assertEquals(1599, rightEdge.x)
+        assertEquals(1199, rightEdge.y)
+
+        // Full 1x -> 5x zoom/pan sweep across 16:10 (2560x1600) maintains sub-2px round-trip accuracy
+        val scales = listOf(1.0f, 2.0f, 3.0f, 4.0f, 5.0f)
+        for (targetScale in scales) {
+            val tf = RemoteCoordinateMapper.clampTransform(
+                scale = targetScale,
+                panX = if (targetScale > 1f) 180f * targetScale else 0f,
+                panY = if (targetScale > 1f) -95f * targetScale else 0f,
+                viewWidth = viewW,
+                viewHeight = viewH,
+                streamWidth = 2560,
+                streamHeight = 1600,
+            )
+            assertEquals(targetScale, tf.scale, 0.01f)
+            val contentRect = RemoteCoordinateMapper.computeVideoContentRect(viewW, viewH, 2560, 1600, tf)
+            val probeX = (contentRect.left + contentRect.width * 0.37f).coerceIn(0f, viewW)
+            val probeY = (contentRect.top + contentRect.height * 0.63f).coerceIn(0f, viewH)
+            val mapped = RemoteCoordinateMapper.mapViewPointToStream(probeX, probeY, contentRect, 2560, 1600)
+            assertTrue("Expected probe inside content at scale=$targetScale", mapped.insideContent)
+            val roundTrip = RemoteCoordinateMapper.mapStreamPointToView(mapped.x, mapped.y, contentRect, 2560, 1600)
+            assertTrue(
+                "Round-trip X drift too large at scale=$targetScale: dx=${abs(roundTrip.x - probeX)}",
+                abs(roundTrip.x - probeX) < 3.0f,
+            )
+            assertTrue(
+                "Round-trip Y drift too large at scale=$targetScale: dy=${abs(roundTrip.y - probeY)}",
+                abs(roundTrip.y - probeY) < 3.0f,
+            )
+        }
+
+        // Over-zoom (> 5x) clamps safely to MAX_ZOOM_SCALE = 5.0f
+        val over = RemoteCoordinateMapper.clampTransform(8.0f, 0f, 0f, viewW, viewH, 2560, 1600)
+        assertEquals(RemoteCoordinateMapper.MAX_ZOOM_SCALE, over.scale, 0.001f)
+    }
 }

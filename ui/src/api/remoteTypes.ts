@@ -65,6 +65,15 @@ export interface RemoteEndpointInfo {
   https_port: number;
   sni?: string;
   node_id?: string;
+  cert_sha256?: string;
+}
+
+export interface RemoteRelayTunnelInfo {
+  spawned: boolean;
+  node_id?: string;
+  port?: number;
+  sni?: string;
+  reason?: string;
 }
 
 export interface RemotePrepareResponse {
@@ -84,6 +93,7 @@ export interface RemotePrepareResponse {
   clipboard_supported?: boolean;
   lan_endpoints?: RemoteEndpointInfo[];
   relay_endpoints?: RemoteEndpointInfo[];
+  relay_tunnel?: RemoteRelayTunnelInfo | null;
 }
 
 export interface RemoteClipboardPayload {

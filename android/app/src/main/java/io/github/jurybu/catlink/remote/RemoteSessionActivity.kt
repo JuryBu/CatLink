@@ -200,6 +200,9 @@ class RemoteSessionActivity : ComponentActivity() {
         if (prevSid.isNotBlank() && prevSid != parsed.sessionId) {
             submitBgSafe { clipboardBridge.notifyAllSessionsStopped(prevSid, immediate = false) }
         }
+        if (parsed.deviceId != spec.deviceId || parsed.transport != spec.transport) {
+            submitLifecycleSafe { tunnelProxy.close() }
+        }
         closeQualityDrawer()
         dismissSelectionBubble()
         setKeyboardPanelVisible(false)
@@ -1098,7 +1101,33 @@ class RemoteSessionActivity : ComponentActivity() {
             }
             if (released.get() || gen != sessionGeneration.get() || !surface.isValid) return@submitLifecycleSafe
 
-            val resolved = tunnelProxy.resolveOrStart(launchSpec)
+            if (launchSpec.transport != RemoteSessionConfig.TransportKind.LAN) {
+                mainHandler.post {
+                    if (gen == sessionGeneration.get() && !released.get()) {
+                        statusPill.text = "正在建立双云 443 加密隧道..."
+                        statusPill.alpha = 0.96f
+                    }
+                }
+            }
+
+            val resolved = try {
+                tunnelProxy.resolveOrStart(launchSpec) { oldSpec ->
+                    clipboardBridge.prepareFreshRelaySession(oldSpec)
+                }
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: "双云 443 远控隧道建立失败"
+                CatLinkDiagLogger.log("ERROR", "RemoteTunnel", "resolveOrStart failed: $msg")
+                mainHandler.post {
+                    if (gen == sessionGeneration.get() && !released.get()) {
+                        statusPill.text = msg
+                        statusPill.alpha = 1.0f
+                        showShortToast(msg)
+                    }
+                }
+                return@submitLifecycleSafe
+            }
+            if (released.get() || gen != sessionGeneration.get() || !surface.isValid) return@submitLifecycleSafe
+
             val newEngine = RemoteMoonlightEngine(
                 appContext = applicationContext,
                 cryptoProvider = cryptoProvider,
@@ -1126,9 +1155,10 @@ class RemoteSessionActivity : ComponentActivity() {
                     override fun onStatsUpdated(fps: Int, decodeMs: Double, rttMs: Int) {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
-                            val rttStr = if (rttMs >= 0) "${rttMs}ms" else "--"
-                            statusPill.text = "${launchSpec.transport.label} · ${fps}fps · 延迟 $rttStr"
-                            qualityDrawer?.updateLiveTelemetry(fps, decodeMs, rttMs)
+                            val displayRtt = if (rttMs >= 0) rttMs else tunnelProxy.lastTunnelRttMs()
+                            val rttStr = if (displayRtt >= 0) "${displayRtt}ms" else "--"
+                            statusPill.text = "${resolved.effectiveTransport.label} · ${fps}fps · 延迟 $rttStr"
+                            qualityDrawer?.updateLiveTelemetry(fps, decodeMs, displayRtt)
                         }
                     }
 

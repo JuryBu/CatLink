@@ -205,11 +205,8 @@ class RemoteClipboardBridge(
                 .put("client_uuid", clientUuid)
                 .put("client_name", clientName)
                 .put("pin", pin)
-                .put(
-                    "transport",
-                    if (spec.transport == RemoteSessionConfig.TransportKind.RELAY_443) "relay"
-                    else spec.transport.wireValue
-                )
+                // Always pass transport="lan" for PIN submission so Bridge never spawns redundant 443 host tunnels
+                .put("transport", "lan")
                 .toString()
             val req = Request.Builder()
                 .url("$base/api/v1/remote/session/prepare")
@@ -238,6 +235,104 @@ class RemoteClipboardBridge(
         } catch (e: Exception) {
             CatLinkDiagLogger.log("WARN", "RemotePair", "Bridge PIN confirm failed: ${e.message}")
             PinConfirmResult(false)
+        }
+    }
+
+    /**
+     * Requests a fresh single-use Stage 4 relay ticket + matching host tunnel node when reconnecting
+     * a 5G 443 remote session after backgrounding or transient drop.
+     */
+    fun prepareFreshRelaySession(spec: RemoteSessionConfig.SessionLaunchSpec): RemoteSessionConfig.SessionLaunchSpec? {
+        val base = localBaseUrl() ?: return null
+        val token = authTokenProvider().trim()
+        if (token.isEmpty()) return null
+        return try {
+            val bodyObj = JSONObject()
+                .put("device_id", spec.deviceId)
+                .put("display_mode", spec.displayMode.wireValue)
+                .put("width", spec.width)
+                .put("height", spec.height)
+                .put("fps", spec.fps)
+                .put("bitrate_kbps", spec.effectiveBitrateKbps())
+                .put("transport", "relay")
+            if (spec.relayNodeId.isNotBlank()) {
+                bodyObj.put("relay_node_id", spec.relayNodeId)
+            }
+            val req = Request.Builder()
+                .url("$base/api/v1/remote/session/prepare")
+                .header("Authorization", "Bearer $token")
+                .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    CatLinkDiagLogger.log("WARN", "RemoteTunnel", "prepareFreshRelaySession HTTP ${resp.code}")
+                    return null
+                }
+                val root = JSONObject(raw)
+                val data = root.optJSONObject("data") ?: root
+                val newSid = data.optString("session_id", "").trim()
+                val newTicket = data.optString("ticket", "").trim()
+                if (newSid.isNotEmpty() && newSid != spec.sessionId) {
+                    extraSessionIds.add(newSid)
+                }
+                val relayTunnelObj = data.optJSONObject("relay_tunnel")
+                val preferredNodeId = relayTunnelObj?.optString("node_id", "")?.trim().orEmpty()
+                val endpoints = data.optJSONObject("endpoints")
+                val relayObj = endpoints?.optJSONObject("relay")
+                val defaultSni = relayObj?.optString("sni", "")?.trim().orEmpty()
+                val nodes = relayObj?.optJSONArray("nodes")
+
+                var chosenHost = spec.relayHost
+                var chosenPort = spec.relayPort
+                var chosenSni = defaultSni.ifEmpty { spec.relaySni }
+                var chosenPin = spec.relayCertSha256
+                var chosenNodeId = preferredNodeId.ifEmpty { spec.relayNodeId }
+
+                if (nodes != null && nodes.length() > 0) {
+                    var picked: JSONObject? = null
+                    if (preferredNodeId.isNotEmpty()) {
+                        for (i in 0 until nodes.length()) {
+                            val item = nodes.optJSONObject(i) ?: continue
+                            if (item.optString("node_id", "").trim() == preferredNodeId) {
+                                picked = item
+                                break
+                            }
+                        }
+                    }
+                    if (picked == null) {
+                        for (i in 0 until nodes.length()) {
+                            val item = nodes.optJSONObject(i) ?: continue
+                            if (item.optString("cert_sha256", "").trim().length == 64) {
+                                picked = item
+                                break
+                            }
+                        }
+                    }
+                    if (picked != null) {
+                        chosenHost = picked.optString("host", chosenHost).trim().ifEmpty { chosenHost }
+                        chosenPort = picked.optInt("port", chosenPort).coerceIn(1, 65535)
+                        chosenSni = picked.optString("sni", chosenSni).trim().ifEmpty { chosenSni }
+                        chosenPin = picked.optString("cert_sha256", chosenPin).trim().lowercase().ifEmpty { chosenPin }
+                        chosenNodeId = picked.optString("node_id", chosenNodeId).trim().ifEmpty { chosenNodeId }
+                    }
+                }
+                if (newTicket.isEmpty() || chosenHost.isEmpty() || chosenPin.length != 64) {
+                    return null
+                }
+                spec.copy(
+                    sessionId = newSid.ifEmpty { spec.sessionId },
+                    ticket = newTicket,
+                    relayHost = chosenHost,
+                    relayPort = chosenPort,
+                    relaySni = chosenSni,
+                    relayCertSha256 = chosenPin,
+                    relayNodeId = chosenNodeId,
+                )
+            }
+        } catch (e: Exception) {
+            CatLinkDiagLogger.log("WARN", "RemoteTunnel", "prepareFreshRelaySession failed: ${e.message}")
+            null
         }
     }
 

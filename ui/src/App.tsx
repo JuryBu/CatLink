@@ -2000,7 +2000,15 @@ export function App() {
         });
 
         const lanEp = prepared.lan_endpoints?.[0];
-        const relayEp = prepared.relay_endpoints?.[0];
+        const relayNodes = prepared.relay_endpoints || [];
+        const preferredRelayNodeId = prepared.relay_tunnel?.node_id;
+        const relayEp =
+          (preferredRelayNodeId
+            ? relayNodes.find((n) => n.node_id === preferredRelayNodeId)
+            : undefined) ||
+          relayNodes.find((n) => Boolean(n.cert_sha256 && n.cert_sha256.length === 64)) ||
+          relayNodes[0];
+
         const hostAddress =
           effectiveTransport === "relay_443"
             ? relayEp?.host || lanEp?.host || device.lan_hosts?.[0] || ""
@@ -2010,9 +2018,17 @@ export function App() {
           setRemoteError("未获取到可用远控地址，请先点击「立即对账」并确认目标电脑在线");
           return;
         }
-        if (effectiveTransport === "relay_443" && !relayEp?.host && !lanEp?.host) {
-          setRemoteError("当前处于外网 5G 模式，多云 443 远控中继节点尚未下发，待底座 Stage 4 接入后即可直连");
-          return;
+        if (effectiveTransport === "relay_443") {
+          if (!relayEp?.host || !relayEp?.cert_sha256 || !prepared.ticket) {
+            setRemoteError("当前 5G 中继节点信息不完整（缺少钉扎指纹或票据），请先点击「立即对账」重试");
+            return;
+          }
+          if (prepared.relay_tunnel && !prepared.relay_tunnel.spawned) {
+            setRemoteError(
+              `主机 5G 中继隧道未就绪（${prepared.relay_tunnel.reason || "spawn_failed"}），请稍后重试`
+            );
+            return;
+          }
         }
 
         const primaryW = primaryDisp?.width || 2560;
@@ -2044,6 +2060,8 @@ export function App() {
           relay_host: relayEp?.host || "",
           relay_port: relayEp?.https_port || 443,
           relay_sni: relayEp?.sni || "catremote-v1.internal",
+          relay_cert_sha256: relayEp?.cert_sha256 || "",
+          relay_node_id: relayEp?.node_id || "",
         });
         if (!launchRes.ok && launchRes.error) {
           setRemoteError(launchRes.error);

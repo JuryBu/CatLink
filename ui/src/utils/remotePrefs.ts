@@ -267,7 +267,7 @@ export function normalizeRemotePrepareResponse(raw: Record<string, unknown>): im
     lan?: Array<{ host?: string; ports?: { http?: number; https?: number }; http_port?: number; https_port?: number }>;
     relay?: {
       sni?: string;
-      nodes?: Array<{ node_id?: string; host?: string; port?: number; sni?: string }>;
+      nodes?: Array<{ node_id?: string; host?: string; port?: number; sni?: string; cert_sha256?: string }>;
     };
   };
 
@@ -298,8 +298,17 @@ export function normalizeRemotePrepareResponse(raw: Record<string, unknown>): im
             https_port: Number(n.port ?? 443) || 443,
             sni: typeof n.sni === "string" && n.sni.trim() ? n.sni.trim() : relaySniDefault,
             node_id: typeof n.node_id === "string" ? n.node_id : undefined,
+            cert_sha256:
+              typeof n.cert_sha256 === "string" && n.cert_sha256.trim()
+                ? n.cert_sha256.trim().toLowerCase()
+                : undefined,
           }))
       : [];
+
+  const rawRelayTunnel =
+    raw.relay_tunnel && typeof raw.relay_tunnel === "object"
+      ? (raw.relay_tunnel as { spawned?: boolean; node_id?: string; port?: number; sni?: string; reason?: string })
+      : null;
 
   return {
     session_id: String(raw.session_id || ""),
@@ -318,5 +327,14 @@ export function normalizeRemotePrepareResponse(raw: Record<string, unknown>): im
     clipboard_supported: raw.clipboard_supported !== false,
     lan_endpoints: lanEndpoints,
     relay_endpoints: relayEndpoints,
+    relay_tunnel: rawRelayTunnel
+      ? {
+          spawned: Boolean(rawRelayTunnel.spawned),
+          node_id: typeof rawRelayTunnel.node_id === "string" ? rawRelayTunnel.node_id : undefined,
+          port: typeof rawRelayTunnel.port === "number" ? rawRelayTunnel.port : undefined,
+          sni: typeof rawRelayTunnel.sni === "string" ? rawRelayTunnel.sni : undefined,
+          reason: typeof rawRelayTunnel.reason === "string" ? rawRelayTunnel.reason : undefined,
+        }
+      : null,
   };
 }

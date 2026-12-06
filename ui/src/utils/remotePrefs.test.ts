@@ -99,11 +99,20 @@ test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Br
     bitrate_kbps: 30_000,
     apollo: { installed: true, running: true, ports: { http: 47989, https: 47984 } },
     pairing: { paired: true, auto_paired: true },
+    relay_tunnel: { spawned: true, node_id: "hz-1", port: 443, sni: "catremote-v1.internal" },
     endpoints: {
       lan: [{ host: "198.51.100.18", ports: { http: 47989, https: 47984 } }],
       relay: {
         sni: "catremote-v1.internal",
-        nodes: [{ node_id: "hz-1", host: "203.0.113.10", port: 443, sni: "catremote-v1.internal" }],
+        nodes: [
+          {
+            node_id: "hz-1",
+            host: "203.0.113.10",
+            port: 443,
+            sni: "catremote-v1.internal",
+            cert_sha256: "a".repeat(64),
+          },
+        ],
       },
     },
   });
@@ -113,4 +122,7 @@ test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Br
   assert.equal(prep.lan_endpoints?.[0]?.https_port, 47984);
   assert.equal(prep.relay_endpoints?.[0]?.host, "203.0.113.10");
   assert.equal(prep.relay_endpoints?.[0]?.sni, "catremote-v1.internal");
+  assert.equal(prep.relay_endpoints?.[0]?.cert_sha256, "a".repeat(64));
+  assert.equal(prep.relay_tunnel?.spawned, true);
+  assert.equal(prep.relay_tunnel?.node_id, "hz-1");
 });
