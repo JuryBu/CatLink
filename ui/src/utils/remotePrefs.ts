@@ -155,3 +155,168 @@ export function groupRemoteDevices(devices: RemoteDeviceCard[]): {
   offline.sort(byName);
   return { online, offline };
 }
+
+export function mapTransportForGateway(transport: RemoteTransportKind): "auto" | "lan" | "p2p" | "relay" {
+  if (transport === "relay_443") return "relay";
+  if (transport === "lan" || transport === "p2p" || transport === "auto") return transport;
+  return "auto";
+}
+
+function defaultMachineDisplayName(machineId: string, hostname?: string): string {
+  const prefix = machineId === "development" ? "开发机" : machineId === "training" ? "训练机" : machineId;
+  const host = (hostname || "").trim();
+  if (!host) return prefix || "我的电脑";
+  if (!prefix || host.toLowerCase() === prefix.toLowerCase()) return host;
+  return `${prefix} · ${host}`;
+}
+
+export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteDeviceCard {
+  const deviceId = String(raw.device_id || raw.machine_id || "dev_local").trim() || "dev_local";
+  const machineId = String(raw.machine_id || deviceId).trim();
+  const hostname = typeof raw.hostname === "string" ? raw.hostname.trim() : "";
+  const explicitName = typeof raw.name === "string" ? raw.name.trim() : "";
+  const gpus = Array.isArray(raw.gpus)
+    ? raw.gpus
+        .map((g) => (typeof g === "string" ? g.trim() : ""))
+        .filter((g) => Boolean(g) && !/virtual\s+display\s+adapter/i.test(g))
+    : [];
+  const apolloPorts =
+    raw.apollo_ports && typeof raw.apollo_ports === "object"
+      ? (raw.apollo_ports as { http?: number; https?: number })
+      : null;
+  const activeList = Array.isArray(raw.active_sessions)
+    ? (raw.active_sessions as Array<Record<string, unknown>>)
+    : [];
+  const firstActive =
+    raw.active_session && typeof raw.active_session === "object"
+      ? (raw.active_session as Record<string, unknown>)
+      : activeList[0] || null;
+
+  const lanHostsRaw = Array.isArray(raw.lan_hosts)
+    ? raw.lan_hosts
+    : Array.isArray(raw.lan_ips)
+      ? raw.lan_ips
+      : [];
+
+  return {
+    device_id: deviceId,
+    machine_id: machineId,
+    name: explicitName || defaultMachineDisplayName(machineId, hostname),
+    platform: typeof raw.platform === "string" ? raw.platform : typeof raw.os === "string" ? raw.os : "windows",
+    online: raw.online !== false,
+    apollo_installed: Boolean(raw.apollo_installed ?? raw.remote_ready),
+    apollo_running: Boolean(raw.apollo_running),
+    apollo_http_port:
+      typeof raw.apollo_http_port === "number"
+        ? raw.apollo_http_port
+        : typeof apolloPorts?.http === "number"
+          ? apolloPorts.http
+          : 47989,
+    apollo_https_port:
+      typeof raw.apollo_https_port === "number"
+        ? raw.apollo_https_port
+        : typeof apolloPorts?.https === "number"
+          ? apolloPorts.https
+          : 47984,
+    paired: typeof raw.paired === "boolean" ? raw.paired : undefined,
+    gpu_name:
+      typeof raw.gpu_name === "string" && raw.gpu_name.trim()
+        ? raw.gpu_name.trim()
+        : gpus.length > 0
+          ? gpus.join(" / ")
+          : undefined,
+    gpu_encoders: Array.isArray(raw.gpu_encoders)
+      ? raw.gpu_encoders.map((e) => String(e)).filter(Boolean)
+      : undefined,
+    displays: Array.isArray(raw.displays) ? (raw.displays as RemoteDeviceCard["displays"]) : undefined,
+    active_session: firstActive
+      ? {
+          session_id: String(firstActive.session_id || ""),
+          started_at_ms: Number(firstActive.started_at_ms ?? firstActive.created_at_ms ?? Date.now()),
+          client_name: typeof firstActive.client_name === "string" ? firstActive.client_name : undefined,
+          display_mode: firstActive.display_mode as RemoteDeviceCard["active_session"] extends {
+            display_mode?: infer T;
+          }
+            ? T
+            : undefined,
+        }
+      : null,
+    wallpaper_etag: typeof raw.wallpaper_etag === "string" ? raw.wallpaper_etag : null,
+    wallpaper_url: typeof raw.wallpaper_url === "string" ? raw.wallpaper_url : null,
+    wallpaper_b64:
+      typeof raw.wallpaper_b64 === "string"
+        ? raw.wallpaper_b64
+        : typeof raw.wallpaper_thumb_b64 === "string"
+          ? raw.wallpaper_thumb_b64
+          : null,
+    lan_hosts: lanHostsRaw.map((ip) => String(ip).trim()).filter(Boolean),
+    rtt_ms: typeof raw.rtt_ms === "number" ? raw.rtt_ms : null,
+    last_seen_ms: typeof raw.last_seen_ms === "number" ? raw.last_seen_ms : null,
+  };
+}
+
+export function normalizeRemotePrepareResponse(raw: Record<string, unknown>): import("../api/remoteTypes").RemotePrepareResponse {
+  const apollo = (raw.apollo && typeof raw.apollo === "object" ? raw.apollo : {}) as {
+    ports?: { http?: number; https?: number };
+  };
+  const pairing = (raw.pairing && typeof raw.pairing === "object" ? raw.pairing : {}) as {
+    paired?: boolean;
+    auto_paired?: boolean;
+  };
+  const endpoints = (raw.endpoints && typeof raw.endpoints === "object" ? raw.endpoints : {}) as {
+    lan?: Array<{ host?: string; ports?: { http?: number; https?: number }; http_port?: number; https_port?: number }>;
+    relay?: {
+      sni?: string;
+      nodes?: Array<{ node_id?: string; host?: string; port?: number; sni?: string }>;
+    };
+  };
+
+  const apolloHttpPort = Number(raw.apollo_http_port ?? apollo.ports?.http ?? 47989) || 47989;
+  const apolloHttpsPort = Number(raw.apollo_https_port ?? apollo.ports?.https ?? 47984) || 47984;
+
+  const lanEndpoints = Array.isArray(raw.lan_endpoints)
+    ? (raw.lan_endpoints as import("../api/remoteTypes").RemoteEndpointInfo[])
+    : Array.isArray(endpoints.lan)
+      ? endpoints.lan
+          .filter((e) => typeof e?.host === "string" && e.host.trim().length > 0)
+          .map((e) => ({
+            host: String(e.host).trim(),
+            http_port: Number(e.http_port ?? e.ports?.http ?? apolloHttpPort) || apolloHttpPort,
+            https_port: Number(e.https_port ?? e.ports?.https ?? apolloHttpsPort) || apolloHttpsPort,
+          }))
+      : [];
+
+  const relaySniDefault = typeof endpoints.relay?.sni === "string" ? endpoints.relay.sni : "catremote-v1.internal";
+  const relayEndpoints = Array.isArray(raw.relay_endpoints)
+    ? (raw.relay_endpoints as import("../api/remoteTypes").RemoteEndpointInfo[])
+    : Array.isArray(endpoints.relay?.nodes)
+      ? endpoints.relay.nodes
+          .filter((n) => typeof n?.host === "string" && n.host.trim().length > 0)
+          .map((n) => ({
+            host: String(n.host).trim(),
+            http_port: Number(n.port ?? 443) || 443,
+            https_port: Number(n.port ?? 443) || 443,
+            sni: typeof n.sni === "string" && n.sni.trim() ? n.sni.trim() : relaySniDefault,
+            node_id: typeof n.node_id === "string" ? n.node_id : undefined,
+          }))
+      : [];
+
+  return {
+    session_id: String(raw.session_id || ""),
+    ticket: String(raw.ticket || ""),
+    device_id: String(raw.device_id || "dev_local"),
+    host_name: String(raw.host_name || raw.hostname || ""),
+    apollo_http_port: apolloHttpPort,
+    apollo_https_port: apolloHttpsPort,
+    paired: Boolean(raw.paired ?? pairing.paired),
+    pin_accepted: typeof raw.pin_accepted === "boolean" ? raw.pin_accepted : pairing.auto_paired,
+    display_mode: (raw.display_mode as import("../api/remoteTypes").RemoteDisplayMode) || "primary",
+    width: Number(raw.width || 0),
+    height: Number(raw.height || 0),
+    fps: Number(raw.fps || 120),
+    bitrate_kbps: Number(raw.bitrate_kbps || 30_000),
+    clipboard_supported: raw.clipboard_supported !== false,
+    lan_endpoints: lanEndpoints,
+    relay_endpoints: relayEndpoints,
+  };
+}

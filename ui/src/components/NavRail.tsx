@@ -32,8 +32,9 @@ const DESKTOP_BOTTOM_ITEMS: Array<{ id: MainNavTab; label: string; Icon: typeof 
 
 const MOBILE_PILL_ITEMS: Array<{ id: MainNavTab; label: string; Icon: typeof MessageCircle }> = [
   { id: "messages", label: "消息", Icon: MessageCircle },
-  { id: "contacts", label: "通讯录", Icon: BookUser },
   { id: "boards", label: "协作板", Icon: LayoutGrid },
+  { id: "contacts", label: "通讯录", Icon: BookUser },
+  { id: "devices", label: "设备", Icon: MonitorSmartphone },
   { id: "appearance", label: "外观", Icon: Palette },
   { id: "settings", label: "设置", Icon: Settings },
 ];
@@ -146,8 +147,8 @@ export function NavRail({
                     color: active ? "var(--accent-strong)" : "var(--text-secondary)",
                   }}
                 >
-                  <Icon className="w-[18px] h-[18px]" />
-                  <span className="text-[10px] font-medium mt-0.5">{label}</span>
+                  <Icon className="w-[17px] h-[17px]" />
+                  <span className="text-[9.5px] font-medium mt-0.5 whitespace-nowrap">{label}</span>
                   {badge > 0 && (
                     <span
                       className="absolute top-0.5 right-2.5 min-w-[15px] h-[15px] px-1 rounded-full text-[9.5px] font-semibold flex items-center justify-center"

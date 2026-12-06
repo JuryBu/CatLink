@@ -105,8 +105,9 @@ export function DevicesPage({
 
   if (selectedDevice) {
     const wpSrc =
+      (selectedDevice.wallpaper_b64 ? `data:image/webp;base64,${selectedDevice.wallpaper_b64}` : null) ||
       resolveWallpaperUrl?.(selectedDevice) ||
-      (selectedDevice.wallpaper_b64 ? `data:image/webp;base64,${selectedDevice.wallpaper_b64}` : null);
+      null;
     return (
       <main
         className="catlink-mobile-page-fade flex-1 overflow-y-auto px-4 md:px-6 pb-28 md:pb-6"
@@ -132,8 +133,9 @@ export function DevicesPage({
 
   const renderDeviceCard = (dev: RemoteDeviceCard) => {
     const wpSrc =
+      (dev.wallpaper_b64 ? `data:image/webp;base64,${dev.wallpaper_b64}` : null) ||
       resolveWallpaperUrl?.(dev) ||
-      (dev.wallpaper_b64 ? `data:image/webp;base64,${dev.wallpaper_b64}` : null);
+      null;
     const primaryDisp = dev.displays?.find((d) => d.primary) || dev.displays?.[0];
     return (
       <button
@@ -227,8 +229,7 @@ export function DevicesPage({
           <button
             type="button"
             onClick={() => setShowOnline((v) => !v)}
-            className="px-1 flex items-center gap-1.5 text-[12.5px] font-semibold cursor-pointer"
-            style={{ color: "var(--text-secondary)" }}
+            className="glass-chrome px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer"
           >
             <span>在线设备 {grouped.online.length}</span>
             {showOnline ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
@@ -251,8 +252,7 @@ export function DevicesPage({
             <button
               type="button"
               onClick={() => setShowOffline((v) => !v)}
-              className="px-1 flex items-center gap-1.5 text-[12.5px] font-semibold cursor-pointer"
-              style={{ color: "var(--text-secondary)" }}
+              className="glass-chrome px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer"
             >
               <span>离线设备 {grouped.offline.length}</span>
               {showOffline ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}

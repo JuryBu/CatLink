@@ -20,6 +20,7 @@ const markerPath = path.join(targetRoot, ".moonlight-ready.json");
 const UPSTREAM_REPO = "https://github.com/moonlight-stream/moonlight-android.git";
 const UPSTREAM_TAG = "v12.2";
 const EXPECTED_ABI = "arm64-v8a";
+const PATCH_REV = 2;
 
 function copyDirFiltered(srcDir, dstDir, skipNames = new Set()) {
   fs.mkdirSync(dstDir, { recursive: true });
@@ -42,6 +43,7 @@ function main() {
       if (
         m.tag === UPSTREAM_TAG &&
         m.abi === EXPECTED_ABI &&
+        m.patch_rev === PATCH_REV &&
         fs.existsSync(path.join(targetRoot, "jni", "Android.mk")) &&
         fs.existsSync(path.join(targetRoot, "java", "com", "limelight", "nvstream", "NvConnection.java"))
       ) {
@@ -92,6 +94,16 @@ function main() {
     const dstNvstream = path.join(targetRoot, "java", "com", "limelight", "nvstream");
     copyDirFiltered(srcNvstream, dstNvstream, new Set(["mdns", "wol"]));
 
+    // Patch OkHttp 5-only .fastFallback(false) in NvHTTP.java for OkHttp 4.12 compatibility
+    const nvHttpPath = path.join(dstNvstream, "http", "NvHTTP.java");
+    if (fs.existsSync(nvHttpPath)) {
+      const orig = fs.readFileSync(nvHttpPath, "utf8");
+      const patched = orig.replace(/^\s*\.fastFallback\(false\)\s*\r?\n/gm, "");
+      if (patched !== orig) {
+        fs.writeFileSync(nvHttpPath, patched, "utf8");
+      }
+    }
+
     // 2. Copy JNI native moonlight-core (excluding unused evdev_reader and non-arm64 prebuilt static libs)
     const srcJniCore = path.join(cloneDir, "app", "src", "main", "jni", "moonlight-core");
     const dstJni = path.join(targetRoot, "jni");
@@ -127,6 +139,7 @@ function main() {
           upstream: UPSTREAM_REPO,
           tag: UPSTREAM_TAG,
           abi: EXPECTED_ABI,
+          patch_rev: PATCH_REV,
           license: "GPL-3.0-or-later",
           prepared_at: new Date().toISOString(),
         },

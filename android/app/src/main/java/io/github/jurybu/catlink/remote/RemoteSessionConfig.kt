@@ -23,9 +23,13 @@ object RemoteSessionConfig {
         RELAY_443("relay_443", "双云 443 加密中继");
 
         companion object {
-            fun fromWire(raw: String?): TransportKind =
-                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
-                    ?: LAN
+            fun fromWire(raw: String?): TransportKind {
+                val norm = raw?.trim().orEmpty()
+                if (norm.equals("relay", ignoreCase = true) || norm.equals("relay_443", ignoreCase = true)) {
+                    return RELAY_443
+                }
+                return values().firstOrNull { it.wireValue.equals(norm, ignoreCase = true) } ?: LAN
+            }
         }
     }
 

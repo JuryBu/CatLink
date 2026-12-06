@@ -4,6 +4,9 @@ import {
   DEFAULT_REMOTE_PREFS,
   estimateBandwidthMbPerMin,
   groupRemoteDevices,
+  mapTransportForGateway,
+  normalizeRemoteDeviceCard,
+  normalizeRemotePrepareResponse,
   resolveEffectiveBitrateKbps,
   sanitizeRemotePrefs,
 } from "./remotePrefs.ts";
@@ -52,4 +55,60 @@ test("groupRemoteDevices splits online and offline hosts cleanly", () => {
   assert.equal(grouped.online[0].device_id, "a");
   assert.equal(grouped.offline.length, 1);
   assert.equal(grouped.offline[0].device_id, "b");
+});
+
+test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Bridge v1.6 schema", () => {
+  const card = normalizeRemoteDeviceCard({
+    device_id: "dev_development",
+    machine_id: "development",
+    hostname: "DEV-HOST",
+    os: "Windows 10.0.26100",
+    online: true,
+    apollo_installed: true,
+    apollo_running: false,
+    apollo_ports: { http: 47989, https: 47984 },
+    gpus: ["AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 3050 Laptop GPU"],
+    gpu_encoders: ["amf", "nvenc"],
+    displays: [{ id: "\\\\.\\DISPLAY1", name: "Primary", primary: true, width: 2560, height: 1600, refresh_hz: 120 }],
+    lan_ips: ["198.51.100.18"],
+    active_sessions: [{ session_id: "rsess_1", created_at_ms: 1700000000000 }],
+    wallpaper_etag: "abc123",
+    wallpaper_url: "/api/v1/remote/devices/dev_development/wallpaper",
+    wallpaper_thumb_b64: "UklGRg==",
+  });
+  assert.equal(card.name, "开发机 · DEV-HOST");
+  assert.equal(card.apollo_http_port, 47989);
+  assert.equal(card.apollo_https_port, 47984);
+  assert.equal(card.lan_hosts?.[0], "198.51.100.18");
+  assert.equal(card.active_session?.session_id, "rsess_1");
+  assert.equal(card.wallpaper_b64, "UklGRg==");
+  assert.ok(card.gpu_name?.includes("RTX 3050"));
+
+  assert.equal(mapTransportForGateway("relay_443"), "relay");
+
+  const prep = normalizeRemotePrepareResponse({
+    session_id: "rsess_abc",
+    device_id: "dev_development",
+    ticket: "tok.sig",
+    display_mode: "primary",
+    width: 2560,
+    height: 1600,
+    fps: 120,
+    bitrate_kbps: 30_000,
+    apollo: { installed: true, running: true, ports: { http: 47989, https: 47984 } },
+    pairing: { paired: true, auto_paired: true },
+    endpoints: {
+      lan: [{ host: "198.51.100.18", ports: { http: 47989, https: 47984 } }],
+      relay: {
+        sni: "catremote-v1.internal",
+        nodes: [{ node_id: "hz-1", host: "203.0.113.10", port: 443, sni: "catremote-v1.internal" }],
+      },
+    },
+  });
+  assert.equal(prep.paired, true);
+  assert.equal(prep.pin_accepted, true);
+  assert.equal(prep.lan_endpoints?.[0]?.host, "198.51.100.18");
+  assert.equal(prep.lan_endpoints?.[0]?.https_port, 47984);
+  assert.equal(prep.relay_endpoints?.[0]?.host, "203.0.113.10");
+  assert.equal(prep.relay_endpoints?.[0]?.sni, "catremote-v1.internal");
 });

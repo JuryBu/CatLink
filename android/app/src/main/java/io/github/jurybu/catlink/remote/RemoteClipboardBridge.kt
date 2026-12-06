@@ -146,7 +146,11 @@ class RemoteClipboardBridge(
                 .put("client_uuid", clientUuid)
                 .put("client_name", clientName)
                 .put("pin", pin)
-                .put("transport", spec.transport.wireValue)
+                .put(
+                    "transport",
+                    if (spec.transport == RemoteSessionConfig.TransportKind.RELAY_443) "relay"
+                    else spec.transport.wireValue
+                )
                 .toString()
             val req = Request.Builder()
                 .url("$base/api/v1/remote/session/prepare")

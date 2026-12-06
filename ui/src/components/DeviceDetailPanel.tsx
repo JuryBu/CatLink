@@ -257,7 +257,7 @@ export function DeviceDetailPanel({
           <button
             type="button"
             onClick={() => setShowSettings((v) => !v)}
-            className="text-[11.5px] cursor-pointer"
+            className="text-[11.5px] cursor-pointer shrink-0 whitespace-nowrap"
             style={{ color: "var(--accent)" }}
           >
             {showSettings ? "收起" : "展开全部"}
@@ -293,9 +293,9 @@ export function DeviceDetailPanel({
 
         {/* Quality preset */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-            <span>画质与码率</span>
-            <span>5G 中继预估约 {estMbPerMin5g} MB/分钟（双云零额外流量费）</span>
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+            <span className="shrink-0 whitespace-nowrap">画质与码率</span>
+            <span className="text-[11px]">5G 中继约 {estMbPerMin5g} MB/分（双云零额外费）</span>
           </div>
           <div className="grid grid-cols-5 gap-1.5">
             {(Object.keys(QUALITY_PRESET_META) as RemoteQualityPreset[]).map((preset) => {

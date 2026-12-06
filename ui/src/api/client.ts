@@ -28,6 +28,11 @@ import type {
   StateTrackEntry,
   TransferItem,
 } from "./types";
+import {
+  mapTransportForGateway,
+  normalizeRemoteDeviceCard,
+  normalizeRemotePrepareResponse,
+} from "../utils/remotePrefs";
 import type {
   RemoteClipboardPayload,
   RemoteDeviceCard,
@@ -1118,12 +1123,15 @@ export class CatLinkGatewayClient {
 
   async fetchRemoteDevices(): Promise<{ supported: boolean; devices: RemoteDeviceCard[] }> {
     try {
-      const data = await this.requestJson<{ devices?: RemoteDeviceCard[] }>("/api/v1/remote/devices", {
-        timeoutMs: 12_000,
-      });
+      const data = await this.requestJson<{ devices?: Array<Record<string, unknown>> }>(
+        "/api/v1/remote/devices?include_wallpaper_b64=1",
+        {
+          timeoutMs: 12_000,
+        }
+      );
       return {
         supported: true,
-        devices: Array.isArray(data?.devices) ? data.devices : [],
+        devices: Array.isArray(data?.devices) ? data.devices.map((d) => normalizeRemoteDeviceCard(d)) : [],
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
@@ -1153,11 +1161,16 @@ export class CatLinkGatewayClient {
   }
 
   async prepareRemoteSession(req: RemotePrepareRequest): Promise<RemotePrepareResponse> {
-    return this.requestJson<RemotePrepareResponse>("/api/v1/remote/session/prepare", {
+    const body = {
+      ...req,
+      transport: req.transport ? mapTransportForGateway(req.transport) : "auto",
+    };
+    const raw = await this.requestJson<Record<string, unknown>>("/api/v1/remote/session/prepare", {
       method: "POST",
-      body: req,
+      body,
       timeoutMs: 25_000,
     });
+    return normalizeRemotePrepareResponse(raw);
   }
 
   async stopRemoteSession(params: {
