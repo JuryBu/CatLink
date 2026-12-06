@@ -506,7 +506,7 @@ class LocalHttpProxyBridge(
                         if (contentLength == 0L || smallBodyBytes != null) {
                             try {
                                 val bodyStr = smallBodyBytes?.let { String(it, Charsets.UTF_8) }
-                                val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr)
+                                val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr, rpcTimeoutMsForPath(pathOnly))
                                 if (rpcResp.status >= 500) {
                                     CatLinkDiagLogger.log(
                                         "WARN",
@@ -854,7 +854,7 @@ class LocalHttpProxyBridge(
             } else {
                 null
             }
-            val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr)
+            val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr, rpcTimeoutMsForPath(pathOnly))
             if (rpcResp.status >= 500) {
                 CatLinkDiagLogger.log("WARN", "Proxy", "5G RPC $method $pathOnly returned HTTP ${rpcResp.status}")
             }
@@ -874,6 +874,9 @@ class LocalHttpProxyBridge(
             writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_RPC_FAILED", e.message ?: "rpc_5g_error")
         }
     }
+
+    private fun rpcTimeoutMsForPath(pathOnly: String): Long =
+        if (pathOnly.endsWith("/remote/session/prepare")) 30_000L else 15_000L
 
     private fun streamOkHttpResponse(
         output: OutputStream,

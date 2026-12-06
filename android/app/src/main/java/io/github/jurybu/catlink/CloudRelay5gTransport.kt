@@ -1727,6 +1727,46 @@ class CloudRelay5gTransport(
                         return
                     }
 
+                    if (op == "catlink_remote_clipboard") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val devId = meta.optString("device_id", "").trim()
+                        val seq = meta.optLong("seq", -1L)
+                        if (devId.isEmpty() || seq < 0L) return
+                        val originDeviceId = meta.optString("origin_device_id", "")
+                        val sha256 = meta.optString("sha256", "")
+                        val updatedAtMs = meta.optLong("updated_at_ms", 0L)
+                        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                            authToken = authToken,
+                            op = op,
+                            entityId = devId,
+                            versionToken = seq.toString(),
+                            payloadFields = mapOf(
+                                "origin_device_id" to originDeviceId,
+                                "sha256" to sha256,
+                                "updated_at_ms" to updatedAtMs,
+                            ),
+                        )
+                        val proofProvided = meta.optString("sync_proof_v2", "").ifBlank {
+                            meta.optString("sync_proof", "")
+                        }
+                        if (CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)) {
+                            val eventData = JSONObject()
+                                .put("device_id", devId)
+                                .put("origin_device_id", originDeviceId)
+                                .put("seq", seq)
+                                .put("sha256", sha256)
+                                .put("text", payloadObj.optString("body", ""))
+                                .put("updated_at_ms", updatedAtMs)
+                            onRealtimeEvent(
+                                JSONObject()
+                                    .put("type", "remote_clipboard")
+                                    .put("data", eventData)
+                                    .toString()
+                            )
+                        }
+                        return
+                    }
+
                     if (originKind == "system_control") {
                         return
                     }

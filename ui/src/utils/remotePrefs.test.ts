@@ -69,7 +69,7 @@ test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Br
     apollo_installed: true,
     apollo_running: false,
     apollo_ports: { http: 47989, https: 47984 },
-    gpus: ["AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 3050 Laptop GPU"],
+    gpus: ["AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX Desktop GPU"],
     gpu_encoders: ["amf", "nvenc"],
     displays: [{ id: "\\\\.\\DISPLAY1", name: "Primary", primary: true, width: 2560, height: 1600, refresh_hz: 120 }],
     lan_ips: ["198.51.100.18"],
@@ -84,9 +84,10 @@ test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Br
   assert.equal(card.lan_hosts?.[0], "198.51.100.18");
   assert.equal(card.active_session?.session_id, "rsess_1");
   assert.equal(card.wallpaper_b64, "UklGRg==");
-  assert.ok(card.gpu_name?.includes("RTX 3050"));
+  assert.ok(card.gpu_name?.includes("RTX Desktop"));
 
   assert.equal(mapTransportForGateway("relay_443"), "relay");
+  assert.equal(mapTransportForGateway("p2p"), "relay");
 
   const prep = normalizeRemotePrepareResponse({
     session_id: "rsess_abc",
@@ -99,14 +100,14 @@ test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Br
     bitrate_kbps: 30_000,
     apollo: { installed: true, running: true, ports: { http: 47989, https: 47984 } },
     pairing: { paired: true, auto_paired: true },
-    relay_tunnel: { spawned: true, node_id: "hz-1", port: 443, sni: "catremote-v1.internal" },
+    relay_tunnel: { spawned: true, node_id: "relay-node-1", port: 443, sni: "catremote-v1.internal" },
     endpoints: {
       lan: [{ host: "198.51.100.18", ports: { http: 47989, https: 47984 } }],
       relay: {
         sni: "catremote-v1.internal",
         nodes: [
           {
-            node_id: "hz-1",
+            node_id: "relay-node-1",
             host: "203.0.113.10",
             port: 443,
             sni: "catremote-v1.internal",
@@ -124,5 +125,5 @@ test("normalizeRemoteDeviceCard and normalizeRemotePrepareResponse align with Br
   assert.equal(prep.relay_endpoints?.[0]?.sni, "catremote-v1.internal");
   assert.equal(prep.relay_endpoints?.[0]?.cert_sha256, "a".repeat(64));
   assert.equal(prep.relay_tunnel?.spawned, true);
-  assert.equal(prep.relay_tunnel?.node_id, "hz-1");
+  assert.equal(prep.relay_tunnel?.node_id, "relay-node-1");
 });

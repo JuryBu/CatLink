@@ -5,13 +5,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.7"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"
 repository = "https://github.com/JuryBu/CatLink"
 authors = ["CatLink Contributors"]
-description = "CatLink - Lightweight cross-device messaging, collaboration board and future remote-connect client"
+description = "CatLink - Lightweight cross-device messaging, collaboration board and high-refresh remote-control client"
 
 [workspace.dependencies]
 tauri = { version = "2.10", features = ["tray-icon", "image-png"] }

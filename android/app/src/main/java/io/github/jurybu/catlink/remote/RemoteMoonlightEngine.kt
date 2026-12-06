@@ -114,7 +114,13 @@ class RemoteMoonlightEngine(
         val serverInfo = nvHttp.getServerInfo(true)
         if (stopped.get()) return
         val pairState = nvHttp.getPairState(serverInfo)
-        val resolvedHttpsPort = nvHttp.getHttpsPort(serverInfo).takeIf { it > 0 } ?: endpointHttpsPort
+        val parsedHttpsPort = nvHttp.getHttpsPort(serverInfo).takeIf { it > 0 } ?: endpointHttpsPort
+        // When streaming via 127.0.0.1 loopback relay tunnel, stay on the bound tunnel HTTPS port
+        val resolvedHttpsPort = if (endpointHost == "127.0.0.1" && parsedHttpsPort != endpointHttpsPort) {
+            endpointHttpsPort
+        } else {
+            parsedHttpsPort
+        }
 
         if (pairState != PairingManager.PairState.PAIRED || serverCert == null) {
             val pairedCert = performAutoPinPairing(spec, nvHttp, serverInfo, clientUid) ?: return
@@ -204,9 +210,9 @@ class RemoteMoonlightEngine(
             }
 
             override fun stageFailed(stage: String, portFlags: Int, errorCode: Int) {
-                // If stageFailed happened during app launch (before MoonBridge.startConnection),
-                // NvConnection never acquired connectionAllowed semaphore.
-                if (stage == targetApp.appName) {
+                // Any stageFailed before connectionStarted means NvConnection either never acquired
+                // connectionAllowed (startApp failed) or already released it in ret != 0 (NvConnection.java:445).
+                if (!connected) {
                     nvConnFailedBeforeAcquire = true
                 }
                 if (!stopped.get()) {
@@ -280,7 +286,11 @@ class RemoteMoonlightEngine(
             Thread(r, "catlink-pin-confirm").apply { isDaemon = true }
         }
         pinConfirmExecutor.execute {
-            val delaysMs = longArrayOf(250L, 450L, 750L, 1100L, 1500L)
+            val delaysMs = if (spec.transport == RemoteSessionConfig.TransportKind.LAN) {
+                longArrayOf(250L, 450L, 750L, 1100L, 1500L)
+            } else {
+                longArrayOf(450L, 750L, 1100L, 1600L, 2200L)
+            }
             for (delay in delaysMs) {
                 if (stopped.get() || pairDone.get()) break
                 try {

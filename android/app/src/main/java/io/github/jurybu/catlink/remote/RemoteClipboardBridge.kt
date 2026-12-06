@@ -37,8 +37,8 @@ class RemoteClipboardBridge(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
@@ -222,13 +222,15 @@ class RemoteClipboardBridge(
                 val root = JSONObject(raw)
                 val data = root.optJSONObject("data") ?: root
                 val createdSid = data.optString("session_id", "").trim().takeIf { it.isNotEmpty() }
-                if (createdSid != null && createdSid != spec.sessionId) {
-                    extraSessionIds.add(createdSid)
-                }
                 val pairingObj = data.optJSONObject("pairing")
                 val accepted = pairingObj?.optBoolean("auto_paired", false) == true ||
                     pairingObj?.optBoolean("paired", false) == true ||
                     data.optBoolean("pin_accepted", false)
+                // Immediately release ephemeral PIN-submission session slot so retries never hit
+                // MAX_ACTIVE_SESSIONS and evict the active 443 host tunnel (immediate=false keeps Apollo up)
+                if (createdSid != null && createdSid != spec.sessionId) {
+                    stopSingleSessionQuietly(base, token, createdSid, immediate = false)
+                }
                 CatLinkDiagLogger.log("INFO", "RemotePair", "Bridge PIN confirm HTTP 200 accepted=$accepted")
                 PinConfirmResult(accepted = accepted, createdSessionId = createdSid)
             }
@@ -240,7 +242,9 @@ class RemoteClipboardBridge(
 
     /**
      * Requests a fresh single-use Stage 4 relay ticket + matching host tunnel node when reconnecting
-     * a 5G 443 remote session after backgrounding or transient drop.
+     * a 5G 443 remote session after backgrounding, bitrate raise, or transient drop.
+     * Deliberately omits stale `relay_node_id` so Bridge picks the healthiest active node, and
+     * strictly validates `relay_tunnel.spawned == true`.
      */
     fun prepareFreshRelaySession(spec: RemoteSessionConfig.SessionLaunchSpec): RemoteSessionConfig.SessionLaunchSpec? {
         val base = localBaseUrl() ?: return null
@@ -255,9 +259,6 @@ class RemoteClipboardBridge(
                 .put("fps", spec.fps)
                 .put("bitrate_kbps", spec.effectiveBitrateKbps())
                 .put("transport", "relay")
-            if (spec.relayNodeId.isNotBlank()) {
-                bodyObj.put("relay_node_id", spec.relayNodeId)
-            }
             val req = Request.Builder()
                 .url("$base/api/v1/remote/session/prepare")
                 .header("Authorization", "Bearer $token")
@@ -273,21 +274,30 @@ class RemoteClipboardBridge(
                 val data = root.optJSONObject("data") ?: root
                 val newSid = data.optString("session_id", "").trim()
                 val newTicket = data.optString("ticket", "").trim()
+                val relayTunnelObj = data.optJSONObject("relay_tunnel")
+                val spawned = relayTunnelObj?.optBoolean("spawned", false) == true
+                if (!spawned) {
+                    val reason = relayTunnelObj?.optString("reason", "spawn_failed").orEmpty()
+                    CatLinkDiagLogger.log("WARN", "RemoteTunnel", "prepareFreshRelaySession host tunnel not spawned: $reason")
+                    if (newSid.isNotEmpty() && newSid != spec.sessionId) {
+                        stopSingleSessionQuietly(base, token, newSid, immediate = false)
+                    }
+                    return null
+                }
                 if (newSid.isNotEmpty() && newSid != spec.sessionId) {
                     extraSessionIds.add(newSid)
                 }
-                val relayTunnelObj = data.optJSONObject("relay_tunnel")
                 val preferredNodeId = relayTunnelObj?.optString("node_id", "")?.trim().orEmpty()
                 val endpoints = data.optJSONObject("endpoints")
                 val relayObj = endpoints?.optJSONObject("relay")
                 val defaultSni = relayObj?.optString("sni", "")?.trim().orEmpty()
                 val nodes = relayObj?.optJSONArray("nodes")
 
-                var chosenHost = spec.relayHost
-                var chosenPort = spec.relayPort
+                var chosenHost = ""
+                var chosenPort = 443
                 var chosenSni = defaultSni.ifEmpty { spec.relaySni }
-                var chosenPin = spec.relayCertSha256
-                var chosenNodeId = preferredNodeId.ifEmpty { spec.relayNodeId }
+                var chosenPin = ""
+                var chosenNodeId = preferredNodeId
 
                 if (nodes != null && nodes.length() > 0) {
                     var picked: JSONObject? = null
@@ -300,7 +310,7 @@ class RemoteClipboardBridge(
                             }
                         }
                     }
-                    if (picked == null) {
+                    if (picked == null && preferredNodeId.isEmpty()) {
                         for (i in 0 until nodes.length()) {
                             val item = nodes.optJSONObject(i) ?: continue
                             if (item.optString("cert_sha256", "").trim().length == 64) {
@@ -310,14 +320,15 @@ class RemoteClipboardBridge(
                         }
                     }
                     if (picked != null) {
-                        chosenHost = picked.optString("host", chosenHost).trim().ifEmpty { chosenHost }
-                        chosenPort = picked.optInt("port", chosenPort).coerceIn(1, 65535)
+                        chosenHost = picked.optString("host", "").trim()
+                        chosenPort = picked.optInt("port", 443).coerceIn(1, 65535)
                         chosenSni = picked.optString("sni", chosenSni).trim().ifEmpty { chosenSni }
-                        chosenPin = picked.optString("cert_sha256", chosenPin).trim().lowercase().ifEmpty { chosenPin }
+                        chosenPin = picked.optString("cert_sha256", "").trim().lowercase()
                         chosenNodeId = picked.optString("node_id", chosenNodeId).trim().ifEmpty { chosenNodeId }
                     }
                 }
                 if (newTicket.isEmpty() || chosenHost.isEmpty() || chosenPin.length != 64) {
+                    CatLinkDiagLogger.log("WARN", "RemoteTunnel", "prepareFreshRelaySession missing matched node/pin")
                     return null
                 }
                 spec.copy(
@@ -343,26 +354,35 @@ class RemoteClipboardBridge(
             allIds.addAll(extraSessionIds)
             extraSessionIds.clear()
         }
-        if (allIds.isEmpty()) return
         val base = localBaseUrl() ?: return
         val token = authTokenProvider().trim()
         if (token.isEmpty()) return
 
+        if (immediate) {
+            // Omit session_id so Bridge clears ALL active/orphaned remote sessions and stops Apollo right away
+            stopSingleSessionQuietly(base, token, sessionId = null, immediate = true)
+            return
+        }
         for (sid in allIds) {
-            try {
-                val body = JSONObject()
-                    .put("session_id", sid)
-                    .put("immediate", immediate)
-                    .put("idle_shutdown_sec", if (immediate) 0 else 120)
-                    .toString()
-                val req = Request.Builder()
-                    .url("$base/api/v1/remote/session/stop")
-                    .header("Authorization", "Bearer $token")
-                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
-                http.newCall(req).execute().close()
-            } catch (_: Exception) {
+            stopSingleSessionQuietly(base, token, sessionId = sid, immediate = false)
+        }
+    }
+
+    private fun stopSingleSessionQuietly(base: String, token: String, sessionId: String?, immediate: Boolean) {
+        try {
+            val bodyObj = JSONObject()
+                .put("immediate", immediate)
+                .put("idle_shutdown_sec", if (immediate) 0 else 120)
+            if (!sessionId.isNullOrBlank()) {
+                bodyObj.put("session_id", sessionId)
             }
+            val req = Request.Builder()
+                .url("$base/api/v1/remote/session/stop")
+                .header("Authorization", "Bearer $token")
+                .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).execute().close()
+        } catch (_: Exception) {
         }
     }
 

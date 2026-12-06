@@ -1126,7 +1126,14 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
                 return@submitLifecycleSafe
             }
-            if (released.get() || gen != sessionGeneration.get() || !surface.isValid) return@submitLifecycleSafe
+            if (released.get() || gen != sessionGeneration.get() || !surface.isValid) {
+                if (released.get()) {
+                    tunnelProxy.close()
+                }
+                return@submitLifecycleSafe
+            }
+            // Write refreshed relay ticket/node/sessionId back to spec so subsequent restarts stay aligned
+            spec = resolved.effectiveSpec
 
             val newEngine = RemoteMoonlightEngine(
                 appContext = applicationContext,
@@ -1184,11 +1191,12 @@ class RemoteSessionActivity : ComponentActivity() {
             )
             if (released.get() || gen != sessionGeneration.get()) {
                 newEngine.stopAndRelease()
+                if (released.get()) tunnelProxy.close()
                 return@submitLifecycleSafe
             }
             engine = newEngine
             newEngine.startSession(
-                spec = launchSpec,
+                spec = resolved.effectiveSpec,
                 endpointHost = resolved.host,
                 endpointHttpPort = resolved.httpPort,
                 endpointHttpsPort = resolved.httpsPort,
@@ -1269,12 +1277,13 @@ class RemoteSessionActivity : ComponentActivity() {
         val sid = if (::spec.isInitialized) spec.sessionId else ""
 
         Thread({
+            // Close tunnel FIRST so any in-flight handshake unblocks and loopback ports free immediately
             try {
-                activeEngine?.stopAndRelease()
+                tunnelProxy.close()
             } catch (_: Throwable) {
             }
             try {
-                tunnelProxy.close()
+                activeEngine?.stopAndRelease()
             } catch (_: Throwable) {
             }
             if (::clipboardBridge.isInitialized) {

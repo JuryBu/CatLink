@@ -162,10 +162,11 @@ class RemoteQualityDrawer(
         }
         contentRoot.addView(seekBar, lpBottom(6f))
 
-        // Quick bitrate preset chips (8M / 14M / 30M)
+        // Quick bitrate preset chips (dynamically reflect transport cap so 5G never misleads)
         val presetRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(8_000 to "高清 8M", 14_000 to "超清 14M", 30_000 to "原画 30M").forEach { (kbps, label) ->
+        listOf(8_000 to "高清", 14_000 to "超清", 30_000 to "原画").forEach { (kbps, name) ->
             val capped = RemoteSessionConfig.clampBitrateForTransport(kbps, workingSpec.transport)
+            val label = "$name ${capped / 1000}M"
             val chip = TextView(context).apply {
                 text = label
                 textSize = 11f
@@ -186,27 +187,34 @@ class RemoteQualityDrawer(
         }
         contentRoot.addView(presetRow, lpBottom(10f))
 
-        // Section 3: Display Mode (Primary vs 20:9 Virtual Display)
+        // Section 3: Display Mode (Primary vs 20:9 Virtual Display [+ Custom when launched with custom])
         contentRoot.addView(sectionLabel("画面比例模式"))
         val dispRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
+        val modeItems = mutableListOf(
             RemoteSessionConfig.DisplayMode.PRIMARY to "跟随电脑主屏",
             RemoteSessionConfig.DisplayMode.VIRTUAL_20_9 to "20:9 无黑边虚拟屏",
-        ).forEach { (mode, label) ->
+        )
+        if (initialSpec.displayMode == RemoteSessionConfig.DisplayMode.VIRTUAL_CUSTOM) {
+            modeItems += RemoteSessionConfig.DisplayMode.VIRTUAL_CUSTOM to "自定义 ${initialSpec.width}×${initialSpec.height}"
+        }
+        modeItems.forEach { (mode, label) ->
             val btn = TextView(context).apply {
                 text = label
                 textSize = 11.5f
                 gravity = Gravity.CENTER
                 setPadding(dpInt(8f), dpInt(7f), dpInt(8f), dpInt(7f))
                 setOnClickListener {
-                    workingSpec = if (mode == RemoteSessionConfig.DisplayMode.VIRTUAL_20_9) {
-                        workingSpec.copy(displayMode = mode, width = 2480, height = 1116)
-                    } else {
-                        workingSpec.copy(
-                            displayMode = mode,
-                            width = initialSpec.primaryWidth,
-                            height = initialSpec.primaryHeight,
-                        )
+                    workingSpec = when (mode) {
+                        RemoteSessionConfig.DisplayMode.VIRTUAL_20_9 ->
+                            workingSpec.copy(displayMode = mode, width = 2480, height = 1116)
+                        RemoteSessionConfig.DisplayMode.VIRTUAL_CUSTOM ->
+                            workingSpec.copy(displayMode = mode, width = initialSpec.width, height = initialSpec.height)
+                        RemoteSessionConfig.DisplayMode.PRIMARY ->
+                            workingSpec.copy(
+                                displayMode = mode,
+                                width = initialSpec.primaryWidth,
+                                height = initialSpec.primaryHeight,
+                            )
                     }
                     refreshUi()
                     listener.onApplyStreamRestart(workingSpec)
@@ -354,10 +362,10 @@ class RemoteQualityDrawer(
         val rttText = if (currentRttMs >= 0) "${currentRttMs}ms" else "--"
         val decText = if (currentDecodeMs > 0.0) String.format("%.1fms", currentDecodeMs) else "--"
         telemetryText.text = "${workingSpec.transport.label} · 实测 ${currentFpsStat}fps · 硬解 $decText · 延迟 $rttText · 约 ${mbMin} MB/分"
-        val limitHint = if (workingSpec.transport == RemoteSessionConfig.TransportKind.RELAY_443) {
-            "（5G 443 中继上限 20M）"
-        } else {
-            "（局域网最高 80M）"
+        val limitHint = when (workingSpec.transport) {
+            RemoteSessionConfig.TransportKind.RELAY_443 -> "（5G 443 中继上限 20M）"
+            RemoteSessionConfig.TransportKind.P2P -> "（5G P2P 上限 25M）"
+            RemoteSessionConfig.TransportKind.LAN -> "（局域网最高 80M）"
         }
         bitrateValueText.text = "码率：${effKbps / 1000} Mbps $limitHint"
     }

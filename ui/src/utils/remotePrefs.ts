@@ -156,9 +156,9 @@ export function groupRemoteDevices(devices: RemoteDeviceCard[]): {
   return { online, offline };
 }
 
-export function mapTransportForGateway(transport: RemoteTransportKind): "auto" | "lan" | "p2p" | "relay" {
-  if (transport === "relay_443") return "relay";
-  if (transport === "lan" || transport === "p2p" || transport === "auto") return transport;
+export function mapTransportForGateway(transport: RemoteTransportKind): "auto" | "lan" | "relay" {
+  if (transport === "relay_443" || transport === "p2p") return "relay";
+  if (transport === "lan" || transport === "auto") return transport;
   return "auto";
 }
 

@@ -2,6 +2,7 @@ package io.github.jurybu.catlink.remote
 
 import android.annotation.SuppressLint
 import io.github.jurybu.catlink.CatLinkDiagLogger
+import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -11,7 +12,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -28,17 +31,18 @@ import javax.net.ssl.X509TrustManager
 /**
  * Pure user-space zero-TUN transport resolver & Stage 4 5G TCP 443 multiplexed tunnel proxy.
  *
- * Zero Android `VpnService`, zero routing-table changes -> 100% compatible with any VPN/proxy app
- * running simultaneously on the phone.
- *
- * - LAN mode: zero-overhead direct host:port pass-through.
- * - RELAY_443 / P2P mode:
- *   1. Connects to cloud relay `:443` with TLS 1.3 + SNI (`catremote-v1.internal`, no ALPN).
- *   2. Verifies leaf certificate DER SHA-256 == `relayCertSha256` in constant time BEFORE writing any byte.
- *   3. Completes stateless `CRMT1\0` role-bound ticket handshake (`role="client"`).
- *   4. Exposes local loopback `127.0.0.1` TCP (`47984/47989/48010`) and UDP (`47998/47999/48000/48002/48010`)
- *      listeners so `NvHTTP` & `moonlight-common-c` stream seamlessly through `127.0.0.1` with dual-priority
- *      video drop-oldest queuing and 25s keepalive Ping/Pong RTT measurement.
+ * Hardening highlights (R2 adversarial review closed):
+ * - Zero Android `VpnService`, zero routing changes -> 100% coexists with VPN/proxy apps.
+ * - Lock-free network I/O with immediate `inFlightSession` cancellation on `close()`, plus
+ *   process-wide singleton port ownership so rapid Activity re-entry never hits BindException.
+ * - Leaf certificate DER SHA-256 constant-time pinning enforced INSIDE `X509TrustManager` AND
+ *   re-asserted after `startHandshake()` before any application byte is written.
+ * - Bounded `consumedTickets` set + `capKbps` bitrate-raise check + `effectiveSpec` hand-back.
+ * - Graceful TCP half-close (`shutdownOutput()` + 2s linger) + per-stream bounded async write
+ *   queue so short-lived HTTP/RTSP responses never get truncated by TCP RST and slow TCP streams
+ *   never stall UDP video/input dispatch or deadlock `runRelayReader`.
+ * - 64 KiB buffered reader + 65s socket read timeout + 60s inbound watchdog to kill silent 5G
+ *   half-open dead tunnels instead of falsely reusing them.
  */
 class RemoteTunnelProxy : Closeable {
 
@@ -48,14 +52,19 @@ class RemoteTunnelProxy : Closeable {
         val httpsPort: Int,
         val effectiveTransport: RemoteSessionConfig.TransportKind,
         val statusHint: String,
+        val effectiveSpec: RemoteSessionConfig.SessionLaunchSpec,
     )
 
-    private val lock = Any()
+    private val stateLock = Any()
+    private val permanentlyClosed = AtomicBoolean(false)
 
     @Volatile
     private var activeSession: RelayTunnelSession? = null
 
-    private var consumedTicket: String = ""
+    @Volatile
+    private var inFlightSession: RelayTunnelSession? = null
+
+    private val consumedTickets = LinkedHashSet<String>()
 
     fun lastTunnelRttMs(): Int = activeSession?.lastRttMs() ?: -1
 
@@ -63,17 +72,18 @@ class RemoteTunnelProxy : Closeable {
 
     /**
      * Resolves endpoint for LAN or establishes/reuses a Stage 4 pure user-space 443 relay tunnel.
-     *
-     * @param freshSpecProvider Optional callback invoked only when a previously consumed single-use
-     *   relay ticket needs to be refreshed via Bridge `session/prepare { transport: "relay" }`.
+     * Performs all blocking network I/O strictly outside `stateLock` so `close()` cancels instantly.
      */
     @Throws(IOException::class)
     fun resolveOrStart(
         spec: RemoteSessionConfig.SessionLaunchSpec,
         freshSpecProvider: ((RemoteSessionConfig.SessionLaunchSpec) -> RemoteSessionConfig.SessionLaunchSpec?)? = null,
     ): ResolvedEndpoint {
+        if (permanentlyClosed.get()) {
+            throw IOException("远控隧道已关闭")
+        }
         if (spec.transport == RemoteSessionConfig.TransportKind.LAN) {
-            close()
+            closeActiveOnly()
             CatLinkDiagLogger.log(
                 "INFO",
                 "RemoteTunnel",
@@ -85,21 +95,27 @@ class RemoteTunnelProxy : Closeable {
                 httpsPort = spec.httpsPort,
                 effectiveTransport = RemoteSessionConfig.TransportKind.LAN,
                 statusHint = "局域网直连（零中转损耗）",
+                effectiveSpec = spec,
             )
         }
 
-        synchronized(lock) {
+        // 1. Fast path: reuse live 443 tunnel if healthy and cap_kbps covers requested bitrate
+        synchronized(stateLock) {
+            if (permanentlyClosed.get()) throw IOException("远控隧道已关闭")
             val existing = activeSession
+            val bitrateFitsCap = existing != null &&
+                (existing.capKbps <= 0 || spec.effectiveBitrateKbps() <= existing.capKbps)
             if (existing != null &&
                 existing.isAlive() &&
                 existing.deviceId == spec.deviceId &&
                 existing.httpPort == spec.httpPort &&
-                existing.httpsPort == spec.httpsPort
+                existing.httpsPort == spec.httpsPort &&
+                bitrateFitsCap
             ) {
                 CatLinkDiagLogger.log(
                     "INFO",
                     "RemoteTunnel",
-                    "Reusing live 443 relay tunnel sid=${existing.sid} for ${spec.deviceId}"
+                    "Reusing live 443 relay tunnel sid=${existing.sid} cap=${existing.capKbps}kbps"
                 )
                 return ResolvedEndpoint(
                     host = "127.0.0.1",
@@ -107,86 +123,133 @@ class RemoteTunnelProxy : Closeable {
                     httpsPort = spec.httpsPort,
                     effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
                     statusHint = "双云 443 加密隧道（复连）",
+                    effectiveSpec = spec,
                 )
             }
-
-            // Tear down stale session cleanly before binding loopback ports again
-            existing?.close()
-            activeSession = null
-
-            var effectiveSpec = spec
-            if ((effectiveSpec.ticket.isBlank() ||
-                    effectiveSpec.ticket == consumedTicket ||
-                    effectiveSpec.relayHost.isBlank() ||
-                    effectiveSpec.relayCertSha256.isBlank()) &&
-                freshSpecProvider != null
-            ) {
-                val refreshed = freshSpecProvider.invoke(effectiveSpec)
-                if (refreshed != null) {
-                    effectiveSpec = refreshed
-                }
-            }
-
-            val relayHost = effectiveSpec.relayHost.ifBlank { effectiveSpec.hostAddress }.trim()
-            val relayPort = effectiveSpec.relayPort.coerceIn(1, 65535)
-            val relaySni = effectiveSpec.relaySni.ifBlank { DEFAULT_RELAY_SNI }.trim()
-            val relayPin = RemoteTunnelProtocol.normalizePinHex(effectiveSpec.relayCertSha256)
-            val ticket = effectiveSpec.ticket.trim()
-
-            if (relayHost.isEmpty()) {
-                throw IOException("缺少 5G 443 中继节点地址，请返回设备页重新刷新")
-            }
-            if (!RemoteTunnelProtocol.isValidSniHostname(relaySni)) {
-                throw IOException("5G 443 中继 SNI 配置无效：$relaySni")
-            }
-            if (relayPin == null) {
-                throw IOException("缺少 5G 443 中继证书指纹（cert_sha256），拒绝非钉扎连接")
-            }
-            if (ticket.isEmpty()) {
-                throw IOException("缺少 5G 443 会话票据（ticket），请重新进入桌面")
-            }
-
-            consumedTicket = ticket
-            val session = RelayTunnelSession(
-                deviceId = effectiveSpec.deviceId,
-                relayHost = relayHost,
-                relayPort = relayPort,
-                relaySni = relaySni,
-                expectedCertSha256 = relayPin,
-                ticket = ticket,
-                httpPort = effectiveSpec.httpPort,
-                httpsPort = effectiveSpec.httpsPort,
-            )
-            try {
-                session.start()
-            } catch (t: Throwable) {
-                session.close()
-                if (t is IOException) throw t
-                throw IOException("建立双云 443 远控隧道失败：${t.message ?: t.javaClass.simpleName}", t)
-            }
-            activeSession = session
-            CatLinkDiagLogger.log(
-                "INFO",
-                "RemoteTunnel",
-                "Stage 4 443 tunnel paired sid=${session.sid} node=$relayHost:$relayPort sni=$relaySni cap=${session.capKbps}kbps"
-            )
-            return ResolvedEndpoint(
-                host = "127.0.0.1",
-                httpPort = effectiveSpec.httpPort,
-                httpsPort = effectiveSpec.httpsPort,
-                effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
-                statusHint = "双云 443 加密隧道",
-            )
         }
+
+        // 2. Release our previous session AND any lingering process-wide loopback owner BEFORE refreshing/binding
+        closeActiveOnly()
+        releaseProcessGlobalSession()
+
+        // 3. Determine whether single-use ticket needs refresh (never inside stateLock!)
+        var effectiveSpec = spec
+        val needsFreshTicket = synchronized(stateLock) {
+            effectiveSpec.ticket.isBlank() ||
+                consumedTickets.contains(effectiveSpec.ticket.trim()) ||
+                effectiveSpec.relayHost.isBlank() ||
+                effectiveSpec.relayCertSha256.isBlank()
+        }
+        if (needsFreshTicket && freshSpecProvider != null) {
+            val refreshed = freshSpecProvider.invoke(effectiveSpec)
+                ?: throw IOException("刷新 5G 443 远控票据失败（主机隧道未就绪或网络异常），请重试")
+            effectiveSpec = refreshed
+        }
+        if (permanentlyClosed.get()) {
+            throw IOException("远控隧道已取消")
+        }
+
+        val relayHost = effectiveSpec.relayHost.ifBlank { effectiveSpec.hostAddress }.trim()
+        val relayPort = effectiveSpec.relayPort.coerceIn(1, 65535)
+        val relaySni = effectiveSpec.relaySni.ifBlank { DEFAULT_RELAY_SNI }.trim()
+        val relayPin = RemoteTunnelProtocol.normalizePinHex(effectiveSpec.relayCertSha256)
+        val ticket = effectiveSpec.ticket.trim()
+
+        if (relayHost.isEmpty()) {
+            throw IOException("缺少 5G 443 中继节点地址，请返回设备页重新刷新")
+        }
+        if (!RemoteTunnelProtocol.isValidSniHostname(relaySni)) {
+            throw IOException("5G 443 中继 SNI 配置无效：$relaySni")
+        }
+        if (relayPin == null) {
+            throw IOException("缺少 5G 443 中继证书指纹（cert_sha256），拒绝非钉扎连接")
+        }
+        if (ticket.isEmpty()) {
+            throw IOException("缺少 5G 443 会话票据（ticket），请重新进入桌面")
+        }
+
+        val session = RelayTunnelSession(
+            deviceId = effectiveSpec.deviceId,
+            relayHost = relayHost,
+            relayPort = relayPort,
+            relaySni = relaySni,
+            expectedCertSha256 = relayPin,
+            ticket = ticket,
+            httpPort = effectiveSpec.httpPort,
+            httpsPort = effectiveSpec.httpsPort,
+        )
+
+        synchronized(stateLock) {
+            if (permanentlyClosed.get()) {
+                throw IOException("远控隧道已取消")
+            }
+            if (consumedTickets.size >= 32) {
+                consumedTickets.iterator().let { it.next(); it.remove() }
+            }
+            consumedTickets.add(ticket)
+            inFlightSession = session
+        }
+
+        try {
+            // Re-ensure no racing sibling Activity grabbed loopback ports while we refreshed ticket
+            releaseProcessGlobalSession()
+            session.start()
+        } catch (t: Throwable) {
+            synchronized(stateLock) {
+                if (inFlightSession === session) inFlightSession = null
+            }
+            session.close()
+            if (t is IOException) throw t
+            throw IOException("建立双云 443 远控隧道失败：${t.message ?: t.javaClass.simpleName}", t)
+        }
+
+        val published = synchronized(stateLock) {
+            if (inFlightSession === session) inFlightSession = null
+            if (permanentlyClosed.get()) {
+                false
+            } else {
+                activeSession = session
+                registerProcessGlobalSession(session)
+                true
+            }
+        }
+        if (!published) {
+            session.close()
+            throw IOException("远控会话已退出")
+        }
+
+        CatLinkDiagLogger.log(
+            "INFO",
+            "RemoteTunnel",
+            "Stage 4 443 tunnel paired sid=${session.sid} node=$relayHost:$relayPort sni=$relaySni cap=${session.capKbps}kbps"
+        )
+        return ResolvedEndpoint(
+            host = "127.0.0.1",
+            httpPort = effectiveSpec.httpPort,
+            httpsPort = effectiveSpec.httpsPort,
+            effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
+            statusHint = "双云 443 加密隧道",
+            effectiveSpec = effectiveSpec,
+        )
+    }
+
+    private fun closeActiveOnly() {
+        val prevActive: RelayTunnelSession?
+        val prevInFlight: RelayTunnelSession?
+        synchronized(stateLock) {
+            prevActive = activeSession
+            activeSession = null
+            prevInFlight = inFlightSession
+            inFlightSession = null
+        }
+        prevInFlight?.close()
+        prevActive?.close()
+        if (prevActive != null) clearProcessGlobalSessionIfSame(prevActive)
     }
 
     override fun close() {
-        val toClose: RelayTunnelSession?
-        synchronized(lock) {
-            toClose = activeSession
-            activeSession = null
-        }
-        toClose?.close()
+        permanentlyClosed.set(true)
+        closeActiveOnly()
     }
 
     /**
@@ -216,11 +279,18 @@ class RemoteTunnelProxy : Closeable {
         private val pingCounter = AtomicLong(0L)
         private val pendingPings = ConcurrentHashMap<String, Long>()
 
-        private data class LocalTcpEntry(
+        @Volatile
+        private var lastInboundAtMs: Long = System.currentTimeMillis()
+
+        private class LocalTcpEntry(
             val socket: Socket,
             val targetPort: Int,
-            val writeLock: Any = Any(),
-        )
+        ) {
+            val outboundQueue = ArrayBlockingQueue<ByteArray>(128)
+            val remoteHalfClosed = AtomicBoolean(false)
+            val localHalfClosed = AtomicBoolean(false)
+            val fullyClosed = AtomicBoolean(false)
+        }
 
         private data class LocalUdpEntry(
             val socket: DatagramSocket,
@@ -231,6 +301,9 @@ class RemoteTunnelProxy : Closeable {
         private val tcpServers = ArrayList<ServerSocket>()
         private val tcpStreams = ConcurrentHashMap<Int, LocalTcpEntry>()
         private val udpEntries = ConcurrentHashMap<Int, LocalUdpEntry>()
+
+        @Volatile
+        private var rawSocket: Socket? = null
 
         @Volatile
         private var sslSocket: SSLSocket? = null
@@ -250,7 +323,12 @@ class RemoteTunnelProxy : Closeable {
             Thread(r, "catlink-tunnel-ka").apply { isDaemon = true }
         }
 
-        fun isAlive(): Boolean = !closed.get() && sslSocket?.isClosed == false
+        fun isAlive(): Boolean {
+            if (closed.get()) return false
+            val s = sslSocket ?: return false
+            if (s.isClosed) return false
+            return (System.currentTimeMillis() - lastInboundAtMs) <= WATCHDOG_DEAD_MS
+        }
 
         fun lastRttMs(): Int = lastRttMsRef.get()
 
@@ -258,23 +336,34 @@ class RemoteTunnelProxy : Closeable {
 
         @Throws(IOException::class)
         fun start() {
+            if (closed.get()) throw IOException("Session closed before start")
             val ssl = connectAndVerifyPinnedTls()
+            if (closed.get()) {
+                try {
+                    ssl.close()
+                } catch (_: Exception) {
+                }
+                throw IOException("Session cancelled during TLS handshake")
+            }
             sslSocket = ssl
 
-            // 1. Role-bound stateless handshake (only after leaf certificate SHA-256 pin passes)
+            // 1. Role-bound stateless handshake (only after leaf cert SHA-256 pin verified inside TrustManager + post-check)
             ssl.soTimeout = pairTimeoutMs
             val hsBytes = RemoteTunnelProtocol.buildClientHandshakeBytes(ticket)
             ssl.outputStream.write(hsBytes)
             ssl.outputStream.flush()
 
-            val reply = RemoteTunnelProtocol.readHandshakeReply(ssl.inputStream)
+            val bufferedIn = BufferedInputStream(ssl.inputStream, 64 * 1024)
+            val reply = RemoteTunnelProtocol.readHandshakeReply(bufferedIn)
             if (!reply.ok || !reply.paired) {
                 val reason = reply.errorMessage.ifBlank { reply.errorCode.ifBlank { "RELAY_REJECTED" } }
                 throw IOException("中继配对被拒绝：$reason")
             }
             sid = reply.sid
             capKbps = reply.capKbps
-            ssl.soTimeout = 0
+            lastInboundAtMs = System.currentTimeMillis()
+            // Bounded read timeout > 2x keepalive so silent cellular blackholes always break out
+            ssl.soTimeout = READ_IDLE_TIMEOUT_MS
 
             // 2. Bind local loopback TCP & UDP ports for transparent Moonlight pass-through
             if (bindLoopbackPorts) {
@@ -288,58 +377,77 @@ class RemoteTunnelProxy : Closeable {
                 }
             }
 
-            // 3. Start dedicated writer, reader, and 25s keepalive Ping loops
+            if (closed.get()) {
+                throw IOException("Session cancelled during loopback bind")
+            }
+
+            // 3. Start dedicated writer, buffered reader, and 25s keepalive + watchdog loops
             ioPool.execute { runRelayWriter(ssl) }
-            ioPool.execute { runRelayReader(ssl) }
+            ioPool.execute { runRelayReader(ssl, bufferedIn) }
             scheduler.scheduleAtFixedRate(
-                { sendKeepalivePing() },
+                { runKeepaliveAndWatchdog() },
                 1_500L,
                 KEEPALIVE_INTERVAL_MS,
                 TimeUnit.MILLISECONDS,
             )
         }
 
-        @SuppressLint("TrustAllX509TrustManager", "CustomX509TrustManager")
+        @SuppressLint("CustomX509TrustManager")
         @Throws(IOException::class)
         private fun connectAndVerifyPinnedTls(): SSLSocket {
-            // Certificate trust is strictly enforced immediately below via leaf DER SHA-256 constant-time pin
-            val trustAll = arrayOf<javax.net.ssl.TrustManager>(object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            })
-            val ctx = SSLContext.getInstance("TLS")
-            ctx.init(null, trustAll, SecureRandom())
-
-            val rawSock = Socket()
-            try {
-                rawSock.tcpNoDelay = true
-                rawSock.soTimeout = connectTimeoutMs
-                rawSock.connect(InetSocketAddress(relayHost, relayPort), connectTimeoutMs)
-            } catch (e: IOException) {
-                try {
-                    rawSock.close()
-                } catch (_: Exception) {
+            // Pin verification happens directly INSIDE TrustManager during TLS handshake AND is re-asserted below
+            val pinnedTrustManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                    throw CertificateException("Client cert auth not used")
                 }
-                throw e
+
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    val leaf = chain.firstOrNull()
+                        ?: throw CertificateException("CERT_PIN_MISSING: empty certificate chain")
+                    val actualPin = RemoteTunnelProtocol.sha256Hex(leaf.encoded)
+                    if (!RemoteTunnelProtocol.constantTimeEquals(actualPin, expectedCertSha256)) {
+                        throw CertificateException(
+                            "CERT_PIN_MISMATCH: expected=${expectedCertSha256.take(12)} actual=${actualPin.take(12)}"
+                        )
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             }
 
-            val ssl = ctx.socketFactory.createSocket(rawSock, relaySni, relayPort, true) as SSLSocket
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf<javax.net.ssl.TrustManager>(pinnedTrustManager), SecureRandom())
+
+            val raw = Socket()
+            rawSocket = raw
+            var ssl: SSLSocket? = null
             try {
-                ssl.tcpNoDelay = true
-                ssl.soTimeout = connectTimeoutMs
-                val supported = ssl.supportedProtocols.toSet()
-                val preferred = listOf("TLSv1.3", "TLSv1.2").filter { it in supported }
-                if (preferred.isNotEmpty()) {
-                    ssl.enabledProtocols = preferred.toTypedArray()
+                raw.tcpNoDelay = true
+                raw.soTimeout = connectTimeoutMs
+                raw.connect(InetSocketAddress(relayHost, relayPort), connectTimeoutMs)
+                if (closed.get()) throw IOException("Cancelled before TLS wrap")
+
+                val wrapped = ctx.socketFactory.createSocket(raw, relaySni, relayPort, true) as SSLSocket
+                ssl = wrapped
+                wrapped.tcpNoDelay = true
+                wrapped.soTimeout = connectTimeoutMs
+
+                val supported = wrapped.supportedProtocols.toSet()
+                val preferred = when {
+                    "TLSv1.3" in supported -> arrayOf("TLSv1.3")
+                    "TLSv1.2" in supported -> arrayOf("TLSv1.2")
+                    else -> wrapped.enabledProtocols
                 }
-                val params = ssl.sslParameters
+                wrapped.enabledProtocols = preferred
+
+                val params = wrapped.sslParameters
                 params.serverNames = listOf(SNIHostName(relaySni))
-                ssl.sslParameters = params
+                wrapped.sslParameters = params
 
-                ssl.startHandshake()
+                wrapped.startHandshake()
 
-                val leaf = ssl.session?.peerCertificates?.firstOrNull() as? X509Certificate
+                // Belt-and-suspenders post-handshake leaf DER SHA-256 verification
+                val leaf = wrapped.session?.peerCertificates?.firstOrNull() as? X509Certificate
                     ?: throw SSLPeerUnverifiedException("CERT_PIN_MISSING: relay presented no X509 certificate")
                 val actualPin = RemoteTunnelProtocol.sha256Hex(leaf.encoded)
                 if (!RemoteTunnelProtocol.constantTimeEquals(actualPin, expectedCertSha256)) {
@@ -347,10 +455,14 @@ class RemoteTunnelProxy : Closeable {
                         "CERT_PIN_MISMATCH: expected=${expectedCertSha256.take(12)} actual=${actualPin.take(12)}"
                     )
                 }
-                return ssl
+                return wrapped
             } catch (t: Throwable) {
                 try {
-                    ssl.close()
+                    ssl?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    raw.close()
                 } catch (_: Exception) {
                 }
                 if (t is IOException) throw t
@@ -363,7 +475,8 @@ class RemoteTunnelProxy : Closeable {
             val loopback = InetAddress.getByName("127.0.0.1")
             var lastErr: IOException? = null
             var bound: ServerSocket? = null
-            for (attempt in 0 until 4) {
+            for (attempt in 0 until 10) {
+                if (closed.get()) throw IOException("Cancelled during TCP bind")
                 try {
                     val srv = ServerSocket()
                     srv.reuseAddress = true
@@ -381,7 +494,16 @@ class RemoteTunnelProxy : Closeable {
                 }
             }
             val server = bound ?: throw IOException("本地回环 TCP 端口 $port 绑定失败：${lastErr?.message}", lastErr)
-            synchronized(tcpServers) { tcpServers.add(server) }
+            synchronized(tcpServers) {
+                if (closed.get()) {
+                    try {
+                        server.close()
+                    } catch (_: Exception) {
+                    }
+                    throw IOException("Cancelled after TCP bind")
+                }
+                tcpServers.add(server)
+            }
             ioPool.execute { acceptLoopbackTcp(server, port) }
         }
 
@@ -408,11 +530,13 @@ class RemoteTunnelProxy : Closeable {
                 tcpStreams[streamId] = entry
                 sendMux(RemoteTunnelProtocol.FLAG_HIGH_PRIO, RemoteTunnelProtocol.MUX_OP_TCP_OPEN, targetPort, streamId)
                 ioPool.execute { pumpLocalTcpToRelay(streamId, entry) }
+                ioPool.execute { pumpRelayToLocalTcp(streamId, entry) }
             }
         }
 
         private fun pumpLocalTcpToRelay(streamId: Int, entry: LocalTcpEntry) {
             val buf = ByteArray(16_384)
+            var abnormalError = false
             try {
                 val input = entry.socket.inputStream
                 while (!closed.get() && !entry.socket.isClosed) {
@@ -431,14 +555,84 @@ class RemoteTunnelProxy : Closeable {
                     }
                 }
             } catch (_: IOException) {
+                abnormalError = true
             } finally {
-                if (tcpStreams.remove(streamId, entry)) {
-                    sendMux(RemoteTunnelProtocol.FLAG_HIGH_PRIO, RemoteTunnelProtocol.MUX_OP_TCP_CLOSE, entry.targetPort, streamId)
+                entry.localHalfClosed.set(true)
+                if (abnormalError || entry.remoteHalfClosed.get()) {
+                    closeLocalTcpFully(streamId, entry, notifyRemote = !entry.remoteHalfClosed.get())
+                } else {
+                    // Graceful client write-EOF: notify remote host, keep downlink open for response tail
+                    sendMuxNonBlocking(
+                        RemoteTunnelProtocol.MUX_OP_TCP_CLOSE,
+                        entry.targetPort,
+                        streamId,
+                    )
+                    scheduleTcpLingerClose(streamId, entry)
                 }
-                try {
-                    entry.socket.close()
-                } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * Dedicated per-stream writer draining `outboundQueue` into local loopback TCP socket.
+         * Guarantees slow local consumers never stall `runRelayReader` and honors graceful
+         * `shutdownOutput()` FIN before final close so short HTTP/RTSP responses never see RST.
+         */
+        private fun pumpRelayToLocalTcp(streamId: Int, entry: LocalTcpEntry) {
+            try {
+                val out = entry.socket.outputStream
+                while (!closed.get() && !entry.fullyClosed.get()) {
+                    val chunk = entry.outboundQueue.take()
+                    if (chunk === TCP_EOF_SENTINEL) {
+                        try {
+                            if (!entry.socket.isClosed && !entry.socket.isOutputShutdown) {
+                                out.flush()
+                                entry.socket.shutdownOutput()
+                            }
+                        } catch (_: IOException) {
+                        }
+                        if (entry.localHalfClosed.get()) {
+                            closeLocalTcpFully(streamId, entry, notifyRemote = false)
+                        } else {
+                            scheduleTcpLingerClose(streamId, entry)
+                        }
+                        return
+                    }
+                    if (chunk.isNotEmpty()) {
+                        out.write(chunk)
+                        out.flush()
+                    }
                 }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: IOException) {
+                closeLocalTcpFully(streamId, entry, notifyRemote = !entry.remoteHalfClosed.get())
+            }
+        }
+
+        private fun scheduleTcpLingerClose(streamId: Int, entry: LocalTcpEntry) {
+            if (closed.get() || entry.fullyClosed.get()) return
+            try {
+                scheduler.schedule(
+                    { closeLocalTcpFully(streamId, entry, notifyRemote = false) },
+                    TCP_HALF_CLOSE_LINGER_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            } catch (_: Exception) {
+                closeLocalTcpFully(streamId, entry, notifyRemote = false)
+            }
+        }
+
+        private fun closeLocalTcpFully(streamId: Int, entry: LocalTcpEntry, notifyRemote: Boolean) {
+            if (!entry.fullyClosed.compareAndSet(false, true)) return
+            tcpStreams.remove(streamId, entry)
+            entry.outboundQueue.clear()
+            entry.outboundQueue.offer(TCP_EOF_SENTINEL)
+            if (notifyRemote && !closed.get()) {
+                sendMuxNonBlocking(RemoteTunnelProtocol.MUX_OP_TCP_CLOSE, entry.targetPort, streamId)
+            }
+            try {
+                entry.socket.close()
+            } catch (_: Exception) {
             }
         }
 
@@ -447,7 +641,8 @@ class RemoteTunnelProxy : Closeable {
             val loopback = InetAddress.getByName("127.0.0.1")
             var lastErr: IOException? = null
             var bound: DatagramSocket? = null
-            for (attempt in 0 until 4) {
+            for (attempt in 0 until 10) {
+                if (closed.get()) throw IOException("Cancelled during UDP bind")
                 try {
                     val sock = DatagramSocket(null)
                     sock.reuseAddress = true
@@ -471,17 +666,30 @@ class RemoteTunnelProxy : Closeable {
             }
             val sock = bound ?: throw IOException("本地回环 UDP 端口 $port 绑定失败：${lastErr?.message}", lastErr)
             val entry = LocalUdpEntry(socket = sock, targetPort = port)
+            if (closed.get()) {
+                try {
+                    sock.close()
+                } catch (_: Exception) {
+                }
+                throw IOException("Cancelled after UDP bind")
+            }
             udpEntries[port] = entry
+            if (closed.get()) {
+                udpEntries.remove(port, entry)
+                try {
+                    sock.close()
+                } catch (_: Exception) {
+                }
+                throw IOException("Cancelled after UDP publish")
+            }
             ioPool.execute { pumpLocalUdpToRelay(entry) }
         }
 
         private fun pumpLocalUdpToRelay(entry: LocalUdpEntry) {
             val buf = ByteArray(RemoteTunnelProtocol.MAX_UDP_PAYLOAD_BYTES)
-            val outFlags = if (entry.targetPort == RemoteTunnelProtocol.DEFAULT_VIDEO_UDP_PORT) {
-                RemoteTunnelProtocol.FLAG_VIDEO_DROPPABLE
-            } else {
-                RemoteTunnelProtocol.FLAG_HIGH_PRIO
-            }
+            // Client -> Host UDP carries ENet input, audio, and 20B VideoPingPayload auth probes:
+            // always mark HIGH_PRIO so Apollo stream-start auth probes are never dropped!
+            val outFlags = RemoteTunnelProtocol.FLAG_HIGH_PRIO
             while (!closed.get() && !entry.socket.isClosed) {
                 val pkt = DatagramPacket(buf, buf.size)
                 try {
@@ -518,11 +726,12 @@ class RemoteTunnelProxy : Closeable {
             }
         }
 
-        private fun runRelayReader(ssl: SSLSocket) {
+        private fun runRelayReader(ssl: SSLSocket, bufferedIn: BufferedInputStream) {
+            val hdrScratch = ByteArray(5)
             try {
-                val input = ssl.inputStream
                 while (!closed.get() && !ssl.isClosed) {
-                    val frame = RemoteTunnelProtocol.readRelayFrame(input) ?: break
+                    val frame = RemoteTunnelProtocol.readRelayFrame(bufferedIn, hdrScratch) ?: break
+                    lastInboundAtMs = System.currentTimeMillis()
                     when (frame.flags) {
                         RemoteTunnelProtocol.FLAG_PONG -> {
                             val key = String(frame.payload, Charsets.UTF_8)
@@ -533,12 +742,18 @@ class RemoteTunnelProxy : Closeable {
                             }
                         }
                         RemoteTunnelProtocol.FLAG_PING -> {
-                            val pong = RemoteTunnelProtocol.encodeRelayFrame(RemoteTunnelProtocol.FLAG_PONG, frame.payload)
-                            queue.enqueue(RemoteTunnelProtocol.FLAG_PONG, pong)
+                            if (frame.payload.size <= RemoteTunnelProtocol.MAX_PING_PAYLOAD_BYTES) {
+                                val pong = RemoteTunnelProtocol.encodeRelayFrame(RemoteTunnelProtocol.FLAG_PONG, frame.payload)
+                                queue.tryEnqueueHigh(pong)
+                            }
                         }
-                        else -> {
+                        RemoteTunnelProtocol.FLAG_HIGH_PRIO,
+                        RemoteTunnelProtocol.FLAG_VIDEO_DROPPABLE -> {
                             val mux = RemoteTunnelProtocol.decodeMuxPayload(frame.payload) ?: continue
                             dispatchInboundMux(mux)
+                        }
+                        else -> {
+                            // Ignore unknown outer frame flags safely (aligned with Rust remote_relay.rs)
                         }
                     }
                 }
@@ -555,29 +770,19 @@ class RemoteTunnelProxy : Closeable {
             when (mux.op) {
                 RemoteTunnelProtocol.MUX_OP_TCP_DATA -> {
                     val entry = tcpStreams[mux.streamId] ?: return
-                    if (mux.body.isEmpty()) return
-                    try {
-                        synchronized(entry.writeLock) {
-                            if (!entry.socket.isClosed) {
-                                entry.socket.outputStream.write(mux.body)
-                                entry.socket.outputStream.flush()
-                            }
-                        }
-                    } catch (_: IOException) {
-                        if (tcpStreams.remove(mux.streamId, entry)) {
-                            sendMux(RemoteTunnelProtocol.FLAG_HIGH_PRIO, RemoteTunnelProtocol.MUX_OP_TCP_CLOSE, entry.targetPort, mux.streamId)
-                        }
-                        try {
-                            entry.socket.close()
-                        } catch (_: Exception) {
-                        }
+                    if (mux.body.isEmpty() || entry.fullyClosed.get()) return
+                    // Non-blocking enqueue into per-stream writer queue; close slow stream if overflowing
+                    if (!entry.outboundQueue.offer(mux.body)) {
+                        CatLinkDiagLogger.log("WARN", "RemoteTunnel", "Slow local TCP stream=${mux.streamId} overflow; closing stream")
+                        closeLocalTcpFully(mux.streamId, entry, notifyRemote = true)
                     }
                 }
                 RemoteTunnelProtocol.MUX_OP_TCP_CLOSE -> {
-                    val entry = tcpStreams.remove(mux.streamId) ?: return
-                    try {
-                        entry.socket.close()
-                    } catch (_: Exception) {
+                    val entry = tcpStreams[mux.streamId] ?: return
+                    entry.remoteHalfClosed.set(true)
+                    // Enqueue graceful FIN sentinel after all queued tail bytes so short HTTP/RTSP never see RST
+                    if (!entry.outboundQueue.offer(TCP_EOF_SENTINEL)) {
+                        closeLocalTcpFully(mux.streamId, entry, notifyRemote = false)
                     }
                 }
                 RemoteTunnelProtocol.MUX_OP_UDP_DGRAM -> {
@@ -593,9 +798,14 @@ class RemoteTunnelProxy : Closeable {
             }
         }
 
-        private fun sendKeepalivePing() {
+        private fun runKeepaliveAndWatchdog() {
             if (closed.get()) return
-            // Prune stale unacknowledged pings to keep map bounded
+            val silentMs = System.currentTimeMillis() - lastInboundAtMs
+            if (silentMs > WATCHDOG_DEAD_MS) {
+                CatLinkDiagLogger.log("WARN", "RemoteTunnel", "443 tunnel silent for ${silentMs}ms; closing dead half-open socket")
+                close()
+                return
+            }
             if (pendingPings.size > 8) {
                 pendingPings.clear()
             }
@@ -605,7 +815,8 @@ class RemoteTunnelProxy : Closeable {
                 RemoteTunnelProtocol.FLAG_PING,
                 key.toByteArray(Charsets.UTF_8),
             )
-            queue.enqueue(RemoteTunnelProtocol.FLAG_PING, frame)
+            // Non-blocking enqueue so keepalive scheduler can never stall on congested writer
+            queue.tryEnqueueHigh(frame)
         }
 
         private fun sendMux(
@@ -628,6 +839,17 @@ class RemoteTunnelProxy : Closeable {
                 bodyLength = bodyLength,
             )
             queue.enqueue(flags, frame)
+        }
+
+        private fun sendMuxNonBlocking(op: Byte, targetPort: Int, streamId: Int) {
+            if (closed.get()) return
+            val frame = RemoteTunnelProtocol.encodeMuxRelayFrame(
+                flags = RemoteTunnelProtocol.FLAG_HIGH_PRIO,
+                op = op,
+                targetPort = targetPort,
+                streamId = streamId,
+            )
+            queue.tryEnqueueHigh(frame)
         }
 
         private fun allocateTcpStreamId(): Int {
@@ -655,11 +877,8 @@ class RemoteTunnelProxy : Closeable {
                 }
                 tcpServers.clear()
             }
-            for (entry in tcpStreams.values) {
-                try {
-                    entry.socket.close()
-                } catch (_: Exception) {
-                }
+            for ((sidKey, entry) in tcpStreams.entries) {
+                closeLocalTcpFully(sidKey, entry, notifyRemote = false)
             }
             tcpStreams.clear()
             for (udp in udpEntries.values) {
@@ -670,15 +889,22 @@ class RemoteTunnelProxy : Closeable {
                 udp.peers.clear()
             }
             udpEntries.clear()
+            // Close BOTH rawSocket & sslSocket so any in-flight connect/handshake/read unblocks immediately
             try {
                 sslSocket?.close()
             } catch (_: Exception) {
             }
             sslSocket = null
             try {
+                rawSocket?.close()
+            } catch (_: Exception) {
+            }
+            rawSocket = null
+            try {
                 ioPool.shutdownNow()
             } catch (_: Exception) {
             }
+            clearProcessGlobalSessionIfSame(this)
             CatLinkDiagLogger.log("INFO", "RemoteTunnel", "Closed Stage 4 443 relay session sid=$sid")
         }
     }
@@ -686,6 +912,42 @@ class RemoteTunnelProxy : Closeable {
     companion object {
         const val DEFAULT_RELAY_SNI = "catremote-v1.internal"
         private const val KEEPALIVE_INTERVAL_MS = 25_000L
+        private const val WATCHDOG_DEAD_MS = 60_000L
+        private const val READ_IDLE_TIMEOUT_MS = 65_000
+        private const val TCP_HALF_CLOSE_LINGER_MS = 2_000L
         private const val MAX_TCP_STREAMS = 32
+        private val TCP_EOF_SENTINEL = ByteArray(0)
+
+        // Process-wide singleton loopback port owner so rapid exit + re-entry never collides on 127.0.0.1 ports
+        private val globalLock = Any()
+
+        @Volatile
+        private var globalOwner: RelayTunnelSession? = null
+
+        private fun registerProcessGlobalSession(session: RelayTunnelSession) {
+            val displaced: RelayTunnelSession?
+            synchronized(globalLock) {
+                displaced = if (globalOwner !== session) globalOwner else null
+                globalOwner = session
+            }
+            displaced?.close()
+        }
+
+        private fun releaseProcessGlobalSession() {
+            val prev: RelayTunnelSession?
+            synchronized(globalLock) {
+                prev = globalOwner
+                globalOwner = null
+            }
+            prev?.close()
+        }
+
+        private fun clearProcessGlobalSessionIfSame(session: RelayTunnelSession) {
+            synchronized(globalLock) {
+                if (globalOwner === session) {
+                    globalOwner = null
+                }
+            }
+        }
     }
 }

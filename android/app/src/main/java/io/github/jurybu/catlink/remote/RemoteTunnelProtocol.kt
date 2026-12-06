@@ -7,6 +7,7 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -38,7 +39,8 @@ object RemoteTunnelProtocol {
     const val MUX_OP_TCP_CLOSE: Byte = 0x03
     const val MUX_OP_UDP_DGRAM: Byte = 0x04
 
-    const val MAX_HANDSHAKE_REPLY_BYTES = 4_096
+    const val MAX_HANDSHAKE_BYTES = 4_096
+    const val MAX_PING_PAYLOAD_BYTES = 64
     const val MAX_DATA_FRAME_BYTES = 65_536
     const val MUX_HEADER_BYTES = 8
     const val MAX_MUX_BODY_BYTES = MAX_DATA_FRAME_BYTES - MUX_HEADER_BYTES // 65_528
@@ -49,6 +51,7 @@ object RemoteTunnelProtocol {
     val DEFAULT_UDP_PORTS = listOf(47998, 47999, 48000, 48002, 48010)
 
     private val PIN_HEX_REGEX = Regex("^[a-f0-9]{64}$")
+    private val DNS_LABEL_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
     data class HandshakeReply(
         val ok: Boolean,
@@ -72,22 +75,28 @@ object RemoteTunnelProtocol {
     )
 
     fun normalizePinHex(raw: String?): String? {
-        val clean = raw?.trim()?.lowercase().orEmpty()
+        val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return if (PIN_HEX_REGEX.matches(clean)) clean else null
     }
 
+    /**
+     * Strictly validates RFC 1035 DNS SNI hostnames (rejects empty strings, IP literals,
+     * empty labels, leading/trailing hyphens, and >63-char labels).
+     */
     fun isValidSniHostname(sni: String?): Boolean {
         val clean = sni?.trim().orEmpty()
         if (clean.isEmpty() || clean.length > 253) return false
         if (clean.contains(':') || clean.all { it in '0'..'9' || it == '.' }) return false
-        return clean.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '.' }
+        val labels = clean.split('.')
+        if (labels.isEmpty()) return false
+        return labels.all { label -> DNS_LABEL_REGEX.matches(label) }
     }
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val sb = StringBuilder(digest.size * 2)
         for (b in digest) {
-            sb.append(String.format("%02x", b.toInt() and 0xFF))
+            sb.append(String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
     }
@@ -104,6 +113,9 @@ object RemoteTunnelProtocol {
             .put("ticket", ticket)
             .toString()
             .toByteArray(Charsets.UTF_8)
+        require(body.size in 1..MAX_HANDSHAKE_BYTES) {
+            "Client handshake JSON (${body.size} B) exceeds $MAX_HANDSHAKE_BYTES B"
+        }
         val out = ByteArray(WIRE_MAGIC.size + 4 + body.size)
         System.arraycopy(WIRE_MAGIC, 0, out, 0, WIRE_MAGIC.size)
         writeU32BE(out, WIRE_MAGIC.size, body.size)
@@ -128,7 +140,7 @@ object RemoteTunnelProtocol {
         val lenBuf = ByteArray(4)
         readFullyStrict(input, lenBuf, 0, 4)
         val replyLen = readU32BE(lenBuf, 0)
-        if (replyLen <= 0 || replyLen > MAX_HANDSHAKE_REPLY_BYTES) {
+        if (replyLen <= 0 || replyLen > MAX_HANDSHAKE_BYTES) {
             throw IOException("Invalid remote relay handshake reply length: $replyLen")
         }
         val body = ByteArray(replyLen)
@@ -146,7 +158,10 @@ object RemoteTunnelProtocol {
         offset: Int = 0,
         length: Int = payload.size,
     ): ByteArray {
-        require(length in 0..MAX_DATA_FRAME_BYTES) {
+        require(offset >= 0 && length >= 0 && offset + length <= payload.size) {
+            "Invalid relay payload slice offset=$offset length=$length size=${payload.size}"
+        }
+        require(length <= MAX_DATA_FRAME_BYTES) {
             "Remote relay frame ($length B) exceeds $MAX_DATA_FRAME_BYTES B"
         }
         val out = ByteArray(5 + length)
@@ -170,7 +185,13 @@ object RemoteTunnelProtocol {
         bodyOffset: Int = 0,
         bodyLength: Int = body?.size ?: 0,
     ): ByteArray {
+        require(targetPort in 1..65535) { "Invalid mux targetPort=$targetPort" }
         val len = if (body == null) 0 else bodyLength
+        if (body != null) {
+            require(bodyOffset >= 0 && len >= 0 && bodyOffset + len <= body.size) {
+                "Invalid mux body slice offset=$bodyOffset len=$len size=${body.size}"
+            }
+        }
         require(len in 0..MAX_MUX_BODY_BYTES) {
             "Mux body ($len B) exceeds $MAX_MUX_BODY_BYTES B"
         }
@@ -200,18 +221,17 @@ object RemoteTunnelProtocol {
     }
 
     /**
-     * Reads one complete 5-byte-framed relay message from a blocking stream.
+     * Reads one complete 5-byte-framed relay message from a buffered/blocking stream.
      * Returns null on clean EOF at a frame boundary; throws IOException on mid-frame EOF or >64KiB.
      */
     @Throws(IOException::class)
-    fun readRelayFrame(input: InputStream): RelayFrame? {
+    fun readRelayFrame(input: InputStream, hdrScratch: ByteArray = ByteArray(5)): RelayFrame? {
         val first = input.read()
         if (first < 0) return null
-        val hdr = ByteArray(5)
-        hdr[0] = first.toByte()
-        readFullyStrict(input, hdr, 1, 4)
-        val flags = hdr[0]
-        val payloadLen = readU32BE(hdr, 1)
+        hdrScratch[0] = first.toByte()
+        readFullyStrict(input, hdrScratch, 1, 4)
+        val flags = hdrScratch[0]
+        val payloadLen = readU32BE(hdrScratch, 1)
         if (payloadLen < 0 || payloadLen > MAX_DATA_FRAME_BYTES) {
             throw IOException("Inbound relay frame length $payloadLen exceeds max $MAX_DATA_FRAME_BYTES")
         }
@@ -246,21 +266,25 @@ object RemoteTunnelProtocol {
             (src[offset + 3].toInt() and 0xFF)
 
     /**
-     * Dual-priority bounded outbound queue preventing 5G head-of-line blocking:
-     * - High-priority frames (TCP control, UDP input/audio, Ping/Pong) always drain before video.
-     * - Droppable video frames (UDP 47998) evict the OLDEST queued frame when congested so
-     *   mouse/keyboard interaction remains crisp under cellular jitter.
+     * Dual-priority bounded outbound queue preventing 5G head-of-line blocking and deadlocks:
+     * - High-priority frames (TCP control, UDP input/audio, Ping/Pong) strictly drain ahead of video,
+     *   bounded by BOTH frame count and byte cap (`1 MiB`, aligned with Rust `remote_relay.rs`).
+     * - `tryEnqueueHigh` provides non-blocking submission for reader/keepalive threads so
+     *   `runRelayReader` and `catlink-tunnel-ka` can NEVER deadlock against a stalled writer.
+     * - Droppable video frames evict the OLDEST queued frame when congested.
      */
     class DualPriorityFrameQueue(
         private val maxVideoFrames: Int = 64,
         private val maxVideoBytes: Int = 256 * 1024,
         private val maxHighFrames: Int = 512,
+        private val maxHighBytes: Int = 1024 * 1024,
     ) {
         private val lock = ReentrantLock()
         private val notEmpty = lock.newCondition()
         private val notFullHigh = lock.newCondition()
 
         private val highQueue = ArrayDeque<ByteArray>()
+        private var highBytes = 0
         private val videoQueue = ArrayDeque<ByteArray>()
         private var videoBytes = 0
         private var closed = false
@@ -268,11 +292,28 @@ object RemoteTunnelProtocol {
 
         fun droppedVideoFrames(): Long = lock.withLock { droppedVideoCount }
 
+        /**
+         * Non-blocking high-priority enqueue for reader/keepalive threads (prevents full-duplex deadlock).
+         */
+        fun tryEnqueueHigh(encodedFrame: ByteArray): Boolean {
+            lock.withLock {
+                if (closed) return false
+                val len = encodedFrame.size
+                if (highQueue.size >= maxHighFrames || (highBytes + len > maxHighBytes && highQueue.isNotEmpty())) {
+                    return false
+                }
+                highQueue.addLast(encodedFrame)
+                highBytes += len
+                notEmpty.signal()
+                return true
+            }
+        }
+
         fun enqueue(flags: Byte, encodedFrame: ByteArray): Boolean {
             lock.withLock {
                 if (closed) return false
+                val len = encodedFrame.size
                 if (flags == FLAG_VIDEO_DROPPABLE) {
-                    val len = encodedFrame.size
                     while (
                         videoQueue.size >= maxVideoFrames ||
                         (videoBytes + len > maxVideoBytes && videoQueue.isNotEmpty())
@@ -286,7 +327,10 @@ object RemoteTunnelProtocol {
                     notEmpty.signal()
                     return true
                 }
-                while (!closed && highQueue.size >= maxHighFrames) {
+                while (
+                    !closed &&
+                    (highQueue.size >= maxHighFrames || (highBytes + len > maxHighBytes && highQueue.isNotEmpty()))
+                ) {
                     try {
                         notFullHigh.await()
                     } catch (_: InterruptedException) {
@@ -296,6 +340,7 @@ object RemoteTunnelProtocol {
                 }
                 if (closed) return false
                 highQueue.addLast(encodedFrame)
+                highBytes += len
                 notEmpty.signal()
                 return true
             }
@@ -314,6 +359,9 @@ object RemoteTunnelProtocol {
                 if (closed) return null
                 if (highQueue.isNotEmpty()) {
                     val next = highQueue.pollFirst()
+                    if (next != null) {
+                        highBytes = (highBytes - next.size).coerceAtLeast(0)
+                    }
                     notFullHigh.signalAll()
                     return next
                 }
@@ -330,6 +378,7 @@ object RemoteTunnelProtocol {
                 if (closed) return
                 closed = true
                 highQueue.clear()
+                highBytes = 0
                 videoQueue.clear()
                 videoBytes = 0
                 notEmpty.signalAll()

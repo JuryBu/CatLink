@@ -1959,6 +1959,10 @@ export function App() {
       prefs: RemoteSessionPrefs,
       override?: { viewOnly?: boolean }
     ) => {
+      if (detectPlatform() !== "android") {
+        setRemoteError("当前电脑端仅支持作为被控主机与控制面板，请在安卓手机版 CatLink 内一键进入高刷远控桌面");
+        return;
+      }
       const client = clientRef.current;
       if (!client || !client.hasCredentials()) {
         setRemoteError("当前尚未连接猫猫连线网关，请先确保在线");
@@ -1967,13 +1971,19 @@ export function App() {
       setRemoteBusy(true);
       setRemoteError(null);
       try {
-        const androidConn = detectPlatform() === "android" ? getAndroidConnectionState() : null;
+        const androidConn = getAndroidConnectionState();
+        const preferRelay =
+          androidConn?.mode === "cloud_5g" ||
+          (!androidConn?.lan_connected &&
+            Boolean(androidConn?.cloud_5g_connected || androidConn?.has_wifi === false));
         const effectiveTransport =
-          prefs.transport_pref !== "auto"
-            ? prefs.transport_pref
-            : androidConn?.mode === "cloud_5g"
+          prefs.transport_pref === "lan"
+            ? "lan"
+            : prefs.transport_pref === "relay_443" || prefs.transport_pref === "p2p"
               ? "relay_443"
-              : "lan";
+              : preferRelay
+                ? "relay_443"
+                : "lan";
         const bitrateKbps = resolveEffectiveBitrateKbps(prefs, effectiveTransport);
         const primaryDisp = device.displays?.find((d) => d.primary) || device.displays?.[0];
         const reqWidth =
@@ -1999,7 +2009,18 @@ export function App() {
           transport: effectiveTransport,
         });
 
-        const lanEp = prepared.lan_endpoints?.[0];
+        const lanEndpoints = prepared.lan_endpoints || [];
+        let activeGatewayHost = "";
+        try {
+          const baseUrl = client.getEffectiveBaseUrl();
+          if (baseUrl) activeGatewayHost = new URL(baseUrl).hostname;
+        } catch {
+          activeGatewayHost = "";
+        }
+        const lanEp =
+          (activeGatewayHost && activeGatewayHost !== "127.0.0.1" && activeGatewayHost !== "localhost"
+            ? lanEndpoints.find((e) => e.host === activeGatewayHost)
+            : undefined) || lanEndpoints[0];
         const relayNodes = prepared.relay_endpoints || [];
         const preferredRelayNodeId = prepared.relay_tunnel?.node_id;
         const relayEp =
@@ -2082,15 +2103,16 @@ export function App() {
     []
   );
 
-  const handleStopRemoteSession = useCallback(async (device: RemoteDeviceCard) => {
+  const handleStopRemoteSession = useCallback(async (_device: RemoteDeviceCard) => {
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
     setRemoteBusy(true);
     setRemoteError(null);
     try {
+      // Omit session_id so Bridge clears all active/orphaned remote sessions and releases GPU immediately
       await client.stopRemoteSession({
-        session_id: device.active_session?.session_id,
         immediate: true,
+        idle_shutdown_sec: 0,
       });
       const refreshed = await client.fetchRemoteDevices();
       if (refreshed.supported && refreshed.ok) setRemoteDevices(refreshed.devices);
