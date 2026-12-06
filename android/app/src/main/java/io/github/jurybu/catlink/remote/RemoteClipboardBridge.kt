@@ -3,6 +3,8 @@ package io.github.jurybu.catlink.remote
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import io.github.jurybu.catlink.CatLinkDiagLogger
 import io.github.jurybu.catlink.RelayPushService
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,25 +13,39 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Bidirectional UTF-8 clipboard & control-plane helper talking strictly over CatLink's local
  * loopback proxy (127.0.0.1:$localBridgePort), transparently working over both LAN and 5G 443.
+ *
+ * All Android ClipboardManager accesses are marshaled safely onto the main Looper thread, and
+ * extra Bridge session IDs created during auto-PIN pairing are tracked and stopped cleanly on exit.
  */
 class RemoteClipboardBridge(
     private val context: Context,
     private val authTokenProvider: () -> String,
     private val deviceId: String,
 ) {
+    data class PinConfirmResult(
+        val accepted: Boolean,
+        val createdSessionId: String? = null,
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
     @Volatile
     private var lastSyncedSha: String = ""
+
+    private val extraSessionIds = Collections.synchronizedSet(LinkedHashSet<String>())
 
     private fun localBaseUrl(): String? {
         val port = RelayPushService.localBridgePort
@@ -37,24 +53,65 @@ class RemoteClipboardBridge(
     }
 
     fun readPhoneClipboardText(): String {
-        return try {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
-            val clip = cm.primaryClip ?: return ""
-            if (clip.itemCount <= 0) return ""
-            clip.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-        } catch (_: Exception) {
-            ""
+        val readAction: () -> String = {
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                } else {
+                    ""
+                }
+            } catch (_: Exception) {
+                ""
+            }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readAction()
+        }
+        val ref = AtomicReference("")
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                ref.set(readAction())
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(1500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return ref.get().orEmpty()
     }
 
-    fun writePhoneClipboardText(text: String) {
-        if (text.isEmpty()) return
-        try {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            lastSyncedSha = sha256Hex(text)
-            cm.setPrimaryClip(ClipData.newPlainText("CatLink Remote", text))
-        } catch (_: Exception) {
+    fun writePhoneClipboardText(text: String): Boolean {
+        if (text.isEmpty()) return false
+        val sha = sha256Hex(text)
+        if (sha == lastSyncedSha) return false
+        lastSyncedSha = sha
+        val writeAction = Runnable {
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("CatLink Remote", text))
+            } catch (_: Exception) {
+            }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            writeAction.run()
+        } else {
+            mainHandler.post(writeAction)
+        }
+        return true
+    }
+
+    /**
+     * Handles real-time `remote_clipboard` push events directly from RelayPushService (zero polling delay).
+     */
+    fun applyRealtimeHostClipboard(text: String, originDeviceId: String): Boolean {
+        if (text.isEmpty() || originDeviceId == deviceId) return false
+        return writePhoneClipboardText(text)
     }
 
     fun pushPhoneClipboardToPc(forceText: String? = null): Boolean {
@@ -90,6 +147,10 @@ class RemoteClipboardBridge(
         }
     }
 
+    /**
+     * Pulls host clipboard and writes to Android clipboard ONLY when content genuinely changed.
+     * Returns newly synced text, or null if unchanged/empty/self-originated.
+     */
     fun pullPcClipboardToPhone(): String? {
         val base = localBaseUrl() ?: return null
         val token = authTokenProvider().trim()
@@ -108,11 +169,7 @@ class RemoteClipboardBridge(
                 val text = data.optString("text", "")
                 val origin = data.optString("origin_device_id", "")
                 if (text.isNotEmpty() && origin != deviceId) {
-                    val sha = sha256Hex(text)
-                    if (sha != lastSyncedSha) {
-                        writePhoneClipboardText(text)
-                    }
-                    text
+                    if (writePhoneClipboardText(text)) text else null
                 } else {
                     null
                 }
@@ -123,18 +180,20 @@ class RemoteClipboardBridge(
     }
 
     /**
-     * Submits a generated 4-digit pairing PIN via CatLink Bridge's session/prepare endpoint so the
-     * host bridge automatically confirms it with local Apollo without manual PIN typing.
+     * Submits a generated 4-digit pairing PIN via CatLink Bridge's session/prepare endpoint.
+     * Strictly checks JSON `data.pairing.auto_paired == true || data.pairing.paired == true`
+     * (Bridge returns HTTP 200 even when Apollo has not yet registered the pairing request),
+     * and records any created session_id so it is cleanly released when the remote session closes.
      */
     fun confirmPinViaBridge(
         spec: RemoteSessionConfig.SessionLaunchSpec,
         pin: String,
         clientUuid: String,
         clientName: String,
-    ): Boolean {
-        val base = localBaseUrl() ?: return false
+    ): PinConfirmResult {
+        val base = localBaseUrl() ?: return PinConfirmResult(false)
         val token = authTokenProvider().trim()
-        if (token.isEmpty()) return false
+        if (token.isEmpty()) return PinConfirmResult(false)
         return try {
             val body = JSONObject()
                 .put("device_id", spec.deviceId)
@@ -158,32 +217,57 @@ class RemoteClipboardBridge(
                 .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             http.newCall(req).execute().use { resp ->
-                CatLinkDiagLogger.log("INFO", "RemotePair", "Bridge PIN confirm HTTP ${resp.code}")
-                resp.isSuccessful
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    CatLinkDiagLogger.log("WARN", "RemotePair", "Bridge PIN confirm HTTP ${resp.code}")
+                    return PinConfirmResult(false)
+                }
+                val root = JSONObject(raw)
+                val data = root.optJSONObject("data") ?: root
+                val createdSid = data.optString("session_id", "").trim().takeIf { it.isNotEmpty() }
+                if (createdSid != null && createdSid != spec.sessionId) {
+                    extraSessionIds.add(createdSid)
+                }
+                val pairingObj = data.optJSONObject("pairing")
+                val accepted = pairingObj?.optBoolean("auto_paired", false) == true ||
+                    pairingObj?.optBoolean("paired", false) == true ||
+                    data.optBoolean("pin_accepted", false)
+                CatLinkDiagLogger.log("INFO", "RemotePair", "Bridge PIN confirm HTTP 200 accepted=$accepted")
+                PinConfirmResult(accepted = accepted, createdSessionId = createdSid)
             }
         } catch (e: Exception) {
             CatLinkDiagLogger.log("WARN", "RemotePair", "Bridge PIN confirm failed: ${e.message}")
-            false
+            PinConfirmResult(false)
         }
     }
 
-    fun notifySessionStopped(sessionId: String, immediate: Boolean = false) {
+    fun notifyAllSessionsStopped(primarySessionId: String, immediate: Boolean = false) {
+        val allIds = LinkedHashSet<String>()
+        if (primarySessionId.isNotBlank()) allIds.add(primarySessionId)
+        synchronized(extraSessionIds) {
+            allIds.addAll(extraSessionIds)
+            extraSessionIds.clear()
+        }
+        if (allIds.isEmpty()) return
         val base = localBaseUrl() ?: return
         val token = authTokenProvider().trim()
         if (token.isEmpty()) return
-        try {
-            val body = JSONObject()
-                .put("session_id", sessionId)
-                .put("immediate", immediate)
-                .put("idle_shutdown_sec", if (immediate) 0 else 120)
-                .toString()
-            val req = Request.Builder()
-                .url("$base/api/v1/remote/session/stop")
-                .header("Authorization", "Bearer $token")
-                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            http.newCall(req).execute().close()
-        } catch (_: Exception) {
+
+        for (sid in allIds) {
+            try {
+                val body = JSONObject()
+                    .put("session_id", sid)
+                    .put("immediate", immediate)
+                    .put("idle_shutdown_sec", if (immediate) 0 else 120)
+                    .toString()
+                val req = Request.Builder()
+                    .url("$base/api/v1/remote/session/stop")
+                    .header("Authorization", "Bearer $token")
+                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                http.newCall(req).execute().close()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -191,6 +275,7 @@ class RemoteClipboardBridge(
         try {
             http.dispatcher.cancelAll()
             http.connectionPool.evictAll()
+            http.dispatcher.executorService.shutdown()
         } catch (_: Exception) {
         }
     }

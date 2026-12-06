@@ -374,6 +374,84 @@ export function DeviceDetailPanel({
                   );
                 })}
               </div>
+
+              {prefs.display_mode === "virtual_custom" ? (
+                <div
+                  className="mt-2 p-2.5 rounded-2xl flex flex-wrap items-center gap-2 text-[11.5px]"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.4)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <span className="shrink-0" style={{ color: "var(--text-secondary)" }}>
+                    分辨率（px）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={640}
+                      max={7680}
+                      step={2}
+                      value={prefs.custom_width}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          onChangePrefs({ custom_width: Math.max(640, Math.min(7680, Math.round(v))) });
+                        }
+                      }}
+                      className="w-20 px-2 py-1 rounded-lg text-center tabular-nums text-[12px]"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.7)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                      aria-label="自定义宽度"
+                    />
+                    <span className="opacity-65">×</span>
+                    <input
+                      type="number"
+                      min={480}
+                      max={4320}
+                      step={2}
+                      value={prefs.custom_height}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          onChangePrefs({ custom_height: Math.max(480, Math.min(4320, Math.round(v))) });
+                        }
+                      }}
+                      className="w-20 px-2 py-1 rounded-lg text-center tabular-nums text-[12px]"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.7)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                      aria-label="自定义高度"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-1 ml-auto">
+                    {[
+                      { label: "1080p", w: 1920, h: 1080 },
+                      { label: "2K", w: 2560, h: 1440 },
+                      { label: "20:9", w: 2480, h: 1116 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => onChangePrefs({ custom_width: preset.w, custom_height: preset.h })}
+                        className="px-2 py-0.5 rounded-full text-[10.5px] cursor-pointer"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.65)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             {/* Anti-misclick rail dock */}

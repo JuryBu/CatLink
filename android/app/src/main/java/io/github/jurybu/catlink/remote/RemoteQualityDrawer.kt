@@ -160,14 +160,38 @@ class RemoteQualityDrawer(
                 }
             })
         }
-        contentRoot.addView(seekBar, lpBottom(10f))
+        contentRoot.addView(seekBar, lpBottom(6f))
+
+        // Quick bitrate preset chips (8M / 14M / 30M)
+        val presetRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(8_000 to "高清 8M", 14_000 to "超清 14M", 30_000 to "原画 30M").forEach { (kbps, label) ->
+            val capped = RemoteSessionConfig.clampBitrateForTransport(kbps, workingSpec.transport)
+            val chip = TextView(context).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                background = chipBg(Color.parseColor("#44334155"))
+                setPadding(dpInt(6f), dpInt(5f), dpInt(6f), dpInt(5f))
+                setOnClickListener {
+                    workingSpec = workingSpec.copy(bitrateKbps = capped)
+                    seekBar.progress = ((capped - 2000) / 1000).coerceIn(0, seekBar.max)
+                    refreshUi()
+                    listener.onApplyStreamRestart(workingSpec)
+                }
+            }
+            presetRow.addView(chip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpInt(5f)
+            })
+        }
+        contentRoot.addView(presetRow, lpBottom(10f))
 
         // Section 3: Display Mode (Primary vs 20:9 Virtual Display)
         contentRoot.addView(sectionLabel("画面比例模式"))
         val dispRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         listOf(
             RemoteSessionConfig.DisplayMode.PRIMARY to "跟随电脑主屏",
-            RemoteSessionConfig.DisplayMode.VIRTUAL_20_9 to "红魔 20:9 无黑边虚拟屏",
+            RemoteSessionConfig.DisplayMode.VIRTUAL_20_9 to "20:9 无黑边虚拟屏",
         ).forEach { (mode, label) ->
             val btn = TextView(context).apply {
                 text = label
@@ -178,7 +202,11 @@ class RemoteQualityDrawer(
                     workingSpec = if (mode == RemoteSessionConfig.DisplayMode.VIRTUAL_20_9) {
                         workingSpec.copy(displayMode = mode, width = 2480, height = 1116)
                     } else {
-                        workingSpec.copy(displayMode = mode, width = initialSpec.width, height = initialSpec.height)
+                        workingSpec.copy(
+                            displayMode = mode,
+                            width = initialSpec.primaryWidth,
+                            height = initialSpec.primaryHeight,
+                        )
                     }
                     refreshUi()
                     listener.onApplyStreamRestart(workingSpec)

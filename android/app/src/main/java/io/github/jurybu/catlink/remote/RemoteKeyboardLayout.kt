@@ -40,6 +40,9 @@ object RemoteKeyboardLayout {
     const val VK_INSERT = 0x2D
     const val VK_DELETE = 0x2E
     const val VK_LWIN = 0x5B
+    const val VK_LSHIFT = 0xA0
+    const val VK_LCONTROL = 0xA2
+    const val VK_LMENU = 0xA4
     const val VK_F1 = 0x70
     const val VK_F2 = 0x71
     const val VK_F3 = 0x72
@@ -196,6 +199,7 @@ object RemoteKeyboardLayout {
         } else {
             rows += listOf(
                 KeyCap("Esc", VK_ESCAPE, 1.1f),
+                KeyCap("`", VK_OEM_3, 0.9f, subLabel = "~"),
                 KeyCap("1", '1'.code),
                 KeyCap("2", '2'.code),
                 KeyCap("3", '3'.code),
@@ -209,7 +213,7 @@ object RemoteKeyboardLayout {
                 KeyCap("-", VK_OEM_MINUS),
                 KeyCap("=", VK_OEM_PLUS),
                 KeyCap("PrtSc", VK_SNAPSHOT, 1.25f),
-                KeyCap("Del", VK_DELETE, 1.1f),
+                KeyCap("Del", VK_DELETE, 1.05f),
             )
         }
 

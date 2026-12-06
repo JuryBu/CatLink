@@ -7,7 +7,6 @@ import io.github.jurybu.catlink.CatLinkDiagLogger
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -25,8 +24,10 @@ import java.util.UUID
 
 /**
  * Generates and persists a stable per-device RSA-2048 X.509 client identity for Moonlight/Apollo
- * pairing, plus stores paired host server certificates keyed by device_id so subsequent launches
- * connect instantly without re-pairing.
+ * pairing, plus stores paired host server certificates keyed by device_id.
+ *
+ * Uses Android's built-in JCA/Conscrypt provider for signing & X.509 conversion (zero reflection-based
+ * BouncyCastleProvider setup) so R8 release minification can never strip runtime SPI mappings.
  */
 class RemoteCryptoProvider(context: Context) : LimelightCryptoProvider {
 
@@ -95,6 +96,7 @@ class RemoteCryptoProvider(context: Context) : LimelightCryptoProvider {
                 try {
                     val cf = CertificateFactory.getInstance("X.509")
                     val cert = cf.generateCertificate(ByteArrayInputStream(certFile.readBytes())) as X509Certificate
+                    cert.checkValidity()
                     val kf = KeyFactory.getInstance("RSA")
                     val key = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
                     cachedCert = cert
@@ -102,7 +104,7 @@ class RemoteCryptoProvider(context: Context) : LimelightCryptoProvider {
                     cachedPem = encodeCertAsPem(cert)
                     return
                 } catch (e: Exception) {
-                    CatLinkDiagLogger.log("WARN", "RemoteCrypto", "Reloading existing identity failed, regenerating: ${e.message}")
+                    CatLinkDiagLogger.log("WARN", "RemoteCrypto", "Reloading identity failed or expired, regenerating: ${e.message}")
                 }
             }
             generateNewIdentity()
@@ -128,13 +130,9 @@ class RemoteCryptoProvider(context: Context) : LimelightCryptoProvider {
             subject,
             pair.public,
         )
-        val bcProvider = BouncyCastleProvider()
-        val signer = JcaContentSignerBuilder("SHA256WithRSA")
-            .setProvider(bcProvider)
-            .build(pair.private)
-        val cert = JcaX509CertificateConverter()
-            .setProvider(bcProvider)
-            .getCertificate(builder.build(signer))
+        // Use platform default JCA provider (Conscrypt on Android API 26+) to avoid R8 stripping BC SPI
+        val signer = JcaContentSignerBuilder("SHA256withRSA").build(pair.private)
+        val cert = JcaX509CertificateConverter().getCertificate(builder.build(signer))
 
         certFile.writeBytes(cert.encoded)
         keyFile.writeBytes(pair.private.encoded)

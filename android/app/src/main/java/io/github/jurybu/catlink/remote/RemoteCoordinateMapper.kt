@@ -189,8 +189,9 @@ object RemoteCoordinateMapper {
     }
 
     /**
-     * Focal-point anchored pinch-to-zoom update: keeps the remote desktop pixel under (focusX, focusY)
-     * locked under the user's fingers without drift while zooming in or out.
+     * Focal-point anchored pinch-to-zoom + simultaneous two-finger pan update: keeps the remote
+     * desktop pixel under (focusX, focusY) locked under the user's fingers while allowing smooth
+     * pan translation during a pinch gesture.
      */
     fun applyPinchZoom(
         prev: ViewportTransform,
@@ -201,6 +202,8 @@ object RemoteCoordinateMapper {
         viewHeight: Float,
         streamWidth: Int,
         streamHeight: Int,
+        deltaPanX: Float = 0f,
+        deltaPanY: Float = 0f,
     ): ViewportTransform {
         if (scaleFactor <= 0f || !scaleFactor.isFinite()) return prev
         val prevClamped = clampTransform(
@@ -219,8 +222,8 @@ object RemoteCoordinateMapper {
         val ratio = nextScale / prevClamped.scale
         val cx = viewWidth * 0.5f
         val cy = viewHeight * 0.5f
-        val nextPanX = (focusX - cx) - ((focusX - cx) - prevClamped.panX) * ratio
-        val nextPanY = (focusY - cy) - ((focusY - cy) - prevClamped.panY) * ratio
+        val nextPanX = (focusX - cx) - ((focusX - cx) - prevClamped.panX) * ratio + deltaPanX
+        val nextPanY = (focusY - cy) - ((focusY - cy) - prevClamped.panY) * ratio + deltaPanY
         return clampTransform(
             scale = nextScale,
             panX = nextPanX,
@@ -229,6 +232,64 @@ object RemoteCoordinateMapper {
             viewHeight = viewHeight,
             streamWidth = streamWidth,
             streamHeight = streamHeight,
+        )
+    }
+
+    enum class PointerCorner {
+        TOP_LEFT,
+        TOP_RIGHT,
+        BOTTOM_LEFT,
+        BOTTOM_RIGHT,
+    }
+
+    data class AdaptiveMousePlacement(
+        val widgetLeftPx: Float,
+        val widgetTopPx: Float,
+        val tipOffsetXPx: Float,
+        val tipOffsetYPx: Float,
+        val corner: PointerCorner,
+    )
+
+    /**
+     * Computes adaptive virtual mouse overlay placement for ANY desired cursor tip across the entire
+     * viewport (0..viewWidth, 0..viewHeight), automatically flipping the pointer corner near the
+     * right/bottom edges so Windows Taskbar, Start button, and top-right Close (X) have 0px dead zone.
+     */
+    fun computeAdaptiveVirtualMousePlacement(
+        desiredTipX: Float,
+        desiredTipY: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        widgetWidth: Float,
+        widgetHeight: Float,
+        tipInsetPx: Float,
+        safeBounds: RemoteAntiMisclickLayout.SafeBounds,
+    ): AdaptiveMousePlacement {
+        val tipX = desiredTipX.coerceIn(0f, max(0f, viewWidth))
+        val tipY = desiredTipY.coerceIn(0f, max(0f, viewHeight))
+        val flipRight = tipX + (widgetWidth - tipInsetPx) > safeBounds.maxX + widgetWidth
+        val flipBottom = tipY + (widgetHeight - tipInsetPx) > safeBounds.maxY + widgetHeight
+        val corner = when {
+            !flipRight && !flipBottom -> PointerCorner.TOP_LEFT
+            flipRight && !flipBottom -> PointerCorner.TOP_RIGHT
+            !flipRight && flipBottom -> PointerCorner.BOTTOM_LEFT
+            else -> PointerCorner.BOTTOM_RIGHT
+        }
+        val tipOffX = if (flipRight) widgetWidth - tipInsetPx else tipInsetPx
+        val tipOffY = if (flipBottom) widgetHeight - tipInsetPx else tipInsetPx
+        val rawLeft = tipX - tipOffX
+        val rawTop = tipY - tipOffY
+        // Allow pointer corner to reach true screen edge while keeping body draggable
+        val minLeft = -tipInsetPx
+        val maxLeft = max(minLeft, viewWidth - widgetWidth + tipInsetPx)
+        val minTop = -tipInsetPx
+        val maxTop = max(minTop, viewHeight - widgetHeight + tipInsetPx)
+        return AdaptiveMousePlacement(
+            widgetLeftPx = rawLeft.coerceIn(minLeft, maxLeft),
+            widgetTopPx = rawTop.coerceIn(minTop, maxTop),
+            tipOffsetXPx = tipOffX,
+            tipOffsetYPx = tipOffY,
+            corner = corner,
         )
     }
 

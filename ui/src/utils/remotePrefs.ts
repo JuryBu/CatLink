@@ -54,7 +54,7 @@ export function sanitizeRemotePrefs(raw: Partial<RemoteSessionPrefs> | null | un
     ? Math.max(640, Math.min(7680, Math.round(Number(src.custom_width))))
     : DEFAULT_REMOTE_PREFS.custom_width;
   const customH = Number.isFinite(Number(src.custom_height))
-    ? Math.max(360, Math.min(4320, Math.round(Number(src.custom_height))))
+    ? Math.max(480, Math.min(4320, Math.round(Number(src.custom_height))))
     : DEFAULT_REMOTE_PREFS.custom_height;
 
   return {

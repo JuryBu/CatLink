@@ -21,6 +21,8 @@ interface DevicesPageProps {
   remoteDevices?: RemoteDeviceCard[];
   remoteBusy?: boolean;
   remoteError?: string | null;
+  selectedDeviceId?: string | null;
+  onSelectDevice?: (deviceId: string | null) => void;
   resolveWallpaperUrl?: (device: RemoteDeviceCard) => string | null;
   onLaunchRemoteDesktop?: (
     device: RemoteDeviceCard,
@@ -62,12 +64,23 @@ export function DevicesPage({
   remoteDevices = [],
   remoteBusy = false,
   remoteError = null,
+  selectedDeviceId: controlledDeviceId,
+  onSelectDevice,
   resolveWallpaperUrl,
   onLaunchRemoteDesktop,
   onStopRemoteSession,
   onOpenTransferAssistant,
 }: DevicesPageProps) {
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [uncontrolledDeviceId, setUncontrolledDeviceId] = useState<string | null>(null);
+  const selectedDeviceId = controlledDeviceId !== undefined ? controlledDeviceId : uncontrolledDeviceId;
+  const setSelectedDeviceId = (nextId: string | null) => {
+    if (onSelectDevice) {
+      onSelectDevice(nextId);
+    }
+    if (controlledDeviceId === undefined) {
+      setUncontrolledDeviceId(nextId);
+    }
+  };
   const [showOnline, setShowOnline] = useState(true);
   const [showOffline, setShowOffline] = useState(true);
   const [showTopology, setShowTopology] = useState(false);
@@ -270,7 +283,7 @@ export function DevicesPage({
           >
             <span className="text-[13px] font-semibold flex items-center gap-1.5">
               <Cloud className="w-4 h-4" style={{ color: "var(--accent)" }} />
-              <span>局域网快道与沪杭双云节点阵列</span>
+              <span>局域网快道与多云加速节点阵列</span>
             </span>
             <div className="flex items-center gap-2">
               <span

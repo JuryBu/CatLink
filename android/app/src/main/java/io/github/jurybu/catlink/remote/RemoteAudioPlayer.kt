@@ -15,6 +15,7 @@ class RemoteAudioPlayer(
     initialEnabled: Boolean = true,
 ) : AudioRenderer {
 
+    @Volatile
     private var track: AudioTrack? = null
     private val enabled = AtomicBoolean(initialEnabled)
     private val started = AtomicBoolean(false)
@@ -43,6 +44,7 @@ class RemoteAudioPlayer(
         val frameBytes = samplesPerFrame * audioConfiguration.channelCount * 2
         val targetBuf = maxOf(minBuf, frameBytes * 4).coerceAtLeast(4096)
 
+        var built: AudioTrack? = null
         return try {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_GAME)
@@ -53,15 +55,25 @@ class RemoteAudioPlayer(
                 .setChannelMask(channelMask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .build()
-            track = AudioTrack.Builder()
+            built = AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(targetBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
+            if (built.state != AudioTrack.STATE_INITIALIZED) {
+                built.release()
+                CatLinkDiagLogger.log("WARN", "RemoteAudio", "AudioTrack failed to initialize (state=${built.state})")
+                return -1
+            }
+            track = built
             0
         } catch (t: Throwable) {
+            try {
+                built?.release()
+            } catch (_: Exception) {
+            }
             CatLinkDiagLogger.log("WARN", "RemoteAudio", "AudioTrack setup failed: ${t.message}")
             -1
         }

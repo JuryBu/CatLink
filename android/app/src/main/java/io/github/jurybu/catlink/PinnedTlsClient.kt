@@ -964,7 +964,8 @@ class LocalHttpProxyBridge(
             return false
         }
         return (pathOnly.startsWith("/api/v1/files/") && pathOnly.length > "/api/v1/files/".length) ||
-            (pathOnly.startsWith("/api/v1/bundles/") && pathOnly.length > "/api/v1/bundles/".length)
+            (pathOnly.startsWith("/api/v1/bundles/") && pathOnly.length > "/api/v1/bundles/".length) ||
+            (pathOnly.startsWith("/api/v1/remote/devices/") && pathOnly.endsWith("/wallpaper"))
     }
 
     private fun extractCallerToken(

@@ -86,7 +86,7 @@ class RemoteCoreHelpersTest {
 
     @Test
     fun antiMisclickLayoutAlwaysAvoidsSystemThreeButtonNavBar() {
-        // RedMagic landscape with 3-button nav on RIGHT edge -> auto-dock to LEFT
+        // Android landscape with 3-button nav on RIGHT edge -> auto-dock to LEFT
         val navRight = RemoteAntiMisclickLayout.detectSystemNavSide(
             navInsetLeftPx = 0,
             navInsetRightPx = 144,
@@ -203,12 +203,17 @@ class RemoteCoreHelpersTest {
         // 8 Mbps ~ 58.6 MB/min -> rounds to 59 MB/min
         assertEquals(59, RemoteSessionConfig.estimateMbPerMinute(8_000))
 
-        // Launch spec JSON round-trip
+        // Launch spec JSON round-trip with primary resolution preservation & 480p floor
         val spec = RemoteSessionConfig.SessionLaunchSpec(
             deviceId = "dev_main",
             deviceName = "开发机",
             hostAddress = "198.51.100.10",
             transport = RemoteSessionConfig.TransportKind.RELAY_443,
+            displayMode = RemoteSessionConfig.DisplayMode.VIRTUAL_20_9,
+            width = 2480,
+            height = 1116,
+            primaryWidth = 2560,
+            primaryHeight = 1600,
             fps = 120,
             bitrateKbps = 50_000,
         )
@@ -216,6 +221,93 @@ class RemoteCoreHelpersTest {
         assertNotNull(restored)
         assertEquals(20_000, restored!!.bitrateKbps)
         assertEquals(120, restored.fps)
+        assertEquals(2560, restored.primaryWidth)
+        assertEquals(1600, restored.primaryHeight)
         assertEquals(RemoteAntiMisclickLayout.RailDockPreference.AUTO_OPPOSITE, restored.railDock)
+
+        val clampedHeight = RemoteSessionConfig.parseLaunchSpec(
+            """{"host_address":"198.51.100.10","width":1280,"height":240}"""
+        )
+        assertNotNull(clampedHeight)
+        assertEquals(480, clampedHeight!!.height)
+    }
+
+    @Test
+    fun pinchZoomSupportsSimultaneousTwoFingerPan() {
+        val zoomedWithPan = RemoteCoordinateMapper.applyPinchZoom(
+            prev = RemoteCoordinateMapper.ViewportTransform(scale = 2.0f, panX = 0f, panY = 0f),
+            focusX = 1240f,
+            focusY = 558f,
+            scaleFactor = 1.0f,
+            viewWidth = 2480f,
+            viewHeight = 1116f,
+            streamWidth = 2480,
+            streamHeight = 1116,
+            deltaPanX = 120f,
+            deltaPanY = -80f,
+        )
+        assertEquals(2.0f, zoomedWithPan.scale, 0.01f)
+        assertEquals(120f, zoomedWithPan.panX, 0.5f)
+        assertEquals(-80f, zoomedWithPan.panY, 0.5f)
+    }
+
+    @Test
+    fun adaptiveVirtualMouseReachesAllFourCornersWithZeroDeadZone() {
+        val viewW = 2480f
+        val viewH = 1116f
+        val widgetW = 468f
+        val widgetH = 348f
+        val tipInset = 12f
+        val safe = RemoteAntiMisclickLayout.computeSafeFloatingBounds(
+            viewWidthPx = viewW,
+            viewHeightPx = viewH,
+            widgetWidthPx = widgetW,
+            widgetHeightPx = widgetH,
+            navSide = RemoteAntiMisclickLayout.SystemNavSide.RIGHT,
+            deadZonePx = 144f,
+            edgeMarginPx = 24f,
+        )
+
+        // 1. Top-left (0, 0)
+        val tl = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            0f, 0f, viewW, viewH, widgetW, widgetH, tipInset, safe
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.TOP_LEFT, tl.corner)
+        assertEquals(0f, tl.widgetLeftPx + tl.tipOffsetXPx, 0.05f)
+        assertEquals(0f, tl.widgetTopPx + tl.tipOffsetYPx, 0.05f)
+
+        // 2. Top-right (Window Close X button)
+        val tr = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            viewW, 0f, viewW, viewH, widgetW, widgetH, tipInset, safe
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.TOP_RIGHT, tr.corner)
+        assertEquals(viewW, tr.widgetLeftPx + tr.tipOffsetXPx, 0.05f)
+        assertEquals(0f, tr.widgetTopPx + tr.tipOffsetYPx, 0.05f)
+
+        // 3. Bottom-left (Windows Start button)
+        val bl = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            0f, viewH, viewW, viewH, widgetW, widgetH, tipInset, safe
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.BOTTOM_LEFT, bl.corner)
+        assertEquals(0f, bl.widgetLeftPx + bl.tipOffsetXPx, 0.05f)
+        assertEquals(viewH, bl.widgetTopPx + bl.tipOffsetYPx, 0.05f)
+
+        // 4. Bottom-right (System tray / Show desktop)
+        val br = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            viewW, viewH, viewW, viewH, widgetW, widgetH, tipInset, safe
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT, br.corner)
+        assertEquals(viewW, br.widgetLeftPx + br.tipOffsetXPx, 0.05f)
+        assertEquals(viewH, br.widgetTopPx + br.tipOffsetYPx, 0.05f)
+    }
+
+    @Test
+    fun keyboardLayoutCoversCompactBacktickAndLeftModifierVks() {
+        val compactKeys = RemoteKeyboardLayout.buildKeyboardRows(RemoteKeyboardLayout.KeyboardMode.COMPACT_68).flatten()
+        assertTrue("Compact 68-key layout must include backtick/tilde", compactKeys.any { it.vkCode == RemoteKeyboardLayout.VK_OEM_3 })
+        assertEquals((0x8000 or 0xA0).toShort(), RemoteKeyboardLayout.toMoonlightKeyCode(RemoteKeyboardLayout.VK_LSHIFT))
+        assertEquals((0x8000 or 0xA2).toShort(), RemoteKeyboardLayout.toMoonlightKeyCode(RemoteKeyboardLayout.VK_LCONTROL))
+        assertEquals((0x8000 or 0xA4).toShort(), RemoteKeyboardLayout.toMoonlightKeyCode(RemoteKeyboardLayout.VK_LMENU))
+        assertEquals((0x8000 or 0x5B).toShort(), RemoteKeyboardLayout.toMoonlightKeyCode(RemoteKeyboardLayout.VK_LWIN))
     }
 }

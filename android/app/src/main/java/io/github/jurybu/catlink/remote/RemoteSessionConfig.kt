@@ -35,7 +35,7 @@ object RemoteSessionConfig {
 
     enum class DisplayMode(val wireValue: String, val label: String) {
         PRIMARY("primary", "跟随电脑主屏"),
-        VIRTUAL_20_9("virtual_20_9", "红魔 20:9 无黑边虚拟屏"),
+        VIRTUAL_20_9("virtual_20_9", "20:9 无黑边虚拟屏"),
         VIRTUAL_CUSTOM("virtual_custom", "自定义虚拟屏");
 
         companion object {
@@ -82,6 +82,8 @@ object RemoteSessionConfig {
         val displayMode: DisplayMode = DisplayMode.PRIMARY,
         val width: Int = 2560,
         val height: Int = 1600,
+        val primaryWidth: Int = 2560,
+        val primaryHeight: Int = 1600,
         val fps: Int = 120,
         val bitrateKbps: Int = 30_000,
         val preferHevc: Boolean = true,
@@ -110,6 +112,8 @@ object RemoteSessionConfig {
             .put("display_mode", displayMode.wireValue)
             .put("width", width)
             .put("height", height)
+            .put("primary_width", primaryWidth)
+            .put("primary_height", primaryHeight)
             .put("fps", normalizeFps(fps))
             .put("bitrate_kbps", effectiveBitrateKbps())
             .put("prefer_hevc", preferHevc)
@@ -170,7 +174,9 @@ object RemoteSessionConfig {
                 transport = transport,
                 displayMode = DisplayMode.fromWire(obj.optString("display_mode", "primary")),
                 width = obj.optInt("width", 2560).coerceIn(640, 7680),
-                height = obj.optInt("height", 1600).coerceIn(360, 4320),
+                height = obj.optInt("height", 1600).coerceIn(480, 4320),
+                primaryWidth = obj.optInt("primary_width", obj.optInt("width", 2560)).coerceIn(640, 7680),
+                primaryHeight = obj.optInt("primary_height", obj.optInt("height", 1600)).coerceIn(480, 4320),
                 fps = normalizeFps(obj.optInt("fps", 120)),
                 bitrateKbps = clampBitrateForTransport(rawBitrate, transport),
                 preferHevc = obj.optBoolean("prefer_hevc", true),

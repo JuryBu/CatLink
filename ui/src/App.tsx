@@ -246,6 +246,7 @@ export function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
+  const [selectedRemoteDeviceId, setSelectedRemoteDeviceId] = useState<string | null>(null);
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
 
@@ -1943,7 +1944,7 @@ export function App() {
     if (!client || !client.hasCredentials()) return;
     let alive = true;
     void client.fetchRemoteDevices().then((res) => {
-      if (alive && res.supported) {
+      if (alive && res.supported && res.ok) {
         setRemoteDevices(res.devices);
       }
     });
@@ -2005,6 +2006,18 @@ export function App() {
             ? relayEp?.host || lanEp?.host || device.lan_hosts?.[0] || ""
             : lanEp?.host || device.lan_hosts?.[0] || relayEp?.host || "";
 
+        if (!hostAddress) {
+          setRemoteError("未获取到可用远控地址，请先点击「立即对账」并确认目标电脑在线");
+          return;
+        }
+        if (effectiveTransport === "relay_443" && !relayEp?.host && !lanEp?.host) {
+          setRemoteError("当前处于外网 5G 模式，多云 443 远控中继节点尚未下发，待底座 Stage 4 接入后即可直连");
+          return;
+        }
+
+        const primaryW = primaryDisp?.width || 2560;
+        const primaryH = primaryDisp?.height || 1600;
+
         const launchRes = launchAndroidRemoteSession({
           device_id: device.device_id,
           device_name: prepared.host_name || device.name,
@@ -2017,6 +2030,8 @@ export function App() {
           display_mode: prepared.display_mode || prefs.display_mode,
           width: prepared.width || reqWidth,
           height: prepared.height || reqHeight,
+          primary_width: primaryW,
+          primary_height: primaryH,
           fps: prepared.fps || prefs.fps,
           bitrate_kbps: prepared.bitrate_kbps || bitrateKbps,
           prefer_hevc: prefs.prefer_hevc,
@@ -2034,7 +2049,7 @@ export function App() {
           setRemoteError(launchRes.error);
         }
         const refreshed = await client.fetchRemoteDevices();
-        if (refreshed.supported) setRemoteDevices(refreshed.devices);
+        if (refreshed.supported && refreshed.ok) setRemoteDevices(refreshed.devices);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err || "建立远控会话失败");
         setRemoteError(
@@ -2060,7 +2075,7 @@ export function App() {
         immediate: true,
       });
       const refreshed = await client.fetchRemoteDevices();
-      if (refreshed.supported) setRemoteDevices(refreshed.devices);
+      if (refreshed.supported && refreshed.ok) setRemoteDevices(refreshed.devices);
     } finally {
       setRemoteBusy(false);
     }
@@ -2082,6 +2097,11 @@ export function App() {
   // Android hardware/gesture back button handling
   useEffect(() => {
     window.__catlinkHandleBack = () => {
+      if (activeTab === "devices" && selectedRemoteDeviceId) {
+        setSelectedRemoteDeviceId(null);
+        setRemoteError(null);
+        return true;
+      }
       if (mobileInChat) {
         setMobileInChat(false);
         return true;
@@ -2099,7 +2119,7 @@ export function App() {
     return () => {
       delete window.__catlinkHandleBack;
     };
-  }, [mobileInChat, inAssistantView, activeTab]);
+  }, [mobileInChat, inAssistantView, activeTab, selectedRemoteDeviceId]);
 
   const mutedSet = useMemo(() => new Set(connection.muted_entities), [connection.muted_entities]);
 
@@ -3101,6 +3121,11 @@ export function App() {
               remoteDevices={remoteDevices}
               remoteBusy={remoteBusy}
               remoteError={remoteError}
+              selectedDeviceId={selectedRemoteDeviceId}
+              onSelectDevice={(nextId) => {
+                setSelectedRemoteDeviceId(nextId);
+                setRemoteError(null);
+              }}
               resolveWallpaperUrl={(dev) => clientRef.current?.buildRemoteWallpaperUrl(dev) || null}
               onLaunchRemoteDesktop={handleLaunchRemoteDesktop}
               onStopRemoteSession={handleStopRemoteSession}
@@ -3114,7 +3139,7 @@ export function App() {
                   await clientRef.current.triggerSync();
                   await refreshDirectoryAndStatus(clientRef.current, true);
                   const r = await clientRef.current.fetchRemoteDevices();
-                  if (r.supported) setRemoteDevices(r.devices);
+                  if (r.supported && r.ok) setRemoteDevices(r.devices);
                 }
               }}
             />

@@ -19,13 +19,15 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
- * Three-tab bottom keyboard & shortcut panel tailored to beat commercial remote clients:
- * 1. Phone IME tab (supports Sogou/native Chinese & voice input + persistent quick action strip)
+ * Three-tab bottom keyboard & shortcut panel:
+ * 1. Phone IME tab (supports native Chinese/voice IME + persistent quick action bar)
  * 2. Shortcuts tab (includes Win+Shift+S / PrtSc screenshots + user-defined custom combos)
- * 3. Full PC Keyboard tab (Compact 68-key & Full PC with Esc/F1-F12/PrtSc/Tab/Del/Arrows + Latching Modifiers)
+ * 3. Full PC Keyboard tab (Compact 68-key & Full PC with Esc/F1-F12/PrtSc/Tab/Del/Arrows + real
+ *    LOCKED modifier KEY_DOWN/KEY_UP dispatch + automatic 3-button nav-bar safe padding)
  */
 @SuppressLint("ViewConstructor")
 class RemoteKeyboardPanel(
@@ -35,6 +37,7 @@ class RemoteKeyboardPanel(
 
     interface Listener {
         fun onSendKey(vkCode: Int, modifiers: Byte)
+        fun onModifierHoldChanged(modBit: Byte, down: Boolean, activeMask: Byte)
         fun onSendShortcut(combo: RemoteKeyboardLayout.ShortcutCombo)
         fun onSendUtf8Text(text: String)
         fun onPastePhoneClipboard()
@@ -54,9 +57,10 @@ class RemoteKeyboardPanel(
     private val prefs = context.applicationContext.getSharedPreferences("catlink_remote_kb_prefs", Context.MODE_PRIVATE)
     private val modifierLatch = RemoteKeyboardLayout.ModifierLatchController()
     private val modifierButtons = mutableMapOf<Byte, TextView>()
+    private val heldLockedModifiers = mutableSetOf<Byte>()
 
     private var activeTab: TabMode = TabMode.FULL_PC_KEYBOARD
-    private var pcMode: RemoteKeyboardLayout.KeyboardMode = RemoteKeyboardLayout.KeyboardMode.FULL_PC
+    private var pcMode: RemoteKeyboardLayout.KeyboardMode = RemoteKeyboardLayout.KeyboardMode.COMPACT_68
     private var customShortcuts: MutableList<RemoteKeyboardLayout.ShortcutCombo> =
         RemoteKeyboardLayout.parseCustomShortcuts(prefs.getString(KEY_CUSTOM_SHORTCUTS, "")).toMutableList()
 
@@ -78,11 +82,11 @@ class RemoteKeyboardPanel(
         background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadii = floatArrayOf(dp(20f), dp(20f), dp(20f), dp(20f), 0f, 0f, 0f, 0f)
-            setColor(Color.parseColor("#E8111827"))
+            setColor(Color.parseColor("#EB111827"))
             setStroke(dpInt(1f), Color.parseColor("#4494A3B8"))
         }
         elevation = dp(12f)
-        setPadding(dpInt(8f), dpInt(6f), dpInt(8f), dpInt(8f))
+        setPadding(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(8f))
         isClickable = true
         isFocusable = true
 
@@ -96,8 +100,12 @@ class RemoteKeyboardPanel(
         tabShortcutBtn = createTabChip("快捷组合") { selectTab(TabMode.SHORTCUTS) }
         tabPcBtn = createTabChip("完整电脑键盘") { selectTab(TabMode.FULL_PC_KEYBOARD) }
 
+        val winTapBtn = createActionChip("开始(Win)", Color.parseColor("#33475569"), Color.parseColor("#E2E8F0")) {
+            listener.onSendKey(RemoteKeyboardLayout.VK_LWIN, 0)
+        }
+
         pcModeToggleBtn = TextView(context).apply {
-            text = "全键盘"
+            text = "紧凑68键"
             textSize = 11f
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(dpInt(8f), dpInt(4f), dpInt(8f), dpInt(4f))
@@ -120,7 +128,7 @@ class RemoteKeyboardPanel(
             setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
             background = pillBg(Color.parseColor("#33475569"), 12f)
             setOnClickListener {
-                hideSoftIme()
+                releaseModifiersAndHideIme()
                 listener.onDismissPanel()
             }
         }
@@ -129,11 +137,12 @@ class RemoteKeyboardPanel(
         tabBar.addView(tabShortcutBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
         tabBar.addView(tabPcBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
         tabBar.addView(View(context), LayoutParams(0, 1, 1f))
+        tabBar.addView(winTapBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
         tabBar.addView(pcModeToggleBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
         tabBar.addView(closeBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(tabBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // Tab 1: Phone IME + top quick bar
+        // Tab 1: Phone IME + persistent quick bar
         imeContainer = LinearLayout(context).apply {
             orientation = VERTICAL
             visibility = GONE
@@ -164,7 +173,7 @@ class RemoteKeyboardPanel(
             gravity = Gravity.CENTER_VERTICAL
         }
         imeInputField = EditText(context).apply {
-            hint = "在此使用搜狗/语音输入中文，点发送或回车直传电脑..."
+            hint = "使用手机输入法/语音输入文字，点发送或回车直传电脑..."
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
             textSize = 13.5f
@@ -197,8 +206,7 @@ class RemoteKeyboardPanel(
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     if (suppressWatcher || s == null) return
-                    val str = s.toString()
-                    if (str.endsWith("\n")) {
+                    if (s.toString().endsWith("\n")) {
                         flushImeInput(sendEnter = true)
                     }
                 }
@@ -216,20 +224,16 @@ class RemoteKeyboardPanel(
         imeContainer.addView(imeRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(imeContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // Tab 2: Shortcuts grid (built-in + custom)
-        shortcutsGridHost = LinearLayout(context).apply {
-            orientation = VERTICAL
-        }
+        // Tab 2: Shortcuts grid
+        shortcutsGridHost = LinearLayout(context).apply { orientation = VERTICAL }
         shortcutsContainer = ScrollView(context).apply {
             visibility = GONE
             addView(shortcutsGridHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
-        addView(shortcutsContainer, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(196f)))
+        addView(shortcutsContainer, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(172f)))
 
         // Tab 3: Full PC Keyboard rows
-        pcKeyboardContainer = LinearLayout(context).apply {
-            orientation = VERTICAL
-        }
+        pcKeyboardContainer = LinearLayout(context).apply { orientation = VERTICAL }
         addView(pcKeyboardContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         rebuildShortcutsGrid()
@@ -237,11 +241,30 @@ class RemoteKeyboardPanel(
         selectTab(TabMode.FULL_PC_KEYBOARD)
     }
 
+    /**
+     * Ensures keyboard edge keys never overlap Android's 3-button navigation bar dead zone.
+     */
+    fun updateSafeInsets(
+        navSide: RemoteAntiMisclickLayout.SystemNavSide,
+        deadZonePx: Int,
+        bottomInsetPx: Int,
+    ) {
+        val basePad = dpInt(10f)
+        val leftPad = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.LEFT) maxOf(basePad, deadZonePx) else basePad
+        val rightPad = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.RIGHT) maxOf(basePad, deadZonePx) else basePad
+        val bottomPad = maxOf(dpInt(8f), bottomInsetPx)
+        setPadding(leftPad, dpInt(6f), rightPad, bottomPad)
+    }
+
     fun openTab(tab: TabMode) {
         selectTab(tab)
     }
 
     fun releaseModifiersAndHideIme() {
+        for (bit in heldLockedModifiers.toList()) {
+            heldLockedModifiers.remove(bit)
+            listener.onModifierHoldChanged(bit, down = false, activeMask = 0)
+        }
         modifierLatch.clearAll()
         refreshModifierVisuals()
         hideSoftIme()
@@ -342,7 +365,6 @@ class RemoteKeyboardPanel(
             shortcutsGridHost.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
 
-        // Add custom shortcut button
         val addBtn = TextView(context).apply {
             text = "＋ 添加自定义快捷键（长按自定义项可删除）"
             textSize = 11.5f
@@ -373,8 +395,8 @@ class RemoteKeyboardPanel(
             orientation = VERTICAL
             setPadding(dpInt(18f), dpInt(12f), dpInt(18f), dpInt(4f))
         }
-        val titleInput = EditText(context).apply { hint = "名称（如：格式化代码）" }
-        val keyInput = EditText(context).apply { hint = "按键（A-Z / 0-9 / F1-F12 / PrtSc / Tab / Esc / Del）" }
+        val titleInput = EditText(context).apply { hint = "名称（如：注释代码 / 格式化）" }
+        val keyInput = EditText(context).apply { hint = "按键（A-Z / 0-9 / F1-F12 / PrtSc / Up / Back / / ; [ ] 等）" }
         val modRow = LinearLayout(context).apply { orientation = HORIZONTAL }
         val cbCtrl = CheckBox(context).apply { text = "Ctrl" }
         val cbShift = CheckBox(context).apply { text = "Shift" }
@@ -395,25 +417,27 @@ class RemoteKeyboardPanel(
                 val title = titleInput.text.toString().trim()
                 val rawKey = keyInput.text.toString().trim().uppercase()
                 val vk = resolveUserKeyToVk(rawKey)
-                if (title.isNotEmpty() && vk != null) {
-                    var mod = 0
-                    val parts = mutableListOf<String>()
-                    if (cbCtrl.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_CTRL.toInt(); parts += "Ctrl" }
-                    if (cbShift.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_SHIFT.toInt(); parts += "Shift" }
-                    if (cbAlt.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_ALT.toInt(); parts += "Alt" }
-                    if (cbWin.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_META.toInt(); parts += "Win" }
-                    parts += rawKey
-                    customShortcuts += RemoteKeyboardLayout.ShortcutCombo(
-                        id = "custom_${System.currentTimeMillis()}",
-                        title = title,
-                        subtitle = parts.joinToString("+"),
-                        vkCodes = listOf(vk),
-                        modifiers = mod.toByte(),
-                        isCustom = true,
-                    )
-                    saveCustomShortcuts()
-                    rebuildShortcutsGrid()
+                if (title.isEmpty() || vk == null) {
+                    Toast.makeText(context, "请输入名称并填写支持的按键名（如 S / F5 / / / PrtSc）", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
                 }
+                var mod = 0
+                val parts = mutableListOf<String>()
+                if (cbCtrl.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_CTRL.toInt(); parts += "Ctrl" }
+                if (cbShift.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_SHIFT.toInt(); parts += "Shift" }
+                if (cbAlt.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_ALT.toInt(); parts += "Alt" }
+                if (cbWin.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_META.toInt(); parts += "Win" }
+                parts += rawKey
+                customShortcuts += RemoteKeyboardLayout.ShortcutCombo(
+                    id = "custom_${System.currentTimeMillis()}",
+                    title = title,
+                    subtitle = parts.joinToString("+"),
+                    vkCodes = listOf(vk),
+                    modifiers = mod.toByte(),
+                    isCustom = true,
+                )
+                saveCustomShortcuts()
+                rebuildShortcutsGrid()
             }
             .setNegativeButton("取消", null)
             .show()
@@ -423,18 +447,38 @@ class RemoteKeyboardPanel(
         if (raw.length == 1) {
             val ch = raw[0]
             if (ch in 'A'..'Z' || ch in '0'..'9') return ch.code
+            return when (ch) {
+                '/' -> RemoteKeyboardLayout.VK_OEM_2
+                ';' -> RemoteKeyboardLayout.VK_OEM_1
+                '=' -> RemoteKeyboardLayout.VK_OEM_PLUS
+                '-' -> RemoteKeyboardLayout.VK_OEM_MINUS
+                ',' -> RemoteKeyboardLayout.VK_OEM_COMMA
+                '.' -> RemoteKeyboardLayout.VK_OEM_PERIOD
+                '`' -> RemoteKeyboardLayout.VK_OEM_3
+                '[' -> RemoteKeyboardLayout.VK_OEM_4
+                '\\' -> RemoteKeyboardLayout.VK_OEM_5
+                ']' -> RemoteKeyboardLayout.VK_OEM_6
+                '\'' -> RemoteKeyboardLayout.VK_OEM_7
+                else -> null
+            }
         }
         return when (raw) {
             "ESC", "ESCAPE" -> RemoteKeyboardLayout.VK_ESCAPE
             "TAB" -> RemoteKeyboardLayout.VK_TAB
             "ENTER", "RETURN" -> RemoteKeyboardLayout.VK_RETURN
             "SPACE" -> RemoteKeyboardLayout.VK_SPACE
+            "BACK", "BACKSPACE" -> RemoteKeyboardLayout.VK_BACK
+            "INS", "INSERT" -> RemoteKeyboardLayout.VK_INSERT
             "DEL", "DELETE" -> RemoteKeyboardLayout.VK_DELETE
             "PRTSC", "PRINTSCREEN" -> RemoteKeyboardLayout.VK_SNAPSHOT
             "HOME" -> RemoteKeyboardLayout.VK_HOME
             "END" -> RemoteKeyboardLayout.VK_END
             "PGUP" -> RemoteKeyboardLayout.VK_PRIOR
             "PGDN" -> RemoteKeyboardLayout.VK_NEXT
+            "UP" -> RemoteKeyboardLayout.VK_UP
+            "DOWN" -> RemoteKeyboardLayout.VK_DOWN
+            "LEFT" -> RemoteKeyboardLayout.VK_LEFT
+            "RIGHT" -> RemoteKeyboardLayout.VK_RIGHT
             "F1" -> RemoteKeyboardLayout.VK_F1
             "F2" -> RemoteKeyboardLayout.VK_F2
             "F3" -> RemoteKeyboardLayout.VK_F3
@@ -459,16 +503,21 @@ class RemoteKeyboardPanel(
         pcKeyboardContainer.removeAllViews()
         modifierButtons.clear()
         val rows = RemoteKeyboardLayout.buildKeyboardRows(pcMode)
-        val rowHeight = if (pcMode == RemoteKeyboardLayout.KeyboardMode.FULL_PC) dpInt(32f) else dpInt(36f)
+        val rowHeight = if (pcMode == RemoteKeyboardLayout.KeyboardMode.FULL_PC) dpInt(28f) else dpInt(34f)
         for ((rowIndex, keys) in rows.withIndex()) {
             val rowView = LinearLayout(context).apply {
                 orientation = HORIZONTAL
-                setPadding(0, 0, 0, if (rowIndex < rows.lastIndex) dpInt(4f) else 0)
+                setPadding(0, 0, 0, if (rowIndex < rows.lastIndex) dpInt(3f) else 0)
             }
             for ((kIdx, cap) in keys.withIndex()) {
+                val displayLabel = if (cap.subLabel.isNotEmpty() && cap.label.length <= 2) {
+                    "${cap.label}${cap.subLabel}"
+                } else {
+                    cap.label
+                }
                 val btn = TextView(context).apply {
-                    text = cap.label
-                    textSize = if (cap.label.length >= 4) 10f else 11.5f
+                    text = displayLabel
+                    textSize = if (displayLabel.length >= 4) 9.5f else 11f
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
                     maxLines = 1
@@ -496,7 +545,14 @@ class RemoteKeyboardPanel(
 
     private fun onPcKeyTapped(cap: RemoteKeyboardLayout.KeyCap) {
         if (cap.modifierBit.toInt() != 0) {
-            modifierLatch.tapModifier(cap.modifierBit)
+            val next = modifierLatch.tapModifier(cap.modifierBit)
+            val mask = modifierLatch.activeModifierMask()
+            if (next == RemoteKeyboardLayout.ModifierState.LOCKED) {
+                heldLockedModifiers.add(cap.modifierBit)
+                listener.onModifierHoldChanged(cap.modifierBit, down = true, activeMask = mask)
+            } else if (next == RemoteKeyboardLayout.ModifierState.OFF && heldLockedModifiers.remove(cap.modifierBit)) {
+                listener.onModifierHoldChanged(cap.modifierBit, down = false, activeMask = mask)
+            }
             refreshModifierVisuals()
             return
         }
@@ -507,8 +563,7 @@ class RemoteKeyboardPanel(
 
     private fun refreshModifierVisuals() {
         for ((bit, btn) in modifierButtons) {
-            val st = modifierLatch.stateOf(bit)
-            when (st) {
+            when (modifierLatch.stateOf(bit)) {
                 RemoteKeyboardLayout.ModifierState.OFF -> {
                     btn.background = pillBg(Color.parseColor("#66334155"), 7f)
                     btn.setTextColor(Color.WHITE)
@@ -528,8 +583,8 @@ class RemoteKeyboardPanel(
     private fun createTabChip(label: String, onClick: () -> Unit): TextView =
         TextView(context).apply {
             text = label
-            textSize = 12f
-            setPadding(dpInt(11f), dpInt(5f), dpInt(11f), dpInt(5f))
+            textSize = 11.5f
+            setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
             setOnClickListener { onClick() }
         }
 
@@ -544,10 +599,10 @@ class RemoteKeyboardPanel(
     private fun createActionChip(label: String, bgColor: Int, textColor: Int, onClick: () -> Unit): TextView =
         TextView(context).apply {
             text = label
-            textSize = 11.5f
+            textSize = 11f
             setTextColor(textColor)
             background = pillBg(bgColor, 10f)
-            setPadding(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(6f))
+            setPadding(dpInt(9f), dpInt(5f), dpInt(9f), dpInt(5f))
             setOnClickListener { onClick() }
         }
 

@@ -28,10 +28,12 @@ test("sanitizeRemotePrefs clamps invalid values and unlocks 120/144fps + 80Mbps 
     fps: 999 as unknown as 120,
     custom_bitrate_kbps: 200_000,
     custom_width: 100,
+    custom_height: 100,
   });
   assert.equal(clamped.fps, DEFAULT_REMOTE_PREFS.fps);
   assert.equal(clamped.custom_bitrate_kbps, 80_000);
   assert.equal(clamped.custom_width, 640);
+  assert.equal(clamped.custom_height, 480);
 });
 
 test("resolveEffectiveBitrateKbps protects 5G TCP 443 relay ceiling while allowing full LAN bitrate", () => {

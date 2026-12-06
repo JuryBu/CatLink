@@ -16,12 +16,15 @@ import com.limelight.nvstream.jni.MoonBridge
 import io.github.jurybu.catlink.CatLinkDiagLogger
 import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLHandshakeException
 import kotlin.math.roundToInt
 
 /**
- * Encapsulates Moonlight/Apollo pairing (zero manual PIN via CatLink Bridge), streaming session
- * lifecycle, input dispatch, RTT telemetry, and deterministic native resource cleanup.
+ * Encapsulates Moonlight/Apollo pairing (zero manual PIN via CatLink Bridge with strict JSON
+ * confirmation & backoff retries), streaming session lifecycle, sequenced Windows hotkey dispatch,
+ * RTT telemetry, and deterministic serialized cleanup.
  */
 class RemoteMoonlightEngine(
     private val appContext: Context,
@@ -37,8 +40,12 @@ class RemoteMoonlightEngine(
         fun onSessionTerminated(errorCode: Int)
     }
 
+    private val stateLock = Any()
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "catlink-remote-engine").apply { isDaemon = true }
+    }
+    private val inputExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "catlink-remote-input").apply { isDaemon = true }
     }
 
     private val stopped = AtomicBoolean(false)
@@ -46,6 +53,12 @@ class RemoteMoonlightEngine(
 
     @Volatile
     private var connection: NvConnection? = null
+
+    @Volatile
+    private var nvConnStarted: Boolean = false
+
+    @Volatile
+    private var nvConnFailedBeforeAcquire: Boolean = false
 
     @Volatile
     private var videoDecoder: RemoteVideoDecoder? = null
@@ -93,56 +106,41 @@ class RemoteMoonlightEngine(
     ) {
         callbacks.onStatusChanged("正在握手 ${spec.deviceName}...", isConnected = false)
         val addrTuple = ComputerDetails.AddressTuple(endpointHost, endpointHttpPort)
-        val clientUid = cryptoProvider.getClientUniqueId()
+        // Align with NvHTTP.java canonical client UID so Bridge & Apollo pairing state stay consistent
+        val clientUid = CANONICAL_MOONLIGHT_UID
         var serverCert: X509Certificate? = cryptoProvider.loadPairedServerCert(spec.deviceId)
 
         val nvHttp = NvHTTP(addrTuple, endpointHttpsPort, clientUid, serverCert, cryptoProvider)
         val serverInfo = nvHttp.getServerInfo(true)
+        if (stopped.get()) return
         val pairState = nvHttp.getPairState(serverInfo)
         val resolvedHttpsPort = nvHttp.getHttpsPort(serverInfo).takeIf { it > 0 } ?: endpointHttpsPort
 
         if (pairState != PairingManager.PairState.PAIRED || serverCert == null) {
-            callbacks.onStatusChanged("正在自动免 PIN 安全配对...", isConnected = false)
-            val pin = PairingManager.generatePinString()
-            val clientName = "CatLink-${Build.MODEL ?: "Android"}".take(32)
-            val pinConfirmExecutor = Executors.newSingleThreadExecutor { r ->
-                Thread(r, "catlink-pin-confirm").apply { isDaemon = true }
-            }
-            pinConfirmExecutor.execute {
-                try {
-                    // Allow /pair?phrase=getservercert to register on Apollo before submitting PIN
-                    Thread.sleep(280L)
-                    var ok = clipboardBridge.confirmPinViaBridge(spec, pin, clientUid, clientName)
-                    if (!ok && !stopped.get()) {
-                        Thread.sleep(500L)
-                        ok = clipboardBridge.confirmPinViaBridge(spec, pin, clientUid, clientName)
-                    }
-                    CatLinkDiagLogger.log("INFO", "RemoteEngine", "Auto PIN confirmation result=$ok")
-                } catch (_: Throwable) {
-                }
-            }
-            val pm = nvHttp.pairingManager
-            val nextPairState = try {
-                pm.pair(serverInfo, pin)
-            } finally {
-                pinConfirmExecutor.shutdownNow()
-            }
-            if (nextPairState != PairingManager.PairState.PAIRED) {
-                callbacks.onError("自动配对失败（状态：$nextPairState），请确认开发机网关在线后重试", fatal = true)
-                return
-            }
-            val pairedCert = pm.pairedCert
-            if (pairedCert != null) {
-                cryptoProvider.savePairedServerCert(spec.deviceId, pairedCert)
-                serverCert = pairedCert
-            }
+            val pairedCert = performAutoPinPairing(spec, nvHttp, serverInfo, clientUid) ?: return
+            cryptoProvider.savePairedServerCert(spec.deviceId, pairedCert)
+            serverCert = pairedCert
         }
 
         if (stopped.get()) return
         callbacks.onStatusChanged("正在启动高刷编码桌面...", isConnected = false)
 
-        val pairedHttp = NvHTTP(addrTuple, resolvedHttpsPort, clientUid, serverCert, cryptoProvider)
-        val appList = pairedHttp.appList
+        val appList = try {
+            val pairedHttp = NvHTTP(addrTuple, resolvedHttpsPort, clientUid, serverCert, cryptoProvider)
+            pairedHttp.appList
+        } catch (sslErr: SSLHandshakeException) {
+            // Saved host certificate changed/rotated: clear stale pin and auto-pair once cleanly
+            CatLinkDiagLogger.log("WARN", "RemoteEngine", "Host cert mismatch (${sslErr.message}), re-pairing cleanly")
+            cryptoProvider.clearPairedServerCert(spec.deviceId)
+            val freshHttp = NvHTTP(addrTuple, resolvedHttpsPort, clientUid, null, cryptoProvider)
+            val freshInfo = freshHttp.getServerInfo(true)
+            val repairedCert = performAutoPinPairing(spec, freshHttp, freshInfo, clientUid) ?: return
+            cryptoProvider.savePairedServerCert(spec.deviceId, repairedCert)
+            serverCert = repairedCert
+            NvHTTP(addrTuple, resolvedHttpsPort, clientUid, serverCert, cryptoProvider).appList
+        }
+
+        if (stopped.get()) return
         val targetApp = selectTargetApp(appList, spec.displayMode)
 
         val hevcMask = if (spec.preferHevc) {
@@ -177,16 +175,13 @@ class RemoteMoonlightEngine(
         val decoder = RemoteVideoDecoder(
             renderSurface = surface,
             onStatsUpdate = { fps, avgMs ->
-                callbacks.onStatsUpdated(fps, avgMs, queryEstimatedRttMs())
+                if (!stopped.get()) callbacks.onStatsUpdated(fps, avgMs, queryEstimatedRttMs())
             },
             onStreamSizeReady = { w, h ->
-                callbacks.onStreamSizeReady(w, h)
+                if (!stopped.get()) callbacks.onStreamSizeReady(w, h)
             },
         )
         val audio = RemoteAudioPlayer(initialEnabled = spec.audioEnabled)
-        videoDecoder = decoder
-        audioPlayer = audio
-
         val conn = NvConnection(
             appContext,
             addrTuple,
@@ -196,7 +191,6 @@ class RemoteMoonlightEngine(
             cryptoProvider,
             serverCert,
         )
-        connection = conn
 
         val listener = object : NvConnectionListener {
             override fun stageStarting(stage: String) {
@@ -210,6 +204,11 @@ class RemoteMoonlightEngine(
             }
 
             override fun stageFailed(stage: String, portFlags: Int, errorCode: Int) {
+                // If stageFailed happened during app launch (before MoonBridge.startConnection),
+                // NvConnection never acquired connectionAllowed semaphore.
+                if (stage == targetApp.appName) {
+                    nvConnFailedBeforeAcquire = true
+                }
                 if (!stopped.get()) {
                     CatLinkDiagLogger.log("ERROR", "RemoteEngine", "Stage failed: $stage code=$errorCode ports=$portFlags")
                     callbacks.onError("阶段 $stage 失败（错误码 $errorCode）", fatal = true)
@@ -254,7 +253,81 @@ class RemoteMoonlightEngine(
             override fun setControllerLED(controllerNumber: Short, r: Byte, g: Byte, b: Byte) {}
         }
 
+        // Atomic stop-check before publishing & launching NvConnection to prevent orphan sessions
+        synchronized(stateLock) {
+            if (stopped.get()) return
+            videoDecoder = decoder
+            audioPlayer = audio
+            connection = conn
+            nvConnStarted = true
+            nvConnFailedBeforeAcquire = false
+        }
         conn.start(audio, decoder, listener)
+    }
+
+    private fun performAutoPinPairing(
+        spec: RemoteSessionConfig.SessionLaunchSpec,
+        nvHttp: NvHTTP,
+        serverInfo: String,
+        clientUid: String,
+    ): X509Certificate? {
+        callbacks.onStatusChanged("正在自动免 PIN 安全配对...", isConnected = false)
+        val pin = PairingManager.generatePinString()
+        val clientName = "CatLink-${Build.MODEL ?: "Android"}".take(32)
+        val pairDone = AtomicBoolean(false)
+
+        val pinConfirmExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "catlink-pin-confirm").apply { isDaemon = true }
+        }
+        pinConfirmExecutor.execute {
+            val delaysMs = longArrayOf(250L, 450L, 750L, 1100L, 1500L)
+            for (delay in delaysMs) {
+                if (stopped.get() || pairDone.get()) break
+                try {
+                    Thread.sleep(delay)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (stopped.get() || pairDone.get()) break
+                val res = clipboardBridge.confirmPinViaBridge(spec, pin, clientUid, clientName)
+                if (res.accepted) {
+                    break
+                }
+            }
+        }
+
+        val pm = nvHttp.pairingManager
+        val pairExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "catlink-nv-pair").apply { isDaemon = true }
+        }
+        val future = pairExecutor.submit<PairingManager.PairState> {
+            pm.pair(serverInfo, pin)
+        }
+        val nextPairState = try {
+            future.get(18L, TimeUnit.SECONDS)
+        } catch (t: Throwable) {
+            future.cancel(true)
+            try {
+                nvHttp.unpair()
+            } catch (_: Exception) {
+            }
+            if (!stopped.get()) {
+                callbacks.onError("自动免 PIN 配对超时，请确认目标主机网关在线后重试", fatal = true)
+            }
+            return null
+        } finally {
+            pairDone.set(true)
+            pinConfirmExecutor.shutdownNow()
+            pairExecutor.shutdownNow()
+        }
+
+        if (nextPairState != PairingManager.PairState.PAIRED) {
+            if (!stopped.get()) {
+                callbacks.onError("自动配对失败（状态：$nextPairState），请确认目标主机网关在线后重试", fatal = true)
+            }
+            return null
+        }
+        return pm.pairedCert
     }
 
     private fun selectTargetApp(
@@ -286,18 +359,17 @@ class RemoteMoonlightEngine(
 
     fun sendAbsoluteMousePosition(streamPoint: RemoteCoordinateMapper.StreamPoint) {
         val c = connection ?: return
-        if (!connected) return
-        c.sendMousePosition(
-            streamPoint.x.toShort(),
-            streamPoint.y.toShort(),
-            streamPoint.refWidth.toShort(),
-            streamPoint.refHeight.toShort(),
-        )
+        if (!connected || stopped.get()) return
+        val x = streamPoint.x.coerceIn(0, Short.MAX_VALUE.toInt()).toShort()
+        val y = streamPoint.y.coerceIn(0, Short.MAX_VALUE.toInt()).toShort()
+        val rw = streamPoint.refWidth.coerceIn(1, Short.MAX_VALUE.toInt()).toShort()
+        val rh = streamPoint.refHeight.coerceIn(1, Short.MAX_VALUE.toInt()).toShort()
+        c.sendMousePosition(x, y, rw, rh)
     }
 
     fun sendRelativeMouseMove(deltaX: Float, deltaY: Float) {
         val c = connection ?: return
-        if (!connected) return
+        if (!connected || stopped.get()) return
         val dx = deltaX.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         val dy = deltaY.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         if (dx.toInt() != 0 || dy.toInt() != 0) {
@@ -307,7 +379,7 @@ class RemoteMoonlightEngine(
 
     fun sendMouseButton(button: Byte, down: Boolean) {
         val c = connection ?: return
-        if (!connected) return
+        if (!connected || stopped.get()) return
         if (down) {
             c.sendMouseButtonDown(button)
         } else {
@@ -329,96 +401,173 @@ class RemoteMoonlightEngine(
 
     fun sendHighResScroll(deltaY: Short) {
         val c = connection ?: return
-        if (!connected || deltaY.toInt() == 0) return
+        if (!connected || stopped.get() || deltaY.toInt() == 0) return
         c.sendMouseHighResScroll(deltaY)
     }
 
     fun sendHighResHScroll(deltaX: Short) {
         val c = connection ?: return
-        if (!connected || deltaX.toInt() == 0) return
+        if (!connected || stopped.get() || deltaX.toInt() == 0) return
         c.sendMouseHighResHScroll(deltaX)
     }
 
-    fun sendKeyTap(vkCode: Int, modifiers: Byte = 0) {
-        val c = connection ?: return
-        if (!connected) return
-        val modVks = modifierBitmaskToVks(modifiers)
-        for (mvk in modVks) {
-            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(mvk), KeyboardPacket.KEY_DOWN, modifiers, 0)
-        }
-        val key = RemoteKeyboardLayout.toMoonlightKeyCode(vkCode)
-        c.sendKeyboardInput(key, KeyboardPacket.KEY_DOWN, modifiers, 0)
-        c.sendKeyboardInput(key, KeyboardPacket.KEY_UP, modifiers, 0)
-        for (mvk in modVks.asReversed()) {
-            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(mvk), KeyboardPacket.KEY_UP, 0, 0)
+    /**
+     * Dispatches real Windows KEY_DOWN / KEY_UP when the user locks/unlocks a modifier key
+     * (enabling Ctrl+Click multi-select, Ctrl+Scroll zoom, Shift+Click range selection, etc.).
+     */
+    fun sendModifierHold(modBit: Byte, down: Boolean, activeMask: Byte) {
+        val vk = modifierBitToLeftVk(modBit) ?: return
+        submitInputSafe {
+            val c = connection ?: return@submitInputSafe
+            if (!connected || stopped.get()) return@submitInputSafe
+            val dir = if (down) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP
+            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), dir, activeMask, 0)
         }
     }
 
+    fun sendKeyTap(vkCode: Int, modifiers: Byte = 0) {
+        sendSequencedChord(listOf(vkCode), modifiers)
+    }
+
     fun sendShortcutCombo(combo: RemoteKeyboardLayout.ShortcutCombo) {
-        val c = connection ?: return
-        if (!connected || combo.vkCodes.isEmpty()) return
-        val modVks = modifierBitmaskToVks(combo.modifiers)
-        for (mvk in modVks) {
-            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(mvk), KeyboardPacket.KEY_DOWN, combo.modifiers, 0)
-        }
-        for (vk in combo.vkCodes) {
-            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_DOWN, combo.modifiers, 0)
-        }
-        for (vk in combo.vkCodes.asReversed()) {
-            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, combo.modifiers, 0)
-        }
-        for (mvk in modVks.asReversed()) {
-            c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(mvk), KeyboardPacket.KEY_UP, 0, 0)
+        if (combo.vkCodes.isEmpty()) return
+        sendSequencedChord(combo.vkCodes, combo.modifiers)
+    }
+
+    /**
+     * Sends Windows keyboard chords with proper Left-VK codes, incremental modifier bitmask
+     * transitions, and brief 12ms inter-key pacing so Windows Shell global hotkeys
+     * (Win+Shift+S, Win+D, Alt+Tab, Ctrl+Shift+Esc) trigger reliably every time.
+     */
+    private fun sendSequencedChord(vkCodes: List<Int>, targetModifiers: Byte) {
+        submitInputSafe {
+            val c = connection ?: return@submitInputSafe
+            if (!connected || stopped.get()) return@submitInputSafe
+            val modEntries = modifierBitmaskToPairs(targetModifiers)
+            var activeMask = 0
+            for ((bit, vk) in modEntries) {
+                activeMask = activeMask or bit.toInt()
+                c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_DOWN, activeMask.toByte(), 0)
+            }
+            if (modEntries.isNotEmpty()) {
+                try {
+                    Thread.sleep(14L)
+                } catch (_: InterruptedException) {
+                    return@submitInputSafe
+                }
+            }
+            for (vk in vkCodes) {
+                c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_DOWN, activeMask.toByte(), 0)
+            }
+            try {
+                Thread.sleep(14L)
+            } catch (_: InterruptedException) {
+                return@submitInputSafe
+            }
+            for (vk in vkCodes.asReversed()) {
+                c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, activeMask.toByte(), 0)
+            }
+            if (modEntries.isNotEmpty()) {
+                try {
+                    Thread.sleep(12L)
+                } catch (_: InterruptedException) {
+                    return@submitInputSafe
+                }
+            }
+            for ((bit, vk) in modEntries.asReversed()) {
+                activeMask = activeMask and bit.toInt().inv()
+                c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, activeMask.toByte(), 0)
+            }
         }
     }
 
     fun sendUtf8Text(text: String) {
-        val c = connection ?: return
-        if (!connected || text.isEmpty()) return
-        c.sendUtf8Text(text)
+        if (text.isEmpty()) return
+        submitInputSafe {
+            val c = connection ?: return@submitInputSafe
+            if (!connected || stopped.get()) return@submitInputSafe
+            c.sendUtf8Text(text)
+        }
     }
 
-    private fun modifierBitmaskToVks(mask: Byte): List<Int> {
+    private fun submitInputSafe(block: () -> Unit) {
+        if (stopped.get() || inputExecutor.isShutdown) return
+        try {
+            inputExecutor.execute(block)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun modifierBitToLeftVk(bit: Byte): Int? = when (bit) {
+        RemoteKeyboardLayout.MOD_CTRL -> RemoteKeyboardLayout.VK_LCONTROL
+        RemoteKeyboardLayout.MOD_SHIFT -> RemoteKeyboardLayout.VK_LSHIFT
+        RemoteKeyboardLayout.MOD_ALT -> RemoteKeyboardLayout.VK_LMENU
+        RemoteKeyboardLayout.MOD_META -> RemoteKeyboardLayout.VK_LWIN
+        else -> null
+    }
+
+    private fun modifierBitmaskToPairs(mask: Byte): List<Pair<Byte, Int>> {
         val m = mask.toInt()
-        val list = ArrayList<Int>(4)
-        if ((m and RemoteKeyboardLayout.MOD_CTRL.toInt()) != 0) list.add(RemoteKeyboardLayout.VK_CONTROL)
-        if ((m and RemoteKeyboardLayout.MOD_SHIFT.toInt()) != 0) list.add(RemoteKeyboardLayout.VK_SHIFT)
-        if ((m and RemoteKeyboardLayout.MOD_ALT.toInt()) != 0) list.add(RemoteKeyboardLayout.VK_MENU)
-        if ((m and RemoteKeyboardLayout.MOD_META.toInt()) != 0) list.add(RemoteKeyboardLayout.VK_LWIN)
+        val list = ArrayList<Pair<Byte, Int>>(4)
+        if ((m and RemoteKeyboardLayout.MOD_CTRL.toInt()) != 0) {
+            list.add(RemoteKeyboardLayout.MOD_CTRL to RemoteKeyboardLayout.VK_LCONTROL)
+        }
+        if ((m and RemoteKeyboardLayout.MOD_SHIFT.toInt()) != 0) {
+            list.add(RemoteKeyboardLayout.MOD_SHIFT to RemoteKeyboardLayout.VK_LSHIFT)
+        }
+        if ((m and RemoteKeyboardLayout.MOD_ALT.toInt()) != 0) {
+            list.add(RemoteKeyboardLayout.MOD_ALT to RemoteKeyboardLayout.VK_LMENU)
+        }
+        if ((m and RemoteKeyboardLayout.MOD_META.toInt()) != 0) {
+            list.add(RemoteKeyboardLayout.MOD_META to RemoteKeyboardLayout.VK_LWIN)
+        }
         return list
     }
 
+    /**
+     * Synchronous, deterministic teardown intended to be invoked from the Activity's serialized
+     * lifecycle queue so old MediaCodec/Surface/MoonBridge state is 100% released before a new
+     * engine starts.
+     */
     fun stopAndRelease() {
         if (!stopped.compareAndSet(false, true)) return
         connected = false
-        val conn = connection
-        connection = null
-        val dec = videoDecoder
-        videoDecoder = null
-        val aud = audioPlayer
-        audioPlayer = null
 
-        val cleanupThread = Thread({
-            try {
-                conn?.stop()
-            } catch (_: Throwable) {
-            }
-            try {
-                dec?.cleanup()
-            } catch (_: Throwable) {
-            }
-            try {
-                aud?.cleanup()
-            } catch (_: Throwable) {
-            }
-        }, "catlink-remote-cleanup")
-        cleanupThread.isDaemon = true
-        cleanupThread.start()
-        try {
-            cleanupThread.join(1200L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        val connToStop: NvConnection?
+        val shouldCallNvStop: Boolean
+        val dec: RemoteVideoDecoder?
+        val aud: RemoteAudioPlayer?
+        synchronized(stateLock) {
+            connToStop = connection
+            shouldCallNvStop = nvConnStarted && !nvConnFailedBeforeAcquire
+            connection = null
+            nvConnStarted = false
+            dec = videoDecoder
+            videoDecoder = null
+            aud = audioPlayer
+            audioPlayer = null
         }
+
+        inputExecutor.shutdownNow()
         worker.shutdownNow()
+
+        if (connToStop != null && shouldCallNvStop) {
+            try {
+                connToStop.stop()
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            dec?.cleanup()
+        } catch (_: Throwable) {
+        }
+        try {
+            aud?.cleanup()
+        } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        private const val CANONICAL_MOONLIGHT_UID = "0123456789ABCDEF"
     }
 }

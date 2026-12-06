@@ -15,6 +15,9 @@ on:
     paths:
       - "android/**"
       - "ui/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "scripts/**"
       - ".github/workflows/android-ci.yml"
   workflow_dispatch:
 
@@ -120,7 +123,7 @@ jobs:
         working-directory: android
         run: gradle :app:assembleRelease --stacktrace
 
-      - name: Gate 5 - Verify APK signature and size budget (<= 20 MiB)
+      - name: Gate 5 - Verify APK signature and size budget (<= 15 MiB)
         id: apk_report
         shell: bash
         run: |

@@ -840,7 +840,7 @@ export function launchAndroidRemoteSession(spec: Record<string, unknown>): {
   if (detectPlatform() !== "android") {
     return {
       ok: false,
-      error: "电脑端互控将在 M1 手机控开发机稳态后顺推接入，请先在红魔手机 CatLink 内进入高刷桌面",
+      error: "当前电脑端仅支持作为被控主机与控制面板，请在安卓手机版 CatLink 内一键进入高刷远控桌面",
     };
   }
   if (typeof window.CatLinkAndroid?.launchRemoteSession !== "function") {

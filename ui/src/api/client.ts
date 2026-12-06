@@ -1121,7 +1121,7 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async fetchRemoteDevices(): Promise<{ supported: boolean; devices: RemoteDeviceCard[] }> {
+  async fetchRemoteDevices(): Promise<{ supported: boolean; ok: boolean; devices: RemoteDeviceCard[] }> {
     try {
       const data = await this.requestJson<{ devices?: Array<Record<string, unknown>> }>(
         "/api/v1/remote/devices?include_wallpaper_b64=1",
@@ -1131,14 +1131,15 @@ export class CatLinkGatewayClient {
       );
       return {
         supported: true,
+        ok: true,
         devices: Array.isArray(data?.devices) ? data.devices.map((d) => normalizeRemoteDeviceCard(d)) : [],
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
       if (/404|NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
-        return { supported: false, devices: [] };
+        return { supported: false, ok: false, devices: [] };
       }
-      return { supported: true, devices: [] };
+      return { supported: true, ok: false, devices: [] };
     }
   }
 

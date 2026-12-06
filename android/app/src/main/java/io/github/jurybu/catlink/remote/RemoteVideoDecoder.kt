@@ -14,8 +14,11 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Zero-copy hardware MediaCodec video decoder targeting SurfaceView directly at up to 120/144fps.
  *
- * Uses low-latency decoder flags on Android 11+ (API 30+), requests matching Surface frame rate,
- * and drains output buffers immediately on a dedicated high-priority thread to minimize glass-to-glass lag.
+ * Key precision & safety guarantees:
+ * - Reads exact MediaFormat crop rectangle on INFO_OUTPUT_FORMAT_CHANGED (prevents macroblock-aligned
+ *   heights such as 1088 for 1080p or 1120/1152 for 1116p 20:9 from skewing touch/mouse coordinates)
+ * - Synchronizes submitDecodeUnit against stop/cleanup to prevent MediaCodec concurrency crashes
+ * - Bounds and resets CSD parameter sets safely without dropping IDR codec configuration
  */
 class RemoteVideoDecoder(
     private val renderSurface: Surface,
@@ -23,6 +26,9 @@ class RemoteVideoDecoder(
     private val onStreamSizeReady: (width: Int, height: Int) -> Unit = { _, _ -> },
 ) : VideoDecoderRenderer() {
 
+    private val codecLock = Any()
+
+    @Volatile
     private var codec: MediaCodec? = null
     private var outputThread: Thread? = null
     private val running = AtomicBoolean(false)
@@ -33,7 +39,7 @@ class RemoteVideoDecoder(
     private var activeHeight: Int = 1080
     private var activeFps: Int = 60
 
-    // Accumulates VPS/SPS/PPS NALU buffers prior to first IDR frame
+    // Accumulates VPS/SPS/PPS NALU buffers prior to picture frame (protected by codecLock)
     private val csdBuffer = ByteArrayOutputStream(512)
     private var hasQueuedFirstIdr = false
 
@@ -62,18 +68,21 @@ class RemoteVideoDecoder(
             }
         }
 
+        var localDec: MediaCodec? = null
         return try {
-            val dec = MediaCodec.createDecoderByType(activeMime)
+            localDec = MediaCodec.createDecoderByType(activeMime)
             val mediaFormat = MediaFormat.createVideoFormat(activeMime, activeWidth, activeHeight).apply {
                 setInteger(MediaFormat.KEY_FRAME_RATE, activeFps)
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, activeFps)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
             }
-            dec.configure(mediaFormat, renderSurface, null, 0)
-            codec = dec
+            localDec.configure(mediaFormat, renderSurface, null, 0)
+            synchronized(codecLock) {
+                codec = localDec
+            }
             CatLinkDiagLogger.log(
                 "INFO",
                 "RemoteVideo",
@@ -82,17 +91,23 @@ class RemoteVideoDecoder(
             0
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("ERROR", "RemoteVideo", "MediaCodec setup failed: ${t.javaClass.simpleName}: ${t.message}")
+            try {
+                localDec?.release()
+            } catch (_: Exception) {
+            }
             cleanup()
             -1
         }
     }
 
     override fun start() {
-        val dec = codec ?: return
+        val dec = synchronized(codecLock) { codec } ?: return
         if (!running.compareAndSet(false, true)) return
         stopped.set(false)
-        hasQueuedFirstIdr = false
-        csdBuffer.reset()
+        synchronized(codecLock) {
+            hasQueuedFirstIdr = false
+            csdBuffer.reset()
+        }
         statsWindowStartMs.set(System.currentTimeMillis())
         renderedFramesInWindow.set(0)
         totalDecodeUsInWindow.set(0)
@@ -108,6 +123,25 @@ class RemoteVideoDecoder(
         }, "catlink-video-drain").apply {
             priority = Thread.MAX_PRIORITY
             start()
+        }
+    }
+
+    private fun extractDisplaySizeFromFormat(fmt: MediaFormat): Pair<Int, Int>? {
+        return try {
+            val hasCrop = fmt.containsKey("crop-left") &&
+                fmt.containsKey("crop-right") &&
+                fmt.containsKey("crop-top") &&
+                fmt.containsKey("crop-bottom")
+            if (hasCrop) {
+                val cw = fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+                val ch = fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+                if (cw > 0 && ch > 0) return cw to ch
+            }
+            val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
+            val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+            if (w > 0 && h > 0) w to h else null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -133,14 +167,8 @@ class RemoteVideoDecoder(
                         onStatsUpdate(fps, avgMs)
                     }
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    try {
-                        val fmt = dec.outputFormat
-                        val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                        val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                        if (w > 0 && h > 0) {
-                            onStreamSizeReady(w, h)
-                        }
-                    } catch (_: Exception) {
+                    extractDisplaySizeFromFormat(dec.outputFormat)?.let { (w, h) ->
+                        onStreamSizeReady(w, h)
                     }
                 }
             } catch (_: IllegalStateException) {
@@ -161,57 +189,94 @@ class RemoteVideoDecoder(
         receiveTimeUs: Long,
         enqueueTimeUs: Long,
     ): Int {
-        val dec = codec ?: return MoonBridge.DR_OK
-        if (!running.get() || stopped.get()) return MoonBridge.DR_OK
+        synchronized(codecLock) {
+            val dec = codec ?: return MoonBridge.DR_OK
+            if (!running.get() || stopped.get()) return MoonBridge.DR_OK
 
-        // Buffer SPS / PPS / VPS parameter sets and prepend them cleanly onto the next picture frame
-        if (decodeUnitType == MoonBridge.BUFFER_TYPE_SPS ||
-            decodeUnitType == MoonBridge.BUFFER_TYPE_PPS ||
-            decodeUnitType == MoonBridge.BUFFER_TYPE_VPS
-        ) {
-            csdBuffer.write(decodeUnitData, 0, decodeUnitLength)
-            return MoonBridge.DR_OK
-        }
-
-        if (!hasQueuedFirstIdr && frameType != MoonBridge.FRAME_TYPE_IDR) {
-            return MoonBridge.DR_NEED_IDR
-        }
-
-        return try {
-            val inIdx = dec.dequeueInputBuffer(5_000L)
-            if (inIdx < 0) {
-                return MoonBridge.DR_NEED_IDR
-            }
-            val inBuf = dec.getInputBuffer(inIdx) ?: return MoonBridge.DR_OK
-            inBuf.clear()
-            var totalLen = 0
-            if (csdBuffer.size() > 0) {
-                val csd = csdBuffer.toByteArray()
-                if (csd.size + decodeUnitLength <= inBuf.capacity()) {
-                    inBuf.put(csd)
-                    totalLen += csd.size
+            // Start fresh parameter-set batch on VPS (HEVC) or SPS (H.264) to avoid stale accumulation
+            if (decodeUnitType == MoonBridge.BUFFER_TYPE_VPS ||
+                (decodeUnitType == MoonBridge.BUFFER_TYPE_SPS && activeMime == MediaFormat.MIMETYPE_VIDEO_AVC)
+            ) {
+                if (csdBuffer.size() > 0) {
+                    csdBuffer.reset()
                 }
-                csdBuffer.reset()
             }
-            if (decodeUnitLength <= inBuf.remaining()) {
-                inBuf.put(decodeUnitData, 0, decodeUnitLength)
-                totalLen += decodeUnitLength
-            } else {
-                dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+            if (decodeUnitType == MoonBridge.BUFFER_TYPE_SPS ||
+                decodeUnitType == MoonBridge.BUFFER_TYPE_PPS ||
+                decodeUnitType == MoonBridge.BUFFER_TYPE_VPS
+            ) {
+                if (csdBuffer.size() + decodeUnitLength <= 8192) {
+                    csdBuffer.write(decodeUnitData, 0, decodeUnitLength)
+                } else {
+                    csdBuffer.reset()
+                    csdBuffer.write(decodeUnitData, 0, decodeUnitLength.coerceAtMost(8192))
+                }
+                return MoonBridge.DR_OK
+            }
+
+            if (!hasQueuedFirstIdr && frameType != MoonBridge.FRAME_TYPE_IDR) {
                 return MoonBridge.DR_NEED_IDR
             }
-            val flags = if (frameType == MoonBridge.FRAME_TYPE_IDR) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            val ptsUs = System.nanoTime() / 1_000L
-            dec.queueInputBuffer(inIdx, 0, totalLen, ptsUs, flags)
-            if (frameType == MoonBridge.FRAME_TYPE_IDR) {
-                hasQueuedFirstIdr = true
+
+            return try {
+                // Submit CSD separately with BUFFER_FLAG_CODEC_CONFIG when combined payload won't fit
+                if (csdBuffer.size() > 0) {
+                    val csd = csdBuffer.toByteArray()
+                    val inIdx = dec.dequeueInputBuffer(5_000L)
+                    if (inIdx < 0) return MoonBridge.DR_NEED_IDR
+                    val inBuf = dec.getInputBuffer(inIdx)
+                    if (inBuf == null) {
+                        dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                        return MoonBridge.DR_NEED_IDR
+                    }
+                    inBuf.clear()
+                    if (csd.size + decodeUnitLength <= inBuf.capacity()) {
+                        inBuf.put(csd)
+                        inBuf.put(decodeUnitData, 0, decodeUnitLength)
+                        csdBuffer.reset()
+                        val flags = if (frameType == MoonBridge.FRAME_TYPE_IDR) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        dec.queueInputBuffer(inIdx, 0, csd.size + decodeUnitLength, System.nanoTime() / 1_000L, flags)
+                        if (frameType == MoonBridge.FRAME_TYPE_IDR) hasQueuedFirstIdr = true
+                        return MoonBridge.DR_OK
+                    } else if (csd.size <= inBuf.capacity()) {
+                        inBuf.put(csd)
+                        csdBuffer.reset()
+                        dec.queueInputBuffer(inIdx, 0, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                    } else {
+                        dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                        csdBuffer.reset()
+                        return MoonBridge.DR_NEED_IDR
+                    }
+                }
+
+                val inIdx = dec.dequeueInputBuffer(5_000L)
+                if (inIdx < 0) {
+                    return MoonBridge.DR_NEED_IDR
+                }
+                val inBuf = dec.getInputBuffer(inIdx)
+                if (inBuf == null) {
+                    dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                    return MoonBridge.DR_NEED_IDR
+                }
+                inBuf.clear()
+                if (decodeUnitLength <= inBuf.remaining()) {
+                    inBuf.put(decodeUnitData, 0, decodeUnitLength)
+                } else {
+                    dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                    return MoonBridge.DR_NEED_IDR
+                }
+                val flags = if (frameType == MoonBridge.FRAME_TYPE_IDR) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                dec.queueInputBuffer(inIdx, 0, decodeUnitLength, System.nanoTime() / 1_000L, flags)
+                if (frameType == MoonBridge.FRAME_TYPE_IDR) {
+                    hasQueuedFirstIdr = true
+                }
+                MoonBridge.DR_OK
+            } catch (t: Throwable) {
+                if (running.get() && !stopped.get()) {
+                    CatLinkDiagLogger.log("WARN", "RemoteVideo", "submitDecodeUnit failed: ${t.javaClass.simpleName}")
+                }
+                MoonBridge.DR_NEED_IDR
             }
-            MoonBridge.DR_OK
-        } catch (t: Throwable) {
-            if (running.get() && !stopped.get()) {
-                CatLinkDiagLogger.log("WARN", "RemoteVideo", "submitDecodeUnit failed: ${t.javaClass.simpleName}")
-            }
-            MoonBridge.DR_NEED_IDR
         }
     }
 
@@ -222,32 +287,38 @@ class RemoteVideoDecoder(
         outputThread = null
         try {
             t?.interrupt()
-            t?.join(400L)
+            t?.join(450L)
         } catch (_: Exception) {
         }
-        try {
-            codec?.stop()
-        } catch (_: Exception) {
+        synchronized(codecLock) {
+            try {
+                codec?.stop()
+            } catch (_: Exception) {
+            }
         }
     }
 
     override fun cleanup() {
         stop()
-        val dec = codec
-        codec = null
+        val dec = synchronized(codecLock) {
+            val c = codec
+            codec = null
+            csdBuffer.reset()
+            c
+        }
         try {
             dec?.release()
         } catch (_: Exception) {
         }
-        csdBuffer.reset()
     }
 
+    // Omit CAPABILITY_DIRECT_SUBMIT so VideoStream feeds via dedicated decoder queue thread
+    // instead of blocking UDP packet receive thread during dequeueInputBuffer.
     override fun getCapabilities(): Int =
-        MoonBridge.CAPABILITY_DIRECT_SUBMIT or
-            MoonBridge.CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC or
+        MoonBridge.CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC or
             MoonBridge.CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
 
     override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {
-        // SDR high-refresh primary path; HDR passthrough can be toggled in future revisions
+        // SDR high-refresh primary path
     }
 }

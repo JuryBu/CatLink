@@ -19,8 +19,9 @@ const markerPath = path.join(targetRoot, ".moonlight-ready.json");
 
 const UPSTREAM_REPO = "https://github.com/moonlight-stream/moonlight-android.git";
 const UPSTREAM_TAG = "v12.2";
+const UPSTREAM_COMMIT = "b48494cb96bff23d8886c4775cc4f39a1075495d";
 const EXPECTED_ABI = "arm64-v8a";
-const PATCH_REV = 2;
+const PATCH_REV = 3;
 
 function copyDirFiltered(srcDir, dstDir, skipNames = new Set()) {
   fs.mkdirSync(dstDir, { recursive: true });
@@ -42,6 +43,7 @@ function main() {
       const m = JSON.parse(fs.readFileSync(markerPath, "utf8"));
       if (
         m.tag === UPSTREAM_TAG &&
+        m.commit === UPSTREAM_COMMIT &&
         m.abi === EXPECTED_ABI &&
         m.patch_rev === PATCH_REV &&
         fs.existsSync(path.join(targetRoot, "jni", "Android.mk")) &&
@@ -74,6 +76,15 @@ function main() {
       ],
       { stdio: "inherit" }
     );
+
+    const actualCommit = execFileSync("git", ["-C", cloneDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    if (actualCommit !== UPSTREAM_COMMIT) {
+      throw new Error(
+        `Upstream moonlight-android commit mismatch: expected ${UPSTREAM_COMMIT}, got ${actualCommit}`
+      );
+    }
 
     if (fs.existsSync(targetRoot)) {
       fs.rmSync(targetRoot, { recursive: true, force: true });
@@ -138,6 +149,7 @@ function main() {
         {
           upstream: UPSTREAM_REPO,
           tag: UPSTREAM_TAG,
+          commit: UPSTREAM_COMMIT,
           abi: EXPECTED_ABI,
           patch_rev: PATCH_REV,
           license: "GPL-3.0-or-later",
