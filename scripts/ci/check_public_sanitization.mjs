@@ -13,7 +13,10 @@ const SKIP_DIRS = new Set([
   "build",
 ]);
 
-const SKIP_REL_PREFIXES = ["android/app/src/main/assets/web"];
+const SKIP_REL_PREFIXES = [
+  "android/app/src/main/assets/web",
+  "android/app/src/moonlight",
+];
 
 const SKIP_EXTS = new Set([
   ".png",

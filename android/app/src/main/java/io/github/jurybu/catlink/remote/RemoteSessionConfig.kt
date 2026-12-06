@@ -1,0 +1,187 @@
+package io.github.jurybu.catlink.remote
+
+import org.json.JSONObject
+import kotlin.math.roundToInt
+
+/**
+ * Unthrottled remote streaming preferences (zero VIP paywalls: 30/60/90/120/144fps,
+ * 8M/14M/30M/custom up to 80M) plus transport-aware bitrate protection for 5G TCP 443 relay.
+ */
+object RemoteSessionConfig {
+
+    val ALLOWED_FPS = listOf(30, 60, 90, 120, 144)
+
+    const val MIN_BITRATE_KBPS = 1_000
+    const val MAX_LAN_BITRATE_KBPS = 80_000
+    const val MAX_P2P_BITRATE_KBPS = 25_000
+    const val MAX_RELAY_443_BITRATE_KBPS = 20_000
+    const val DEFAULT_RELAY_443_BITRATE_KBPS = 10_000
+
+    enum class TransportKind(val wireValue: String, val label: String) {
+        LAN("lan", "局域网直连"),
+        P2P("p2p", "5G P2P 打洞"),
+        RELAY_443("relay_443", "双云 443 加密中继");
+
+        companion object {
+            fun fromWire(raw: String?): TransportKind =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: LAN
+        }
+    }
+
+    enum class DisplayMode(val wireValue: String, val label: String) {
+        PRIMARY("primary", "跟随电脑主屏"),
+        VIRTUAL_20_9("virtual_20_9", "红魔 20:9 无黑边虚拟屏"),
+        VIRTUAL_CUSTOM("virtual_custom", "自定义虚拟屏");
+
+        companion object {
+            fun fromWire(raw: String?): DisplayMode =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: PRIMARY
+        }
+    }
+
+    enum class TouchControlMode(val wireValue: String, val label: String) {
+        DIRECT("direct", "屏幕直触"),
+        TRACKPAD("trackpad", "触控板指针");
+
+        companion object {
+            fun fromWire(raw: String?): TouchControlMode =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: DIRECT
+        }
+    }
+
+    enum class QualityPreset(val wireValue: String, val label: String, val defaultKbps: Int) {
+        AUTO("auto", "自动", 14_000),
+        HD_8M("hd_8m", "高清 8M", 8_000),
+        UHD_14M("uhd_14m", "超清 14M", 14_000),
+        RAW_30M("raw_30m", "原画 30M", 30_000),
+        CUSTOM("custom", "自定义码率", 40_000);
+
+        companion object {
+            fun fromWire(raw: String?): QualityPreset =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: RAW_30M
+        }
+    }
+
+    data class SessionLaunchSpec(
+        val deviceId: String,
+        val deviceName: String,
+        val hostAddress: String,
+        val httpsPort: Int = 47984,
+        val httpPort: Int = 47989,
+        val sessionId: String = "",
+        val ticket: String = "",
+        val transport: TransportKind = TransportKind.LAN,
+        val displayMode: DisplayMode = DisplayMode.PRIMARY,
+        val width: Int = 2560,
+        val height: Int = 1600,
+        val fps: Int = 120,
+        val bitrateKbps: Int = 30_000,
+        val preferHevc: Boolean = true,
+        val audioEnabled: Boolean = true,
+        val viewOnly: Boolean = false,
+        val touchMode: TouchControlMode = TouchControlMode.DIRECT,
+        val virtualMouseEnabled: Boolean = true,
+        val clipboardAutoSync: Boolean = true,
+        val railDock: RemoteAntiMisclickLayout.RailDockPreference =
+            RemoteAntiMisclickLayout.RailDockPreference.AUTO_OPPOSITE,
+        val relayHost: String = "",
+        val relayPort: Int = 443,
+        val relaySni: String = "",
+    ) {
+        fun effectiveBitrateKbps(): Int = clampBitrateForTransport(bitrateKbps, transport)
+
+        fun toJson(): JSONObject = JSONObject()
+            .put("device_id", deviceId)
+            .put("device_name", deviceName)
+            .put("host_address", hostAddress)
+            .put("https_port", httpsPort)
+            .put("http_port", httpPort)
+            .put("session_id", sessionId)
+            .put("ticket", ticket)
+            .put("transport", transport.wireValue)
+            .put("display_mode", displayMode.wireValue)
+            .put("width", width)
+            .put("height", height)
+            .put("fps", normalizeFps(fps))
+            .put("bitrate_kbps", effectiveBitrateKbps())
+            .put("prefer_hevc", preferHevc)
+            .put("audio_enabled", audioEnabled)
+            .put("view_only", viewOnly)
+            .put("touch_mode", touchMode.wireValue)
+            .put("virtual_mouse_enabled", virtualMouseEnabled)
+            .put("clipboard_auto_sync", clipboardAutoSync)
+            .put("rail_dock", railDock.wireValue)
+            .put("relay_host", relayHost)
+            .put("relay_port", relayPort)
+            .put("relay_sni", relaySni)
+    }
+
+    fun normalizeFps(rawFps: Int): Int =
+        ALLOWED_FPS.minByOrNull { kotlin.math.abs(it - rawFps) } ?: 60
+
+    fun clampBitrateForTransport(requestedKbps: Int, transport: TransportKind): Int {
+        val upper = when (transport) {
+            TransportKind.LAN -> MAX_LAN_BITRATE_KBPS
+            TransportKind.P2P -> MAX_P2P_BITRATE_KBPS
+            TransportKind.RELAY_443 -> MAX_RELAY_443_BITRATE_KBPS
+        }
+        val base = if (requestedKbps <= 0) {
+            if (transport == TransportKind.RELAY_443) DEFAULT_RELAY_443_BITRATE_KBPS else 14_000
+        } else {
+            requestedKbps
+        }
+        return base.coerceIn(MIN_BITRATE_KBPS, upper)
+    }
+
+    /**
+     * Estimates cellular data consumption in MB per minute for display in the quality drawer.
+     * bitrateKbps / 8 = KB/s -> * 60 / 1024 = MiB/min.
+     */
+    fun estimateMbPerMinute(bitrateKbps: Int): Int {
+        if (bitrateKbps <= 0) return 0
+        val mb = (bitrateKbps.toDouble() * 60.0) / (8.0 * 1024.0)
+        return mb.roundToInt().coerceAtLeast(1)
+    }
+
+    fun parseLaunchSpec(rawJson: String): SessionLaunchSpec? {
+        if (rawJson.isBlank()) return null
+        return try {
+            val obj = JSONObject(rawJson)
+            val host = obj.optString("host_address", "").trim()
+            if (host.isEmpty()) return null
+            val transport = TransportKind.fromWire(obj.optString("transport", "lan"))
+            val rawBitrate = obj.optInt("bitrate_kbps", 30_000)
+            SessionLaunchSpec(
+                deviceId = obj.optString("device_id", "dev_local").trim().ifEmpty { "dev_local" },
+                deviceName = obj.optString("device_name", "我的电脑").trim().ifEmpty { "我的电脑" },
+                hostAddress = host,
+                httpsPort = obj.optInt("https_port", 47984).coerceIn(1, 65535),
+                httpPort = obj.optInt("http_port", 47989).coerceIn(1, 65535),
+                sessionId = obj.optString("session_id", "").trim(),
+                ticket = obj.optString("ticket", "").trim(),
+                transport = transport,
+                displayMode = DisplayMode.fromWire(obj.optString("display_mode", "primary")),
+                width = obj.optInt("width", 2560).coerceIn(640, 7680),
+                height = obj.optInt("height", 1600).coerceIn(360, 4320),
+                fps = normalizeFps(obj.optInt("fps", 120)),
+                bitrateKbps = clampBitrateForTransport(rawBitrate, transport),
+                preferHevc = obj.optBoolean("prefer_hevc", true),
+                audioEnabled = obj.optBoolean("audio_enabled", true),
+                viewOnly = obj.optBoolean("view_only", false),
+                touchMode = TouchControlMode.fromWire(obj.optString("touch_mode", "direct")),
+                virtualMouseEnabled = obj.optBoolean("virtual_mouse_enabled", true),
+                clipboardAutoSync = obj.optBoolean("clipboard_auto_sync", true),
+                railDock = RemoteAntiMisclickLayout.RailDockPreference.fromWire(obj.optString("rail_dock")),
+                relayHost = obj.optString("relay_host", "").trim(),
+                relayPort = obj.optInt("relay_port", 443).coerceIn(1, 65535),
+                relaySni = obj.optString("relay_sni", "").trim(),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

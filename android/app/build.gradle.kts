@@ -29,6 +29,25 @@ android {
         buildConfig = true
     }
 
+    val moonlightJavaDir = file("src/moonlight/java")
+    val moonlightAndroidMk = file("src/moonlight/jni/Android.mk")
+
+    sourceSets {
+        getByName("main") {
+            if (moonlightJavaDir.isDirectory) {
+                java.srcDir(moonlightJavaDir)
+            }
+        }
+    }
+
+    if (moonlightAndroidMk.isFile) {
+        externalNativeBuild {
+            ndkBuild {
+                path = moonlightAndroidMk
+            }
+        }
+    }
+
     val keystorePath = System.getenv("KEYSTORE_PATH")?.trim().orEmpty()
     val keystorePassword = System.getenv("KEYSTORE_PASSWORD")?.trim().orEmpty()
     val keyAliasEnv = System.getenv("KEY_ALIAS")?.trim().orEmpty()
@@ -86,6 +105,8 @@ android {
         resources {
             excludes += listOf(
                 "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.md",
+                "/META-INF/versions/9/OSGI-INF/MANIFEST.MF",
                 "DebugProbesKt.bin"
             )
         }
@@ -102,6 +123,8 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

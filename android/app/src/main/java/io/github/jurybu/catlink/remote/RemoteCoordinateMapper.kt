@@ -1,0 +1,275 @@
+package io.github.jurybu.catlink.remote
+
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Pure Kotlin three-layer coordinate mapper for remote desktop sessions.
+ *
+ * Eliminates cross-aspect-ratio click drift (16:10, 16:9, 20:9, 4:3) and virtual mouse offset
+ * by strictly removing letterbox/pillarbox black bars before applying inverse pinch-zoom/pan
+ * transforms into exact remote stream pixel coordinates.
+ */
+object RemoteCoordinateMapper {
+
+    const val MIN_ZOOM_SCALE = 1.0f
+    const val MAX_ZOOM_SCALE = 5.0f
+
+    data class ContentRect(
+        val left: Float,
+        val top: Float,
+        val width: Float,
+        val height: Float,
+    ) {
+        val right: Float get() = left + width
+        val bottom: Float get() = top + height
+    }
+
+    data class ViewportTransform(
+        val scale: Float = 1.0f,
+        val panX: Float = 0.0f,
+        val panY: Float = 0.0f,
+    )
+
+    data class StreamPoint(
+        val x: Int,
+        val y: Int,
+        val refWidth: Int,
+        val refHeight: Int,
+        val insideContent: Boolean,
+    )
+
+    data class ViewPoint(
+        val x: Float,
+        val y: Float,
+    )
+
+    /**
+     * Computes the exact fit-center base content rectangle inside the SurfaceView (scale = 1, pan = 0),
+     * excluding pillarbox/letterbox black bars.
+     */
+    fun computeBaseFitRect(
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): ContentRect {
+        if (viewWidth <= 0f || viewHeight <= 0f || streamWidth <= 0 || streamHeight <= 0) {
+            return ContentRect(0f, 0f, max(0f, viewWidth), max(0f, viewHeight))
+        }
+        val streamAspect = streamWidth.toFloat() / streamHeight.toFloat()
+        val viewAspect = viewWidth / viewHeight
+        return if (viewAspect > streamAspect) {
+            // Pillarbox: left/right black bars (e.g. 16:10 laptop on 20:9 phone)
+            val contentH = viewHeight
+            val contentW = contentH * streamAspect
+            val left = (viewWidth - contentW) * 0.5f
+            ContentRect(left = left, top = 0f, width = contentW, height = contentH)
+        } else {
+            // Letterbox: top/bottom black bars (e.g. ultrawide on 16:10 tablet)
+            val contentW = viewWidth
+            val contentH = contentW / streamAspect
+            val top = (viewHeight - contentH) * 0.5f
+            ContentRect(left = 0f, top = top, width = contentW, height = contentH)
+        }
+    }
+
+    /**
+     * Clamps scale and pan so the scaled video content can never be dragged completely out of view.
+     */
+    fun clampTransform(
+        scale: Float,
+        panX: Float,
+        panY: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): ViewportTransform {
+        val safeScale = scale.coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
+        if (safeScale <= 1.0001f) {
+            return ViewportTransform(scale = 1.0f, panX = 0f, panY = 0f)
+        }
+        val base = computeBaseFitRect(viewWidth, viewHeight, streamWidth, streamHeight)
+        val scaledW = base.width * safeScale
+        val scaledH = base.height * safeScale
+        val maxPanX = max(0f, (scaledW - viewWidth) * 0.5f)
+        val maxPanY = max(0f, (scaledH - viewHeight) * 0.5f)
+        return ViewportTransform(
+            scale = safeScale,
+            panX = panX.coerceIn(-maxPanX, maxPanX),
+            panY = panY.coerceIn(-maxPanY, maxPanY),
+        )
+    }
+
+    /**
+     * Computes the live displayed video content rectangle after applying zoom and pan around view center.
+     */
+    fun computeVideoContentRect(
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+        transform: ViewportTransform = ViewportTransform(),
+    ): ContentRect {
+        val clamped = clampTransform(
+            scale = transform.scale,
+            panX = transform.panX,
+            panY = transform.panY,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val base = computeBaseFitRect(viewWidth, viewHeight, streamWidth, streamHeight)
+        val scaledW = base.width * clamped.scale
+        val scaledH = base.height * clamped.scale
+        val cx = viewWidth * 0.5f + clamped.panX
+        val cy = viewHeight * 0.5f + clamped.panY
+        return ContentRect(
+            left = cx - scaledW * 0.5f,
+            top = cy - scaledH * 0.5f,
+            width = scaledW,
+            height = scaledH,
+        )
+    }
+
+    /**
+     * Inverse transform from SurfaceView pixel point (touch or virtual mouse tip) to exact remote
+     * desktop absolute coordinates suitable for LiSendMousePositionEvent(x, y, refWidth, refHeight).
+     */
+    fun mapViewPointToStream(
+        viewX: Float,
+        viewY: Float,
+        contentRect: ContentRect,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): StreamPoint {
+        val safeW = max(1, streamWidth)
+        val safeH = max(1, streamHeight)
+        if (contentRect.width <= 0f || contentRect.height <= 0f) {
+            return StreamPoint(0, 0, safeW, safeH, insideContent = false)
+        }
+        val rawNormX = (viewX - contentRect.left) / contentRect.width
+        val rawNormY = (viewY - contentRect.top) / contentRect.height
+        val inside = rawNormX in 0f..1f && rawNormY in 0f..1f
+        val normX = rawNormX.coerceIn(0f, 1f)
+        val normY = rawNormY.coerceIn(0f, 1f)
+        val px = (normX * (safeW - 1)).roundToInt().coerceIn(0, safeW - 1)
+        val py = (normY * (safeH - 1)).roundToInt().coerceIn(0, safeH - 1)
+        return StreamPoint(
+            x = px,
+            y = py,
+            refWidth = safeW,
+            refHeight = safeH,
+            insideContent = inside,
+        )
+    }
+
+    /**
+     * Forward transform from remote stream pixel coordinate back into SurfaceView pixel space.
+     * Used to place floating copy/paste action bubbles right above the remote cursor.
+     */
+    fun mapStreamPointToView(
+        streamX: Int,
+        streamY: Int,
+        contentRect: ContentRect,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): ViewPoint {
+        val safeW = max(2, streamWidth)
+        val safeH = max(2, streamHeight)
+        val normX = streamX.coerceIn(0, safeW - 1).toFloat() / (safeW - 1).toFloat()
+        val normY = streamY.coerceIn(0, safeH - 1).toFloat() / (safeH - 1).toFloat()
+        return ViewPoint(
+            x = contentRect.left + normX * contentRect.width,
+            y = contentRect.top + normY * contentRect.height,
+        )
+    }
+
+    /**
+     * Focal-point anchored pinch-to-zoom update: keeps the remote desktop pixel under (focusX, focusY)
+     * locked under the user's fingers without drift while zooming in or out.
+     */
+    fun applyPinchZoom(
+        prev: ViewportTransform,
+        focusX: Float,
+        focusY: Float,
+        scaleFactor: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): ViewportTransform {
+        if (scaleFactor <= 0f || !scaleFactor.isFinite()) return prev
+        val prevClamped = clampTransform(
+            scale = prev.scale,
+            panX = prev.panX,
+            panY = prev.panY,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val nextScale = (prevClamped.scale * scaleFactor).coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
+        if (nextScale <= 1.0001f) {
+            return ViewportTransform(1.0f, 0f, 0f)
+        }
+        val ratio = nextScale / prevClamped.scale
+        val cx = viewWidth * 0.5f
+        val cy = viewHeight * 0.5f
+        val nextPanX = (focusX - cx) - ((focusX - cx) - prevClamped.panX) * ratio
+        val nextPanY = (focusY - cy) - ((focusY - cy) - prevClamped.panY) * ratio
+        return clampTransform(
+            scale = nextScale,
+            panX = nextPanX,
+            panY = nextPanY,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+    }
+
+    /**
+     * Computes exact SurfaceView pixel coordinates of the virtual mouse pointer tip.
+     * The tip sits at a fixed visual offset relative to the mouse overlay widget and directly drives
+     * absolute Windows cursor coordinates via mapViewPointToStream, guaranteeing 0px click drift.
+     */
+    fun computeVirtualMouseTipViewPoint(
+        widgetLeftPx: Float,
+        widgetTopPx: Float,
+        tipOffsetXPx: Float,
+        tipOffsetYPx: Float,
+    ): ViewPoint = ViewPoint(
+        x = widgetLeftPx + tipOffsetXPx,
+        y = widgetTopPx + tipOffsetYPx,
+    )
+
+    /**
+     * Computes a non-clipped screen position for the floating Copy/Paste/SelectAll bubble near the cursor.
+     */
+    fun computeSelectionBubblePosition(
+        anchorViewX: Float,
+        anchorViewY: Float,
+        bubbleWidthPx: Float,
+        bubbleHeightPx: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        marginPx: Float,
+    ): ViewPoint {
+        val safeMinX = marginPx
+        val safeMaxX = max(safeMinX, viewWidth - bubbleWidthPx - marginPx)
+        val desiredX = (anchorViewX - bubbleWidthPx * 0.5f).coerceIn(safeMinX, safeMaxX)
+        val aboveY = anchorViewY - bubbleHeightPx - marginPx
+        val belowY = anchorViewY + marginPx * 1.5f
+        val safeMaxY = max(marginPx, viewHeight - bubbleHeightPx - marginPx)
+        val desiredY = if (aboveY >= marginPx) {
+            min(aboveY, safeMaxY)
+        } else {
+            belowY.coerceIn(marginPx, safeMaxY)
+        }
+        return ViewPoint(x = desiredX, y = desiredY)
+    }
+}

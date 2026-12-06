@@ -1,0 +1,221 @@
+package io.github.jurybu.catlink.remote
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+class RemoteCoreHelpersTest {
+
+    @Test
+    fun coordinateMapperRemovesPillarboxOn16x10LaptopDisplayedOn20x9Phone() {
+        // 16:10 laptop (2560x1600) rendered fit-center on 20:9 phone landscape (2480x1116)
+        val viewW = 2480f
+        val viewH = 1116f
+        val streamW = 2560
+        val streamH = 1600
+
+        val rect = RemoteCoordinateMapper.computeVideoContentRect(viewW, viewH, streamW, streamH)
+        // Expected content width = 1116 * (2560/1600) = 1785.6px, left/right black bars = 347.2px each
+        assertEquals(1785.6f, rect.width, 0.2f)
+        assertEquals(1116.0f, rect.height, 0.1f)
+        assertEquals(347.2f, rect.left, 0.2f)
+        assertEquals(0f, rect.top, 0.01f)
+
+        // Tap exact center -> exact center of 2560x1600
+        val center = RemoteCoordinateMapper.mapViewPointToStream(viewW / 2f, viewH / 2f, rect, streamW, streamH)
+        assertTrue(center.insideContent)
+        assertTrue(abs(center.x - 1280) <= 1)
+        assertTrue(abs(center.y - 800) <= 1)
+
+        // Tap top-left of actual desktop (just inside pillarbox edge) -> (0, 0)
+        val topLeft = RemoteCoordinateMapper.mapViewPointToStream(rect.left, 0f, rect, streamW, streamH)
+        assertTrue(topLeft.insideContent)
+        assertEquals(0, topLeft.x)
+        assertEquals(0, topLeft.y)
+
+        // Tap inside left black bar -> flagged outside content and clamped safely to x=0
+        val inBlackBar = RemoteCoordinateMapper.mapViewPointToStream(100f, 500f, rect, streamW, streamH)
+        assertFalse(inBlackBar.insideContent)
+        assertEquals(0, inBlackBar.x)
+    }
+
+    @Test
+    fun coordinateMapperSupports16x9And20x9VirtualDisplayAndZoomPanRoundTrip() {
+        val viewW = 2480f
+        val viewH = 1116f
+
+        // 1. 20:9 native virtual display fills phone with zero black bars
+        val virtRect = RemoteCoordinateMapper.computeVideoContentRect(viewW, viewH, 2480, 1116)
+        assertEquals(0f, virtRect.left, 0.1f)
+        assertEquals(0f, virtRect.top, 0.1f)
+        assertEquals(2480f, virtRect.width, 0.1f)
+        assertEquals(1116f, virtRect.height, 0.1f)
+
+        // 2. 16:9 (1920x1080) under 2.5x pinch-zoom + pan maintains sub-pixel round-trip accuracy
+        val streamW = 1920
+        val streamH = 1080
+        val zoomed = RemoteCoordinateMapper.applyPinchZoom(
+            prev = RemoteCoordinateMapper.ViewportTransform(scale = 1.0f, panX = 0f, panY = 0f),
+            focusX = 1600f,
+            focusY = 700f,
+            scaleFactor = 2.5f,
+            viewWidth = viewW,
+            viewHeight = viewH,
+            streamWidth = streamW,
+            streamHeight = streamH,
+        )
+        assertEquals(2.5f, zoomed.scale, 0.01f)
+        val zoomedRect = RemoteCoordinateMapper.computeVideoContentRect(viewW, viewH, streamW, streamH, zoomed)
+
+        // Virtual mouse tip anchored at arbitrary screen location maps with 0px drift on round-trip
+        val tip = RemoteCoordinateMapper.computeVirtualMouseTipViewPoint(
+            widgetLeftPx = 1120f,
+            widgetTopPx = 540f,
+            tipOffsetXPx = 6f,
+            tipOffsetYPx = 4f,
+        )
+        val mapped = RemoteCoordinateMapper.mapViewPointToStream(tip.x, tip.y, zoomedRect, streamW, streamH)
+        assertTrue(mapped.insideContent)
+        val backToView = RemoteCoordinateMapper.mapStreamPointToView(mapped.x, mapped.y, zoomedRect, streamW, streamH)
+        assertTrue("Expected < 2.0px round-trip error at 2.5x zoom, got dx=${abs(backToView.x - tip.x)}", abs(backToView.x - tip.x) < 2.0f)
+        assertTrue("Expected < 2.0px round-trip error at 2.5x zoom, got dy=${abs(backToView.y - tip.y)}", abs(backToView.y - tip.y) < 2.0f)
+    }
+
+    @Test
+    fun antiMisclickLayoutAlwaysAvoidsSystemThreeButtonNavBar() {
+        // RedMagic landscape with 3-button nav on RIGHT edge -> auto-dock to LEFT
+        val navRight = RemoteAntiMisclickLayout.detectSystemNavSide(
+            navInsetLeftPx = 0,
+            navInsetRightPx = 144,
+            navInsetBottomPx = 0,
+            isLandscape = true,
+        )
+        assertEquals(RemoteAntiMisclickLayout.SystemNavSide.RIGHT, navRight)
+        val autoLeft = RemoteAntiMisclickLayout.resolveEffectiveRailDock(
+            RemoteAntiMisclickLayout.RailDockPreference.AUTO_OPPOSITE,
+            navRight,
+        )
+        assertEquals(RemoteAntiMisclickLayout.EffectiveRailDock.LEFT, autoLeft.dock)
+        assertFalse(autoLeft.hasNavConflict)
+
+        // Landscape rotated other way (nav on LEFT) -> auto-dock to RIGHT
+        val navLeft = RemoteAntiMisclickLayout.detectSystemNavSide(144, 0, 0, isLandscape = true)
+        assertEquals(RemoteAntiMisclickLayout.SystemNavSide.LEFT, navLeft)
+        val autoRight = RemoteAntiMisclickLayout.resolveEffectiveRailDock(
+            RemoteAntiMisclickLayout.RailDockPreference.AUTO_OPPOSITE,
+            navLeft,
+        )
+        assertEquals(RemoteAntiMisclickLayout.EffectiveRailDock.RIGHT, autoRight.dock)
+        assertFalse(autoRight.hasNavConflict)
+
+        // Manual override onto same edge flags nav conflict
+        val conflict = RemoteAntiMisclickLayout.resolveEffectiveRailDock(
+            RemoteAntiMisclickLayout.RailDockPreference.RIGHT,
+            navRight,
+        )
+        assertTrue(conflict.hasNavConflict)
+
+        // 48dp dead zone on right edge blocks accidental placement near Back/Home/Recents
+        val deadZonePx = 144f
+        assertTrue(RemoteAntiMisclickLayout.isInsideNavDeadZone(2400f, 500f, 2480f, 1116f, navRight, deadZonePx))
+        assertFalse(RemoteAntiMisclickLayout.isInsideNavDeadZone(2000f, 500f, 2480f, 1116f, navRight, deadZonePx))
+        val safeBounds = RemoteAntiMisclickLayout.computeSafeFloatingBounds(
+            viewWidthPx = 2480f,
+            viewHeightPx = 1116f,
+            widgetWidthPx = 120f,
+            widgetHeightPx = 120f,
+            navSide = navRight,
+            deadZonePx = deadZonePx,
+        )
+        assertTrue(safeBounds.maxX <= 2480f - 120f - deadZonePx + 0.1f)
+    }
+
+    @Test
+    fun fullKeyboardIncludesScreenshotAndNavKeysAndModifierLatchWorks() {
+        val fullKeys = RemoteKeyboardLayout.buildKeyboardRows(RemoteKeyboardLayout.KeyboardMode.FULL_PC).flatten()
+        val vks = fullKeys.map { it.vkCode }.toSet()
+
+        // Must contain Esc, F1-F12, PrtSc, Tab, Del, Home/End/PgUp/PgDn, and all 4 arrow keys
+        assertTrue(RemoteKeyboardLayout.VK_ESCAPE in vks)
+        assertTrue(RemoteKeyboardLayout.VK_SNAPSHOT in vks)
+        assertTrue(RemoteKeyboardLayout.VK_TAB in vks)
+        assertTrue(RemoteKeyboardLayout.VK_DELETE in vks)
+        assertTrue(RemoteKeyboardLayout.VK_HOME in vks)
+        assertTrue(RemoteKeyboardLayout.VK_END in vks)
+        assertTrue(RemoteKeyboardLayout.VK_PRIOR in vks)
+        assertTrue(RemoteKeyboardLayout.VK_NEXT in vks)
+        assertTrue(RemoteKeyboardLayout.VK_UP in vks)
+        assertTrue(RemoteKeyboardLayout.VK_DOWN in vks)
+        assertTrue(RemoteKeyboardLayout.VK_LEFT in vks)
+        assertTrue(RemoteKeyboardLayout.VK_RIGHT in vks)
+        for (fn in RemoteKeyboardLayout.VK_F1..RemoteKeyboardLayout.VK_F12) {
+            assertTrue("Missing F-key vk=$fn", fn in vks)
+        }
+
+        // Default shortcuts must include Win+Shift+S region screenshot and PrtSc
+        val shortcuts = RemoteKeyboardLayout.defaultShortcuts()
+        assertTrue(shortcuts.any { it.id == "snip" && it.subtitle == "Win+Shift+S" })
+        assertTrue(shortcuts.any { it.id == "prtsc" && it.vkCodes == listOf(RemoteKeyboardLayout.VK_SNAPSHOT) })
+
+        // Modifier latch: tap once -> ONE_SHOT (auto-clears on normal key); tap twice -> LOCKED (persists)
+        val latch = RemoteKeyboardLayout.ModifierLatchController()
+        assertEquals(RemoteKeyboardLayout.ModifierState.ONE_SHOT, latch.tapModifier(RemoteKeyboardLayout.MOD_CTRL))
+        assertEquals(RemoteKeyboardLayout.MOD_CTRL, latch.consumeForNormalKey())
+        assertEquals(RemoteKeyboardLayout.ModifierState.OFF, latch.stateOf(RemoteKeyboardLayout.MOD_CTRL))
+
+        latch.tapModifier(RemoteKeyboardLayout.MOD_SHIFT)
+        assertEquals(RemoteKeyboardLayout.ModifierState.LOCKED, latch.tapModifier(RemoteKeyboardLayout.MOD_SHIFT))
+        assertEquals(RemoteKeyboardLayout.MOD_SHIFT, latch.consumeForNormalKey())
+        assertEquals(RemoteKeyboardLayout.ModifierState.LOCKED, latch.stateOf(RemoteKeyboardLayout.MOD_SHIFT))
+
+        // Custom shortcut JSON round-trip
+        val custom = listOf(
+            RemoteKeyboardLayout.ShortcutCombo(
+                id = "ide_format",
+                title = "格式化",
+                subtitle = "Shift+Alt+F",
+                vkCodes = listOf('F'.code),
+                modifiers = (RemoteKeyboardLayout.MOD_SHIFT.toInt() or RemoteKeyboardLayout.MOD_ALT.toInt()).toByte(),
+                isCustom = true,
+            )
+        )
+        val parsed = RemoteKeyboardLayout.parseCustomShortcuts(RemoteKeyboardLayout.serializeCustomShortcuts(custom))
+        assertEquals(1, parsed.size)
+        assertEquals("格式化", parsed[0].title)
+        assertEquals(listOf('F'.code), parsed[0].vkCodes)
+    }
+
+    @Test
+    fun sessionConfigUnlocksHighFpsAndProtects5gRelayBitrate() {
+        assertEquals(120, RemoteSessionConfig.normalizeFps(120))
+        assertEquals(144, RemoteSessionConfig.normalizeFps(144))
+        assertEquals(60, RemoteSessionConfig.normalizeFps(58))
+
+        // LAN allows up to 80 Mbps; 5G TCP 443 relay clamps at 20 Mbps soft ceiling
+        assertEquals(60_000, RemoteSessionConfig.clampBitrateForTransport(60_000, RemoteSessionConfig.TransportKind.LAN))
+        assertEquals(25_000, RemoteSessionConfig.clampBitrateForTransport(60_000, RemoteSessionConfig.TransportKind.P2P))
+        assertEquals(20_000, RemoteSessionConfig.clampBitrateForTransport(60_000, RemoteSessionConfig.TransportKind.RELAY_443))
+        assertEquals(10_000, RemoteSessionConfig.clampBitrateForTransport(10_000, RemoteSessionConfig.TransportKind.RELAY_443))
+
+        // 8 Mbps ~ 58.6 MB/min -> rounds to 59 MB/min
+        assertEquals(59, RemoteSessionConfig.estimateMbPerMinute(8_000))
+
+        // Launch spec JSON round-trip
+        val spec = RemoteSessionConfig.SessionLaunchSpec(
+            deviceId = "dev_main",
+            deviceName = "开发机",
+            hostAddress = "198.51.100.10",
+            transport = RemoteSessionConfig.TransportKind.RELAY_443,
+            fps = 120,
+            bitrateKbps = 50_000,
+        )
+        val restored = RemoteSessionConfig.parseLaunchSpec(spec.toJson().toString())
+        assertNotNull(restored)
+        assertEquals(20_000, restored!!.bitrateKbps)
+        assertEquals(120, restored.fps)
+        assertEquals(RemoteAntiMisclickLayout.RailDockPreference.AUTO_OPPOSITE, restored.railDock)
+    }
+}

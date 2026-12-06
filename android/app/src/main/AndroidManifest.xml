@@ -42,6 +42,15 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".remote.RemoteSessionActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.CatLink"
+            android:windowSoftInputMode="adjustNothing" />
+
         <service
             android:name=".RelayPushService"
             android:enabled="true"

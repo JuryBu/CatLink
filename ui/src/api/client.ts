@@ -28,6 +28,12 @@ import type {
   StateTrackEntry,
   TransferItem,
 } from "./types";
+import type {
+  RemoteClipboardPayload,
+  RemoteDeviceCard,
+  RemotePrepareRequest,
+  RemotePrepareResponse,
+} from "./remoteTypes";
 
 export interface GatewayEnvelope<T> {
   ok: boolean;
@@ -1107,6 +1113,92 @@ export class CatLinkGatewayClient {
           ? "当前连接的本机网关尚未开启诊断日志接收接口，请等待底座更新后再试"
           : msg,
       };
+    }
+  }
+
+  async fetchRemoteDevices(): Promise<{ supported: boolean; devices: RemoteDeviceCard[] }> {
+    try {
+      const data = await this.requestJson<{ devices?: RemoteDeviceCard[] }>("/api/v1/remote/devices", {
+        timeoutMs: 12_000,
+      });
+      return {
+        supported: true,
+        devices: Array.isArray(data?.devices) ? data.devices : [],
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (/404|NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
+        return { supported: false, devices: [] };
+      }
+      return { supported: true, devices: [] };
+    }
+  }
+
+  buildRemoteWallpaperUrl(device: RemoteDeviceCard): string | null {
+    const base = this.getEffectiveBaseUrl();
+    if (!base) return null;
+    const rawPath =
+      device.wallpaper_url && device.wallpaper_url.trim()
+        ? device.wallpaper_url.trim()
+        : `/api/v1/remote/devices/${encodeURIComponent(device.device_id)}/wallpaper`;
+    const full = /^https?:\/\//i.test(rawPath)
+      ? rawPath
+      : `${base}${rawPath.startsWith("/") ? "" : "/"}${rawPath}`;
+    const sep = full.includes("?") ? "&" : "?";
+    const tok = encodeURIComponent(this.profile.auth_token.trim());
+    const etagParam = device.wallpaper_etag
+      ? `&v=${encodeURIComponent(device.wallpaper_etag)}`
+      : "";
+    return `${full}${sep}token=${tok}${etagParam}`;
+  }
+
+  async prepareRemoteSession(req: RemotePrepareRequest): Promise<RemotePrepareResponse> {
+    return this.requestJson<RemotePrepareResponse>("/api/v1/remote/session/prepare", {
+      method: "POST",
+      body: req,
+      timeoutMs: 25_000,
+    });
+  }
+
+  async stopRemoteSession(params: {
+    session_id?: string;
+    immediate?: boolean;
+    idle_shutdown_sec?: number;
+  }): Promise<{ ok: boolean }> {
+    try {
+      await this.requestJson("/api/v1/remote/session/stop", {
+        method: "POST",
+        body: params,
+        timeoutMs: 12_000,
+      });
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async fetchRemoteClipboard(): Promise<RemoteClipboardPayload | null> {
+    try {
+      return await this.requestJson<RemoteClipboardPayload>("/api/v1/remote/clipboard", {
+        timeoutMs: 8_000,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async pushRemoteClipboard(payload: {
+    text: string;
+    origin_device_id?: string;
+  }): Promise<RemoteClipboardPayload | null> {
+    try {
+      return await this.requestJson<RemoteClipboardPayload>("/api/v1/remote/clipboard", {
+        method: "POST",
+        body: payload,
+        timeoutMs: 8_000,
+      });
+    } catch {
+      return null;
     }
   }
 }

@@ -896,6 +896,7 @@ class MainActivity : ComponentActivity() {
             obj.put("web_ota_version", otaVersion)
             obj.put("supports_web_ota", true)
             obj.put("supports_multi_url_update", true)
+            obj.put("supports_remote_desktop", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -1028,6 +1029,44 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
             }
             return saved
+        }
+
+        @JavascriptInterface
+        fun launchRemoteSession(specJson: String): String {
+            val parsed = io.github.jurybu.catlink.remote.RemoteSessionConfig.parseLaunchSpec(specJson)
+                ?: return JSONObject()
+                    .put("ok", false)
+                    .put("error", "远控会话参数不完整（缺少主机地址）")
+                    .toString()
+            return try {
+                runOnUiThread {
+                    val intent = io.github.jurybu.catlink.remote.RemoteSessionActivity.createLaunchIntent(
+                        this@MainActivity,
+                        parsed.toJson().toString(),
+                    )
+                    startActivity(intent)
+                }
+                JSONObject().put("ok", true).toString()
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("ERROR", "JsBridge", "launchRemoteSession failed: ${t.message}")
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "启动远程桌面失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getRemoteCapabilities(): String {
+            return JSONObject()
+                .put("native_moonlight", true)
+                .put("max_fps", 144)
+                .put("max_lan_bitrate_kbps", io.github.jurybu.catlink.remote.RemoteSessionConfig.MAX_LAN_BITRATE_KBPS)
+                .put("hevc_supported", true)
+                .put("anti_misclick_rail", true)
+                .put("full_pc_keyboard", true)
+                .put("virtual_mouse_zero_drift", true)
+                .toString()
         }
 
         @JavascriptInterface

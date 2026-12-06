@@ -129,8 +129,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Sync web assets into Android bundle
-        run: node scripts/sync-android-assets.mjs
+      - name: Sync web assets & prepare pinned Moonlight native core
+        run: |
+          node scripts/sync-android-assets.mjs
+          node scripts/prepare-moonlight-core.mjs
 
       - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
@@ -182,6 +184,10 @@ jobs:
           test -f "$APK"
           APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)"
           "$APKSIGNER" verify --print-certs "$APK"
+          if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libmoonlight-core.so"; then
+            echo "ERROR: Release APK missing lib/arm64-v8a/libmoonlight-core.so" >&2
+            exit 1
+          fi
           mkdir -p dist-release
           cp "$APK" dist-release/catlink-android-arm64-v8a-release.apk
 

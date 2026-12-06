@@ -1,0 +1,564 @@
+package io.github.jurybu.catlink.remote
+
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import kotlin.math.roundToInt
+
+/**
+ * Three-tab bottom keyboard & shortcut panel tailored to beat commercial remote clients:
+ * 1. Phone IME tab (supports Sogou/native Chinese & voice input + persistent quick action strip)
+ * 2. Shortcuts tab (includes Win+Shift+S / PrtSc screenshots + user-defined custom combos)
+ * 3. Full PC Keyboard tab (Compact 68-key & Full PC with Esc/F1-F12/PrtSc/Tab/Del/Arrows + Latching Modifiers)
+ */
+@SuppressLint("ViewConstructor")
+class RemoteKeyboardPanel(
+    context: Context,
+    private val listener: Listener,
+) : LinearLayout(context) {
+
+    interface Listener {
+        fun onSendKey(vkCode: Int, modifiers: Byte)
+        fun onSendShortcut(combo: RemoteKeyboardLayout.ShortcutCombo)
+        fun onSendUtf8Text(text: String)
+        fun onPastePhoneClipboard()
+        fun onDismissPanel()
+    }
+
+    enum class TabMode {
+        PHONE_IME,
+        SHORTCUTS,
+        FULL_PC_KEYBOARD,
+    }
+
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float): Float = v * density
+    private fun dpInt(v: Float): Int = (v * density).roundToInt()
+
+    private val prefs = context.applicationContext.getSharedPreferences("catlink_remote_kb_prefs", Context.MODE_PRIVATE)
+    private val modifierLatch = RemoteKeyboardLayout.ModifierLatchController()
+    private val modifierButtons = mutableMapOf<Byte, TextView>()
+
+    private var activeTab: TabMode = TabMode.FULL_PC_KEYBOARD
+    private var pcMode: RemoteKeyboardLayout.KeyboardMode = RemoteKeyboardLayout.KeyboardMode.FULL_PC
+    private var customShortcuts: MutableList<RemoteKeyboardLayout.ShortcutCombo> =
+        RemoteKeyboardLayout.parseCustomShortcuts(prefs.getString(KEY_CUSTOM_SHORTCUTS, "")).toMutableList()
+
+    private val tabImeBtn: TextView
+    private val tabShortcutBtn: TextView
+    private val tabPcBtn: TextView
+    private val pcModeToggleBtn: TextView
+
+    private val imeContainer: LinearLayout
+    private val imeInputField: EditText
+    private val shortcutsContainer: ScrollView
+    private val shortcutsGridHost: LinearLayout
+    private val pcKeyboardContainer: LinearLayout
+
+    private var suppressWatcher = false
+
+    init {
+        orientation = VERTICAL
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(dp(20f), dp(20f), dp(20f), dp(20f), 0f, 0f, 0f, 0f)
+            setColor(Color.parseColor("#E8111827"))
+            setStroke(dpInt(1f), Color.parseColor("#4494A3B8"))
+        }
+        elevation = dp(12f)
+        setPadding(dpInt(8f), dpInt(6f), dpInt(8f), dpInt(8f))
+        isClickable = true
+        isFocusable = true
+
+        // Top tab bar
+        val tabBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dpInt(6f))
+        }
+        tabImeBtn = createTabChip("手机输入法") { selectTab(TabMode.PHONE_IME) }
+        tabShortcutBtn = createTabChip("快捷组合") { selectTab(TabMode.SHORTCUTS) }
+        tabPcBtn = createTabChip("完整电脑键盘") { selectTab(TabMode.FULL_PC_KEYBOARD) }
+
+        pcModeToggleBtn = TextView(context).apply {
+            text = "全键盘"
+            textSize = 11f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(dpInt(8f), dpInt(4f), dpInt(8f), dpInt(4f))
+            background = pillBg(Color.parseColor("#3338BDF8"), 10f)
+            setOnClickListener {
+                pcMode = if (pcMode == RemoteKeyboardLayout.KeyboardMode.FULL_PC) {
+                    RemoteKeyboardLayout.KeyboardMode.COMPACT_68
+                } else {
+                    RemoteKeyboardLayout.KeyboardMode.FULL_PC
+                }
+                text = if (pcMode == RemoteKeyboardLayout.KeyboardMode.FULL_PC) "全键盘" else "紧凑68键"
+                rebuildPcKeyboardRows()
+            }
+        }
+
+        val closeBtn = TextView(context).apply {
+            text = "收起 ▾"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
+            background = pillBg(Color.parseColor("#33475569"), 12f)
+            setOnClickListener {
+                hideSoftIme()
+                listener.onDismissPanel()
+            }
+        }
+
+        tabBar.addView(tabImeBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
+        tabBar.addView(tabShortcutBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
+        tabBar.addView(tabPcBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
+        tabBar.addView(View(context), LayoutParams(0, 1, 1f))
+        tabBar.addView(pcModeToggleBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
+        tabBar.addView(closeBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(tabBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // Tab 1: Phone IME + top quick bar
+        imeContainer = LinearLayout(context).apply {
+            orientation = VERTICAL
+            visibility = GONE
+        }
+        val quickStripScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val quickStrip = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dpInt(6f))
+        }
+        val pasteClipChip = createActionChip("一键直贴手机剪贴板", Color.parseColor("#3322C55E"), Color.parseColor("#86EFAC")) {
+            listener.onPastePhoneClipboard()
+        }
+        quickStrip.addView(pasteClipChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
+        for (sc in RemoteKeyboardLayout.imeQuickBarShortcuts()) {
+            val chip = createActionChip(sc.title, Color.parseColor("#44334155"), Color.WHITE) {
+                listener.onSendShortcut(sc)
+            }
+            quickStrip.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(5f) })
+        }
+        quickStripScroll.addView(quickStrip)
+        imeContainer.addView(quickStripScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        val imeRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        imeInputField = EditText(context).apply {
+            hint = "在此使用搜狗/语音输入中文，点发送或回车直传电脑..."
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = pillBg(Color.parseColor("#331E293B"), 12f)
+            setPadding(dpInt(12f), dpInt(8f), dpInt(12f), dpInt(8f))
+            setOnEditorActionListener { _, actionId, ev ->
+                if (actionId == EditorInfo.IME_ACTION_SEND ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    (ev != null && ev.keyCode == KeyEvent.KEYCODE_ENTER && ev.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    flushImeInput(sendEnter = true)
+                    true
+                } else {
+                    false
+                }
+            }
+            setOnKeyListener { _, keyCode, ev ->
+                if (keyCode == KeyEvent.KEYCODE_DEL && ev.action == KeyEvent.ACTION_DOWN && text.isNullOrEmpty()) {
+                    listener.onSendKey(RemoteKeyboardLayout.VK_BACK, 0)
+                    true
+                } else {
+                    false
+                }
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (suppressWatcher || s == null) return
+                    val str = s.toString()
+                    if (str.endsWith("\n")) {
+                        flushImeInput(sendEnter = true)
+                    }
+                }
+            })
+        }
+        val sendTextBtn = createActionChip("发送文本", Color.parseColor("#DD0EA5E9"), Color.WHITE) {
+            flushImeInput(sendEnter = false)
+        }
+        val backspaceBtn = createActionChip("⌫ 退格", Color.parseColor("#44475569"), Color.WHITE) {
+            listener.onSendKey(RemoteKeyboardLayout.VK_BACK, 0)
+        }
+        imeRow.addView(imeInputField, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpInt(6f) })
+        imeRow.addView(sendTextBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(5f) })
+        imeRow.addView(backspaceBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        imeContainer.addView(imeRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(imeContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // Tab 2: Shortcuts grid (built-in + custom)
+        shortcutsGridHost = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        shortcutsContainer = ScrollView(context).apply {
+            visibility = GONE
+            addView(shortcutsGridHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        addView(shortcutsContainer, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(196f)))
+
+        // Tab 3: Full PC Keyboard rows
+        pcKeyboardContainer = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        addView(pcKeyboardContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        rebuildShortcutsGrid()
+        rebuildPcKeyboardRows()
+        selectTab(TabMode.FULL_PC_KEYBOARD)
+    }
+
+    fun openTab(tab: TabMode) {
+        selectTab(tab)
+    }
+
+    fun releaseModifiersAndHideIme() {
+        modifierLatch.clearAll()
+        refreshModifierVisuals()
+        hideSoftIme()
+    }
+
+    private fun selectTab(tab: TabMode) {
+        activeTab = tab
+        updateTabVisual(tabImeBtn, tab == TabMode.PHONE_IME)
+        updateTabVisual(tabShortcutBtn, tab == TabMode.SHORTCUTS)
+        updateTabVisual(tabPcBtn, tab == TabMode.FULL_PC_KEYBOARD)
+
+        pcModeToggleBtn.visibility = if (tab == TabMode.FULL_PC_KEYBOARD) VISIBLE else GONE
+        imeContainer.visibility = if (tab == TabMode.PHONE_IME) VISIBLE else GONE
+        shortcutsContainer.visibility = if (tab == TabMode.SHORTCUTS) VISIBLE else GONE
+        pcKeyboardContainer.visibility = if (tab == TabMode.FULL_PC_KEYBOARD) VISIBLE else GONE
+
+        if (tab == TabMode.PHONE_IME) {
+            imeInputField.requestFocus()
+            postDelayed({
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(imeInputField, InputMethodManager.SHOW_IMPLICIT)
+            }, 80L)
+        } else {
+            hideSoftIme()
+        }
+    }
+
+    private fun hideSoftIme() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(imeInputField.windowToken, 0)
+    }
+
+    private fun flushImeInput(sendEnter: Boolean) {
+        val text = imeInputField.text?.toString()?.replace("\n", "").orEmpty()
+        if (text.isNotEmpty()) {
+            listener.onSendUtf8Text(text)
+            suppressWatcher = true
+            imeInputField.setText("")
+            suppressWatcher = false
+        }
+        if (sendEnter) {
+            listener.onSendKey(RemoteKeyboardLayout.VK_RETURN, 0)
+        }
+    }
+
+    private fun rebuildShortcutsGrid() {
+        shortcutsGridHost.removeAllViews()
+        val all = RemoteKeyboardLayout.defaultShortcuts() + customShortcuts
+        val cols = 4
+        var idx = 0
+        while (idx < all.size) {
+            val row = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                setPadding(0, 0, 0, dpInt(6f))
+            }
+            for (c in 0 until cols) {
+                if (idx < all.size) {
+                    val item = all[idx++]
+                    val card = LinearLayout(context).apply {
+                        orientation = VERTICAL
+                        gravity = Gravity.CENTER
+                        background = pillBg(
+                            if (item.isCustom) Color.parseColor("#441D4ED8") else Color.parseColor("#44334155"),
+                            12f
+                        )
+                        setPadding(dpInt(6f), dpInt(7f), dpInt(6f), dpInt(7f))
+                        setOnClickListener { listener.onSendShortcut(item) }
+                        if (item.isCustom) {
+                            setOnLongClickListener {
+                                confirmDeleteCustomShortcut(item)
+                                true
+                            }
+                        }
+                    }
+                    card.addView(TextView(context).apply {
+                        text = item.title
+                        textSize = 12f
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                    })
+                    card.addView(TextView(context).apply {
+                        text = item.subtitle
+                        textSize = 10f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                    })
+                    row.addView(card, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (c < cols - 1) marginEnd = dpInt(6f)
+                    })
+                } else {
+                    row.addView(View(context), LayoutParams(0, 1, 1f).apply {
+                        if (c < cols - 1) marginEnd = dpInt(6f)
+                    })
+                }
+            }
+            shortcutsGridHost.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+
+        // Add custom shortcut button
+        val addBtn = TextView(context).apply {
+            text = "＋ 添加自定义快捷键（长按自定义项可删除）"
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#38BDF8"))
+            background = pillBg(Color.parseColor("#2638BDF8"), 12f)
+            setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
+            setOnClickListener { openAddCustomShortcutDialog() }
+        }
+        shortcutsGridHost.addView(addBtn, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun confirmDeleteCustomShortcut(item: RemoteKeyboardLayout.ShortcutCombo) {
+        AlertDialog.Builder(context)
+            .setTitle("删除自定义快捷键")
+            .setMessage("确认移除「${item.title} (${item.subtitle})」？")
+            .setPositiveButton("删除") { _, _ ->
+                customShortcuts.removeAll { it.id == item.id }
+                saveCustomShortcuts()
+                rebuildShortcutsGrid()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun openAddCustomShortcutDialog() {
+        val box = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dpInt(18f), dpInt(12f), dpInt(18f), dpInt(4f))
+        }
+        val titleInput = EditText(context).apply { hint = "名称（如：格式化代码）" }
+        val keyInput = EditText(context).apply { hint = "按键（A-Z / 0-9 / F1-F12 / PrtSc / Tab / Esc / Del）" }
+        val modRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+        val cbCtrl = CheckBox(context).apply { text = "Ctrl" }
+        val cbShift = CheckBox(context).apply { text = "Shift" }
+        val cbAlt = CheckBox(context).apply { text = "Alt" }
+        val cbWin = CheckBox(context).apply { text = "Win" }
+        modRow.addView(cbCtrl)
+        modRow.addView(cbShift)
+        modRow.addView(cbAlt)
+        modRow.addView(cbWin)
+        box.addView(titleInput)
+        box.addView(modRow)
+        box.addView(keyInput)
+
+        AlertDialog.Builder(context)
+            .setTitle("新增自定义快捷组合")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val title = titleInput.text.toString().trim()
+                val rawKey = keyInput.text.toString().trim().uppercase()
+                val vk = resolveUserKeyToVk(rawKey)
+                if (title.isNotEmpty() && vk != null) {
+                    var mod = 0
+                    val parts = mutableListOf<String>()
+                    if (cbCtrl.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_CTRL.toInt(); parts += "Ctrl" }
+                    if (cbShift.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_SHIFT.toInt(); parts += "Shift" }
+                    if (cbAlt.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_ALT.toInt(); parts += "Alt" }
+                    if (cbWin.isChecked) { mod = mod or RemoteKeyboardLayout.MOD_META.toInt(); parts += "Win" }
+                    parts += rawKey
+                    customShortcuts += RemoteKeyboardLayout.ShortcutCombo(
+                        id = "custom_${System.currentTimeMillis()}",
+                        title = title,
+                        subtitle = parts.joinToString("+"),
+                        vkCodes = listOf(vk),
+                        modifiers = mod.toByte(),
+                        isCustom = true,
+                    )
+                    saveCustomShortcuts()
+                    rebuildShortcutsGrid()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun resolveUserKeyToVk(raw: String): Int? {
+        if (raw.length == 1) {
+            val ch = raw[0]
+            if (ch in 'A'..'Z' || ch in '0'..'9') return ch.code
+        }
+        return when (raw) {
+            "ESC", "ESCAPE" -> RemoteKeyboardLayout.VK_ESCAPE
+            "TAB" -> RemoteKeyboardLayout.VK_TAB
+            "ENTER", "RETURN" -> RemoteKeyboardLayout.VK_RETURN
+            "SPACE" -> RemoteKeyboardLayout.VK_SPACE
+            "DEL", "DELETE" -> RemoteKeyboardLayout.VK_DELETE
+            "PRTSC", "PRINTSCREEN" -> RemoteKeyboardLayout.VK_SNAPSHOT
+            "HOME" -> RemoteKeyboardLayout.VK_HOME
+            "END" -> RemoteKeyboardLayout.VK_END
+            "PGUP" -> RemoteKeyboardLayout.VK_PRIOR
+            "PGDN" -> RemoteKeyboardLayout.VK_NEXT
+            "F1" -> RemoteKeyboardLayout.VK_F1
+            "F2" -> RemoteKeyboardLayout.VK_F2
+            "F3" -> RemoteKeyboardLayout.VK_F3
+            "F4" -> RemoteKeyboardLayout.VK_F4
+            "F5" -> RemoteKeyboardLayout.VK_F5
+            "F6" -> RemoteKeyboardLayout.VK_F6
+            "F7" -> RemoteKeyboardLayout.VK_F7
+            "F8" -> RemoteKeyboardLayout.VK_F8
+            "F9" -> RemoteKeyboardLayout.VK_F9
+            "F10" -> RemoteKeyboardLayout.VK_F10
+            "F11" -> RemoteKeyboardLayout.VK_F11
+            "F12" -> RemoteKeyboardLayout.VK_F12
+            else -> null
+        }
+    }
+
+    private fun saveCustomShortcuts() {
+        prefs.edit().putString(KEY_CUSTOM_SHORTCUTS, RemoteKeyboardLayout.serializeCustomShortcuts(customShortcuts)).apply()
+    }
+
+    private fun rebuildPcKeyboardRows() {
+        pcKeyboardContainer.removeAllViews()
+        modifierButtons.clear()
+        val rows = RemoteKeyboardLayout.buildKeyboardRows(pcMode)
+        val rowHeight = if (pcMode == RemoteKeyboardLayout.KeyboardMode.FULL_PC) dpInt(32f) else dpInt(36f)
+        for ((rowIndex, keys) in rows.withIndex()) {
+            val rowView = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                setPadding(0, 0, 0, if (rowIndex < rows.lastIndex) dpInt(4f) else 0)
+            }
+            for ((kIdx, cap) in keys.withIndex()) {
+                val btn = TextView(context).apply {
+                    text = cap.label
+                    textSize = if (cap.label.length >= 4) 10f else 11.5f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    maxLines = 1
+                    background = pillBg(
+                        if (cap.vkCode == RemoteKeyboardLayout.VK_SNAPSHOT) Color.parseColor("#550284C7")
+                        else Color.parseColor("#66334155"),
+                        7f
+                    )
+                    setOnClickListener { onPcKeyTapped(cap) }
+                }
+                if (cap.modifierBit.toInt() != 0) {
+                    modifierButtons[cap.modifierBit] = btn
+                }
+                rowView.addView(
+                    btn,
+                    LayoutParams(0, rowHeight, cap.weight).apply {
+                        if (kIdx < keys.lastIndex) marginEnd = dpInt(3f)
+                    }
+                )
+            }
+            pcKeyboardContainer.addView(rowView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        refreshModifierVisuals()
+    }
+
+    private fun onPcKeyTapped(cap: RemoteKeyboardLayout.KeyCap) {
+        if (cap.modifierBit.toInt() != 0) {
+            modifierLatch.tapModifier(cap.modifierBit)
+            refreshModifierVisuals()
+            return
+        }
+        val mods = modifierLatch.consumeForNormalKey()
+        refreshModifierVisuals()
+        listener.onSendKey(cap.vkCode, mods)
+    }
+
+    private fun refreshModifierVisuals() {
+        for ((bit, btn) in modifierButtons) {
+            val st = modifierLatch.stateOf(bit)
+            when (st) {
+                RemoteKeyboardLayout.ModifierState.OFF -> {
+                    btn.background = pillBg(Color.parseColor("#66334155"), 7f)
+                    btn.setTextColor(Color.WHITE)
+                }
+                RemoteKeyboardLayout.ModifierState.ONE_SHOT -> {
+                    btn.background = pillBg(Color.parseColor("#AA0284C7"), 7f)
+                    btn.setTextColor(Color.WHITE)
+                }
+                RemoteKeyboardLayout.ModifierState.LOCKED -> {
+                    btn.background = pillBg(Color.parseColor("#FF0EA5E9"), 7f)
+                    btn.setTextColor(Color.parseColor("#0F172A"))
+                }
+            }
+        }
+    }
+
+    private fun createTabChip(label: String, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = label
+            textSize = 12f
+            setPadding(dpInt(11f), dpInt(5f), dpInt(11f), dpInt(5f))
+            setOnClickListener { onClick() }
+        }
+
+    private fun updateTabVisual(btn: TextView, active: Boolean) {
+        btn.background = pillBg(
+            if (active) Color.parseColor("#DD0EA5E9") else Color.parseColor("#33334155"),
+            12f
+        )
+        btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+    }
+
+    private fun createActionChip(label: String, bgColor: Int, textColor: Int, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = label
+            textSize = 11.5f
+            setTextColor(textColor)
+            background = pillBg(bgColor, 10f)
+            setPadding(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(6f))
+            setOnClickListener { onClick() }
+        }
+
+    private fun pillBg(color: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp)
+            setColor(color)
+        }
+
+    companion object {
+        private const val KEY_CUSTOM_SHORTCUTS = "custom_shortcuts_v1"
+    }
+}

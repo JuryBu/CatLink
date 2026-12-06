@@ -54,6 +54,9 @@ jobs:
           pnpm build
           pnpm sync:android-web
 
+      - name: Gate 2b - Prepare pinned Moonlight native core (arm64-v8a)
+        run: node scripts/prepare-moonlight-core.mjs
+
       - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -136,10 +139,15 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --print-certs "$APK_PATH"
+          if ! unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libmoonlight-core.so"; then
+            echo "ERROR: APK missing native lib/arm64-v8a/libmoonlight-core.so" >&2
+            unzip -l "$APK_PATH" | grep '\.so$' || true
+            exit 1
+          fi
           BYTES="$(stat -c%s "$APK_PATH")"
           echo "APK Size: $BYTES bytes"
-          if (( BYTES > 20 * 1024 * 1024 )); then
-            echo "ERROR: APK exceeds 20 MiB budget" >&2
+          if (( BYTES > 15 * 1024 * 1024 )); then
+            echo "ERROR: APK exceeds 15 MiB budget" >&2
             exit 1
           fi
           STAGE_DIR="${RUNNER_TEMP}/android-apk-artifact"

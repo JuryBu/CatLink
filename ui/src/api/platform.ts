@@ -49,6 +49,8 @@ interface AndroidBridge {
   appendClientLog?(level: string, tag: string, msg: string): void;
   getBackgroundKeepAlive?(): boolean;
   setBackgroundKeepAlive?(enabled: boolean): boolean;
+  launchRemoteSession?(specJson: string): string;
+  getRemoteCapabilities?(): string;
 }
 
 declare global {
@@ -828,6 +830,35 @@ export function openAndroidNotificationSettings(): void {
     } catch {
       // ignore
     }
+  }
+}
+
+export function launchAndroidRemoteSession(spec: Record<string, unknown>): {
+  ok: boolean;
+  error?: string;
+} {
+  if (detectPlatform() !== "android") {
+    return {
+      ok: false,
+      error: "电脑端互控将在 M1 手机控开发机稳态后顺推接入，请先在红魔手机 CatLink 内进入高刷桌面",
+    };
+  }
+  if (typeof window.CatLinkAndroid?.launchRemoteSession !== "function") {
+    return {
+      ok: false,
+      error: "当前安卓壳版本尚未包含原生远控硬解模块，请升级至 CatLink v0.4.0+ 永久签名包",
+    };
+  }
+  try {
+    const raw = window.CatLinkAndroid.launchRemoteSession(JSON.stringify(spec));
+    if (!raw) return { ok: true };
+    const parsed = JSON.parse(raw) as { ok?: boolean; error?: string };
+    return { ok: parsed.ok !== false, error: parsed.error };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "启动安卓原生远控会话失败",
+    };
   }
 }
 

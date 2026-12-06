@@ -3,8 +3,10 @@ import { CatLinkGatewayClient, looksLikeRawConversationId, type GatewayRealtimeE
 import {
   detectPlatform,
   fetchNativeHttpsText,
+  getAndroidConnectionState,
   getAndroidDiagnosticReport,
   getAppRuntimeInfo,
+  launchAndroidRemoteSession,
   listenDesktopTrayActions,
   listenDesktopUpdateProgress,
   loadStoredState,
@@ -48,6 +50,8 @@ import {
   type TransferItem,
   type UiPersonalization,
 } from "./api/types";
+import type { RemoteDeviceCard, RemoteSessionPrefs } from "./api/remoteTypes";
+import { resolveEffectiveBitrateKbps } from "./utils/remotePrefs";
 import { AppearancePage } from "./components/AppearancePage";
 import { ChatView } from "./components/ChatView";
 import { ContactsView } from "./components/ContactsView";
@@ -241,6 +245,9 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
   const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 24 * 1024 * 1024));
@@ -1929,6 +1936,136 @@ export function App() {
     notifyActiveEntityToNative(viewingChat && selectedEntityId ? selectedEntityId : "");
   }, [activeTab, mobileInChat, selectedEntityId]);
 
+  // Refresh remote control device cards whenever entering the Devices tab
+  useEffect(() => {
+    if (activeTab !== "devices") return;
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    let alive = true;
+    void client.fetchRemoteDevices().then((res) => {
+      if (alive && res.supported) {
+        setRemoteDevices(res.devices);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, connected]);
+
+  const handleLaunchRemoteDesktop = useCallback(
+    async (
+      device: RemoteDeviceCard,
+      prefs: RemoteSessionPrefs,
+      override?: { viewOnly?: boolean }
+    ) => {
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) {
+        setRemoteError("当前尚未连接猫猫连线网关，请先确保在线");
+        return;
+      }
+      setRemoteBusy(true);
+      setRemoteError(null);
+      try {
+        const androidConn = detectPlatform() === "android" ? getAndroidConnectionState() : null;
+        const effectiveTransport =
+          prefs.transport_pref !== "auto"
+            ? prefs.transport_pref
+            : androidConn?.mode === "cloud_5g"
+              ? "relay_443"
+              : "lan";
+        const bitrateKbps = resolveEffectiveBitrateKbps(prefs, effectiveTransport);
+        const primaryDisp = device.displays?.find((d) => d.primary) || device.displays?.[0];
+        const reqWidth =
+          prefs.display_mode === "virtual_20_9"
+            ? 2480
+            : prefs.display_mode === "virtual_custom"
+              ? prefs.custom_width
+              : primaryDisp?.width || 2560;
+        const reqHeight =
+          prefs.display_mode === "virtual_20_9"
+            ? 1116
+            : prefs.display_mode === "virtual_custom"
+              ? prefs.custom_height
+              : primaryDisp?.height || 1600;
+
+        const prepared = await client.prepareRemoteSession({
+          device_id: device.device_id,
+          display_mode: prefs.display_mode,
+          width: reqWidth,
+          height: reqHeight,
+          fps: prefs.fps,
+          bitrate_kbps: bitrateKbps,
+          transport: effectiveTransport,
+        });
+
+        const lanEp = prepared.lan_endpoints?.[0];
+        const relayEp = prepared.relay_endpoints?.[0];
+        const hostAddress =
+          effectiveTransport === "relay_443"
+            ? relayEp?.host || lanEp?.host || device.lan_hosts?.[0] || ""
+            : lanEp?.host || device.lan_hosts?.[0] || relayEp?.host || "";
+
+        const launchRes = launchAndroidRemoteSession({
+          device_id: device.device_id,
+          device_name: prepared.host_name || device.name,
+          host_address: hostAddress,
+          https_port: prepared.apollo_https_port || lanEp?.https_port || 47984,
+          http_port: prepared.apollo_http_port || lanEp?.http_port || 47989,
+          session_id: prepared.session_id,
+          ticket: prepared.ticket,
+          transport: effectiveTransport,
+          display_mode: prepared.display_mode || prefs.display_mode,
+          width: prepared.width || reqWidth,
+          height: prepared.height || reqHeight,
+          fps: prepared.fps || prefs.fps,
+          bitrate_kbps: prepared.bitrate_kbps || bitrateKbps,
+          prefer_hevc: prefs.prefer_hevc,
+          audio_enabled: prefs.audio_enabled,
+          view_only: override?.viewOnly ?? prefs.view_only,
+          touch_mode: prefs.touch_mode,
+          virtual_mouse_enabled: prefs.virtual_mouse_enabled,
+          clipboard_auto_sync: prefs.clipboard_auto_sync,
+          rail_dock: prefs.rail_dock,
+          relay_host: relayEp?.host || "",
+          relay_port: relayEp?.https_port || 443,
+          relay_sni: relayEp?.sni || "catremote-v1.internal",
+        });
+        if (!launchRes.ok && launchRes.error) {
+          setRemoteError(launchRes.error);
+        }
+        const refreshed = await client.fetchRemoteDevices();
+        if (refreshed.supported) setRemoteDevices(refreshed.devices);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || "建立远控会话失败");
+        setRemoteError(
+          /404|NOT_FOUND/i.test(msg)
+            ? "底座远控控制面正在上线中，待底座热切完成后即可一键进入高刷桌面"
+            : msg
+        );
+      } finally {
+        setRemoteBusy(false);
+      }
+    },
+    []
+  );
+
+  const handleStopRemoteSession = useCallback(async (device: RemoteDeviceCard) => {
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    setRemoteBusy(true);
+    setRemoteError(null);
+    try {
+      await client.stopRemoteSession({
+        session_id: device.active_session?.session_id,
+        immediate: true,
+      });
+      const refreshed = await client.fetchRemoteDevices();
+      if (refreshed.supported) setRemoteDevices(refreshed.devices);
+    } finally {
+      setRemoteBusy(false);
+    }
+  }, []);
+
   // Refresh live backend storage stats when opening Settings or Appearance so transfer/cache quotas are always up-to-date
   useEffect(() => {
     if (activeTab !== "settings" && activeTab !== "appearance") return;
@@ -2961,10 +3098,23 @@ export function App() {
             <DevicesPage
               connected={connected}
               status={gatewayStatus}
+              remoteDevices={remoteDevices}
+              remoteBusy={remoteBusy}
+              remoteError={remoteError}
+              resolveWallpaperUrl={(dev) => clientRef.current?.buildRemoteWallpaperUrl(dev) || null}
+              onLaunchRemoteDesktop={handleLaunchRemoteDesktop}
+              onStopRemoteSession={handleStopRemoteSession}
+              onOpenTransferAssistant={() => {
+                setSelectedEntityId(TRANSFER_ENTITY_ID);
+                setActiveTab("messages");
+                setMobileInChat(true);
+              }}
               onSyncNow={async () => {
                 if (clientRef.current) {
                   await clientRef.current.triggerSync();
                   await refreshDirectoryAndStatus(clientRef.current, true);
+                  const r = await clientRef.current.fetchRemoteDevices();
+                  if (r.supported) setRemoteDevices(r.devices);
                 }
               }}
             />

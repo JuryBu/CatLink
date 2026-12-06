@@ -16,6 +16,7 @@ android/.gradle/
 android/build/
 android/app/build/
 android/app/src/main/assets/web/
+android/app/src/moonlight/
 android/local.properties
 *.apk
 *.aab

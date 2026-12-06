@@ -1,0 +1,474 @@
+import { useState } from "react";
+import {
+  ArrowLeft,
+  Check,
+  Cpu,
+  Eye,
+  FolderSync,
+  Gauge,
+  Monitor,
+  Play,
+  Sliders,
+  Smartphone,
+  Square,
+  Volume2,
+  VolumeX,
+  Wifi,
+} from "lucide-react";
+import type {
+  RemoteDeviceCard,
+  RemoteDisplayMode,
+  RemoteQualityPreset,
+  RemoteRailDockPref,
+  RemoteSessionPrefs,
+} from "../api/remoteTypes";
+import {
+  QUALITY_PRESET_META,
+  REMOTE_ALLOWED_FPS,
+  estimateBandwidthMbPerMin,
+  resolveEffectiveBitrateKbps,
+} from "../utils/remotePrefs";
+
+interface DeviceDetailPanelProps {
+  device: RemoteDeviceCard;
+  prefs: RemoteSessionPrefs;
+  busy?: boolean;
+  error?: string | null;
+  wallpaperSrc?: string | null;
+  onBack: () => void;
+  onChangePrefs: (patch: Partial<RemoteSessionPrefs>) => void;
+  onLaunchDesktop: (device: RemoteDeviceCard, override?: { viewOnly?: boolean }) => Promise<void> | void;
+  onStopSession?: (device: RemoteDeviceCard) => Promise<void> | void;
+  onOpenTransferAssistant?: () => void;
+}
+
+const RAIL_DOCK_LABELS: Array<{ id: RemoteRailDockPref; label: string }> = [
+  { id: "auto_opposite", label: "自动避开三大键" },
+  { id: "left", label: "停靠左侧" },
+  { id: "right", label: "停靠右侧" },
+  { id: "top", label: "停靠顶部" },
+  { id: "floating", label: "悬浮球" },
+];
+
+const DISPLAY_MODE_OPTIONS: Array<{ id: RemoteDisplayMode; title: string; desc: string }> = [
+  { id: "primary", title: "跟随电脑主屏", desc: "与电脑所见一致，支持双指放大" },
+  { id: "virtual_20_9", title: "20:9 无黑边虚拟屏", desc: "贴合手机宽屏比例，退出自动回收" },
+  { id: "virtual_custom", title: "自定义分辨率", desc: "按设定宽高创建独立画面" },
+];
+
+export function DeviceDetailPanel({
+  device,
+  prefs,
+  busy = false,
+  error = null,
+  wallpaperSrc = null,
+  onBack,
+  onChangePrefs,
+  onLaunchDesktop,
+  onStopSession,
+  onOpenTransferAssistant,
+}: DeviceDetailPanelProps) {
+  const [showSettings, setShowSettings] = useState(false);
+
+  const primaryDisplay = device.displays?.find((d) => d.primary) || device.displays?.[0];
+  const effectiveLanKbps = resolveEffectiveBitrateKbps(prefs, "lan");
+  const effective5gKbps = resolveEffectiveBitrateKbps(prefs, "relay_443");
+  const estMbPerMin5g = estimateBandwidthMbPerMin(effective5gKbps);
+  const encodersText =
+    device.gpu_encoders && device.gpu_encoders.length > 0
+      ? device.gpu_encoders.join(" / ")
+      : device.gpu_name || "硬件零拷贝编码就绪";
+
+  return (
+    <div className="max-w-3xl mx-auto space-y-4">
+      {/* Top Bar */}
+      <div className="glass-panel rounded-[24px] px-4 py-3 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="glass-chrome spring-btn w-9 h-9 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+            title="返回设备列表"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+                style={{
+                  background: device.online ? "rgba(18, 184, 134, 0.18)" : "rgba(148, 163, 184, 0.2)",
+                  color: device.online ? "var(--ok)" : "var(--text-secondary)",
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: device.online ? "var(--ok)" : "var(--text-secondary)" }}
+                />
+                {device.online ? "在线" : "离线"}
+              </span>
+              <h2 className="text-[15.5px] font-bold truncate">{device.name}</h2>
+            </div>
+            <p className="text-[11.5px] truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
+              {primaryDisplay
+                ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
+                : "自适应高刷桌面"}{" "}
+              · {encodersText}
+            </p>
+          </div>
+        </div>
+
+        {(device.apollo_running || device.active_session) && onStopSession ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onStopSession(device)}
+            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0"
+            style={{ color: "var(--danger)" }}
+            title="结束当前远控并回收显卡与虚拟屏"
+          >
+            <Square className="w-3 h-3 fill-current" />
+            <span>停止并释显存</span>
+          </button>
+        ) : null}
+      </div>
+
+      {/* Hero Wallpaper Preview Card */}
+      <section className="glass-panel rounded-[26px] overflow-hidden">
+        <div
+          className="relative w-full aspect-[16/9] max-h-[260px] flex flex-col items-center justify-center overflow-hidden"
+          style={{
+            background: wallpaperSrc
+              ? `url("${wallpaperSrc}") center/cover no-repeat`
+              : "linear-gradient(135deg, rgba(56,189,248,0.28) 0%, rgba(99,102,241,0.34) 55%, rgba(236,72,153,0.24) 100%)",
+          }}
+        >
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                "linear-gradient(180deg, rgba(10,14,24,0.12) 0%, rgba(10,14,24,0.48) 100%)",
+            }}
+          />
+
+          <div className="relative z-10 flex flex-col items-center gap-2.5 px-4 text-center">
+            <button
+              type="button"
+              disabled={!device.online || busy}
+              onClick={() => void onLaunchDesktop(device, { viewOnly: false })}
+              className="spring-btn px-6 py-2.5 rounded-full text-[14.5px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-55 disabled:cursor-not-allowed"
+              style={{
+                background: "var(--accent)",
+                color: "#ffffff",
+              }}
+            >
+              <Play className="w-4 h-4 fill-current" />
+              <span>{busy ? "正在唤醒并建立高刷通道..." : "进入桌面"}</span>
+            </button>
+            <div
+              className="px-3 py-1 rounded-full text-[11px] font-medium backdrop-blur-md"
+              style={{
+                background: "rgba(15, 23, 42, 0.56)",
+                color: "#f8fafc",
+              }}
+            >
+              {prefs.fps} 帧 ·{" "}
+              {prefs.quality_preset === "custom"
+                ? `${Math.round(effectiveLanKbps / 1000)}M`
+                : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`}{" "}
+              · 全解锁零会员墙
+            </div>
+          </div>
+        </div>
+
+        {/* 4 Quick Action Tiles (inspired by clean desktop card, tailored to CatLink) */}
+        <div
+          className="grid grid-cols-4 gap-1 p-3"
+          style={{ borderTop: "1px solid var(--border-subtle)" }}
+        >
+          <button
+            type="button"
+            onClick={() => onOpenTransferAssistant?.()}
+            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors"
+          >
+            <FolderSync className="w-4.5 h-4.5" style={{ color: "var(--accent)" }} />
+            <span className="text-[11.5px] font-medium">文件传输</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!device.online || busy}
+            onClick={() => void onLaunchDesktop(device, { viewOnly: true })}
+            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors disabled:opacity-50"
+          >
+            <Eye className="w-4.5 h-4.5" style={{ color: "var(--ok)" }} />
+            <span className="text-[11.5px] font-medium">仅观看</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChangePrefs({ audio_enabled: !prefs.audio_enabled })}
+            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors"
+          >
+            {prefs.audio_enabled ? (
+              <Volume2 className="w-4.5 h-4.5" style={{ color: "var(--accent)" }} />
+            ) : (
+              <VolumeX className="w-4.5 h-4.5 opacity-60" />
+            )}
+            <span className="text-[11.5px] font-medium">
+              {prefs.audio_enabled ? "声音已开" : "声音已关"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer transition-colors"
+            style={{
+              background: showSettings ? "var(--accent-soft)" : undefined,
+            }}
+          >
+            <Sliders className="w-4.5 h-4.5" style={{ color: "var(--accent)" }} />
+            <span className="text-[11.5px] font-medium">画质与操控</span>
+          </button>
+        </div>
+      </section>
+
+      {error ? (
+        <div
+          className="rounded-2xl px-4 py-2.5 text-[12px]"
+          style={{
+            background: "rgba(229, 72, 77, 0.16)",
+            color: "var(--danger)",
+            border: "1px solid rgba(229, 72, 77, 0.35)",
+          }}
+        >
+          {error}
+        </div>
+      ) : null}
+
+      {/* Expandable Quality, Display & Anti-Misclick Preferences */}
+      <section className="glass-panel rounded-[24px] p-4 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[13.5px] font-bold flex items-center gap-1.5">
+            <Gauge className="w-4 h-4" style={{ color: "var(--accent)" }} />
+            <span>帧率、原画码率与操控偏好（全免费解锁）</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className="text-[11.5px] cursor-pointer"
+            style={{ color: "var(--accent)" }}
+          >
+            {showSettings ? "收起" : "展开全部"}
+          </button>
+        </div>
+
+        {/* FPS selector */}
+        <div className="space-y-1.5">
+          <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+            目标帧率（硬件零拷贝直出）
+          </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            {REMOTE_ALLOWED_FPS.map((fps) => {
+              const active = prefs.fps === fps;
+              return (
+                <button
+                  key={fps}
+                  type="button"
+                  onClick={() => onChangePrefs({ fps })}
+                  className="spring-btn py-2 rounded-xl text-[12px] font-semibold cursor-pointer"
+                  style={{
+                    background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
+                    color: active ? "#ffffff" : "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {fps} 帧
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Quality preset */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+            <span>画质与码率</span>
+            <span>5G 中继预估约 {estMbPerMin5g} MB/分钟（双云零额外流量费）</span>
+          </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            {(Object.keys(QUALITY_PRESET_META) as RemoteQualityPreset[]).map((preset) => {
+              const meta = QUALITY_PRESET_META[preset];
+              const active = prefs.quality_preset === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => onChangePrefs({ quality_preset: preset })}
+                  className="spring-btn py-1.5 px-1 rounded-xl text-center cursor-pointer"
+                  style={{
+                    background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
+                    color: active ? "#ffffff" : "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div className="text-[12px] font-semibold">{meta.label}</div>
+                  <div className="text-[10px] opacity-80">{meta.badge}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {prefs.quality_preset === "custom" ? (
+            <div className="pt-1 space-y-1">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span style={{ color: "var(--text-secondary)" }}>局域网自定义码率</span>
+                <span className="font-semibold tabular-nums">
+                  {Math.round(prefs.custom_bitrate_kbps / 1000)} Mbps
+                </span>
+              </div>
+              <input
+                type="range"
+                min={4000}
+                max={80000}
+                step={2000}
+                value={prefs.custom_bitrate_kbps}
+                onChange={(e) => onChangePrefs({ custom_bitrate_kbps: Number(e.target.value) })}
+                className="w-full accent-[var(--accent)]"
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {showSettings ? (
+          <div className="space-y-3.5 pt-2" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+            {/* Display mode */}
+            <div className="space-y-1.5">
+              <div className="text-[11.5px] flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
+                <Monitor className="w-3.5 h-3.5" />
+                <span>画面比例模式</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {DISPLAY_MODE_OPTIONS.map((opt) => {
+                  const active = prefs.display_mode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onChangePrefs({ display_mode: opt.id })}
+                      className="spring-btn p-2.5 rounded-2xl text-left cursor-pointer"
+                      style={{
+                        background: active ? "var(--accent-soft)" : "rgba(var(--surface-rgb), 0.42)",
+                        border: active ? "1px solid var(--accent)" : "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="text-[12px] font-semibold flex items-center justify-between">
+                        <span>{opt.title}</span>
+                        {active ? <Check className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} /> : null}
+                      </div>
+                      <div className="text-[10.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                        {opt.desc}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Anti-misclick rail dock */}
+            <div className="space-y-1.5">
+              <div className="text-[11.5px] flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>横屏工具条防误触停靠位置（默认自动躲开手机三大键）</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {RAIL_DOCK_LABELS.map((item) => {
+                  const active = prefs.rail_dock === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onChangePrefs({ rail_dock: item.id })}
+                      className="spring-btn px-2.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer"
+                      style={{
+                        background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
+                        color: active ? "#ffffff" : "var(--text-primary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Control toggles */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label
+                className="p-2.5 rounded-2xl flex items-center justify-between gap-2 cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.42)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div>
+                  <div className="text-[12px] font-semibold">0 误差绝对虚拟鼠标</div>
+                  <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                    尖端直接对齐电脑真光标，告别位置偏移
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.virtual_mouse_enabled}
+                  onChange={(e) => onChangePrefs({ virtual_mouse_enabled: e.target.checked })}
+                  className="accent-[var(--accent)] w-4 h-4"
+                />
+              </label>
+
+              <label
+                className="p-2.5 rounded-2xl flex items-center justify-between gap-2 cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.42)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div>
+                  <div className="text-[12px] font-semibold">双向剪贴板秒同步</div>
+                  <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                    手机/电脑复制内容互通，支持拖选气泡
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.clipboard_auto_sync}
+                  onChange={(e) => onChangePrefs({ clipboard_auto_sync: e.target.checked })}
+                  className="accent-[var(--accent)] w-4 h-4"
+                />
+              </label>
+            </div>
+
+            {/* Hardware & Network quick summary */}
+            <div
+              className="p-3 rounded-2xl flex flex-wrap items-center gap-3 text-[11px]"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.35)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span className="inline-flex items-center gap-1">
+                <Cpu className="w-3.5 h-3.5" />
+                {device.gpu_name || "自动硬件编码"}
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <Wifi className="w-3.5 h-3.5" />
+                在家局域网直连 · 出门 5G 零 VPN 穿透 + 双云 443 兜底
+              </span>
+            </div>
+          </div>
+        ) : null}
+      </section>
+    </div>
+  );
+}

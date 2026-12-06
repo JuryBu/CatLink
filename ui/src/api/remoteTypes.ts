@@ -1,0 +1,112 @@
+export type RemoteDisplayMode = "primary" | "virtual_20_9" | "virtual_custom";
+export type RemoteTouchMode = "direct" | "trackpad";
+export type RemoteQualityPreset = "auto" | "hd_8m" | "uhd_14m" | "raw_30m" | "custom";
+export type RemoteTransportKind = "auto" | "lan" | "p2p" | "relay_443";
+export type RemoteRailDockPref = "auto_opposite" | "left" | "right" | "top" | "floating";
+
+export interface RemoteDisplayInfo {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  refresh_hz: number;
+  primary?: boolean;
+  scale_percent?: number;
+  virtual?: boolean;
+}
+
+export interface RemoteActiveSessionSummary {
+  session_id: string;
+  started_at_ms: number;
+  client_name?: string;
+  display_mode?: RemoteDisplayMode;
+  transport?: RemoteTransportKind;
+}
+
+export interface RemoteDeviceCard {
+  device_id: string;
+  machine_id: string;
+  name: string;
+  platform?: "windows" | "linux" | "macos" | string;
+  online: boolean;
+  apollo_installed?: boolean;
+  apollo_running?: boolean;
+  apollo_https_port?: number;
+  apollo_http_port?: number;
+  paired?: boolean;
+  gpu_name?: string;
+  gpu_encoders?: string[];
+  displays?: RemoteDisplayInfo[];
+  active_session?: RemoteActiveSessionSummary | null;
+  wallpaper_etag?: string | null;
+  wallpaper_url?: string | null;
+  wallpaper_b64?: string | null;
+  lan_hosts?: string[];
+  rtt_ms?: number | null;
+  last_seen_ms?: number | null;
+}
+
+export interface RemotePrepareRequest {
+  device_id?: string;
+  display_mode: RemoteDisplayMode;
+  width?: number;
+  height?: number;
+  fps: number;
+  bitrate_kbps: number;
+  client_uuid?: string;
+  client_name?: string;
+  pin?: string;
+  transport?: RemoteTransportKind;
+}
+
+export interface RemoteEndpointInfo {
+  host: string;
+  http_port: number;
+  https_port: number;
+  sni?: string;
+  node_id?: string;
+}
+
+export interface RemotePrepareResponse {
+  session_id: string;
+  ticket: string;
+  device_id: string;
+  host_name: string;
+  apollo_http_port: number;
+  apollo_https_port: number;
+  paired: boolean;
+  pin_accepted?: boolean;
+  display_mode: RemoteDisplayMode;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  clipboard_supported?: boolean;
+  lan_endpoints?: RemoteEndpointInfo[];
+  relay_endpoints?: RemoteEndpointInfo[];
+}
+
+export interface RemoteClipboardPayload {
+  text: string;
+  sha256?: string;
+  seq?: number;
+  origin_device_id?: string;
+  updated_at_ms?: number;
+}
+
+export interface RemoteSessionPrefs {
+  fps: 30 | 60 | 90 | 120 | 144;
+  quality_preset: RemoteQualityPreset;
+  custom_bitrate_kbps: number;
+  display_mode: RemoteDisplayMode;
+  custom_width: number;
+  custom_height: number;
+  touch_mode: RemoteTouchMode;
+  virtual_mouse_enabled: boolean;
+  view_only: boolean;
+  audio_enabled: boolean;
+  prefer_hevc: boolean;
+  clipboard_auto_sync: boolean;
+  rail_dock: RemoteRailDockPref;
+  transport_pref: RemoteTransportKind;
+}
