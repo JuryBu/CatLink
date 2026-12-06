@@ -49,6 +49,7 @@ class RelayPushService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var activeNetworkHandle: Long = 0L
     @Volatile private var lastLanLabel: String = ""
+    @Volatile private var lastGoodLanUrl: String = ""
     @Volatile private var lastCloud5gLabel: String = ""
     @Volatile private var lastOfflineReason: String = "已启动 · 等待连线"
     @Volatile private var lastTransitionKey: String = ""
@@ -91,7 +92,8 @@ class RelayPushService : Service() {
                 mainHandler.removeCallbacks(pauseCloud5gRunnable)
                 clearClientCache()
                 activeEndpointIndex = 0
-                backoffMs = 1000L
+                lastGoodLanUrl = ""
+                backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                 closeActiveWs()
                 stopCloud5g()
                 lastOfflineReason = "正在加载新配置..."
@@ -225,6 +227,20 @@ class RelayPushService : Service() {
     private fun onAppForegroundChanged(foreground: Boolean) {
         val powerSave = !foreground
         cloud5gTransport?.setPowerSaveMode(powerSave)
+        if (foreground && !isDestroyedFlag && !lanWsConnected && !cloud5gConnected) {
+            mainHandler.post {
+                if (isDestroyedFlag || lanWsConnected || cloud5gConnected) return@post
+                if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                    probeInitialNetworkState()
+                }
+                if (!CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                    backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
+                    activeEndpointIndex = 0
+                    cloud5gTransport?.forceReconnect("app_foreground")
+                    reconnectSoon(120L)
+                }
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -455,8 +471,16 @@ class RelayPushService : Service() {
         return cfg.endpoints[idx]
     }
 
+    private fun orderedHttpEndpoints(cfg: ConnectionConfig = store.loadConnectionConfig()): List<RelayEndpoint> {
+        return CatLinkNativeHelpers.prioritizePreferredEndpoint(
+            endpoints = cfg.httpEndpoints(),
+            preferredUrl = lastGoodLanUrl,
+            urlSelector = { it.url },
+        )
+    }
+
     private fun currentHttpEndpoint(): RelayEndpoint? {
-        val list = store.loadConnectionConfig().httpEndpoints()
+        val list = orderedHttpEndpoints()
         if (list.isEmpty()) return null
         return list[activeEndpointIndex % list.size]
     }
@@ -738,7 +762,9 @@ class RelayPushService : Service() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (activeWs !== webSocket) return
                     lanWsConnected = true
-                    backoffMs = 1000L
+                    backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
+                    lastGoodLanUrl = ep.url
+                    activeEndpointIndex = 0
                     val label = ep.label.ifBlank { "双云阵列" }
                     lastLanLabel = label
                     CatLinkDiagLogger.log("INFO", "LanWS", "Connected label=$label")
@@ -815,7 +841,7 @@ class RelayPushService : Service() {
             }
             return
         }
-        val httpList = cfg.httpEndpoints()
+        val httpList = orderedHttpEndpoints(cfg)
         if (httpList.size > 1) {
             activeEndpointIndex = (activeEndpointIndex + 1) % httpList.size
         }
@@ -829,40 +855,43 @@ class RelayPushService : Service() {
             dispatchEventToUi(buildNativeStatusEventJson())
         }
         val delay = backoffMs
-        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+        backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(backoffMs, !isAppForeground)
         reconnectSoon(delay)
     }
 
     private fun maybeNotifyIncoming(rawJson: String) {
-        if (CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(isAppForeground, realtimeListeners.isNotEmpty())) {
-            return
-        }
-        val cfg = store.loadConnectionConfig()
-        if (!cfg.notificationsEnabled) return
         try {
             val root = JSONObject(rawJson)
             val evType = root.optString("type")
-            if (evType == "read_sync") {
-                val data = root.optJSONObject("data") ?: return
-                val rawEid = data.optString("entity_id", "")
-                val eid = if (rawEid == "P_owner") "owner:inbox" else rawEid
-                if (eid.isNotEmpty()) {
-                    clearNotificationsForEntity(this, eid)
+            // Control events must ALWAYS be processed regardless of foreground state or notification preferences
+            if (CatLinkNativeHelpers.isControlRealtimeEvent(evType)) {
+                if (evType == "read_sync") {
+                    val data = root.optJSONObject("data") ?: return
+                    val rawEid = data.optString("entity_id", "")
+                    val eid = if (rawEid == "P_owner") "owner:inbox" else rawEid
+                    if (eid.isNotEmpty()) {
+                        clearNotificationsForEntity(this, eid)
+                    }
+                    return
                 }
+                if (evType == "request_client_logs") {
+                    if (!isAppForeground) {
+                        val data = root.optJSONObject("data")
+                        handleRemoteDiagnosticFetchInBackground(
+                            requestId = data?.optString("request_id", "").orEmpty(),
+                            targetDeviceId = data?.optString("target_device_id", "").orEmpty(),
+                            targetPlatform = data?.optString("target_platform", "").orEmpty(),
+                            reason = data?.optString("reason", "").orEmpty(),
+                        )
+                    }
+                    return
+                }
+            }
+            if (CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(isAppForeground, realtimeListeners.isNotEmpty())) {
                 return
             }
-            if (evType == "request_client_logs") {
-                if (!isAppForeground) {
-                    val data = root.optJSONObject("data")
-                    handleRemoteDiagnosticFetchInBackground(
-                        requestId = data?.optString("request_id", "").orEmpty(),
-                        targetDeviceId = data?.optString("target_device_id", "").orEmpty(),
-                        targetPlatform = data?.optString("target_platform", "").orEmpty(),
-                        reason = data?.optString("reason", "").orEmpty(),
-                    )
-                }
-                return
-            }
+            val cfg = store.loadConnectionConfig()
+            if (!cfg.notificationsEnabled) return
             if (evType != "message" && evType != "owner_notification") return
             val data = root.optJSONObject("data") ?: return
             val originKind = data.optString("origin_kind", "")

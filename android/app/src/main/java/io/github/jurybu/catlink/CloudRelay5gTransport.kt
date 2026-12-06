@@ -1453,7 +1453,7 @@ class CloudRelay5gTransport(
                         backoffMs = INITIAL_BACKOFF_MS
                         continue
                     }
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                    backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(backoffMs, backgroundPowerSave)
                 } finally {
                     closeSocketInstance(currentSock)
                 }

@@ -50,6 +50,10 @@ object CatLinkNativeHelpers {
     const val CLOUD_5G_BACKGROUND_PONG_TIMEOUT_MS = 135_000L
     const val CLOUD_5G_BACKGROUND_READ_IDLE_TIMEOUT_MS = 135_000
 
+    const val RECONNECT_BACKOFF_MIN_MS = 1_000L
+    const val RECONNECT_BACKOFF_MAX_FOREGROUND_MS = 30_000L
+    const val RECONNECT_BACKOFF_MAX_BACKGROUND_MS = 180_000L
+
     private val PAIRING_URI_REGEX = Regex(
         "^catlink://(?:pair|p2)(?:$|[/#?].*)$",
         RegexOption.IGNORE_CASE,
@@ -152,6 +156,53 @@ object CatLinkNativeHelpers {
         isAppForeground: Boolean,
         hasRealtimeListeners: Boolean,
     ): Boolean = isAppForeground && hasRealtimeListeners
+
+    fun computeReconnectBackoffMs(
+        currentBackoffMs: Long,
+        backgroundPowerSave: Boolean,
+    ): Long {
+        val safeCurrent = currentBackoffMs.coerceAtLeast(RECONNECT_BACKOFF_MIN_MS)
+        val cap = if (backgroundPowerSave) {
+            RECONNECT_BACKOFF_MAX_BACKGROUND_MS
+        } else {
+            RECONNECT_BACKOFF_MAX_FOREGROUND_MS
+        }
+        val doubled = if (safeCurrent > cap / 2L) cap else safeCurrent * 2L
+        return doubled.coerceAtMost(cap)
+    }
+
+    fun shouldSkipBackgroundJsEvent(
+        isAppForeground: Boolean,
+        rawJson: String,
+    ): Boolean {
+        if (isAppForeground || rawJson.isBlank()) return false
+        return try {
+            val evType = JSONObject(rawJson).optString("type", "")
+            evType == "native_status"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun <T> prioritizePreferredEndpoint(
+        endpoints: List<T>,
+        preferredUrl: String?,
+        urlSelector: (T) -> String,
+    ): List<T> {
+        val target = preferredUrl?.trim().orEmpty()
+        if (target.isEmpty() || endpoints.size <= 1) return endpoints
+        val matchIdx = endpoints.indexOfFirst { urlSelector(it).trim() == target }
+        if (matchIdx <= 0) return endpoints
+        val out = ArrayList<T>(endpoints.size)
+        out.add(endpoints[matchIdx])
+        for (i in endpoints.indices) {
+            if (i != matchIdx) out.add(endpoints[i])
+        }
+        return out
+    }
+
+    fun isControlRealtimeEvent(eventType: String?): Boolean =
+        eventType == "read_sync" || eventType == "request_client_logs"
 
     fun isLoopbackHost(host: String?): Boolean {
         val h = host?.trim()?.lowercase(Locale.ROOT).orEmpty()

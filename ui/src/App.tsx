@@ -269,6 +269,8 @@ export function App() {
   const lastForegroundSyncRef = useRef(0);
   const lastRemoteDiagPushRef = useRef(0);
   const connectedRef = useRef(false);
+  const connectionDetailRef = useRef(connectionDetail);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const autoCrashUploadedRef = useRef(false);
   const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
   const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null; deadlineMs: number }>>(
@@ -287,6 +289,7 @@ export function App() {
   updateCheckResultRef.current = updateCheckResult;
   updateProgressRef.current = updateProgress;
   connectedRef.current = connected;
+  connectionDetailRef.current = connectionDetail;
 
   // Install global frontend error hooks once and confirm Android Web OTA boot health
   useEffect(() => {
@@ -1060,72 +1063,86 @@ export function App() {
   const refreshDirectoryAndStatus = useCallback(
     async (client: CatLinkGatewayClient, forceDirRefresh = false) => {
       if (!client.hasCredentials()) return;
-      try {
-        const [st, dir, storage, syncRes] = await Promise.all([
-          client.fetchStatus().catch(async (err) => {
-            if (
-              detectPlatform() === "tauri" &&
-              !bootstrapRetriedRef.current &&
-              err instanceof Error &&
-              /401|UNAUTH/i.test(err.message)
-            ) {
-              bootstrapRetriedRef.current = true;
-              const boot = await readLocalGatewayBootstrap();
+      if (!forceDirRefresh && refreshInFlightRef.current) {
+        return refreshInFlightRef.current;
+      }
+      let task: Promise<void> | null = null;
+      task = (async () => {
+        try {
+          const [st, dir, storage, syncRes] = await Promise.all([
+            client.fetchStatus().catch(async (err) => {
               if (
-                boot.found &&
-                boot.gateway_url &&
-                boot.auth_token &&
-                boot.auth_token !== connectionRef.current.auth_token
+                detectPlatform() === "tauri" &&
+                !bootstrapRetriedRef.current &&
+                err instanceof Error &&
+                /401|UNAUTH/i.test(err.message)
               ) {
-                const refreshedConn: ConnectionProfile = {
-                  ...connectionRef.current,
-                  endpoints: [{ url: boot.gateway_url, label: "本机网关" }],
-                  auth_token: boot.auth_token,
-                };
-                setConnection(refreshedConn);
-                void saveStoredState({
-                  connection: refreshedConn,
-                  personalization: personalizationRef.current,
-                });
+                bootstrapRetriedRef.current = true;
+                const boot = await readLocalGatewayBootstrap();
+                if (
+                  boot.found &&
+                  boot.gateway_url &&
+                  boot.auth_token &&
+                  boot.auth_token !== connectionRef.current.auth_token
+                ) {
+                  const refreshedConn: ConnectionProfile = {
+                    ...connectionRef.current,
+                    endpoints: [{ url: boot.gateway_url, label: "本机网关" }],
+                    auth_token: boot.auth_token,
+                  };
+                  setConnection(refreshedConn);
+                  void saveStoredState({
+                    connection: refreshedConn,
+                    personalization: personalizationRef.current,
+                  });
+                }
+              }
+              return null;
+            }),
+            client.fetchDirectory(forceDirRefresh).catch(() => []),
+            client.fetchStorageStats().catch(() => null),
+            client.fetchOwnerProfileSync().catch(() => ({ supported: false, profile: null })),
+          ]);
+          if (st) setGatewayStatus(st);
+          if (storage) setBackendStorage(storage);
+          if (syncRes.supported) {
+            setProfileSyncStatus("synced");
+            if (syncRes.profile) {
+              applyRemoteProfile(syncRes.profile);
+              if (!lastProfileSyncedAtRef.current && syncRes.profile.updated_at_ms) {
+                setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
               }
             }
-            return null;
-          }),
-          client.fetchDirectory(forceDirRefresh).catch(() => []),
-          client.fetchStorageStats().catch(() => null),
-          client.fetchOwnerProfileSync().catch(() => ({ supported: false, profile: null })),
-        ]);
-        if (st) setGatewayStatus(st);
-        if (storage) setBackendStorage(storage);
-        if (syncRes.supported) {
-          setProfileSyncStatus("synced");
-          if (syncRes.profile) {
-            applyRemoteProfile(syncRes.profile);
-            if (!lastProfileSyncedAtRef.current && syncRes.profile.updated_at_ms) {
-              setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
+          } else {
+            setProfileSyncStatus("local_only");
+          }
+          if (dir.length > 0) {
+            setEntities((prev) => {
+              const prevUnread = new Map(prev.map((e) => [e.entity_id, e.unread_count ?? 0]));
+              return dir.map((item) => ({
+                ...item,
+                unread_count:
+                  item.entity_id === TRANSFER_ENTITY_ID
+                    ? 0
+                    : item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
+              }));
+            });
+            if (!selectedEntityRef.current && dir[0]) {
+              setSelectedEntityId(dir[0].entity_id);
             }
           }
-        } else {
-          setProfileSyncStatus("local_only");
-        }
-        if (dir.length > 0) {
-          setEntities((prev) => {
-            const prevUnread = new Map(prev.map((e) => [e.entity_id, e.unread_count ?? 0]));
-            return dir.map((item) => ({
-              ...item,
-              unread_count:
-                item.entity_id === TRANSFER_ENTITY_ID
-                  ? 0
-                  : item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
-            }));
-          });
-          if (!selectedEntityRef.current && dir[0]) {
-            setSelectedEntityId(dir[0].entity_id);
+        } catch {
+          // ignore transient error
+        } finally {
+          if (refreshInFlightRef.current === task) {
+            refreshInFlightRef.current = null;
           }
         }
-      } catch {
-        // ignore transient error
+      })();
+      if (!forceDirRefresh) {
+        refreshInFlightRef.current = task;
       }
+      return task;
     },
     [applyRemoteProfile]
   );
@@ -1275,6 +1292,8 @@ export function App() {
         if (maxCursor > 0 && isActivelyViewingEntity(entityId)) {
           void client.markRead(entityId, maxCursor);
         }
+      } catch {
+        // Ignore transient offline/timeout errors so reconnect bursts do not emit unhandled rejections
       } finally {
         if (beforeCursor !== undefined) setLoadingMore(false);
       }
@@ -1343,7 +1362,7 @@ export function App() {
         logs: combinedLogs || "(empty diagnostic buffer)",
         extra: {
           connected: connectedRef.current,
-          connection_detail: connectionDetail,
+          connection_detail: connectionDetailRef.current,
           endpoint_count: endpointSummary.length,
           endpoints_summary: endpointSummary,
           native_connection_state: nativeReport?.connection_state || null,
@@ -1366,7 +1385,7 @@ export function App() {
         message: res.error || "诊断日志上传失败，请稍后重试",
       };
     },
-    [connectionDetail]
+    []
   );
 
   // Manage gateway client lifecycle & realtime WebSocket events
@@ -1739,9 +1758,11 @@ export function App() {
         }
       } else if (ev.type === "app_resumed") {
         triggerSilentUpdateCheckIfDue(120_000);
-        const curEid = selectedEntityRef.current;
-        if (curEid) {
-          void loadMessagesForEntity(curEid);
+        if (connectedRef.current) {
+          const curEid = selectedEntityRef.current;
+          if (curEid) {
+            void loadMessagesForEntity(curEid);
+          }
         }
       } else if (ev.type === "request_client_logs") {
         const d = (ev.data || {}) as {
@@ -1822,6 +1843,8 @@ export function App() {
       if (!connectedRef.current) {
         appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
         client.forceReconnect("foreground_resume");
+        triggerSilentUpdateCheckIfDue(120_000);
+        return;
       }
       void refreshDirectoryAndStatus(client);
       const curEid = selectedEntityRef.current;
@@ -1911,9 +1934,12 @@ export function App() {
     if (activeTab !== "settings" && activeTab !== "appearance") return;
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
-    void client.fetchStorageStats().then((st) => {
-      if (st) setBackendStorage(st);
-    });
+    void client
+      .fetchStorageStats()
+      .then((st) => {
+        if (st) setBackendStorage(st);
+      })
+      .catch(() => null);
   }, [activeTab]);
 
   // Android hardware/gesture back button handling

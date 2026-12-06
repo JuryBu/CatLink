@@ -591,4 +591,57 @@ class CatLinkNativeHelpersTest {
             )
         )
     }
+
+    @Test
+    fun reconnectBackoffAndBackgroundJsSuppressionAndEndpointPriority() {
+        // Foreground caps at 30s; background power-save widens to 180s to avoid eBPF Doze churn
+        assertEquals(2_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(1_000L, backgroundPowerSave = false))
+        assertEquals(30_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(16_000L, backgroundPowerSave = false))
+        assertEquals(30_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(30_000L, backgroundPowerSave = false))
+        assertEquals(32_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(16_000L, backgroundPowerSave = true))
+        assertEquals(180_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(120_000L, backgroundPowerSave = true))
+        assertEquals(180_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(180_000L, backgroundPowerSave = true))
+
+        // Background native_status updates are suppressed while real messages / control events pass through
+        val statusJson = """{"type":"native_status","data":{"connected":false,"reason":"retry"}}"""
+        val msgJson = """{"type":"message","data":{"body":"hello"}}"""
+        val diagJson = """{"type":"request_client_logs","data":{"request_id":"dlog_1"}}"""
+        assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = statusJson))
+        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = true, rawJson = statusJson))
+        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = msgJson))
+        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = diagJson))
+
+        // Control events remain independent of notification toggle
+        assertTrue(CatLinkNativeHelpers.isControlRealtimeEvent("read_sync"))
+        assertTrue(CatLinkNativeHelpers.isControlRealtimeEvent("request_client_logs"))
+        assertFalse(CatLinkNativeHelpers.isControlRealtimeEvent("message"))
+
+        // Last known good LAN endpoint is hoisted to index 0 without losing fallback endpoints
+        val urls = listOf(
+            "https://198.51.100.1:19843",
+            "https://198.51.100.2:19843",
+            "https://203.0.113.10:19843",
+        )
+        val reordered = CatLinkNativeHelpers.prioritizePreferredEndpoint(
+            endpoints = urls,
+            preferredUrl = "https://203.0.113.10:19843",
+            urlSelector = { it },
+        )
+        assertEquals(
+            listOf(
+                "https://203.0.113.10:19843",
+                "https://198.51.100.1:19843",
+                "https://198.51.100.2:19843",
+            ),
+            reordered,
+        )
+        assertEquals(
+            urls,
+            CatLinkNativeHelpers.prioritizePreferredEndpoint(
+                endpoints = urls,
+                preferredUrl = "https://192.0.2.99:19843",
+                urlSelector = { it },
+            ),
+        )
+    }
 }

@@ -72,7 +72,9 @@ class MainActivity : ComponentActivity() {
     private var lastImeBottomPx: Int = -1
     private var lastEnsureServiceAtMs: Long = 0L
     private val realtimeEventListener: (String) -> Unit = { rawJson ->
-        emitToJs(rawJson)
+        if (!CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(RelayPushService.isAppForeground, rawJson)) {
+            emitToJs(rawJson)
+        }
     }
 
     private val fileChooserLauncher = registerForActivityResult(
