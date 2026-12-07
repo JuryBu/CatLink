@@ -336,7 +336,7 @@ class AttachmentFileHelpersTest {
             \section{Introduction}
             Accuracy reached 99\% on test set. % inline note
             \subsection{Core Equation}
-            $$E = mc^2$$
+            ${'$'}${'$'}E = mc^2${'$'}${'$'}
             \begin{equation}
             \mathcal{L} = \sum_i (y_i - \hat{y}_i)^2
             \end{equation}
