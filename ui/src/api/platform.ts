@@ -35,6 +35,12 @@ import {
   stripAuthTokenFromUrl,
   type AttachmentProgressEvent,
 } from "../utils/fileAttachment";
+import {
+  sanitizeSolarLocationSnapshot,
+  type RawIpGeoPayload,
+} from "../utils/solarTheme";
+
+export type { RawIpGeoPayload };
 
 interface AndroidBridge {
   getLocalBridgeBaseUrl(): string;
@@ -75,6 +81,7 @@ interface AndroidBridge {
   saveAttachmentToDownloads?(rawUrl: string, fileName: string, mimeHint: string): string;
   shareAttachment?(rawUrl: string, fileName: string, mimeHint: string): string;
   getAttachmentCacheStatusJson?(itemsJson: string): string;
+  requestIpGeoLocation?(requestId: string): boolean;
 }
 
 declare global {
@@ -173,6 +180,11 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
     ...base,
     ...raw,
     theme_schedule: { ...base.theme_schedule, ...(raw.theme_schedule || {}) },
+    theme_auto_solar:
+      typeof raw.theme_auto_solar === "boolean"
+        ? raw.theme_auto_solar
+        : DEFAULT_PERSONALIZATION.theme_auto_solar,
+    solar_location: sanitizeSolarLocationSnapshot(raw.solar_location),
     page_wallpapers:
       raw.page_wallpapers && typeof raw.page_wallpapers === "object" ? raw.page_wallpapers : {},
     entity_wallpapers: raw.entity_wallpapers && typeof raw.entity_wallpapers === "object" ? raw.entity_wallpapers : {},
@@ -1412,6 +1424,340 @@ export function subscribeAndroidAttachmentProgress(
   return () => {
     attachmentProgressListeners.delete(listener);
   };
+}
+
+interface PendingAndroidIpGeoRequest {
+  resolve: (payload: RawIpGeoPayload) => void;
+  timer: number;
+}
+
+const pendingAndroidIpGeoRequests = new Map<string, PendingAndroidIpGeoRequest>();
+let androidIpGeoRequestSeq = 0;
+let inFlightIpGeoPromise: Promise<RawIpGeoPayload> | null = null;
+
+function toFiniteCoordinate(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function makeFailedIpGeoPayload(source: string, error: string): RawIpGeoPayload {
+  return {
+    ok: false,
+    latitude: null,
+    longitude: null,
+    city: "",
+    region: "",
+    country: "",
+    source,
+    fetched_at_ms: Date.now(),
+    error,
+  };
+}
+
+function normalizeRawIpGeoPayload(raw: unknown, fallbackSource: string): RawIpGeoPayload {
+  if (!raw || typeof raw !== "object") {
+    return makeFailedIpGeoPayload(fallbackSource, "定位响应格式无效");
+  }
+  const obj = raw as Record<string, unknown>;
+  const ok = obj.ok !== false && obj.success !== false;
+  const latitude = toFiniteCoordinate(obj.latitude ?? obj.lat);
+  const longitude = toFiniteCoordinate(obj.longitude ?? obj.lon ?? obj.lng);
+  const city = typeof obj.city === "string" ? obj.city.trim() : "";
+  const region = typeof obj.region === "string" ? obj.region.trim() : "";
+  const country = typeof obj.country === "string" ? obj.country.trim() : "";
+  const source =
+    typeof obj.source === "string" && obj.source.trim().length > 0
+      ? obj.source.trim()
+      : fallbackSource;
+  const fetchedAtRaw = obj.fetched_at_ms;
+  const fetchedAtMs =
+    typeof fetchedAtRaw === "number" && Number.isFinite(fetchedAtRaw) && fetchedAtRaw > 0
+      ? Math.round(fetchedAtRaw)
+      : Date.now();
+  const error =
+    typeof obj.error === "string" && obj.error.trim().length > 0
+      ? obj.error.trim()
+      : typeof obj.message === "string" && !ok && obj.message.trim().length > 0
+        ? obj.message.trim()
+        : null;
+
+  return {
+    ok,
+    latitude,
+    longitude,
+    city,
+    region,
+    country,
+    source,
+    fetched_at_ms: fetchedAtMs,
+    error: ok ? null : error || "获取位置信息失败",
+  };
+}
+
+export function emitAndroidIpGeoFromNative(rawMsg: unknown): void {
+  let msgObj: Record<string, unknown> | null = null;
+  if (typeof rawMsg === "string") {
+    try {
+      const parsed = JSON.parse(rawMsg) as unknown;
+      if (parsed && typeof parsed === "object") {
+        msgObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return;
+    }
+  } else if (rawMsg && typeof rawMsg === "object") {
+    msgObj = rawMsg as Record<string, unknown>;
+  }
+  if (!msgObj) return;
+
+  const dataCandidate =
+    msgObj.data && typeof msgObj.data === "object"
+      ? (msgObj.data as Record<string, unknown>)
+      : msgObj;
+  const reqIdRaw = msgObj.request_id ?? dataCandidate.request_id;
+  const requestId = typeof reqIdRaw === "string" ? reqIdRaw.trim() : "";
+  const payload = normalizeRawIpGeoPayload(dataCandidate, "android_native");
+
+  if (requestId) {
+    const pending = pendingAndroidIpGeoRequests.get(requestId);
+    if (!pending) return;
+    pendingAndroidIpGeoRequests.delete(requestId);
+    window.clearTimeout(pending.timer);
+    pending.resolve(payload);
+    return;
+  }
+
+  if (pendingAndroidIpGeoRequests.size === 1) {
+    const first = pendingAndroidIpGeoRequests.entries().next().value;
+    if (first) {
+      const [onlyId, pending] = first;
+      pendingAndroidIpGeoRequests.delete(onlyId);
+      window.clearTimeout(pending.timer);
+      pending.resolve(payload);
+    }
+  }
+}
+
+function drainPendingAndroidIpGeoEvents(): void {
+  if (typeof window === "undefined") return;
+  const pending = window.__catlinkPendingEvents;
+  if (!Array.isArray(pending) || pending.length === 0) return;
+
+  const remaining: string[] = [];
+  for (const item of pending) {
+    if (typeof item === "string") {
+      try {
+        const parsed = JSON.parse(item) as { type?: unknown };
+        if (parsed && parsed.type === "ip_geo_result") {
+          emitAndroidIpGeoFromNative(parsed);
+          continue;
+        }
+      } catch {
+        // leave unparseable entries untouched for client.ts
+      }
+    }
+    remaining.push(item);
+  }
+  if (remaining.length !== pending.length) {
+    window.__catlinkPendingEvents = remaining;
+  }
+}
+
+const MAX_PENDING_NATIVE_EVENTS = 128;
+
+function preClientNativeEventBridge(rawJson: string): void {
+  try {
+    const parsed = JSON.parse(rawJson) as { type?: unknown };
+    if (parsed && parsed.type === "ip_geo_result") {
+      emitAndroidIpGeoFromNative(parsed);
+      return;
+    }
+  } catch {
+    // fall through so client.ts can handle or discard once mounted
+  }
+  if (!Array.isArray(window.__catlinkPendingEvents)) {
+    window.__catlinkPendingEvents = [];
+  }
+  window.__catlinkPendingEvents.push(rawJson);
+  if (window.__catlinkPendingEvents.length > MAX_PENDING_NATIVE_EVENTS) {
+    window.__catlinkPendingEvents.splice(
+      0,
+      window.__catlinkPendingEvents.length - MAX_PENDING_NATIVE_EVENTS
+    );
+  }
+}
+
+function ensureAndroidIpGeoEventBridge(): void {
+  if (typeof window === "undefined") return;
+  drainPendingAndroidIpGeoEvents();
+  // Install a lightweight pre-mount forwarder only if client.ts has not mounted __catlinkNativeEvent yet.
+  // Never overwrite an already-mounted handler from client.ts.
+  if (typeof window.__catlinkNativeEvent !== "function") {
+    window.__catlinkNativeEvent = preClientNativeEventBridge;
+  }
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function fetchBrowserIpGeoLocation(): Promise<RawIpGeoPayload> {
+  if (typeof fetch !== "function") {
+    return makeFailedIpGeoPayload("web", "当前运行环境不支持联网请求");
+  }
+
+  // Primary browser fallback: ipwho.is (5s timeout, strips IP field)
+  try {
+    const data = await fetchJsonWithTimeout("https://ipwho.is/", 5_000);
+    const normalized = normalizeRawIpGeoPayload(data, "ipwho.is");
+    if (
+      normalized.ok &&
+      ((normalized.latitude !== null && normalized.longitude !== null) ||
+        normalized.city ||
+        normalized.region)
+    ) {
+      return normalized;
+    }
+  } catch {
+    // fall through to secondary endpoint
+  }
+
+  // Secondary browser fallback: geojs.io (5s timeout, strips IP field)
+  try {
+    const data = await fetchJsonWithTimeout("https://get.geojs.io/v1/ip/geo.json", 5_000);
+    const normalized = normalizeRawIpGeoPayload(data, "geojs");
+    if (
+      normalized.ok &&
+      ((normalized.latitude !== null && normalized.longitude !== null) ||
+        normalized.city ||
+        normalized.region)
+    ) {
+      return normalized;
+    }
+  } catch {
+    // both browser fallbacks failed
+  }
+
+  return makeFailedIpGeoPayload("web", "暂无法获取大致位置，请检查网络连接");
+}
+
+function requestAndroidNativeIpGeoLocation(): Promise<RawIpGeoPayload | null> {
+  if (
+    typeof window === "undefined" ||
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.requestIpGeoLocation !== "function"
+  ) {
+    return Promise.resolve(null);
+  }
+
+  ensureAndroidIpGeoEventBridge();
+  const requestId = `ipgeo_${Date.now()}_${++androidIpGeoRequestSeq}`;
+
+  return new Promise<RawIpGeoPayload | null>((resolve) => {
+    const timer = window.setTimeout(() => {
+      if (pendingAndroidIpGeoRequests.delete(requestId)) {
+        resolve(makeFailedIpGeoPayload("android_native", "定位请求超时，请检查网络连接"));
+      }
+    }, 15_000);
+
+    pendingAndroidIpGeoRequests.set(requestId, {
+      resolve: (payload) => resolve(payload),
+      timer,
+    });
+
+    try {
+      const started = window.CatLinkAndroid?.requestIpGeoLocation?.(requestId);
+      if (started === false) {
+        if (pendingAndroidIpGeoRequests.delete(requestId)) {
+          window.clearTimeout(timer);
+          resolve(null);
+        }
+        return;
+      }
+      drainPendingAndroidIpGeoEvents();
+    } catch {
+      if (pendingAndroidIpGeoRequests.delete(requestId)) {
+        window.clearTimeout(timer);
+        resolve(null);
+      }
+    }
+  });
+}
+
+async function fetchIpGeoLocationImpl(): Promise<RawIpGeoPayload> {
+  const platform = detectPlatform();
+
+  if (platform === "android") {
+    const nativeResult = await requestAndroidNativeIpGeoLocation();
+    if (nativeResult !== null) {
+      return nativeResult;
+    }
+    return fetchBrowserIpGeoLocation();
+  }
+
+  if (platform === "tauri") {
+    try {
+      const raw = await new Promise<RawIpGeoPayload>((resolve, reject) => {
+        const timer = window.setTimeout(
+          () => reject(new Error("定位请求超时，请检查网络连接")),
+          15_000
+        );
+        tauriInvoke<RawIpGeoPayload>("fetch_ip_geo_location")
+          .then((res) => {
+            window.clearTimeout(timer);
+            resolve(res);
+          })
+          .catch((err) => {
+            window.clearTimeout(timer);
+            reject(err);
+          });
+      });
+      return normalizeRawIpGeoPayload(raw, "tauri_native");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "桌面端定位请求失败");
+      if (/not found|unknown command/i.test(msg)) {
+        return fetchBrowserIpGeoLocation();
+      }
+      return makeFailedIpGeoPayload("tauri_native", msg);
+    }
+  }
+
+  return fetchBrowserIpGeoLocation();
+}
+
+/**
+ * Single-flight coarse IP geolocation lookup across Android native, Tauri desktop, and Web.
+ * Concurrent callers share the same in-flight promise.
+ */
+export function fetchIpGeoLocation(): Promise<RawIpGeoPayload> {
+  if (inFlightIpGeoPromise) {
+    return inFlightIpGeoPromise;
+  }
+  const task = fetchIpGeoLocationImpl().finally(() => {
+    if (inFlightIpGeoPromise === task) {
+      inFlightIpGeoPromise = null;
+    }
+  });
+  inFlightIpGeoPromise = task;
+  return task;
 }
 
 interface BackStackEntry {

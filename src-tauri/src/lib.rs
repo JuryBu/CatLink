@@ -1,4 +1,5 @@
 mod html_preview;
+mod solar_geo;
 
 #[cfg(target_os = "windows")]
 use base64::Engine as _;
@@ -2204,6 +2205,11 @@ async fn install_desktop_update<R: Runtime>(
     result
 }
 
+#[tauri::command]
+async fn fetch_ip_geo_location() -> solar_geo::SolarGeoResult {
+    solar_geo::fetch_ip_geo_location_singleflight().await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     cleanup_stale_update_artifacts();
@@ -2323,6 +2329,7 @@ pub fn run() {
             open_attachment_with_system,
             save_attachment_to_downloads,
             fetch_https_text,
+            fetch_ip_geo_location,
             install_desktop_update,
             html_preview::register_html_preview,
             html_preview::revoke_html_preview

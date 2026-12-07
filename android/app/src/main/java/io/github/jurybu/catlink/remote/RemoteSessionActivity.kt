@@ -102,6 +102,10 @@ class RemoteSessionActivity : ComponentActivity() {
     private lateinit var rootLayout: FrameLayout
     private lateinit var videoStage: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var edgeGlowLeft: View
+    private lateinit var edgeGlowTop: View
+    private lateinit var edgeGlowRight: View
+    private lateinit var edgeGlowBottom: View
     private lateinit var topHudRow: LinearLayout
     private lateinit var statusPill: TextView
     private lateinit var zoomPill: TextView
@@ -127,6 +131,10 @@ class RemoteSessionActivity : ComponentActivity() {
     // Touch & gesture state
     private lateinit var scaleDetector: ScaleGestureDetector
     private lateinit var gestureLogic: RemoteGestureLogic
+    private lateinit var edgeAutoPanner: RemoteEdgeAutoPanner
+    private var edgeAutoPanRunning = false
+    private var lastLeftDragX = Float.NaN
+    private var lastLeftDragY = Float.NaN
     private var scalePrevFocusX = 0f
     private var scalePrevFocusY = 0f
     private var touchSlopPx = 18f
@@ -155,6 +163,98 @@ class RemoteSessionActivity : ComponentActivity() {
     private val idleGuardTickRunnable = Runnable {
         if (released.get() || isFinishing || isDestroyed || !::idleGuard.isInitialized) return@Runnable
         evaluateAndRescheduleIdleGuard()
+    }
+
+    // Animation-frame loop for smooth edge auto-panning while left-hold dragging near viewport edges
+    private val edgeAutoPanFrameRunnable = object : Runnable {
+        override fun run() {
+            if (!edgeAutoPanRunning) return
+            if (released.get() || isFinishing || isDestroyed ||
+                !::spec.isInitialized ||
+                !::videoStage.isInitialized ||
+                !::gestureLogic.isInitialized ||
+                !::edgeAutoPanner.isInitialized ||
+                !gestureLogic.isLeftHoldDragActive() ||
+                spec.viewOnly ||
+                spec.touchMode != RemoteSessionConfig.TouchControlMode.DIRECT ||
+                !lastLeftDragX.isFinite() ||
+                !lastLeftDragY.isFinite()
+            ) {
+                stopEdgeAutoPan()
+                return
+            }
+
+            val insets = currentEdgeAutoPanInsets()
+            val (canPanX, canPanY) = computeOverflowPanAvailability()
+            if (!canPanX && !canPanY) {
+                pauseEdgeAutoPan()
+                return
+            }
+
+            val step = edgeAutoPanner.step(
+                x = lastLeftDragX,
+                y = lastLeftDragY,
+                viewWidth = stageWidthPx,
+                viewHeight = stageHeightPx,
+                nowMs = SystemClock.elapsedRealtime(),
+                insets = insets,
+            )
+
+            if (!step.inEdgeZone) {
+                pauseEdgeAutoPan()
+                return
+            }
+
+            if (step.isPanning) {
+                val reqDx = if (canPanX) step.panDx else 0f
+                val reqDy = if (canPanY) step.panDy else 0f
+                if (reqDx == 0f && reqDy == 0f) {
+                    pauseEdgeAutoPan()
+                    return
+                }
+                val prevPanX = viewportTransform.panX
+                val prevPanY = viewportTransform.panY
+                val panRes = RemoteCoordinateMapper.panViewportBy(
+                    transform = viewportTransform,
+                    viewWidth = stageWidthPx,
+                    viewHeight = stageHeightPx,
+                    streamWidth = streamWidth,
+                    streamHeight = streamHeight,
+                    dx = reqDx,
+                    dy = reqDy,
+                )
+                if (panRes.moved) {
+                    viewportTransform = panRes.transform
+                    applySurfaceGeometry()
+                    val pt = mapStagePointToStream(lastLeftDragX, lastLeftDragY)
+                    engine?.sendAbsoluteMousePosition(pt)
+                    markUserActivity()
+                    val actualDx = panRes.transform.panX - prevPanX
+                    val actualDy = panRes.transform.panY - prevPanY
+                    if (hasRemainingEdgeAutoPanRoomAt(lastLeftDragX, lastLeftDragY, insets)) {
+                        updateEdgeGlows(
+                            left = actualDx > 0.05f,
+                            top = actualDy > 0.05f,
+                            right = actualDx < -0.05f,
+                            bottom = actualDy < -0.05f,
+                        )
+                        videoStage.postOnAnimation(this)
+                    } else {
+                        pauseEdgeAutoPan()
+                    }
+                } else {
+                    pauseEdgeAutoPan()
+                }
+                return
+            }
+
+            hideEdgeGlows()
+            if (hasRemainingEdgeAutoPanRoomAt(lastLeftDragX, lastLeftDragY, insets)) {
+                videoStage.postOnAnimation(this)
+            } else {
+                pauseEdgeAutoPan()
+            }
+        }
     }
 
     // Lightweight foreground active-session heartbeat (stops immediately on background or disconnect)
@@ -221,6 +321,7 @@ class RemoteSessionActivity : ComponentActivity() {
             touchSlopPx = touchSlopPx,
             doubleTapSlopPx = dp(RemoteGestureLogic.DOUBLE_TAP_SLOP_DP),
         )
+        edgeAutoPanner = RemoteEdgeAutoPanner(density = density)
         val initNowMs = SystemClock.elapsedRealtime()
         lastActivityMarkMs = initNowMs
         idleGuard = RemoteIdleGuard(
@@ -361,7 +462,7 @@ class RemoteSessionActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    @SuppressLint("ClickableViewAccessibility")
+    @SuppressLint("ClickableViewAccessibility", "RtlHardcoded")
     private fun buildUiHierarchy() {
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -403,6 +504,7 @@ class RemoteSessionActivity : ComponentActivity() {
             val w = (right - left).toFloat()
             val h = (bottom - top).toFloat()
             if (w > 0f && h > 0f && (abs(w - stageWidthPx) > 0.5f || abs(h - stageHeightPx) > 0.5f)) {
+                stopEdgeAutoPan()
                 stageWidthPx = w
                 stageHeightPx = h
                 applySurfaceGeometry()
@@ -418,6 +520,29 @@ class RemoteSessionActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+        )
+
+        // 1b. Subtle 6dp edge-glow indicators shown only along actively auto-panning viewport edges
+        val glowThicknessPx = dpInt(6f).coerceAtLeast(1)
+        edgeGlowLeft = buildEdgeGlowView(GradientDrawable.Orientation.LEFT_RIGHT)
+        edgeGlowTop = buildEdgeGlowView(GradientDrawable.Orientation.TOP_BOTTOM)
+        edgeGlowRight = buildEdgeGlowView(GradientDrawable.Orientation.RIGHT_LEFT)
+        edgeGlowBottom = buildEdgeGlowView(GradientDrawable.Orientation.BOTTOM_TOP)
+        rootLayout.addView(
+            edgeGlowLeft,
+            FrameLayout.LayoutParams(glowThicknessPx, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.LEFT),
+        )
+        rootLayout.addView(
+            edgeGlowTop,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, glowThicknessPx, Gravity.TOP),
+        )
+        rootLayout.addView(
+            edgeGlowRight,
+            FrameLayout.LayoutParams(glowThicknessPx, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.RIGHT),
+        )
+        rootLayout.addView(
+            edgeGlowBottom,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, glowThicknessPx, Gravity.BOTTOM),
         )
 
         // 2. Top lightweight telemetry/status pill + quick zoom preset chip (1.0x / 1.5x / 2.0x)
@@ -752,6 +877,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 if (navLayoutChanged) {
                     antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
                     updateIdleWarningBannerLayout()
+                    updateEdgeGlowMargins()
                     virtualMouseView.post { virtualMouseView.clampIntoSafeBounds() }
                 }
                 applyKeyboardBottomInset(effectiveBottom)
@@ -763,6 +889,7 @@ class RemoteSessionActivity : ComponentActivity() {
         ViewCompat.requestApplyInsets(rootLayout)
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
         updateIdleWarningBannerLayout()
+        updateEdgeGlowMargins()
         applyKeyboardBottomInset(keyboardBottomMarginPx)
     }
 
@@ -826,6 +953,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     private fun handleMultiTouchPointerDown(ev: MotionEvent) {
+        stopEdgeAutoPan()
         isMultiTouchGesture = true
         val midX = if (ev.pointerCount >= 2) (ev.getX(0) + ev.getX(1)) * 0.5f else ev.x
         val midY = if (ev.pointerCount >= 2) (ev.getY(0) + ev.getY(1)) * 0.5f else ev.y
@@ -988,16 +1116,30 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 is RemoteGestureLogic.GestureAction.StartLeftHoldDrag -> {
+                    stopEdgeAutoPan()
                     if (spec.viewOnly) {
+                        lastLeftDragX = Float.NaN
+                        lastLeftDragY = Float.NaN
                         gestureLogic.abortActiveDrag()
                         continue
                     }
                     if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
                         val pt = mapStagePointToStream(action.downX, action.downY)
                         if (!pt.insideContent) {
+                            lastLeftDragX = Float.NaN
+                            lastLeftDragY = Float.NaN
                             gestureLogic.abortActiveDrag()
                             continue
                         }
+                        lastLeftDragX = action.downX
+                        lastLeftDragY = action.downY
+                        edgeAutoPanner.onDragStart(
+                            startX = action.downX,
+                            startY = action.downY,
+                            viewWidth = stageWidthPx,
+                            viewHeight = stageHeightPx,
+                            insets = currentEdgeAutoPanInsets(),
+                        )
                         val haptic = when (action.trigger) {
                             RemoteGestureLogic.DragTrigger.LONG_PRESS -> HapticFeedbackConstants.LONG_PRESS
                             RemoteGestureLogic.DragTrigger.DOUBLE_TAP_HOLD,
@@ -1007,6 +1149,8 @@ class RemoteSessionActivity : ComponentActivity() {
                         engine?.sendAbsoluteMousePosition(pt)
                         engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
                     } else {
+                        lastLeftDragX = Float.NaN
+                        lastLeftDragY = Float.NaN
                         val haptic = if (action.trigger == RemoteGestureLogic.DragTrigger.LONG_PRESS) {
                             HapticFeedbackConstants.LONG_PRESS
                         } else {
@@ -1021,16 +1165,26 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 is RemoteGestureLogic.GestureAction.MoveLeftHoldDrag -> {
-                    if (spec.viewOnly || !gestureLogic.isLeftHoldDragActive()) continue
+                    if (spec.viewOnly || !gestureLogic.isLeftHoldDragActive()) {
+                        stopEdgeAutoPan()
+                        continue
+                    }
                     if (spec.touchMode == RemoteSessionConfig.TouchControlMode.TRACKPAD) {
+                        stopEdgeAutoPan()
                         engine?.sendRelativeMouseMove(action.dx * 1.35f, action.dy * 1.35f)
                     } else {
+                        lastLeftDragX = action.x
+                        lastLeftDragY = action.y
                         val pt = mapStagePointToStream(action.x, action.y)
                         engine?.sendAbsoluteMousePosition(pt)
+                        updateEdgeAutoPanForDragPointer(action.x, action.y)
                     }
                 }
 
                 is RemoteGestureLogic.GestureAction.EndLeftHoldDrag -> {
+                    stopEdgeAutoPan()
+                    lastLeftDragX = Float.NaN
+                    lastLeftDragY = Float.NaN
                     if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
                         val pt = mapStagePointToStream(action.x, action.y)
                         engine?.sendAbsoluteMousePosition(pt)
@@ -1118,7 +1272,185 @@ class RemoteSessionActivity : ComponentActivity() {
         }
     }
 
+    private fun buildEdgeGlowView(orientation: GradientDrawable.Orientation): View =
+        View(this).apply {
+            background = GradientDrawable(
+                orientation,
+                intArrayOf(
+                    Color.parseColor("#8838BDF8"),
+                    Color.parseColor("#0038BDF8"),
+                ),
+            )
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+    private fun currentEdgeAutoPanInsets(): RemoteEdgeAutoPanner.EdgeInsets {
+        return RemoteEdgeAutoPanner.computeInsetsForNav(
+            navSide = navSide,
+            effectiveDeadZonePx = effectiveDeadZonePx,
+            navBottomInsetPx = navBottomInsetPx,
+        )
+    }
+
+    private fun updateEdgeGlowMargins() {
+        if (!::edgeGlowLeft.isInitialized) return
+        val insets = currentEdgeAutoPanInsets()
+        val leftMarginPx = insets.leftPx.roundToInt().coerceAtLeast(0)
+        val topMarginPx = insets.topPx.roundToInt().coerceAtLeast(0)
+        val rightMarginPx = insets.rightPx.roundToInt().coerceAtLeast(0)
+        val bottomMarginPx = insets.bottomPx.roundToInt().coerceAtLeast(0)
+
+        fun applyMargins(view: View, l: Int, t: Int, r: Int, b: Int) {
+            val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
+            if (lp.leftMargin != l || lp.topMargin != t || lp.rightMargin != r || lp.bottomMargin != b) {
+                lp.leftMargin = l
+                lp.topMargin = t
+                lp.rightMargin = r
+                lp.bottomMargin = b
+                view.layoutParams = lp
+            }
+        }
+
+        applyMargins(edgeGlowLeft, leftMarginPx, topMarginPx, 0, bottomMarginPx)
+        applyMargins(edgeGlowRight, 0, topMarginPx, rightMarginPx, bottomMarginPx)
+        applyMargins(edgeGlowTop, leftMarginPx, topMarginPx, rightMarginPx, 0)
+        applyMargins(edgeGlowBottom, leftMarginPx, 0, rightMarginPx, bottomMarginPx)
+    }
+
+    private fun updateEdgeGlows(left: Boolean, top: Boolean, right: Boolean, bottom: Boolean) {
+        if (!::edgeGlowLeft.isInitialized) return
+        val leftVis = if (left) View.VISIBLE else View.GONE
+        val topVis = if (top) View.VISIBLE else View.GONE
+        val rightVis = if (right) View.VISIBLE else View.GONE
+        val bottomVis = if (bottom) View.VISIBLE else View.GONE
+        if (edgeGlowLeft.visibility != leftVis) edgeGlowLeft.visibility = leftVis
+        if (edgeGlowTop.visibility != topVis) edgeGlowTop.visibility = topVis
+        if (edgeGlowRight.visibility != rightVis) edgeGlowRight.visibility = rightVis
+        if (edgeGlowBottom.visibility != bottomVis) edgeGlowBottom.visibility = bottomVis
+    }
+
+    private fun hideEdgeGlows() {
+        updateEdgeGlows(left = false, top = false, right = false, bottom = false)
+    }
+
+    private fun computeOverflowPanAvailability(): Pair<Boolean, Boolean> {
+        if (stageWidthPx <= 0f || stageHeightPx <= 0f || viewportTransform.scale <= 1.02f) {
+            return false to false
+        }
+        val base = RemoteCoordinateMapper.computeBaseFitRect(
+            viewWidth = stageWidthPx,
+            viewHeight = stageHeightPx,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val (maxPanX, maxPanY) = RemoteCoordinateMapper.maxPanBounds(
+            scale = viewportTransform.scale,
+            viewWidth = stageWidthPx,
+            viewHeight = stageHeightPx,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val canPanX = base.width * viewportTransform.scale > stageWidthPx + 1f && maxPanX > 1f
+        val canPanY = base.height * viewportTransform.scale > stageHeightPx + 1f && maxPanY > 1f
+        return canPanX to canPanY
+    }
+
+    private fun hasRemainingEdgeAutoPanRoomForHit(hit: RemoteEdgeAutoPanner.EdgeZoneHit): Boolean {
+        if (!hit.inAnyEdge) return false
+        val (canPanX, canPanY) = computeOverflowPanAvailability()
+        if (!canPanX && !canPanY) return false
+        val (maxPanX, maxPanY) = RemoteCoordinateMapper.maxPanBounds(
+            scale = viewportTransform.scale,
+            viewWidth = stageWidthPx,
+            viewHeight = stageHeightPx,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val roomLeft = hit.inLeft && canPanX && viewportTransform.panX < maxPanX - 0.5f
+        val roomRight = hit.inRight && canPanX && viewportTransform.panX > -maxPanX + 0.5f
+        val roomTop = hit.inTop && canPanY && viewportTransform.panY < maxPanY - 0.5f
+        val roomBottom = hit.inBottom && canPanY && viewportTransform.panY > -maxPanY + 0.5f
+        return roomLeft || roomRight || roomTop || roomBottom
+    }
+
+    private fun hasRemainingEdgeAutoPanRoomAt(
+        x: Float,
+        y: Float,
+        insets: RemoteEdgeAutoPanner.EdgeInsets,
+    ): Boolean {
+        if (!::edgeAutoPanner.isInitialized) return false
+        val hit = edgeAutoPanner.evaluateEffectiveEdgeZone(
+            x = x,
+            y = y,
+            viewWidth = stageWidthPx,
+            viewHeight = stageHeightPx,
+            insets = insets,
+        )
+        return hasRemainingEdgeAutoPanRoomForHit(hit)
+    }
+
+    private fun updateEdgeAutoPanForDragPointer(x: Float, y: Float) {
+        if (released.get() || isFinishing || isDestroyed ||
+            !::spec.isInitialized ||
+            !::videoStage.isInitialized ||
+            !::edgeAutoPanner.isInitialized ||
+            !::gestureLogic.isInitialized ||
+            !gestureLogic.isLeftHoldDragActive() ||
+            spec.viewOnly ||
+            spec.touchMode != RemoteSessionConfig.TouchControlMode.DIRECT
+        ) {
+            stopEdgeAutoPan()
+            return
+        }
+        val insets = currentEdgeAutoPanInsets()
+        val effectiveHit = edgeAutoPanner.evaluateEffectiveEdgeZone(
+            x = x,
+            y = y,
+            viewWidth = stageWidthPx,
+            viewHeight = stageHeightPx,
+            insets = insets,
+        )
+        if (effectiveHit.inAnyEdge && hasRemainingEdgeAutoPanRoomForHit(effectiveHit)) {
+            if (!edgeAutoPanRunning) {
+                edgeAutoPanRunning = true
+                edgeAutoPanner.resetDwell()
+                videoStage.removeCallbacks(edgeAutoPanFrameRunnable)
+                videoStage.postOnAnimation(edgeAutoPanFrameRunnable)
+            }
+        } else {
+            pauseEdgeAutoPan()
+        }
+    }
+
+    private fun pauseEdgeAutoPan() {
+        edgeAutoPanRunning = false
+        if (::videoStage.isInitialized) {
+            videoStage.removeCallbacks(edgeAutoPanFrameRunnable)
+        }
+        if (::edgeAutoPanner.isInitialized) {
+            edgeAutoPanner.resetDwell()
+        }
+        hideEdgeGlows()
+    }
+
+    private fun stopEdgeAutoPan() {
+        edgeAutoPanRunning = false
+        if (::videoStage.isInitialized) {
+            videoStage.removeCallbacks(edgeAutoPanFrameRunnable)
+        }
+        if (::edgeAutoPanner.isInitialized) {
+            edgeAutoPanner.reset()
+        }
+        hideEdgeGlows()
+    }
+
     private fun releaseActiveLeftDragIfNeeded() {
+        stopEdgeAutoPan()
+        lastLeftDragX = Float.NaN
+        lastLeftDragY = Float.NaN
         cancelPendingLongPress()
         if (::gestureLogic.isInitialized) {
             if (gestureLogic.isLeftHoldDragActive()) {
@@ -1271,6 +1603,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     private fun applyQuickZoom(targetScale: Float) {
+        stopEdgeAutoPan()
         surfaceView.animate().cancel()
         rubberBandActive = false
         viewportTransform = RemoteCoordinateMapper.applyQuickZoomPreset(
@@ -1578,6 +1911,9 @@ class RemoteSessionActivity : ComponentActivity() {
 
                 override fun onTouchModeChanged(mode: RemoteSessionConfig.TouchControlMode) {
                     markUserActivity()
+                    if (mode != RemoteSessionConfig.TouchControlMode.DIRECT) {
+                        stopEdgeAutoPan()
+                    }
                     spec = spec.copy(touchMode = mode)
                     gesturePrefs.saveFromSpec(spec)
                 }
@@ -1914,6 +2250,9 @@ class RemoteSessionActivity : ComponentActivity() {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             if (width > 0 && height > 0) {
+                                if (width != streamWidth || height != streamHeight) {
+                                    stopEdgeAutoPan()
+                                }
                                 streamWidth = width
                                 streamHeight = height
                                 applySurfaceGeometry()
@@ -2031,6 +2370,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     private fun stopEngineSerializedForSurfaceLoss() {
+        stopEdgeAutoPan()
         sessionGeneration.incrementAndGet()
         stopRemoteHeartbeatLoop()
         closeActiveLanProbeSocket()
@@ -2236,11 +2576,13 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        stopEdgeAutoPan()
         releaseActiveLeftDragIfNeeded()
         super.onPause()
     }
 
     override fun onStop() {
+        stopEdgeAutoPan()
         isActivityInForeground = false
         stopRemoteHeartbeatLoop()
         mainHandler.removeCallbacks(clipboardPollRunnable)
@@ -2262,6 +2604,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stopEdgeAutoPan()
         releaseAllResources(releaseGpuImmediately = false)
         super.onDestroy()
     }

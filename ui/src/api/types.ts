@@ -317,6 +317,14 @@ export interface ThemeSchedule {
   midnight_start: string;
 }
 
+export interface SolarLocationSnapshot {
+  latitude: number;
+  longitude: number;
+  label: string;
+  source?: string;
+  updated_at_ms: number;
+}
+
 export type PageWallpaperSlot = "messages" | "chat" | "contacts" | "settings";
 
 export type NotificationSoundPreset = "classic" | "bubble" | "chime" | "custom" | "system";
@@ -324,6 +332,10 @@ export type NotificationSoundPreset = "classic" | "bubble" | "chime" | "custom" 
 export interface UiPersonalization {
   theme_mode: ThemeMode;
   theme_schedule: ThemeSchedule;
+  /** Auto-adapt 3-segment theme schedule from real local sunrise/sunset via coarse IP geolocation */
+  theme_auto_solar?: boolean;
+  /** Cached coarse city/region coordinates for offline sunrise/sunset calculation (never stores IP) */
+  solar_location?: SolarLocationSnapshot | null;
   wallpaper_preset: WallpaperPresetId;
   custom_wallpaper_data_url: string | null;
   custom_wallpaper_name: string | null;
@@ -398,6 +410,7 @@ export interface OwnerProfileSyncPayload {
   custom_stickers: CustomSticker[];
   theme_mode: ThemeMode;
   theme_schedule: ThemeSchedule;
+  theme_auto_solar?: boolean;
   wallpaper_preset: WallpaperPresetId;
   chrome_opacity: number;
   sidebar_opacity: number;
@@ -440,6 +453,8 @@ export const DEFAULT_THEME_SCHEDULE: ThemeSchedule = {
 export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   theme_mode: "auto",
   theme_schedule: { ...DEFAULT_THEME_SCHEDULE },
+  theme_auto_solar: true,
+  solar_location: null,
   wallpaper_preset: "sky-mist",
   custom_wallpaper_data_url: null,
   custom_wallpaper_name: null,

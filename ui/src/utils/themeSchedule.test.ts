@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   formatBytes,
   formatHumanElapsed,
+  formatLocalClock,
   mergeMessageStateUpdate,
   resolveThemeBySchedule,
   summarizeMessageStage,
@@ -18,6 +19,36 @@ test("resolveThemeBySchedule follows Beijing 3-segment schedule", () => {
   assert.equal(resolveThemeBySchedule("auto", undefined, new Date("2026-12-04T15:30:00Z")), "midnight-blue");
   // Explicit override ignores clock
   assert.equal(resolveThemeBySchedule("warm_dark", undefined, new Date("2026-12-04T02:00:00Z")), "warm-dark");
+});
+
+test("resolveThemeBySchedule supports local clock option for real solar schedules", () => {
+  const solarSchedule = {
+    light_start: "06:51",
+    warm_dark_start: "17:01",
+    midnight_start: "21:00",
+  };
+  // 06:30 local -> before sunrise -> midnight-blue
+  assert.equal(
+    resolveThemeBySchedule("auto", solarSchedule, new Date(2026, 11, 8, 6, 30), { useLocalClock: true }),
+    "midnight-blue"
+  );
+  // 07:00 local -> daytime -> light
+  assert.equal(
+    resolveThemeBySchedule("auto", solarSchedule, new Date(2026, 11, 8, 7, 0), { useLocalClock: true }),
+    "light"
+  );
+  // 17:15 local -> after winter sunset -> warm-dark
+  assert.equal(
+    resolveThemeBySchedule("auto", solarSchedule, new Date(2026, 11, 8, 17, 15), { useLocalClock: true }),
+    "warm-dark"
+  );
+  // 21:05 local -> late night -> midnight-blue
+  assert.equal(
+    resolveThemeBySchedule("auto", solarSchedule, new Date(2026, 11, 8, 21, 5), { useLocalClock: true }),
+    "midnight-blue"
+  );
+
+  assert.equal(formatLocalClock(new Date(2026, 11, 8, 8, 5)), "08:05 当地");
 });
 
 test("summarizeMessageStage picks highest monotonic stage and computes latency", () => {

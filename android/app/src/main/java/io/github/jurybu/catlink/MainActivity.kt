@@ -46,6 +46,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -570,9 +571,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun emitToJs(rawJson: String) {
+        if (isFinishing || isDestroyed) return
         val quoted = JSONObject.quote(rawJson)
         runOnUiThread {
-            if (::webView.isInitialized && !isDestroyed) {
+            if (::webView.isInitialized && !isFinishing && !isDestroyed) {
                 webView.evaluateJavascript(
                     "(function(raw){if(window.__catlinkNativeEvent){window.__catlinkNativeEvent(raw);}else{window.__catlinkPendingEvents=window.__catlinkPendingEvents||[];window.__catlinkPendingEvents.push(raw);}})($quoted);",
                     null
@@ -1229,10 +1231,33 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun requestIpGeoLocation(requestId: String?): Boolean {
+            val cleanReqId = SolarIpGeoLocator.normalizeValidRequestId(requestId) ?: return false
+            if (isFinishing || isDestroyed) return false
+            return dispatchIpGeoRequest(WeakReference(this@MainActivity), cleanReqId)
+        }
     }
 
     companion object {
         private const val MAX_LOCAL_DOWNLOAD_BYTES = 128L * 1024L * 1024L
+
+        private fun dispatchIpGeoRequest(
+            activityRef: WeakReference<MainActivity>,
+            cleanReqId: String,
+        ): Boolean {
+            return SolarIpGeoLocator.fetchLocationAsync(cleanReqId) { resolvedReqId, result ->
+                val activity = activityRef.get() ?: return@fetchLocationAsync
+                if (activity.isFinishing || activity.isDestroyed) return@fetchLocationAsync
+                val payload = JSONObject()
+                    .put("type", "ip_geo_result")
+                    .put("request_id", resolvedReqId)
+                    .put("data", result.toJson())
+                    .toString()
+                activity.emitToJs(payload)
+            }
+        }
 
         private val localDownloadExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "catlink-local-download").apply {

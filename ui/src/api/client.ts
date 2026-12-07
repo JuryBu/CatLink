@@ -1,6 +1,7 @@
 import {
   detectPlatform,
   emitAndroidAttachmentProgressFromNative,
+  emitAndroidIpGeoFromNative,
   forceReconnectAndroidNative,
   getAndroidConnectionState,
   getAndroidLocalBridgeUrl,
@@ -96,6 +97,7 @@ export interface GatewayRealtimeEvent {
     | "open_pairing_uri"
     | "bridge_ready"
     | "ime_changed"
+    | "ip_geo_result"
     | string;
   data?: unknown;
 }
@@ -226,6 +228,7 @@ export class CatLinkGatewayClient {
   private disposed = false;
   private listeners = new Set<(ev: GatewayRealtimeEvent) => void>();
   private statusListeners = new Set<(connected: boolean, detail: string) => void>();
+  private boundNativeHandler: ((rawJson: string) => void) | null = null;
 
   constructor(profile: ConnectionProfile) {
     this.profile = profile;
@@ -344,11 +347,16 @@ export class CatLinkGatewayClient {
           if (parsed.type === "attachment_progress") {
             emitAndroidAttachmentProgressFromNative(parsed.data);
           }
+          if (parsed.type === "ip_geo_result") {
+            emitAndroidIpGeoFromNative(parsed);
+            return;
+          }
           this.emitEvent(parsed);
         } catch {
           // ignore malformed native payload
         }
       };
+      this.boundNativeHandler = handleNativeRaw;
       window.__catlinkNativeEvent = handleNativeRaw;
       // Drain any early native events queued before React finished booting (e.g., notification click / deep link)
       const pending = window.__catlinkPendingEvents;
@@ -426,6 +434,10 @@ export class CatLinkGatewayClient {
           if (parsed.type === "attachment_progress") {
             emitAndroidAttachmentProgressFromNative(parsed.data);
           }
+          if (parsed.type === "ip_geo_result") {
+            emitAndroidIpGeoFromNative(parsed);
+            return;
+          }
           this.emitEvent(parsed);
         } catch {
           // ignore
@@ -490,6 +502,15 @@ export class CatLinkGatewayClient {
 
   dispose(): void {
     this.disposed = true;
+    if (this.boundNativeHandler) {
+      if (
+        typeof window !== "undefined" &&
+        window.__catlinkNativeEvent === this.boundNativeHandler
+      ) {
+        window.__catlinkNativeEvent = undefined;
+      }
+      this.boundNativeHandler = null;
+    }
     this.disconnectWs();
     this.listeners.clear();
     this.statusListeners.clear();

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CatLinkGatewayClient, isAbortError, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
+  fetchIpGeoLocation,
   fetchNativeHttpsText,
   getAndroidConnectionState,
   getAndroidDiagnosticReport,
@@ -118,6 +119,11 @@ import {
 } from "./utils/storageBudget";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
 import {
+  normalizeSolarLocation,
+  resolveEffectiveThemeSchedule,
+  sanitizeSolarLocationSnapshot,
+} from "./utils/solarTheme";
+import {
   APP_FALLBACK_VERSION,
   buildCandidateDownloadUrls,
   checkLatestRelease,
@@ -140,6 +146,8 @@ interface QueuedBurstItem {
 }
 
 const REMOTE_GESTURE_UPDATED_AT_KEY = "catlink.remote_gesture_updated_at.v1";
+const SOLAR_GEO_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const SOLAR_GEO_RETRY_BACKOFF_MS = 15 * 60 * 1000;
 
 function loadLocalRemoteGestureUpdatedAt(): number {
   if (typeof localStorage === "undefined") return 0;
@@ -179,6 +187,7 @@ function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPay
     custom_stickers: p.custom_stickers,
     theme_mode: p.theme_mode,
     theme_schedule: p.theme_schedule,
+    theme_auto_solar: p.theme_auto_solar ?? true,
     wallpaper_preset: p.wallpaper_preset,
     chrome_opacity: p.chrome_opacity,
     sidebar_opacity: p.sidebar_opacity,
@@ -336,6 +345,7 @@ export function App() {
   const updateProgressRef = useRef<UpdateProgressEvent | null>(updateProgress);
   const manualUpdateCheckedRef = useRef(false);
   const lastAutoUpdateCheckRef = useRef(0);
+  const lastSolarGeoAttemptRef = useRef(0);
   const lastForegroundSyncRef = useRef(0);
   const lastRemoteDiagPushRef = useRef(0);
   const connectedRef = useRef(false);
@@ -673,9 +683,25 @@ export function App() {
     })();
   }, []);
 
+  const effectiveThemeSchedule = useMemo(
+    () => resolveEffectiveThemeSchedule(personalization, new Date(clockTick)),
+    [
+      personalization.theme_schedule,
+      personalization.theme_auto_solar,
+      personalization.solar_location,
+      clockTick,
+    ]
+  );
+
   const resolvedTheme = useMemo(
-    () => resolveThemeBySchedule(personalization.theme_mode, personalization.theme_schedule, new Date(clockTick)),
-    [personalization.theme_mode, personalization.theme_schedule, clockTick]
+    () =>
+      resolveThemeBySchedule(
+        personalization.theme_mode,
+        effectiveThemeSchedule.schedule,
+        new Date(clockTick),
+        { useLocalClock: effectiveThemeSchedule.usingSolar }
+      ),
+    [personalization.theme_mode, effectiveThemeSchedule, clockTick]
   );
 
   // Sync theme tokens, spring motion toggle & independent transparency CSS variables
@@ -829,6 +855,74 @@ export function App() {
     },
     [pushProfileSyncNow]
   );
+
+  const refreshSolarLocation = useCallback(
+    async (options?: { force?: boolean }): Promise<{ ok: boolean; label?: string; error?: string }> => {
+      const force = Boolean(options?.force);
+      const cur = personalizationRef.current;
+      if (!force && (cur.theme_mode !== "auto" || cur.theme_auto_solar === false)) {
+        return { ok: false };
+      }
+
+      const nowMs = Date.now();
+      const cachedLoc = sanitizeSolarLocationSnapshot(cur.solar_location);
+      if (
+        !force &&
+        cachedLoc &&
+        cachedLoc.updated_at_ms > 0 &&
+        nowMs - cachedLoc.updated_at_ms < SOLAR_GEO_CACHE_TTL_MS
+      ) {
+        return { ok: true, label: cachedLoc.label };
+      }
+
+      if (
+        !force &&
+        lastSolarGeoAttemptRef.current > 0 &&
+        nowMs - lastSolarGeoAttemptRef.current < SOLAR_GEO_RETRY_BACKOFF_MS
+      ) {
+        return { ok: false };
+      }
+
+      lastSolarGeoAttemptRef.current = nowMs;
+      try {
+        const raw = await fetchIpGeoLocation();
+        const normalized = normalizeSolarLocation(raw, Date.now());
+        if (!normalized) {
+          return {
+            ok: false,
+            error: raw.error || "暂未能获取大致位置，当前继续沿用已有或预设时刻",
+          };
+        }
+        if (appMountedRef.current) {
+          updatePersonalization(
+            { solar_location: normalized },
+            { skipCloudSync: true }
+          );
+        }
+        return { ok: true, label: normalized.label };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "获取大致位置失败，请稍后重试",
+        };
+      }
+    },
+    [updatePersonalization]
+  );
+
+  // Silently fetch/refresh coarse location for real sunrise/sunset theme switching (6h cache, 15m failure backoff)
+  useEffect(() => {
+    if (!booted) return;
+    if (personalization.theme_mode !== "auto" || personalization.theme_auto_solar === false) {
+      return;
+    }
+    void refreshSolarLocation();
+  }, [
+    booted,
+    personalization.theme_mode,
+    personalization.theme_auto_solar,
+    refreshSolarLocation,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1306,6 +1400,12 @@ export function App() {
           removed_contact_ids: Array.from(new Set([...(remote.removed_contact_ids || []), ...cur.removed_contact_ids])),
           hidden_from_messages: Array.from(new Set([...(remote.hidden_from_messages || []), ...cur.hidden_from_messages])),
           custom_stickers: [...sanitizeStickers(cur.custom_stickers), ...safeRemoteStickers].slice(0, 60),
+          theme_auto_solar:
+            typeof cur.theme_auto_solar === "boolean"
+              ? cur.theme_auto_solar
+              : typeof remote.theme_auto_solar === "boolean"
+                ? remote.theme_auto_solar
+                : true,
         });
         return;
       }
@@ -1329,6 +1429,10 @@ export function App() {
           custom_stickers: safeRemoteStickers,
           theme_mode: remote.theme_mode ?? cur.theme_mode,
           theme_schedule: remote.theme_schedule ?? cur.theme_schedule,
+          theme_auto_solar:
+            typeof remote.theme_auto_solar === "boolean"
+              ? remote.theme_auto_solar
+              : cur.theme_auto_solar ?? true,
           wallpaper_preset: remote.wallpaper_preset ?? cur.wallpaper_preset,
           chrome_opacity: remote.chrome_opacity ?? cur.chrome_opacity,
           sidebar_opacity: remote.sidebar_opacity ?? cur.sidebar_opacity,
@@ -2139,9 +2243,11 @@ export function App() {
           pullNativeRemoteGesturePrefs({ forceApply: true });
         }
       } else if (ev.type === "app_resumed") {
+        setClockTick(Date.now());
         setAppResumeNonce((n) => n + 1);
         pullNativeRemoteGesturePrefs();
         triggerSilentUpdateCheckIfDue(120_000);
+        void refreshSolarLocation();
         if (connectedRef.current) {
           const curEid = selectedEntityRef.current;
           if (curEid) {
@@ -2219,6 +2325,7 @@ export function App() {
     mergeNativeRemoteGesturePrefs,
     pullNativeRemoteGesturePrefs,
     triggerSilentUpdateCheckIfDue,
+    refreshSolarLocation,
     handleSyncDiagnosticLogs,
   ]);
 
@@ -2229,6 +2336,8 @@ export function App() {
     const handleResumeSync = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       const now = Date.now();
+      setClockTick(now);
+      void refreshSolarLocation();
       if (now - lastForegroundSyncRef.current < 2000) return;
       lastForegroundSyncRef.current = now;
       const client = clientRef.current;
@@ -2254,6 +2363,10 @@ export function App() {
     };
     const handleOnline = () => {
       appendDiagLog("INFO", "NET", "browser/system online event fired");
+      if (!sanitizeSolarLocationSnapshot(personalizationRef.current.solar_location)) {
+        lastSolarGeoAttemptRef.current = 0;
+      }
+      void refreshSolarLocation();
       const client = clientRef.current;
       if (!client || !client.hasCredentials()) return;
       if (detectPlatform() === "android") {
@@ -2298,7 +2411,7 @@ export function App() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [booted, loadMessagesForEntity, refreshDirectoryAndStatus, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue]);
+  }, [booted, loadMessagesForEntity, refreshDirectoryAndStatus, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue, refreshSolarLocation]);
 
   // Load messages and mark read ONLY when the user genuinely enters/views the conversation
   useEffect(() => {
@@ -4167,11 +4280,13 @@ export function App() {
             <AppearancePage
               personalization={personalization}
               resolvedTheme={resolvedTheme}
+              nowMs={clockTick}
               entities={entities}
               imageCacheBytes={imageCacheBytes}
               backendStorage={backendStorage}
               onUpdate={updatePersonalization}
               onClearMemoryCache={clearAllCaches}
+              onRefreshSolarLocation={() => refreshSolarLocation({ force: true })}
             />
           )}
 

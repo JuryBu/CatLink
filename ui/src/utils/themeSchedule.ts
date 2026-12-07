@@ -22,16 +22,21 @@ export function getBeijingMinutes(now: Date = new Date()): number {
   return (utcMinutes + 8 * 60) % 1440;
 }
 
+export function getLocalMinutes(now: Date = new Date()): number {
+  return now.getHours() * 60 + now.getMinutes();
+}
+
 export function resolveThemeBySchedule(
   mode: ThemeMode,
   schedule: ThemeSchedule = DEFAULT_THEME_SCHEDULE,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options?: { useLocalClock?: boolean }
 ): ResolvedTheme {
   if (mode === "light") return "light";
   if (mode === "warm_dark") return "warm-dark";
   if (mode === "midnight_blue") return "midnight-blue";
 
-  const bjt = getBeijingMinutes(now);
+  const currentMinutes = options?.useLocalClock ? getLocalMinutes(now) : getBeijingMinutes(now);
   const points: Array<{ min: number; theme: ResolvedTheme }> = [
     { min: parseClockMinutes(schedule.light_start, 7 * 60), theme: "light" },
     { min: parseClockMinutes(schedule.warm_dark_start, 18 * 60 + 30), theme: "warm-dark" },
@@ -41,7 +46,7 @@ export function resolveThemeBySchedule(
 
   let active = points[points.length - 1].theme;
   for (const pt of points) {
-    if (bjt >= pt.min) {
+    if (currentMinutes >= pt.min) {
       active = pt.theme;
     }
   }
@@ -53,6 +58,13 @@ export function formatBeijingClock(now: Date = new Date()): string {
   const h = String(Math.floor(bjt / 60)).padStart(2, "0");
   const m = String(bjt % 60).padStart(2, "0");
   return `${h}:${m} BJT`;
+}
+
+export function formatLocalClock(now: Date = new Date()): string {
+  const mins = getLocalMinutes(now);
+  const h = String(Math.floor(mins / 60)).padStart(2, "0");
+  const m = String(mins % 60).padStart(2, "0");
+  return `${h}:${m} 当地`;
 }
 
 export function formatHumanElapsed(ms: number): string {

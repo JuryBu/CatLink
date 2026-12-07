@@ -6,8 +6,10 @@ import {
   Clock,
   Image as ImageIcon,
   Layers,
+  MapPin,
   Moon,
   Pin,
+  RefreshCw,
   RotateCcw,
   Search,
   Sliders,
@@ -39,7 +41,8 @@ import {
   estimateLocalStorageFootprintBytes,
   sanitizeRasterImageDataUrl,
 } from "../utils/storageBudget";
-import { formatBeijingClock, formatBytes } from "../utils/themeSchedule";
+import { formatBeijingClock, formatBytes, formatLocalClock } from "../utils/themeSchedule";
+import { resolveEffectiveThemeSchedule } from "../utils/solarTheme";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { LivePreviewSandbox } from "./LivePreviewSandbox";
 import { WallpaperCropModal } from "./WallpaperCropModal";
@@ -48,11 +51,13 @@ import { computeWallpaperTargetAspect } from "../utils/wallpaperAspect";
 export interface AppearancePageProps {
   personalization: UiPersonalization;
   resolvedTheme: ResolvedTheme;
+  nowMs: number;
   entities: DirectoryEntity[];
   imageCacheBytes: number;
   backendStorage: BackendStorageStats | null;
   onUpdate: (patch: Partial<UiPersonalization>) => void;
   onClearMemoryCache: () => Promise<void>;
+  onRefreshSolarLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
 }
 
 interface PendingAvatarCrop {
@@ -138,12 +143,13 @@ const STYLE_PRESETS: Array<{
     },
   },
   {
-    id: "auto-bjt",
-    title: "北京时间自动昼夜",
-    desc: "07:00 清透 → 18:30 暖夜 → 22:30 星蓝",
+    id: "auto-solar",
+    title: "自动昼夜 · 真实日出日落",
+    desc: "随所在地真实日出日落自动切换清透 / 暖夜 / 星蓝",
     swatchCls: "catlink-wp-aurora-teal",
     patch: {
       theme_mode: "auto",
+      theme_auto_solar: true,
       chrome_opacity: 0.68,
       sidebar_opacity: 0.62,
       bubble_opacity: 0.86,
@@ -234,11 +240,13 @@ function buildScheduleTimelineSegments(schedule: UiPersonalization["theme_schedu
 export function AppearancePage({
   personalization,
   resolvedTheme,
+  nowMs,
   entities,
   imageCacheBytes,
   backendStorage,
   onUpdate,
   onClearMemoryCache,
+  onRefreshSolarLocation,
 }: AppearancePageProps) {
   const [tip, setTip] = useState<string | null>(null);
   const [avatarSearch, setAvatarSearch] = useState("");
@@ -247,6 +255,7 @@ export function AppearancePage({
   const [mobilePreviewOpen, setMobilePreviewOpen] = useState(true);
   const [mobilePreviewSticky, setMobilePreviewSticky] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [refreshingSolar, setRefreshingSolar] = useState(false);
 
   const pendingTargetRef = useRef<{ id: string; label: string }>({ id: "__owner__", label: "我的头像" });
   const pendingWallpaperTargetRef = useRef<{
@@ -392,14 +401,46 @@ export function AppearancePage({
     });
   };
 
+  const solarEnabled = personalization.theme_auto_solar !== false;
+  const now = new Date(nowMs);
+  const localDayTzKey = `${now.toDateString()}_${now.getTimezoneOffset()}`;
+  const effectiveScheduleInfo = useMemo(
+    () => resolveEffectiveThemeSchedule(personalization, new Date(nowMs)),
+    [
+      personalization.theme_schedule,
+      personalization.theme_auto_solar,
+      personalization.solar_location,
+      localDayTzKey,
+    ]
+  );
+
+  const displayClockText = effectiveScheduleInfo.usingSolar
+    ? formatLocalClock(now)
+    : formatBeijingClock(now);
+
+  const handleRefreshSolarLocation = async () => {
+    if (!onRefreshSolarLocation || refreshingSolar) return;
+    setRefreshingSolar(true);
+    try {
+      const res = await onRefreshSolarLocation();
+      if (res.ok && res.label) {
+        setTip(`已更新定位为「${res.label}」，今日日出日落切换时刻已同步`);
+      } else {
+        setTip(res.error || "暂未能获取大致位置，当前继续沿用已有或预设时刻");
+      }
+    } finally {
+      setRefreshingSolar(false);
+    }
+  };
+
   const storageBytes = estimateLocalStorageFootprintBytes();
   const backendCacheBytes =
     (backendStorage?.uploads_cache?.bytes ?? 0) + (backendStorage?.bundle_preview_cache?.bytes ?? 0);
   const ringBytes = backendStorage?.ring_store?.totalBytes ?? 0;
 
   const scheduleTimelineSegments = useMemo(
-    () => buildScheduleTimelineSegments(personalization.theme_schedule),
-    [personalization.theme_schedule]
+    () => buildScheduleTimelineSegments(effectiveScheduleInfo.schedule),
+    [effectiveScheduleInfo.schedule]
   );
 
   const safeCustomWallpaperUrl = sanitizeRasterImageDataUrl(personalization.custom_wallpaper_data_url);
@@ -473,7 +514,7 @@ export function AppearancePage({
               <span className="truncate">外观工坊、壁纸与全区域透明度</span>
             </h1>
             <p className="text-[12px] mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              拖动任何滑块即可在沙盘中毫秒级实时预览界面效果 · 当前 {formatBeijingClock()}（{RESOLVED_THEME_NAMES[resolvedTheme]}）
+              拖动任何滑块即可在沙盘中毫秒级实时预览界面效果 · 当前 {displayClockText}（{RESOLVED_THEME_NAMES[resolvedTheme]}）
             </p>
           </div>
           <button
@@ -482,6 +523,7 @@ export function AppearancePage({
               onUpdate({
                 theme_mode: DEFAULT_PERSONALIZATION.theme_mode,
                 theme_schedule: { ...DEFAULT_THEME_SCHEDULE },
+                theme_auto_solar: DEFAULT_PERSONALIZATION.theme_auto_solar,
                 wallpaper_preset: DEFAULT_PERSONALIZATION.wallpaper_preset,
                 custom_wallpaper_data_url: null,
                 custom_wallpaper_name: null,
@@ -597,21 +639,22 @@ export function AppearancePage({
 
           {/* Right Fine-Tuning Control Stack */}
           <div className="space-y-4 min-w-0">
-            {/* 1. One-Click Style Presets + Beijing 3-Segment Theme Schedule */}
+            {/* 1. One-Click Style Presets + Auto Day/Night Schedule */}
             <section className="glass-panel rounded-[24px] p-4 space-y-3.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
-                  <Clock className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                  <span>一键风格预设与北京时间昼夜时刻表</span>
+                  <Clock className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span>一键风格预设与自动昼夜时刻表</span>
                 </div>
-                <span className="text-[11px] opacity-70">{formatBeijingClock()}</span>
+                <span className="text-[11px] opacity-70 tabular-nums shrink-0">{displayClockText}</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {STYLE_PRESETS.map((p) => {
                   const isCurrentPreset =
                     p.patch.theme_mode === personalization.theme_mode &&
-                    (!p.patch.wallpaper_preset || p.patch.wallpaper_preset === personalization.wallpaper_preset);
+                    (!p.patch.wallpaper_preset || p.patch.wallpaper_preset === personalization.wallpaper_preset) &&
+                    (p.patch.theme_auto_solar === undefined || p.patch.theme_auto_solar === solarEnabled);
                   return (
                     <button
                       key={p.id}
@@ -619,6 +662,9 @@ export function AppearancePage({
                       onClick={() => {
                         onUpdate(p.patch);
                         setTip(`已切换至「${p.title}」`);
+                        if (p.patch.theme_auto_solar === true && !effectiveScheduleInfo.usingSolar) {
+                          void handleRefreshSolarLocation();
+                        }
                       }}
                       className="spring-btn text-left p-3 rounded-2xl cursor-pointer flex items-center gap-3 min-w-0"
                       style={{
@@ -652,7 +698,7 @@ export function AppearancePage({
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {(
                   [
-                    { id: "auto", label: "北京时间自动三段" },
+                    { id: "auto", label: "自动昼夜三段" },
                     { id: "light", label: "锁定清透浅雾" },
                     { id: "warm_dark", label: "锁定暖夜微光" },
                     { id: "midnight_blue", label: "锁定深夜星蓝" },
@@ -679,35 +725,120 @@ export function AppearancePage({
                 ))}
               </div>
 
-              {/* 3-Segment Beijing Schedule Editor */}
+              {/* 3-Segment Solar / Manual Schedule Card */}
               <div
-                className="rounded-2xl p-3.5 space-y-3"
+                className="rounded-2xl p-3.5 space-y-3 min-w-0"
                 style={{
                   background: "rgba(var(--surface-rgb), 0.42)",
                   border: "1px solid var(--border-subtle)",
                   opacity: personalization.theme_mode === "auto" ? 1 : 0.78,
                 }}
               >
+                {/* Solar Auto-Adaptation Toggle Row */}
+                <div className="flex items-center justify-between gap-2.5 min-w-0">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <MapPin className="w-3.5 h-3.5 mt-0.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold leading-snug break-words">
+                        随所在地真实日出日落自动切换（IP 联网）
+                      </div>
+                      <div className="text-[10.5px] opacity-65 leading-snug mt-0.5">
+                        按大致城市计算当日天文昼夜，绝不保存 IP 地址
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={solarEnabled}
+                    aria-label="随所在地真实日出日落自动切换"
+                    onClick={() => {
+                      const nextEnabled = !solarEnabled;
+                      onUpdate({ theme_auto_solar: nextEnabled });
+                      if (nextEnabled && !effectiveScheduleInfo.usingSolar) {
+                        void handleRefreshSolarLocation();
+                      }
+                    }}
+                    className="spring-btn w-10 h-5.5 rounded-full p-0.5 transition-colors cursor-pointer shrink-0"
+                    style={{ background: solarEnabled ? "var(--accent)" : "rgba(128,148,178,0.36)" }}
+                  >
+                    <span
+                      className="block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform"
+                      style={{ transform: solarEnabled ? "translateX(18px)" : "translateX(0px)" }}
+                    />
+                  </button>
+                </div>
+
+                {/* Live Solar Status Strip + Compact Refresh Pill */}
+                {solarEnabled && (
+                  <div
+                    className="rounded-xl px-2.5 py-2 space-y-1 min-w-0"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.46)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1 text-[11.5px] leading-snug">
+                        <MapPin className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span className="min-w-0 break-words font-semibold">
+                          {effectiveScheduleInfo.usingSolar && effectiveScheduleInfo.solarTimes
+                            ? `已定位：${effectiveScheduleInfo.locationLabel}`
+                            : "待联网获取大致位置"}
+                        </span>
+                      </div>
+                      {onRefreshSolarLocation && (
+                        <button
+                          type="button"
+                          disabled={refreshingSolar}
+                          onClick={() => void handleRefreshSolarLocation()}
+                          className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-60"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                        >
+                          <RefreshCw className={`w-3 h-3 shrink-0 ${refreshingSolar ? "animate-spin" : ""}`} />
+                          <span>{refreshingSolar ? "定位中" : "刷新定位"}</span>
+                        </button>
+                      )}
+                    </div>
+                    {effectiveScheduleInfo.usingSolar && effectiveScheduleInfo.solarTimes?.isPolarFallback && (
+                      <div className="text-[10.5px] opacity-75 leading-snug break-words pl-5">
+                        极昼/极夜纬度安全回退至默认昼夜时刻
+                      </div>
+                    )}
+                    {!effectiveScheduleInfo.usingSolar && (
+                      <div className="text-[10.5px] opacity-70 leading-snug break-words pl-5">
+                        当前暂用预设时刻，联网后自动同步当地日出日落
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="text-[12px] font-semibold">
-                    三时段昼夜切换时刻（北京时间）
+                    {solarEnabled
+                      ? effectiveScheduleInfo.usingSolar
+                        ? "今日三时段昼夜切换时刻（当地）"
+                        : "三时段昼夜切换时刻（待定位暂用预设）"
+                      : "三时段昼夜切换时刻（北京时间）"}
                     {personalization.theme_mode !== "auto" && (
                       <span className="ml-1.5 text-[11px] font-normal opacity-75">切至自动三段后生效</span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onUpdate({ theme_schedule: { ...DEFAULT_THEME_SCHEDULE } });
-                      setTip("已恢复默认昼夜三段时刻表（07:00 / 18:30 / 22:30）");
-                    }}
-                    className="text-[11px] underline opacity-75 hover:opacity-100 cursor-pointer"
-                  >
-                    恢复默认时刻
-                  </button>
+                  {!solarEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdate({ theme_schedule: { ...DEFAULT_THEME_SCHEDULE } });
+                        setTip("已恢复默认昼夜三段时刻表（07:00 / 18:30 / 22:30）");
+                      }}
+                      className="text-[11px] underline opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                    >
+                      恢复默认时刻
+                    </button>
+                  )}
                 </div>
 
-                {/* 24h Visual Band (sorted by clock minutes so custom cross-midnight ranges stay accurate) */}
+                {/* 24h Visual Band (dynamically reflects real solar sunrise/sunset when solar mode is active) */}
                 <div className="space-y-1">
                   <div className="h-2.5 rounded-full overflow-hidden flex border border-[var(--border-subtle)]">
                     {scheduleTimelineSegments.map((seg) => (
@@ -732,24 +863,38 @@ export function AppearancePage({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <ScheduleTimeCard
-                    icon={<Sun className="w-3.5 h-3.5" style={{ color: "#2f9bf4" }} />}
-                    label="日间清透开始"
-                    value={personalization.theme_schedule.light_start}
+                    icon={<Sun className="w-3.5 h-3.5 shrink-0" style={{ color: "#2f9bf4" }} />}
+                    label={solarEnabled && effectiveScheduleInfo.usingSolar ? "今日日出 · 清透" : "日间清透开始"}
+                    value={effectiveScheduleInfo.schedule.light_start}
+                    readOnly={solarEnabled}
+                    readOnlyBadge={effectiveScheduleInfo.usingSolar ? "自动" : "预设"}
                     onChange={(v) => updateScheduleField("light_start", v)}
                   />
                   <ScheduleTimeCard
-                    icon={<Sunset className="w-3.5 h-3.5" style={{ color: "#ebb05e" }} />}
-                    label="暖夜流光开始"
-                    value={personalization.theme_schedule.warm_dark_start}
+                    icon={<Sunset className="w-3.5 h-3.5 shrink-0" style={{ color: "#ebb05e" }} />}
+                    label={solarEnabled && effectiveScheduleInfo.usingSolar ? "今日日落 · 暖夜" : "暖夜流光开始"}
+                    value={effectiveScheduleInfo.schedule.warm_dark_start}
+                    readOnly={solarEnabled}
+                    readOnlyBadge={effectiveScheduleInfo.usingSolar ? "自动" : "预设"}
                     onChange={(v) => updateScheduleField("warm_dark_start", v)}
                   />
                   <ScheduleTimeCard
-                    icon={<Moon className="w-3.5 h-3.5" style={{ color: "#5ac8fa" }} />}
-                    label="深夜星蓝开始"
-                    value={personalization.theme_schedule.midnight_start}
+                    icon={<Moon className="w-3.5 h-3.5 shrink-0" style={{ color: "#5ac8fa" }} />}
+                    label={solarEnabled && effectiveScheduleInfo.usingSolar ? "深夜星蓝联动" : "深夜星蓝开始"}
+                    value={effectiveScheduleInfo.schedule.midnight_start}
+                    readOnly={solarEnabled}
+                    readOnlyBadge={effectiveScheduleInfo.usingSolar ? "自动" : "预设"}
                     onChange={(v) => updateScheduleField("midnight_start", v)}
                   />
                 </div>
+
+                {solarEnabled && (
+                  <p className="text-[10.5px] opacity-65 leading-snug">
+                    {effectiveScheduleInfo.usingSolar
+                      ? "由当地日出日落实时推算，关闭上方开关可手调固定时刻"
+                      : "待联网定位成功后自动替换为当地日出日落，关闭上方开关可手调固定时刻"}
+                  </p>
+                )}
               </div>
             </section>
 
@@ -1365,13 +1510,38 @@ function ScheduleTimeCard({
   icon,
   label,
   value,
+  readOnly = false,
+  readOnlyBadge = "自动",
   onChange,
 }: {
   icon: ReactNode;
   label: string;
   value: string;
+  readOnly?: boolean;
+  readOnlyBadge?: string;
   onChange: (next: string) => void;
 }) {
+  if (readOnly) {
+    return (
+      <div
+        className="flex flex-col gap-1.5 p-2.5 rounded-xl min-w-0"
+        style={{ background: "rgba(var(--surface-rgb), 0.45)", border: "1px solid var(--border-subtle)" }}
+      >
+        <span className="flex items-center gap-1.5 text-[11px] font-medium opacity-85 truncate">
+          {icon}
+          <span className="truncate">{label}</span>
+        </span>
+        <div
+          className="w-full px-2 py-1 rounded-lg bg-black/5 text-[12.5px] font-semibold tabular-nums flex items-center justify-between gap-1"
+          style={{ color: "var(--text-primary)" }}
+        >
+          <span>{value}</span>
+          <span className="text-[10px] font-normal opacity-55 shrink-0">{readOnlyBadge}</span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <label
       className="flex flex-col gap-1.5 p-2.5 rounded-xl cursor-pointer min-w-0"
