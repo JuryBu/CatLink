@@ -5,6 +5,21 @@ export type RemoteDoubleTapDragMode = "left_hold_drag" | "off";
 export type RemoteQualityPreset = "auto" | "hd_8m" | "uhd_14m" | "raw_30m" | "custom";
 export type RemoteTransportKind = "auto" | "lan" | "p2p" | "relay_443";
 export type RemoteRailDockPref = "auto_opposite" | "left" | "right" | "top" | "floating";
+export type RemoteIdleAutoDisconnectMin = 0 | 5 | 10 | 15 | 30;
+export type RemoteWarmupState = "idle" | "warming" | "ready" | "unsupported";
+
+export interface RemoteWarmupResult {
+  ok: boolean;
+  supported: boolean;
+  warmed?: boolean;
+  already_running?: boolean;
+  apollo_installed?: boolean;
+  apollo_running?: boolean;
+  launching?: boolean;
+  cancelled?: boolean;
+  reason?: string;
+  action?: string;
+}
 
 export interface RemoteDisplayInfo {
   id: string;
@@ -46,6 +61,8 @@ export interface RemoteDeviceCard {
   lan_hosts?: string[];
   rtt_ms?: number | null;
   last_seen_ms?: number | null;
+  /** True when synthesized locally from gateway status before /api/v1/remote/devices responds */
+  is_fallback?: boolean;
 }
 
 export interface RemotePrepareRequest {
@@ -125,6 +142,18 @@ export interface RemoteSessionPrefs {
   clipboard_auto_sync: boolean;
   rail_dock: RemoteRailDockPref;
   transport_pref: RemoteTransportKind;
+  idle_auto_disconnect_min: RemoteIdleAutoDisconnectMin;
+  bg_auto_disconnect_sec: number;
+}
+
+export interface NativeRemoteGesturePrefs {
+  touch_mode?: RemoteTouchMode;
+  single_finger_drag_mode?: RemoteSingleFingerDragMode;
+  double_tap_drag_mode?: RemoteDoubleTapDragMode;
+  auto_keyboard_on_input?: boolean;
+  long_press_drag_enabled?: boolean;
+  idle_auto_disconnect_min?: RemoteIdleAutoDisconnectMin;
+  updated_at_ms?: number;
 }
 
 export interface RemoteLaunchPayload {
@@ -151,12 +180,17 @@ export interface RemoteLaunchPayload {
   double_tap_drag_mode: RemoteDoubleTapDragMode;
   auto_keyboard_on_input: boolean;
   long_press_drag_enabled: boolean;
+  gesture_prefs_updated_at_ms?: number;
   virtual_mouse_enabled: boolean;
   clipboard_auto_sync: boolean;
   rail_dock: RemoteRailDockPref;
+  idle_auto_disconnect_min: RemoteIdleAutoDisconnectMin;
+  bg_auto_disconnect_sec: number;
   relay_host: string;
   relay_port: number;
   relay_sni: string;
   relay_cert_sha256: string;
   relay_node_id: string;
 }
+
+export type AndroidRemoteLaunchSpec = RemoteLaunchPayload;

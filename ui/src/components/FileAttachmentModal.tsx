@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { createHtmlPreviewSource, revokeDesktopHtmlPreview } from "../api/desktopPreview";
 import { copyTextToClipboard, detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 import {
   classifyFileAttachment,
@@ -45,7 +46,7 @@ const MAX_LINE_NUMBER_CHARS = 512 * 1024;
 type PreviewState =
   | { status: "idle" }
   | { status: "loading"; percent: number; loadedBytes: number; totalBytes: number }
-  | { status: "html"; blobUrl: string; loadedBytes: number }
+  | { status: "html"; previewUrl: string; loadedBytes: number }
   | { status: "html_too_large"; bytes: number }
   | { status: "markdown"; text: string; truncated: boolean }
   | { status: "code"; text: string; truncated: boolean }
@@ -183,25 +184,31 @@ export function FileAttachmentModal({
   const [copiedFullText, setCopiedFullText] = useState(false);
 
   const activeBlobUrlRef = useRef<string | null>(null);
+  const activeDesktopPreviewIdRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const revokeActiveBlobUrl = useCallback(() => {
+  const revokeActivePreviewResources = useCallback(() => {
     if (activeBlobUrlRef.current) {
       URL.revokeObjectURL(activeBlobUrlRef.current);
       activeBlobUrlRef.current = null;
+    }
+    if (activeDesktopPreviewIdRef.current) {
+      const previewId = activeDesktopPreviewIdRef.current;
+      activeDesktopPreviewIdRef.current = null;
+      void revokeDesktopHtmlPreview(previewId);
     }
   }, []);
 
   useEffect(() => {
     return () => {
-      revokeActiveBlobUrl();
+      revokeActivePreviewResources();
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
-  }, [revokeActiveBlobUrl]);
+  }, [revokeActivePreviewResources]);
 
   // Escape & Android back button handling via ordered back stack (priority 55 < ActionSheet 65)
   useEffect(() => {
@@ -232,7 +239,7 @@ export function FileAttachmentModal({
 
   // Fetch and prepare preview content for html / markdown / pdf / code
   useEffect(() => {
-    revokeActiveBlobUrl();
+    revokeActivePreviewResources();
     setCopiedFullText(false);
 
     if (!file || !cls) {
@@ -313,15 +320,43 @@ export function FileAttachmentModal({
             setPreview({ status: "html_too_large", bytes: totalBytes || file.bytes });
             return;
           }
-          // Use isolated blob: URL instead of srcDoc string to avoid 100-200MB UTF-16 DOM inflation
-          const htmlBlob = new Blob(chunks as BlobPart[], { type: "text/html;charset=utf-8" });
-          const blobUrl = URL.createObjectURL(htmlBlob);
-          if (cancelled) {
-            URL.revokeObjectURL(blobUrl);
+          // On Tauri desktop, serve HTML from an isolated custom protocol so inline scripts & WebGL2
+          // run under the preview's own CSP without relaxing the main window's `script-src 'self'`.
+          // If desktop protocol registration fails, surface an explicit error instead of silently
+          // falling back to a blob: URL that would be blocked by the main window CSP.
+          const resolved = await createHtmlPreviewSource({
+            chunks,
+            filename: file.name,
+            isTauriDesktop: detectPlatform() === "tauri",
+            isCancelled: () => cancelled,
+          });
+          if (!resolved || cancelled) {
+            if (resolved?.kind === "ready") {
+              if (resolved.desktopPreviewId) {
+                void revokeDesktopHtmlPreview(resolved.desktopPreviewId);
+              } else if (resolved.mode === "blob") {
+                URL.revokeObjectURL(resolved.url);
+              }
+            }
             return;
           }
-          activeBlobUrlRef.current = blobUrl;
-          setPreview({ status: "html", blobUrl, loadedBytes: htmlBlob.size });
+          if (resolved.kind === "error") {
+            setPreview({
+              status: "error",
+              message: resolved.message,
+            });
+            return;
+          }
+          if (resolved.desktopPreviewId) {
+            activeDesktopPreviewIdRef.current = resolved.desktopPreviewId;
+          } else {
+            activeBlobUrlRef.current = resolved.url;
+          }
+          setPreview({
+            status: "html",
+            previewUrl: resolved.url,
+            loadedBytes: resolved.loadedBytes,
+          });
           return;
         }
 
@@ -380,9 +415,9 @@ export function FileAttachmentModal({
     return () => {
       cancelled = true;
       controller.abort();
-      revokeActiveBlobUrl();
+      revokeActivePreviewResources();
     };
-  }, [cls, file, reloadNonce, revokeActiveBlobUrl]);
+  }, [cls, file, reloadNonce, revokeActivePreviewResources]);
 
   const handleCopyText = useCallback(
     async (text: string, label = "已复制全文") => {
@@ -615,9 +650,10 @@ export function FileAttachmentModal({
 
         {preview.status === "html" && (
           <iframe
+            key={preview.previewUrl}
             title={file.name}
-            src={preview.blobUrl}
-            sandbox="allow-scripts allow-pointer-lock allow-downloads"
+            src={preview.previewUrl}
+            sandbox="allow-scripts"
             className="w-full h-full flex-1 border-0 bg-white"
           />
         )}
@@ -1003,7 +1039,7 @@ export function FileAttachmentModal({
                   }}
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>用外部应用打开</span>
+                  <span>{cls.kind === "html" ? externalBtnLabel : "用外部应用打开"}</span>
                 </button>
               </div>
             </div>

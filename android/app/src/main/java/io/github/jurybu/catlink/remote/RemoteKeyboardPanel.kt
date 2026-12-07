@@ -41,6 +41,7 @@ class RemoteKeyboardPanel(
         fun onSendShortcut(combo: RemoteKeyboardLayout.ShortcutCombo)
         fun onSendUtf8Text(text: String)
         fun onPastePhoneClipboard()
+        fun onImeDraftActivity()
         fun onDismissPanel()
     }
 
@@ -64,18 +65,26 @@ class RemoteKeyboardPanel(
     private var customShortcuts: MutableList<RemoteKeyboardLayout.ShortcutCombo> =
         RemoteKeyboardLayout.parseCustomShortcuts(prefs.getString(KEY_CUSTOM_SHORTCUTS, "")).toMutableList()
 
+    private val tabBar: LinearLayout
     private val tabImeBtn: TextView
     private val tabShortcutBtn: TextView
     private val tabPcBtn: TextView
     private val pcModeToggleBtn: TextView
 
     private val imeContainer: LinearLayout
+    private val quickStripScroll: HorizontalScrollView
+    private val quickStrip: LinearLayout
     private val imeInputField: EditText
     private val shortcutsContainer: ScrollView
     private val shortcutsGridHost: LinearLayout
     private val pcKeyboardContainer: LinearLayout
 
     private var suppressWatcher = false
+    private var lastNavSide: RemoteAntiMisclickLayout.SystemNavSide = RemoteAntiMisclickLayout.SystemNavSide.NONE
+    private var lastDeadZonePx: Int = 0
+    private var lastBottomInsetPx: Int = 0
+    private var imeCompactMode: Boolean = false
+    private var availableHeightForImePx: Int = Int.MAX_VALUE
 
     init {
         orientation = VERTICAL
@@ -91,7 +100,7 @@ class RemoteKeyboardPanel(
         isFocusable = true
 
         // Top tab bar
-        val tabBar = LinearLayout(context).apply {
+        tabBar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dpInt(6f))
@@ -107,6 +116,8 @@ class RemoteKeyboardPanel(
         pcModeToggleBtn = TextView(context).apply {
             text = "紧凑68键"
             textSize = 11f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(dpInt(8f), dpInt(4f), dpInt(8f), dpInt(4f))
             background = pillBg(Color.parseColor("#3338BDF8"), 10f)
@@ -124,8 +135,10 @@ class RemoteKeyboardPanel(
         val closeBtn = TextView(context).apply {
             text = "收起 ▾"
             textSize = 11.5f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
+            setPadding(dpInt(10f), dpInt(4f), dpInt(10f), dpInt(4f))
             background = pillBg(Color.parseColor("#33475569"), 12f)
             setOnClickListener {
                 releaseModifiersAndHideIme()
@@ -147,13 +160,13 @@ class RemoteKeyboardPanel(
             orientation = VERTICAL
             visibility = GONE
         }
-        val quickStripScroll = HorizontalScrollView(context).apply {
+        quickStripScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
         }
-        val quickStrip = LinearLayout(context).apply {
+        quickStrip = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dpInt(6f))
+            setPadding(0, 0, 0, dpInt(3f))
         }
         val pasteClipChip = createActionChip("一键直贴手机剪贴板", Color.parseColor("#3322C55E"), Color.parseColor("#86EFAC")) {
             listener.onPastePhoneClipboard()
@@ -173,17 +186,20 @@ class RemoteKeyboardPanel(
             gravity = Gravity.CENTER_VERTICAL
         }
         imeInputField = EditText(context).apply {
-            hint = "使用手机输入法/语音输入文字，点发送或回车直传电脑..."
+            hint = "输入或语音直传电脑..."
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
-            textSize = 13.5f
+            textSize = 12.5f
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
             isSingleLine = true
+            minHeight = dpInt(34f)
             imeOptions = EditorInfo.IME_ACTION_SEND or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or
                 EditorInfo.IME_FLAG_NO_FULLSCREEN
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = pillBg(Color.parseColor("#331E293B"), 12f)
-            setPadding(dpInt(12f), dpInt(8f), dpInt(12f), dpInt(8f))
+            setPadding(dpInt(10f), dpInt(4f), dpInt(10f), dpInt(4f))
             setOnEditorActionListener { _, actionId, ev ->
                 if (actionId == EditorInfo.IME_ACTION_SEND ||
                     actionId == EditorInfo.IME_ACTION_DONE ||
@@ -208,6 +224,7 @@ class RemoteKeyboardPanel(
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     if (suppressWatcher || s == null) return
+                    listener.onImeDraftActivity()
                     if (s.toString().endsWith("\n")) {
                         flushImeInput(sendEnter = true)
                     }
@@ -251,11 +268,54 @@ class RemoteKeyboardPanel(
         deadZonePx: Int,
         bottomInsetPx: Int,
     ) {
+        lastNavSide = navSide
+        lastDeadZonePx = deadZonePx
+        lastBottomInsetPx = bottomInsetPx
+        applyPanelPaddingAndSpacing()
+    }
+
+    /**
+     * Tightens top/bottom panel padding while the landscape soft IME is visible so the
+     * Phone IME input field always keeps ample vertical room and never clips hint/input text.
+     */
+    fun setImeCompactMode(compact: Boolean) {
+        if (imeCompactMode == compact) return
+        imeCompactMode = compact
+        applyPanelPaddingAndSpacing()
+    }
+
+    /**
+     * Auto-collapses the quick action strip when a tall landscape soft IME leaves less than 104dp
+     * above the keyboard, keeping only the thin tab bar + input row (~64dp) so [imeInputField]
+     * is never clipped. Restores the strip immediately when the IME closes or height is sufficient.
+     */
+    fun updateAvailableHeightForIme(availableHeightPx: Int) {
+        val normalized = availableHeightPx.coerceAtLeast(0)
+        if (availableHeightForImePx == normalized) return
+        availableHeightForImePx = normalized
+        applyPanelPaddingAndSpacing()
+    }
+
+    private fun applyPanelPaddingAndSpacing() {
         val basePad = dpInt(10f)
-        val leftPad = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.LEFT) maxOf(basePad, deadZonePx) else basePad
-        val rightPad = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.RIGHT) maxOf(basePad, deadZonePx) else basePad
-        val bottomPad = maxOf(dpInt(8f), bottomInsetPx)
-        setPadding(leftPad, dpInt(6f), rightPad, bottomPad)
+        val leftPad = if (lastNavSide == RemoteAntiMisclickLayout.SystemNavSide.LEFT) maxOf(basePad, lastDeadZonePx) else basePad
+        val rightPad = if (lastNavSide == RemoteAntiMisclickLayout.SystemNavSide.RIGHT) maxOf(basePad, lastDeadZonePx) else basePad
+        val topPad = if (imeCompactMode) dpInt(4f) else dpInt(6f)
+        val baseBottomPad = if (imeCompactMode) dpInt(4f) else dpInt(8f)
+        val bottomPad = maxOf(baseBottomPad, lastBottomInsetPx)
+        setPadding(leftPad, topPad, rightPad, bottomPad)
+
+        val tabBarBottom = when {
+            activeTab == TabMode.PHONE_IME && imeCompactMode -> dpInt(3f)
+            activeTab == TabMode.PHONE_IME -> dpInt(4f)
+            else -> dpInt(6f)
+        }
+        tabBar.setPadding(0, 0, 0, tabBarBottom)
+        quickStrip.setPadding(0, 0, 0, dpInt(3f))
+        val collapseQuickStrip = imeCompactMode &&
+            activeTab == TabMode.PHONE_IME &&
+            availableHeightForImePx < dpInt(104f)
+        quickStripScroll.visibility = if (collapseQuickStrip) GONE else VISIBLE
     }
 
     fun openTab(tab: TabMode) {
@@ -296,6 +356,7 @@ class RemoteKeyboardPanel(
         imeContainer.visibility = if (tab == TabMode.PHONE_IME) VISIBLE else GONE
         shortcutsContainer.visibility = if (tab == TabMode.SHORTCUTS) VISIBLE else GONE
         pcKeyboardContainer.visibility = if (tab == TabMode.FULL_PC_KEYBOARD) VISIBLE else GONE
+        applyPanelPaddingAndSpacing()
 
         if (tab == TabMode.PHONE_IME) {
             imeInputField.isFocusable = true
@@ -605,7 +666,9 @@ class RemoteKeyboardPanel(
         TextView(context).apply {
             text = label
             textSize = 11.5f
-            setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(dpInt(10f), dpInt(4f), dpInt(10f), dpInt(4f))
             setOnClickListener { onClick() }
         }
 
@@ -621,9 +684,11 @@ class RemoteKeyboardPanel(
         TextView(context).apply {
             text = label
             textSize = 11f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(textColor)
             background = pillBg(bgColor, 10f)
-            setPadding(dpInt(9f), dpInt(5f), dpInt(9f), dpInt(5f))
+            setPadding(dpInt(9f), dpInt(4f), dpInt(9f), dpInt(4f))
             setOnClickListener { onClick() }
         }
 

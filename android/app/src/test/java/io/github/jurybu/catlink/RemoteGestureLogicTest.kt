@@ -503,4 +503,86 @@ class RemoteGestureLogicTest {
         assertTrue(RemoteClipboardBridge.isValidTargetHostId("dev_pc_main"))
         assertTrue(RemoteClipboardBridge.isValidTargetHostId("host-win-01"))
     }
+
+    @Test
+    fun doubleTapHoldDragNeverTriggersSingleFingerPanDuringOrAcrossVerticalSweeps() {
+        val logic = RemoteGestureLogic(touchSlopPx = 20f, doubleTapSlopPx = 120f)
+        val panConfig = defaultConfig.copy(
+            singleFingerDragMode = RemoteSessionConfig.SingleFingerDragMode.PAN_SCREEN,
+            doubleTapDragMode = RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG,
+        )
+
+        // Tap 1 down & up (clean click, zero pan)
+        val d1 = logic.onSingleDown(500f, 320f, nowMs = 1_000L, insideNavDeadZone = false, config = panConfig)
+        assertFalse(d1.any { it is RemoteGestureLogic.GestureAction.PanScreen })
+        val u1 = logic.onSingleUpOrCancel(500f, 320f, nowMs = 1_040L, isCancel = false, config = panConfig)
+        assertTrue(u1.any { it is RemoteGestureLogic.GestureAction.SendLeftClick })
+        assertFalse(u1.any { it is RemoteGestureLogic.GestureAction.PanScreen })
+
+        // Tap 2 down within double-tap window and sweep vertically up/down (previously collided with QuickScale)
+        val d2 = logic.onSingleDown(506f, 325f, nowMs = 1_190L, insideNavDeadZone = false, config = panConfig)
+        assertTrue(logic.isPendingDoubleTapDrag())
+        assertFalse(d2.any { it is RemoteGestureLogic.GestureAction.PanScreen })
+
+        val sweepPoints = listOf(506f to 360f, 512f to 480f, 520f to 220f, 640f to 390f)
+        var sawStart = false
+        for ((x, y) in sweepPoints) {
+            val acts = logic.onSingleMove(x, y, panConfig)
+            assertFalse("Double-tap hold drag must never emit PanScreen", acts.any { it is RemoteGestureLogic.GestureAction.PanScreen })
+            if (acts.any { it is RemoteGestureLogic.GestureAction.StartLeftHoldDrag }) {
+                sawStart = true
+            }
+            assertTrue(acts.any { it is RemoteGestureLogic.GestureAction.MoveLeftHoldDrag })
+            assertTrue(logic.isLeftHoldDragActive())
+        }
+        assertTrue(sawStart)
+
+        // Release ends left-hold drag cleanly with selection bubble and zero PanScreen
+        val u2 = logic.onSingleUpOrCancel(640f, 390f, nowMs = 1_600L, isCancel = false, config = panConfig)
+        val endAct = u2.filterIsInstance<RemoteGestureLogic.GestureAction.EndLeftHoldDrag>().single()
+        assertTrue(endAct.showSelectionBubble)
+        assertFalse(u2.any { it is RemoteGestureLogic.GestureAction.PanScreen })
+        assertFalse(logic.isLeftHoldDragActive())
+
+        // Subsequent fresh single-finger drag resumes normal single-finger PanScreen
+        logic.onSingleDown(700f, 400f, nowMs = 1_750L, insideNavDeadZone = false, config = panConfig)
+        assertFalse(logic.isPendingDoubleTapDrag())
+        val freshPan = logic.onSingleMove(760f, 410f, panConfig)
+        assertTrue(freshPan.any { it is RemoteGestureLogic.GestureAction.PanScreen })
+        assertFalse(freshPan.any { it is RemoteGestureLogic.GestureAction.StartLeftHoldDrag })
+        logic.onSingleUpOrCancel(760f, 410f, nowMs = 1_850L, isCancel = false, config = panConfig)
+    }
+
+    @Test
+    fun secondFingerInterruptingDoubleTapHoldDragSafelyReleasesLeftButton() {
+        val logic = RemoteGestureLogic(touchSlopPx = 20f, doubleTapSlopPx = 120f)
+
+        // Activate DOUBLE_TAP_HOLD_DRAG
+        logic.onSingleDown(400f, 300f, nowMs = 2_000L, insideNavDeadZone = false, config = defaultConfig)
+        logic.onSingleUpOrCancel(400f, 300f, nowMs = 2_040L, isCancel = false, config = defaultConfig)
+        logic.onSingleDown(405f, 305f, nowMs = 2_200L, insideNavDeadZone = false, config = defaultConfig)
+        val dragStart = logic.onSingleMove(460f, 340f, defaultConfig)
+        assertEquals(
+            RemoteGestureLogic.DragTrigger.DOUBLE_TAP_HOLD,
+            dragStart.filterIsInstance<RemoteGestureLogic.GestureAction.StartLeftHoldDrag>().single().trigger,
+        )
+        assertTrue(logic.isLeftHoldDragActive())
+
+        // Second finger arrives mid-drag -> must release PC left mouse button immediately without bubble
+        val interrupted = logic.onMultiTouchPointerDown(pointerCount = 2, midX = 520f, midY = 380f)
+        val endLeft = interrupted.filterIsInstance<RemoteGestureLogic.GestureAction.EndLeftHoldDrag>().single()
+        assertFalse(endLeft.showSelectionBubble)
+        assertEquals(460f, endLeft.x, 0.01f)
+        assertEquals(340f, endLeft.y, 0.01f)
+        assertFalse(logic.isLeftHoldDragActive())
+        assertFalse(logic.isPendingDoubleTapDrag())
+
+        // Subsequent single-move events while still in multi-touch emit no drag/pan actions
+        assertTrue(logic.onSingleMove(540f, 390f, defaultConfig).isEmpty())
+
+        // Final finger lift resets cleanly without double-releasing left button
+        val finalUp = logic.onSingleUpOrCancel(540f, 390f, nowMs = 2_500L, isCancel = false, config = defaultConfig)
+        assertFalse(finalUp.any { it is RemoteGestureLogic.GestureAction.EndLeftHoldDrag })
+        assertFalse(logic.isLeftHoldDragActive())
+    }
 }

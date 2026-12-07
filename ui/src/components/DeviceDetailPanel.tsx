@@ -2,11 +2,13 @@ import { useState } from "react";
 import {
   ArrowLeft,
   Check,
+  Clock,
   Cpu,
   Eye,
   FolderSync,
   Gauge,
   Hand,
+  Loader2,
   Monitor,
   Play,
   Sliders,
@@ -15,22 +17,26 @@ import {
   Volume2,
   VolumeX,
   Wifi,
+  X,
 } from "lucide-react";
 import type {
   RemoteDeviceCard,
   RemoteDisplayMode,
   RemoteDoubleTapDragMode,
+  RemoteIdleAutoDisconnectMin,
   RemoteQualityPreset,
   RemoteRailDockPref,
   RemoteSessionPrefs,
   RemoteSingleFingerDragMode,
   RemoteTouchMode,
   RemoteTransportKind,
+  RemoteWarmupState,
 } from "../api/remoteTypes";
 import {
   QUALITY_PRESET_META,
   REMOTE_ALLOWED_FPS,
   estimateBandwidthMbPerMin,
+  formatRemoteLaunchProgressLabel,
   resolveEffectiveBitrateKbps,
 } from "../utils/remotePrefs";
 
@@ -38,11 +44,15 @@ interface DeviceDetailPanelProps {
   device: RemoteDeviceCard;
   prefs: RemoteSessionPrefs;
   busy?: boolean;
+  loadingDevices?: boolean;
+  launchElapsedSec?: number;
+  warmupState?: RemoteWarmupState;
   error?: string | null;
   wallpaperSrc?: string | null;
   onBack: () => void;
   onChangePrefs: (patch: Partial<RemoteSessionPrefs>) => void;
   onLaunchDesktop: (device: RemoteDeviceCard, override?: { viewOnly?: boolean }) => Promise<void> | void;
+  onCancelLaunch?: () => void;
   onStopSession?: (device: RemoteDeviceCard) => Promise<void> | void;
   onOpenTransferAssistant?: () => void;
 }
@@ -99,15 +109,30 @@ const TRANSPORT_PREF_OPTIONS: Array<{ id: RemoteTransportKind; label: string }> 
   { id: "relay_443", label: "强制双云 443" },
 ];
 
+const IDLE_AUTO_DISCONNECT_OPTIONS: Array<{
+  value: RemoteIdleAutoDisconnectMin;
+  label: string;
+}> = [
+  { value: 5, label: "5 分钟" },
+  { value: 10, label: "10 分钟" },
+  { value: 15, label: "15 分钟(推荐)" },
+  { value: 30, label: "30 分钟" },
+  { value: 0, label: "关闭" },
+];
+
 export function DeviceDetailPanel({
   device,
   prefs,
   busy = false,
+  loadingDevices = false,
+  launchElapsedSec = 0,
+  warmupState = "idle",
   error = null,
   wallpaperSrc = null,
   onBack,
   onChangePrefs,
   onLaunchDesktop,
+  onCancelLaunch,
   onStopSession,
   onOpenTransferAssistant,
 }: DeviceDetailPanelProps) {
@@ -153,10 +178,13 @@ export function DeviceDetailPanel({
               <h2 className="text-[15.5px] font-bold truncate">{device.name}</h2>
             </div>
             <p className="text-[11.5px] truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
-              {primaryDisplay
-                ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
-                : "自适应高刷桌面"}{" "}
-              · {encodersText}
+              {device.is_fallback && loadingDevices
+                ? "正在同步显示器与硬件编码信息…"
+                : `${
+                    primaryDisplay
+                      ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
+                      : "自适应高刷桌面"
+                  } · ${encodersText}`}
             </p>
           </div>
         </div>
@@ -194,20 +222,42 @@ export function DeviceDetailPanel({
             }}
           />
 
-          <div className="relative z-10 flex flex-col items-center gap-2.5 px-4 text-center">
-            <button
-              type="button"
-              disabled={!device.online || busy}
-              onClick={() => void onLaunchDesktop(device, { viewOnly: false })}
-              className="spring-btn px-6 py-2.5 rounded-full text-[14.5px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-55 disabled:cursor-not-allowed"
-              style={{
-                background: "var(--accent)",
-                color: "#ffffff",
-              }}
-            >
-              <Play className="w-4 h-4 fill-current" />
-              <span>{busy ? "正在唤醒并建立高刷通道..." : "进入桌面"}</span>
-            </button>
+          <div className="relative z-10 flex flex-col items-center gap-2 px-4 text-center">
+            <div className="flex items-center justify-center gap-2 flex-wrap">
+              <button
+                type="button"
+                disabled={!device.online || busy}
+                onClick={() => void onLaunchDesktop(device, { viewOnly: false })}
+                className="spring-btn px-6 py-2.5 rounded-full text-[14px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-85 disabled:cursor-not-allowed"
+                style={{
+                  background: "var(--accent)",
+                  color: "#ffffff",
+                }}
+              >
+                {busy ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current shrink-0" />
+                )}
+                <span>{busy ? formatRemoteLaunchProgressLabel(launchElapsedSec) : "进入桌面"}</span>
+              </button>
+              {busy && onCancelLaunch ? (
+                <button
+                  type="button"
+                  onClick={() => onCancelLaunch()}
+                  className="spring-btn px-3 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1 cursor-pointer shadow-md backdrop-blur-md"
+                  style={{
+                    background: "rgba(15, 23, 42, 0.72)",
+                    color: "#f8fafc",
+                    border: "1px solid rgba(255, 255, 255, 0.24)",
+                  }}
+                  title="取消当前连接等待"
+                >
+                  <X className="w-3.5 h-3.5 shrink-0" />
+                  <span>取消</span>
+                </button>
+              ) : null}
+            </div>
             <div
               className="px-3 py-1 rounded-full text-[11px] font-medium backdrop-blur-md"
               style={{
@@ -221,6 +271,43 @@ export function DeviceDetailPanel({
                 : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`}{" "}
               · 全解锁零会员墙
             </div>
+            {device.online &&
+            !busy &&
+            (warmupState === "warming" ||
+              warmupState === "ready" ||
+              (device.is_fallback && loadingDevices)) ? (
+              <div
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium backdrop-blur-md"
+                style={{
+                  background: "rgba(15, 23, 42, 0.54)",
+                  color: warmupState === "ready" ? "#86efac" : "#e2e8f0",
+                  border:
+                    warmupState === "ready"
+                      ? "1px solid rgba(74, 222, 128, 0.28)"
+                      : "1px solid rgba(255, 255, 255, 0.14)",
+                }}
+              >
+                {warmupState === "ready" ? (
+                  <>
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: "#4ade80" }}
+                    />
+                    <span>高刷引擎已待命 · 秒进</span>
+                  </>
+                ) : warmupState === "warming" ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0 opacity-85" />
+                    <span>正在预热电脑高刷引擎…</span>
+                  </>
+                ) : (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0 opacity-85" />
+                    <span>正在同步设备远控状态…</span>
+                  </>
+                )}
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -760,6 +847,45 @@ export function DeviceDetailPanel({
                   className="accent-[var(--accent)] w-4 h-4"
                 />
               </label>
+            </div>
+
+            {/* Idle & background auto-disconnect to release host GPU/RAM */}
+            <div
+              className="p-3 rounded-2xl space-y-2"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.36)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="space-y-0.5">
+                <div className="text-[12px] font-semibold flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  <span>无操作自动断开释电脑</span>
+                </div>
+                <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                  无操作或切后台超 {prefs.bg_auto_disconnect_sec} 秒将自动断开并关闭电脑远控释放显存与内存
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {IDLE_AUTO_DISCONNECT_OPTIONS.map((opt) => {
+                  const active = prefs.idle_auto_disconnect_min === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => onChangePrefs({ idle_auto_disconnect_min: opt.value })}
+                      className="spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer"
+                      style={{
+                        background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.5)",
+                        color: active ? "#ffffff" : "var(--text-primary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Hardware & Network quick summary */}

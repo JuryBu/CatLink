@@ -20,6 +20,7 @@ class RemoteGesturePrefs(context: Context) {
             RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG,
         val autoKeyboardOnInput: Boolean = true,
         val longPressDragEnabled: Boolean = true,
+        val idleAutoDisconnectMin: Int = RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN,
         val updatedAtMs: Long = 0L,
     ) {
         fun toJson(): JSONObject = JSONObject()
@@ -28,6 +29,7 @@ class RemoteGesturePrefs(context: Context) {
             .put(KEY_DOUBLE_TAP_DRAG_MODE, doubleTapDragMode.wireValue)
             .put(KEY_AUTO_KEYBOARD_ON_INPUT, autoKeyboardOnInput)
             .put(KEY_LONG_PRESS_DRAG_ENABLED, longPressDragEnabled)
+            .put(KEY_IDLE_AUTO_DISCONNECT_MIN, RemoteIdleGuard.normalizeIdleTimeoutMin(idleAutoDisconnectMin))
             .put(KEY_UPDATED_AT_MS, updatedAtMs)
     }
 
@@ -52,6 +54,9 @@ class RemoteGesturePrefs(context: Context) {
             ),
             autoKeyboardOnInput = prefs.getBoolean(KEY_AUTO_KEYBOARD_ON_INPUT, true),
             longPressDragEnabled = prefs.getBoolean(KEY_LONG_PRESS_DRAG_ENABLED, true),
+            idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(
+                prefs.getInt(KEY_IDLE_AUTO_DISCONNECT_MIN, RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN)
+            ),
             updatedAtMs = prefs.getLong(KEY_UPDATED_AT_MS, 0L).coerceAtLeast(0L),
         )
     }
@@ -61,15 +66,20 @@ class RemoteGesturePrefs(context: Context) {
         updatedAtMs: Long = System.currentTimeMillis(),
     ): GestureSettings {
         val effectiveTs = updatedAtMs.coerceAtLeast(0L)
+        val normalizedIdleMin = RemoteIdleGuard.normalizeIdleTimeoutMin(settings.idleAutoDisconnectMin)
         prefs.edit()
             .putString(KEY_TOUCH_MODE, settings.touchMode.wireValue)
             .putString(KEY_SINGLE_FINGER_DRAG_MODE, settings.singleFingerDragMode.wireValue)
             .putString(KEY_DOUBLE_TAP_DRAG_MODE, settings.doubleTapDragMode.wireValue)
             .putBoolean(KEY_AUTO_KEYBOARD_ON_INPUT, settings.autoKeyboardOnInput)
             .putBoolean(KEY_LONG_PRESS_DRAG_ENABLED, settings.longPressDragEnabled)
+            .putInt(KEY_IDLE_AUTO_DISCONNECT_MIN, normalizedIdleMin)
             .putLong(KEY_UPDATED_AT_MS, effectiveTs)
             .apply()
-        return settings.copy(updatedAtMs = effectiveTs)
+        return settings.copy(
+            idleAutoDisconnectMin = normalizedIdleMin,
+            updatedAtMs = effectiveTs,
+        )
     }
 
     fun saveFromSpec(
@@ -83,6 +93,7 @@ class RemoteGesturePrefs(context: Context) {
                 doubleTapDragMode = spec.doubleTapDragMode,
                 autoKeyboardOnInput = spec.autoKeyboardOnInput,
                 longPressDragEnabled = spec.longPressDragEnabled,
+                idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(spec.idleAutoDisconnectMin),
                 updatedAtMs = updatedAtMs,
             ),
             updatedAtMs = updatedAtMs,
@@ -118,6 +129,7 @@ class RemoteGesturePrefs(context: Context) {
         private const val KEY_DOUBLE_TAP_DRAG_MODE = "double_tap_drag_mode"
         private const val KEY_AUTO_KEYBOARD_ON_INPUT = "auto_keyboard_on_input"
         private const val KEY_LONG_PRESS_DRAG_ENABLED = "long_press_drag_enabled"
+        private const val KEY_IDLE_AUTO_DISCONNECT_MIN = "idle_auto_disconnect_min"
         private const val KEY_UPDATED_AT_MS = "updated_at_ms"
         private const val KEY_SPEC_GESTURE_UPDATED_AT_MS = "gesture_prefs_updated_at_ms"
 
@@ -198,6 +210,14 @@ class RemoteGesturePrefs(context: Context) {
                     base.longPressDragEnabled
                 }
 
+            val parsedIdleMin = extractOptionalInt(obj, KEY_IDLE_AUTO_DISCONNECT_MIN)
+            val idleAutoDisconnectMin = if (parsedIdleMin != null) {
+                hasAnyField = true
+                RemoteIdleGuard.normalizeIdleTimeoutMin(parsedIdleMin)
+            } else {
+                RemoteIdleGuard.normalizeIdleTimeoutMin(base.idleAutoDisconnectMin)
+            }
+
             if (!hasAnyField) return null
 
             val explicitTs = extractPositiveTimestamp(obj)
@@ -209,6 +229,7 @@ class RemoteGesturePrefs(context: Context) {
                 doubleTapDragMode = doubleTapDragMode,
                 autoKeyboardOnInput = autoKeyboardOnInput,
                 longPressDragEnabled = longPressDragEnabled,
+                idleAutoDisconnectMin = idleAutoDisconnectMin,
                 updatedAtMs = effectiveTs,
             )
         }
@@ -282,14 +303,31 @@ class RemoteGesturePrefs(context: Context) {
                     stored.longPressDragEnabled
                 }
 
+            val parsedIdleMin = extractOptionalInt(obj, KEY_IDLE_AUTO_DISCONNECT_MIN)
+            val idleAutoDisconnectMin = if (parsedIdleMin != null) {
+                RemoteIdleGuard.normalizeIdleTimeoutMin(parsedIdleMin)
+            } else {
+                RemoteIdleGuard.normalizeIdleTimeoutMin(stored.idleAutoDisconnectMin)
+            }
+
             return GestureSettings(
                 touchMode = touchMode,
                 singleFingerDragMode = singleFingerDragMode,
                 doubleTapDragMode = doubleTapDragMode,
                 autoKeyboardOnInput = autoKeyboardOnInput,
                 longPressDragEnabled = longPressDragEnabled,
+                idleAutoDisconnectMin = idleAutoDisconnectMin,
                 updatedAtMs = if (incomingTs > 0L) incomingTs else stored.updatedAtMs,
             )
+        }
+
+        private fun extractOptionalInt(obj: JSONObject, key: String): Int? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            return when (val raw = obj.opt(key)) {
+                is Number -> raw.toInt()
+                is String -> raw.trim().toIntOrNull()
+                else -> null
+            }
         }
 
         private fun extractPositiveTimestamp(obj: JSONObject): Long {
@@ -316,6 +354,7 @@ class RemoteGesturePrefs(context: Context) {
             doubleTapDragMode = settings.doubleTapDragMode,
             autoKeyboardOnInput = settings.autoKeyboardOnInput,
             longPressDragEnabled = settings.longPressDragEnabled,
+            idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(settings.idleAutoDisconnectMin),
         )
     }
 }

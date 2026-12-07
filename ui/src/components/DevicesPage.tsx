@@ -4,14 +4,23 @@ import {
   ChevronRight,
   Cloud,
   Cpu,
+  Loader2,
   Monitor,
   RefreshCw,
   Wifi,
 } from "lucide-react";
 import type { GatewayStatusSnapshot } from "../api/types";
-import type { RemoteDeviceCard, RemoteSessionPrefs } from "../api/remoteTypes";
+import type { RemoteDeviceCard, RemoteSessionPrefs, RemoteWarmupState } from "../api/remoteTypes";
 import { formatBytes } from "../utils/themeSchedule";
-import { groupRemoteDevices, loadRemotePrefs, sanitizeRemotePrefs, saveRemotePrefs } from "../utils/remotePrefs";
+import {
+  findEffectiveRemoteDevice,
+  formatRemoteMachineLabel,
+  groupRemoteDevices,
+  loadRemotePrefs,
+  resolveEffectiveRemoteDevices,
+  sanitizeRemotePrefs,
+  saveRemotePrefs,
+} from "../utils/remotePrefs";
 import { DeviceDetailPanel } from "./DeviceDetailPanel";
 
 interface DevicesPageProps {
@@ -19,7 +28,10 @@ interface DevicesPageProps {
   status: GatewayStatusSnapshot | null;
   onSyncNow: () => Promise<void>;
   remoteDevices?: RemoteDeviceCard[];
+  remoteDevicesLoading?: boolean;
   remoteBusy?: boolean;
+  remoteLaunchElapsedSec?: number;
+  remoteWarmupState?: RemoteWarmupState;
   remoteError?: string | null;
   selectedDeviceId?: string | null;
   onSelectDevice?: (deviceId: string | null) => void;
@@ -31,15 +43,9 @@ interface DevicesPageProps {
     prefs: RemoteSessionPrefs,
     override?: { viewOnly?: boolean }
   ) => Promise<void> | void;
+  onCancelRemoteLaunch?: () => void;
   onStopRemoteSession?: (device: RemoteDeviceCard) => Promise<void> | void;
   onOpenTransferAssistant?: () => void;
-}
-
-function formatMachineLabel(machineId?: string): string {
-  if (!machineId) return "未连接";
-  if (machineId === "development") return "开发机";
-  if (machineId === "training") return "训练机";
-  return machineId;
 }
 
 function formatNodeState(state: string): string {
@@ -64,7 +70,10 @@ export function DevicesPage({
   status,
   onSyncNow,
   remoteDevices = [],
+  remoteDevicesLoading = false,
   remoteBusy = false,
+  remoteLaunchElapsedSec = 0,
+  remoteWarmupState = "idle",
   remoteError = null,
   selectedDeviceId: controlledDeviceId,
   onSelectDevice,
@@ -72,6 +81,7 @@ export function DevicesPage({
   onChangeRemotePrefs,
   resolveWallpaperUrl,
   onLaunchRemoteDesktop,
+  onCancelRemoteLaunch,
   onStopRemoteSession,
   onOpenTransferAssistant,
 }: DevicesPageProps) {
@@ -93,25 +103,14 @@ export function DevicesPage({
   );
   const remotePrefs = controlledRemotePrefs ?? uncontrolledRemotePrefs;
 
-  const effectiveDevices = useMemo<RemoteDeviceCard[]>(() => {
-    if (remoteDevices.length > 0) return remoteDevices;
-    if (!status?.machine_id) return [];
-    return [
-      {
-        device_id: status.machine_id,
-        machine_id: status.machine_id,
-        name: formatMachineLabel(status.machine_id),
-        platform: "windows",
-        online: connected,
-        apollo_installed: false,
-        apollo_running: false,
-      },
-    ];
-  }, [remoteDevices, status?.machine_id, connected]);
+  const effectiveDevices = useMemo<RemoteDeviceCard[]>(
+    () => resolveEffectiveRemoteDevices(remoteDevices, status?.machine_id, connected),
+    [remoteDevices, status?.machine_id, connected]
+  );
 
   const grouped = useMemo(() => groupRemoteDevices(effectiveDevices), [effectiveDevices]);
   const selectedDevice = useMemo(
-    () => effectiveDevices.find((d) => d.device_id === selectedDeviceId) || null,
+    () => findEffectiveRemoteDevice(effectiveDevices, selectedDeviceId),
     [effectiveDevices, selectedDeviceId]
   );
 
@@ -141,6 +140,9 @@ export function DevicesPage({
           device={selectedDevice}
           prefs={remotePrefs}
           busy={remoteBusy}
+          loadingDevices={remoteDevicesLoading}
+          launchElapsedSec={remoteLaunchElapsedSec}
+          warmupState={remoteWarmupState}
           error={remoteError}
           wallpaperSrc={wpSrc}
           onBack={() => setSelectedDeviceId(null)}
@@ -148,6 +150,7 @@ export function DevicesPage({
           onLaunchDesktop={(dev, override) =>
             onLaunchRemoteDesktop?.(dev, remotePrefs, override)
           }
+          onCancelLaunch={onCancelRemoteLaunch}
           onStopSession={onStopRemoteSession}
           onOpenTransferAssistant={onOpenTransferAssistant}
         />
@@ -197,7 +200,19 @@ export function DevicesPage({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="font-bold text-[14.5px] truncate">{dev.name}</span>
-            {dev.apollo_running ? (
+            {dev.is_fallback && remoteDevicesLoading ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.65)",
+                  color: "var(--text-secondary)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                <span>同步中</span>
+              </span>
+            ) : dev.apollo_running ? (
               <span
                 className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
                 style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
@@ -207,11 +222,13 @@ export function DevicesPage({
             ) : null}
           </div>
           <div className="text-[11.5px] mt-1 truncate" style={{ color: "var(--text-secondary)" }}>
-            {primaryDisp
-              ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
-              : dev.online
-                ? "点击进入高刷原画桌面"
-                : "当前离线"}
+            {dev.is_fallback && remoteDevicesLoading
+              ? "正在同步设备规格与远控状态…"
+              : primaryDisp
+                ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
+                : dev.online
+                  ? "点击进入高刷原画桌面"
+                  : "当前离线"}
             {dev.gpu_name ? ` · ${dev.gpu_name}` : ""}
           </div>
         </div>
@@ -327,7 +344,7 @@ export function DevicesPage({
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-[13px] flex items-center gap-1.5">
                       <Cpu className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                      <span>当前接入机 · {formatMachineLabel(status?.machine_id)}</span>
+                      <span>当前接入机 · {formatRemoteMachineLabel(status?.machine_id)}</span>
                     </span>
                     <span className="text-[11px] opacity-75">{connected ? "已认证" : "离线"}</span>
                   </div>

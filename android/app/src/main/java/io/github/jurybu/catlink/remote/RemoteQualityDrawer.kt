@@ -38,6 +38,7 @@ class RemoteQualityDrawer(
         fun onViewOnlyToggled(viewOnly: Boolean)
         fun onClipboardSyncToggled(enabled: Boolean)
         fun onRailDockChanged(pref: RemoteAntiMisclickLayout.RailDockPreference)
+        fun onIdleAutoDisconnectChanged(minutes: Int)
         fun onQuickZoomSelected(scale: Float)
         fun onResetZoom()
         fun onPastePhoneClipboardNow()
@@ -69,6 +70,7 @@ class RemoteQualityDrawer(
     private val singleDragButtons = mutableMapOf<RemoteSessionConfig.SingleFingerDragMode, TextView>()
     private val zoomPresetButtons = mutableMapOf<Float, TextView>()
     private val dockButtons = mutableMapOf<RemoteAntiMisclickLayout.RailDockPreference, TextView>()
+    private val idleTimeoutButtons = mutableMapOf<Int, TextView>()
     private val touchDirectBtn: TextView
     private val touchTrackpadBtn: TextView
     private val doubleTapDragToggleBtn: TextView
@@ -426,6 +428,45 @@ class RemoteQualityDrawer(
         }
         contentRoot.addView(navConflictBanner, lpBottom(10f))
 
+        // Section 5.5: Idle & background auto-disconnect to release PC GPU/memory
+        contentRoot.addView(sectionLabel("无操作自动断开释电脑"))
+        val idleRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            5 to "5分",
+            10 to "10分",
+            15 to "15分",
+            30 to "30分",
+            0 to "关闭",
+        ).forEachIndexed { idx, (minutes, label) ->
+            val btn = TextView(context).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dpInt(4f), dpInt(6f), dpInt(4f), dpInt(6f))
+                setOnClickListener {
+                    workingSpec = workingSpec.copy(idleAutoDisconnectMin = minutes)
+                    refreshUi()
+                    listener.onIdleAutoDisconnectChanged(minutes)
+                }
+            }
+            idleTimeoutButtons[minutes] = btn
+            idleRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 4) marginEnd = dpInt(4f)
+                }
+            )
+        }
+        contentRoot.addView(idleRow, lpBottom(4f))
+
+        val bgReleaseHint = TextView(context).apply {
+            val bgSec = RemoteIdleGuard.normalizeBgGraceSec(workingSpec.bgAutoDisconnectSec)
+            text = "切后台超 ${bgSec} 秒也将自动释放电脑占用"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        contentRoot.addView(bgReleaseHint, lpBottom(10f))
+
         // Section 6: Quick utilities & Disconnect actions
         val utilRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val resetZoomBtn = actionButton("重置缩放 1x", Color.parseColor("#44334155"), Color.WHITE) {
@@ -515,6 +556,10 @@ class RemoteQualityDrawer(
 
         for ((pref, btn) in dockButtons) {
             styleSelectable(btn, workingSpec.railDock == pref)
+        }
+        val normalizedIdleMin = RemoteIdleGuard.normalizeIdleTimeoutMin(workingSpec.idleAutoDisconnectMin)
+        for ((minutes, btn) in idleTimeoutButtons) {
+            styleSelectable(btn, normalizedIdleMin == minutes)
         }
         val decision = RemoteAntiMisclickLayout.resolveEffectiveRailDock(workingSpec.railDock, navSide)
         navConflictBanner.visibility = if (decision.hasNavConflict) View.VISIBLE else View.GONE

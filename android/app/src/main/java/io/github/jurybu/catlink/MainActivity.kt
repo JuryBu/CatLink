@@ -1131,6 +1131,7 @@ class MainActivity : ComponentActivity() {
                 .put("anti_misclick_rail", true)
                 .put("full_pc_keyboard", true)
                 .put("virtual_mouse_zero_drift", true)
+                .put("idle_auto_disconnect", true)
                 .toString()
         }
 

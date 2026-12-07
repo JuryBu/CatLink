@@ -30,16 +30,42 @@ import type {
   TransferItem,
 } from "./types";
 import {
+  isUnsupportedWarmupStatus,
   mapTransportForGateway,
   normalizeRemoteDeviceCard,
   normalizeRemotePrepareResponse,
+  normalizeRemoteWarmupResponse,
 } from "../utils/remotePrefs";
 import type {
   RemoteClipboardPayload,
   RemoteDeviceCard,
   RemotePrepareRequest,
   RemotePrepareResponse,
+  RemoteWarmupResult,
 } from "./remoteTypes";
+
+export class GatewayHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "GatewayHttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { name?: unknown }).name === "AbortError";
+}
+
+function createAbortError(message = "操作已取消"): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
 
 export interface GatewayEnvelope<T> {
   ok: boolean;
@@ -471,14 +497,36 @@ export class CatLinkGatewayClient {
 
   private async requestJson<T>(
     path: string,
-    options: { method?: string; body?: unknown; timeoutMs?: number; skipAuth?: boolean } = {}
+    options: {
+      method?: string;
+      body?: unknown;
+      timeoutMs?: number;
+      skipAuth?: boolean;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<T> {
     const base = this.getEffectiveBaseUrl();
     if (!base) {
       throw new Error("尚未配置猫猫连线网关地址");
     }
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 15000);
+    let timedOut = false;
+    let externallyAborted = false;
+    const onExternalAbort = () => {
+      externallyAborted = true;
+      controller.abort();
+    };
+    if (options.signal) {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, options.timeoutMs ?? 15000);
 
     try {
       const headers: Record<string, string> = {};
@@ -509,17 +557,24 @@ export class CatLinkGatewayClient {
           json?.error_code ||
           (resp.status === 401 ? "HTTP 401 UNAUTHORIZED" : `HTTP ${resp.status}`);
         appendDiagLog("WARN", "HTTP", `${options.method ?? "GET"} ${path.split("?")[0]} -> ${resp.status} ${msg}`);
-        throw new Error(msg);
+        throw new GatewayHttpError(msg, resp.status, json?.error_code);
       }
       return json.data !== undefined ? json.data : (json as unknown as T);
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
+      if (externallyAborted || options.signal?.aborted) {
+        appendDiagLog("INFO", "HTTP_ABORT", `${options.method ?? "GET"} ${path.split("?")[0]} cancelled`);
+        throw createAbortError();
+      }
+      if (timedOut || isAbortError(err)) {
         appendDiagLog("WARN", "HTTP_TIMEOUT", `${options.method ?? "GET"} ${path.split("?")[0]} timed out`);
         throw new Error("请求超时，请检查网络连接");
       }
       throw err;
     } finally {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
     }
   }
 
@@ -1168,7 +1223,45 @@ export class CatLinkGatewayClient {
     return `${full}${sep}token=${tok}${etagParam}`;
   }
 
-  async prepareRemoteSession(req: RemotePrepareRequest): Promise<RemotePrepareResponse> {
+  async warmupRemoteHost(
+    deviceId: string,
+    opts?: { cancel?: boolean; ttl_sec?: number; signal?: AbortSignal }
+  ): Promise<RemoteWarmupResult> {
+    if (!this.hasCredentials()) {
+      return { ok: false, supported: true };
+    }
+    const body: Record<string, unknown> = {
+      device_id: deviceId,
+    };
+    if (opts?.cancel) {
+      body.cancel = true;
+    }
+    if (typeof opts?.ttl_sec === "number" && Number.isFinite(opts.ttl_sec) && opts.ttl_sec > 0) {
+      body.ttl_sec = Math.round(opts.ttl_sec);
+    }
+    try {
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/remote/session/warmup", {
+        method: "POST",
+        body,
+        timeoutMs: 8_000,
+        signal: opts?.signal,
+      });
+      return normalizeRemoteWarmupResponse(data, Boolean(opts?.cancel));
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const errorCode = err instanceof GatewayHttpError ? err.code : undefined;
+      const msg = err instanceof Error ? err.message : "";
+      if (isUnsupportedWarmupStatus(status, msg, errorCode)) {
+        return { ok: false, supported: false };
+      }
+      return { ok: false, supported: true };
+    }
+  }
+
+  async prepareRemoteSession(
+    req: RemotePrepareRequest,
+    options?: { signal?: AbortSignal }
+  ): Promise<RemotePrepareResponse> {
     const body = {
       ...req,
       transport: req.transport ? mapTransportForGateway(req.transport) : "auto",
@@ -1177,6 +1270,7 @@ export class CatLinkGatewayClient {
       method: "POST",
       body,
       timeoutMs: 25_000,
+      signal: options?.signal,
     });
     return normalizeRemotePrepareResponse(raw);
   }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CatLinkGatewayClient, type GatewayRealtimeEvent } from "./api/client";
+import { CatLinkGatewayClient, isAbortError, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
   fetchNativeHttpsText,
@@ -54,10 +54,21 @@ import {
   type TransferItem,
   type UiPersonalization,
 } from "./api/types";
-import type { RemoteDeviceCard, RemoteSessionPrefs } from "./api/remoteTypes";
+import type {
+  NativeRemoteGesturePrefs,
+  RemoteDeviceCard,
+  RemoteSessionPrefs,
+  RemoteWarmupState,
+} from "./api/remoteTypes";
 import {
+  REMOTE_WARMUP_MAX_POLL_ATTEMPTS,
+  REMOTE_WARMUP_POLL_INTERVAL_MS,
+  findEffectiveRemoteDevice,
+  isRemoteWarmupReady,
+  isRemoteWarmupSkipped,
   loadRemotePrefs,
   resolveEffectiveBitrateKbps,
+  resolveEffectiveRemoteDevices,
   sanitizeRemotePrefs,
   saveRemotePrefs,
 } from "./utils/remotePrefs";
@@ -293,9 +304,12 @@ export function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
+  const [remoteDevicesLoading, setRemoteDevicesLoading] = useState(false);
   const [selectedRemoteDeviceId, setSelectedRemoteDeviceId] = useState<string | null>(null);
   const [remotePrefs, setRemotePrefs] = useState<RemoteSessionPrefs>(() => loadRemotePrefs());
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteLaunchElapsedSec, setRemoteLaunchElapsedSec] = useState(0);
+  const [remoteWarmupState, setRemoteWarmupState] = useState<RemoteWarmupState>("idle");
   const [remoteError, setRemoteError] = useState<string | null>(null);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
@@ -333,6 +347,15 @@ export function App() {
   const remotePrefsRef = useRef<RemoteSessionPrefs>(remotePrefs);
   remotePrefsRef.current = remotePrefs;
   const remoteGestureUpdatedAtRef = useRef<number>(loadLocalRemoteGestureUpdatedAt());
+  const remoteLaunchingRef = useRef(false);
+  const remoteLaunchTimerRef = useRef<number | null>(null);
+  const remoteLaunchSeqRef = useRef(0);
+  const remoteWarmupUnsupportedRef = useRef(false);
+  const remoteWarmupSessionRef = useRef<{
+    deviceId: string;
+    initiated: boolean;
+    launched: boolean;
+  } | null>(null);
   const pendingUploadsByEntityRef = useRef<Record<string, PendingUpload[]>>(pendingUploadsByEntity);
   pendingUploadsByEntityRef.current = pendingUploadsByEntity;
   const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null; deadlineMs: number }>>(
@@ -446,7 +469,7 @@ export function App() {
 
   const mergeNativeRemoteGesturePrefs = useCallback(
     (
-      incoming: (Partial<RemoteSessionPrefs> & { updated_at_ms?: number }) | null,
+      incoming: NativeRemoteGesturePrefs | null,
       options?: { forceApply?: boolean }
     ) => {
       if (!incoming) return;
@@ -465,6 +488,7 @@ export function App() {
             double_tap_drag_mode: remotePrefsRef.current.double_tap_drag_mode,
             auto_keyboard_on_input: remotePrefsRef.current.auto_keyboard_on_input,
             long_press_drag_enabled: remotePrefsRef.current.long_press_drag_enabled,
+            idle_auto_disconnect_min: remotePrefsRef.current.idle_auto_disconnect_min,
             updated_at_ms: localTs,
           });
         }
@@ -478,6 +502,7 @@ export function App() {
           double_tap_drag_mode: remotePrefsRef.current.double_tap_drag_mode,
           auto_keyboard_on_input: remotePrefsRef.current.auto_keyboard_on_input,
           long_press_drag_enabled: remotePrefsRef.current.long_press_drag_enabled,
+          idle_auto_disconnect_min: remotePrefsRef.current.idle_auto_disconnect_min,
           updated_at_ms: localTs,
         });
         return;
@@ -497,6 +522,9 @@ export function App() {
       if (incoming.long_press_drag_enabled !== undefined) {
         gesturePatch.long_press_drag_enabled = incoming.long_press_drag_enabled;
       }
+      if (incoming.idle_auto_disconnect_min !== undefined) {
+        gesturePatch.idle_auto_disconnect_min = incoming.idle_auto_disconnect_min;
+      }
       if (Object.keys(gesturePatch).length === 0) return;
 
       const effectiveTs = nativeTs !== undefined && nativeTs > 0 ? nativeTs : Date.now();
@@ -510,7 +538,8 @@ export function App() {
           prev.single_finger_drag_mode === next.single_finger_drag_mode &&
           prev.double_tap_drag_mode === next.double_tap_drag_mode &&
           prev.auto_keyboard_on_input === next.auto_keyboard_on_input &&
-          prev.long_press_drag_enabled === next.long_press_drag_enabled
+          prev.long_press_drag_enabled === next.long_press_drag_enabled &&
+          prev.idle_auto_disconnect_min === next.idle_auto_disconnect_min
         ) {
           return prev;
         }
@@ -532,17 +561,18 @@ export function App() {
   );
 
   const handleUpdateRemotePrefs = useCallback((patch: Partial<RemoteSessionPrefs>) => {
-    const touchesGesture =
+    const touchesNativeSyncedPref =
       patch.touch_mode !== undefined ||
       patch.single_finger_drag_mode !== undefined ||
       patch.double_tap_drag_mode !== undefined ||
       patch.auto_keyboard_on_input !== undefined ||
-      patch.long_press_drag_enabled !== undefined;
+      patch.long_press_drag_enabled !== undefined ||
+      patch.idle_auto_disconnect_min !== undefined;
     const nowMs = Date.now();
     setRemotePrefs((prev) => {
       const next = sanitizeRemotePrefs({ ...prev, ...patch });
       saveRemotePrefs(next);
-      if (touchesGesture) {
+      if (touchesNativeSyncedPref) {
         remoteGestureUpdatedAtRef.current = nowMs;
         saveLocalRemoteGestureUpdatedAt(nowMs);
         writeNativeRemoteGesturePrefs({
@@ -551,6 +581,7 @@ export function App() {
           double_tap_drag_mode: next.double_tap_drag_mode,
           auto_keyboard_on_input: next.auto_keyboard_on_input,
           long_press_drag_enabled: next.long_press_drag_enabled,
+          idle_auto_disconnect_min: next.idle_auto_disconnect_min,
           updated_at_ms: nowMs,
         });
       }
@@ -2116,6 +2147,13 @@ export function App() {
           if (curEid) {
             void loadMessagesForEntity(curEid);
           }
+          if (activeTabRef.current === "devices" && clientRef.current?.hasCredentials()) {
+            void clientRef.current.fetchRemoteDevices().then((res) => {
+              if (appMountedRef.current && res.supported && res.ok) {
+                setRemoteDevices(res.devices);
+              }
+            });
+          }
         }
       } else if (ev.type === "request_client_logs") {
         const d = (ev.data || {}) as {
@@ -2286,20 +2324,306 @@ export function App() {
 
   // Refresh remote control device cards & sync native gesture prefs whenever entering the Devices tab
   useEffect(() => {
-    if (activeTab !== "devices") return;
+    if (activeTab !== "devices") {
+      setRemoteDevicesLoading(false);
+      return;
+    }
     pullNativeRemoteGesturePrefs();
     const client = clientRef.current;
-    if (!client || !client.hasCredentials()) return;
+    if (!client || !client.hasCredentials()) {
+      setRemoteDevicesLoading(false);
+      return;
+    }
     let alive = true;
-    void client.fetchRemoteDevices().then((res) => {
-      if (alive && res.supported && res.ok) {
-        setRemoteDevices(res.devices);
-      }
-    });
+    setRemoteDevicesLoading(true);
+    void client
+      .fetchRemoteDevices()
+      .then((res) => {
+        if (alive && res.supported && res.ok) {
+          setRemoteDevices(res.devices);
+        }
+      })
+      .finally(() => {
+        if (alive) {
+          setRemoteDevicesLoading(false);
+        }
+      });
     return () => {
       alive = false;
     };
   }, [activeTab, connected, pullNativeRemoteGesturePrefs]);
+
+  const effectiveRemoteDevices = useMemo(
+    () => resolveEffectiveRemoteDevices(remoteDevices, gatewayStatus?.machine_id, connected),
+    [remoteDevices, gatewayStatus?.machine_id, connected]
+  );
+  const selectedRemoteDevice = useMemo(
+    () => findEffectiveRemoteDevice(effectiveRemoteDevices, selectedRemoteDeviceId),
+    [effectiveRemoteDevices, selectedRemoteDeviceId]
+  );
+  const selectedRemoteDeviceRef = useRef<RemoteDeviceCard | null>(selectedRemoteDevice);
+  selectedRemoteDeviceRef.current = selectedRemoteDevice;
+  const activeRemoteDetailDeviceId =
+    activeTab === "devices" && selectedRemoteDevice ? selectedRemoteDevice.device_id : null;
+  const activeRemoteDetailKey =
+    activeTab === "devices" && selectedRemoteDevice
+      ? selectedRemoteDevice.machine_id || selectedRemoteDevice.device_id
+      : null;
+  const selectedRemoteOnline = Boolean(selectedRemoteDevice?.online);
+  const selectedRemoteIsFallback = Boolean(selectedRemoteDevice?.is_fallback);
+
+  const handleCancelRemoteLaunch = useCallback(() => {
+    remoteLaunchSeqRef.current += 1;
+    remoteLaunchingRef.current = false;
+    if (remoteLaunchTimerRef.current !== null) {
+      window.clearInterval(remoteLaunchTimerRef.current);
+      remoteLaunchTimerRef.current = null;
+    }
+    setRemoteBusy(false);
+    setRemoteLaunchElapsedSec(0);
+    setRemoteError(null);
+  }, []);
+
+  // Always cancel any in-flight remote launch UI wait when leaving or switching to another device detail page
+  useEffect(() => {
+    return () => {
+      if (remoteLaunchingRef.current) {
+        handleCancelRemoteLaunch();
+      }
+    };
+  }, [activeRemoteDetailKey, handleCancelRemoteLaunch]);
+
+  // Reset warmup capability cache whenever connection drops so upgraded hosts are detected on reconnect
+  useEffect(() => {
+    if (!connected) {
+      remoteWarmupUnsupportedRef.current = false;
+    }
+  }, [connected]);
+
+  // On-demand short-lived remote warmup: only on Android when entering an online device detail page.
+  // Automatically cancels warmup when leaving the detail page, switching device, or backgrounding without launching.
+  useEffect(() => {
+    if (!activeRemoteDetailDeviceId || !connected || !selectedRemoteOnline || detectPlatform() !== "android") {
+      setRemoteWarmupState("idle");
+      return;
+    }
+    if (selectedRemoteIsFallback && remoteDevicesLoading) {
+      setRemoteWarmupState("idle");
+      return;
+    }
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) {
+      setRemoteWarmupState("idle");
+      return;
+    }
+    if (remoteWarmupUnsupportedRef.current) {
+      setRemoteWarmupState("unsupported");
+      return;
+    }
+    const dev = selectedRemoteDeviceRef.current;
+    if (!dev || !dev.online) {
+      setRemoteWarmupState("idle");
+      return;
+    }
+    if (dev.apollo_running) {
+      setRemoteWarmupState("ready");
+      return;
+    }
+
+    let disposed = false;
+    const warmupAbort = new AbortController();
+    let pollTimer: number | null = null;
+    const targetDeviceId = activeRemoteDetailDeviceId;
+
+    const session = {
+      deviceId: targetDeviceId,
+      initiated: false,
+      launched: false,
+    };
+    remoteWarmupSessionRef.current = session;
+    setRemoteWarmupState("warming");
+
+    const clearPollTimer = () => {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const scheduleReadyPoll = (attempt: number) => {
+      if (disposed) return;
+      if (attempt > REMOTE_WARMUP_MAX_POLL_ATTEMPTS) {
+        setRemoteWarmupState((prev) => (prev === "warming" ? "idle" : prev));
+        return;
+      }
+      pollTimer = window.setTimeout(() => {
+        pollTimer = null;
+        if (disposed) return;
+        const curSession = remoteWarmupSessionRef.current;
+        if (
+          !curSession ||
+          curSession !== session ||
+          curSession.deviceId !== targetDeviceId ||
+          !curSession.initiated ||
+          curSession.launched
+        ) {
+          return;
+        }
+        const activeClient = clientRef.current;
+        if (!activeClient || !activeClient.hasCredentials()) {
+          setRemoteWarmupState((prev) => (prev === "warming" ? "idle" : prev));
+          return;
+        }
+        void activeClient
+          .fetchRemoteDevices()
+          .then((listRes) => {
+            if (disposed) return;
+            const latestSession = remoteWarmupSessionRef.current;
+            if (
+              !latestSession ||
+              latestSession !== session ||
+              !latestSession.initiated ||
+              latestSession.launched
+            ) {
+              return;
+            }
+            if (listRes.supported && listRes.ok) {
+              setRemoteDevices(listRes.devices);
+              const refreshedDev = listRes.devices.find((d) => d.device_id === targetDeviceId);
+              if (refreshedDev?.apollo_running) {
+                setRemoteWarmupState("ready");
+                return;
+              }
+              if (refreshedDev && !refreshedDev.online) {
+                setRemoteWarmupState("idle");
+                return;
+              }
+            }
+            scheduleReadyPoll(attempt + 1);
+          })
+          .catch(() => {
+            if (!disposed) scheduleReadyPoll(attempt + 1);
+          });
+      }, REMOTE_WARMUP_POLL_INTERVAL_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (disposed || document.visibilityState !== "hidden") return;
+      const curSession = remoteWarmupSessionRef.current;
+      if (
+        !curSession ||
+        curSession.deviceId !== targetDeviceId ||
+        !curSession.initiated ||
+        curSession.launched ||
+        remoteLaunchingRef.current
+      ) {
+        return;
+      }
+      clearPollTimer();
+      curSession.initiated = false;
+      setRemoteWarmupState((prev) => (prev === "unsupported" ? prev : "idle"));
+      if (!remoteWarmupUnsupportedRef.current) {
+        void clientRef.current?.warmupRemoteHost(targetDeviceId, { cancel: true });
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    void client
+      .warmupRemoteHost(targetDeviceId, { ttl_sec: 60, signal: warmupAbort.signal })
+      .then((res) => {
+        if (disposed) return;
+        if (!res.supported) {
+          remoteWarmupUnsupportedRef.current = true;
+          if (remoteWarmupSessionRef.current === session) {
+            remoteWarmupSessionRef.current = null;
+          }
+          setRemoteWarmupState("unsupported");
+          return;
+        }
+        if (!res.ok) {
+          setRemoteWarmupState("idle");
+          return;
+        }
+        if (isRemoteWarmupSkipped(res)) {
+          setRemoteWarmupState("idle");
+          return;
+        }
+        const curSession = remoteWarmupSessionRef.current;
+        if (!curSession || curSession !== session) {
+          return;
+        }
+        if (curSession.launched) {
+          setRemoteWarmupState("ready");
+          return;
+        }
+        if (document.visibilityState === "hidden" && !remoteLaunchingRef.current) {
+          setRemoteWarmupState("idle");
+          void clientRef.current?.warmupRemoteHost(targetDeviceId, { cancel: true });
+          return;
+        }
+        curSession.initiated = true;
+        const isReady = isRemoteWarmupReady(res);
+        if (isReady) {
+          setRemoteWarmupState("ready");
+          setRemoteDevices((prev) =>
+            prev.map((item) =>
+              item.device_id === targetDeviceId ? { ...item, apollo_running: true } : item
+            )
+          );
+        } else {
+          setRemoteWarmupState("warming");
+          scheduleReadyPoll(1);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setRemoteWarmupState("idle");
+        }
+      });
+
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      warmupAbort.abort();
+      clearPollTimer();
+      const curSession = remoteWarmupSessionRef.current;
+      if (
+        curSession &&
+        curSession.deviceId === targetDeviceId &&
+        curSession.initiated &&
+        !curSession.launched &&
+        !remoteWarmupUnsupportedRef.current
+      ) {
+        remoteWarmupSessionRef.current = null;
+        void clientRef.current?.warmupRemoteHost(targetDeviceId, { cancel: true });
+      } else if (curSession?.deviceId === targetDeviceId) {
+        remoteWarmupSessionRef.current = null;
+      }
+    };
+  }, [
+    activeRemoteDetailDeviceId,
+    connected,
+    selectedRemoteOnline,
+    selectedRemoteIsFallback,
+    remoteDevicesLoading,
+  ]);
+
+  // Keep warmup badge in sync when remoteDevices refresh updates apollo_running while staying on detail page
+  useEffect(() => {
+    if (!activeRemoteDetailDeviceId || !connected || detectPlatform() !== "android") return;
+    if (remoteWarmupUnsupportedRef.current) return;
+    if (selectedRemoteDevice?.online && selectedRemoteDevice.apollo_running) {
+      setRemoteWarmupState("ready");
+    } else if (selectedRemoteDevice && !selectedRemoteDevice.apollo_running) {
+      setRemoteWarmupState((prev) => (prev === "ready" ? "idle" : prev));
+    }
+  }, [
+    activeRemoteDetailDeviceId,
+    connected,
+    selectedRemoteDevice?.online,
+    selectedRemoteDevice?.apollo_running,
+  ]);
 
   const handleLaunchRemoteDesktop = useCallback(
     async (
@@ -2316,8 +2640,34 @@ export function App() {
         setRemoteError("当前尚未连接猫猫连线网关，请先确保在线");
         return;
       }
+      if (remoteLaunchTimerRef.current !== null) {
+        window.clearInterval(remoteLaunchTimerRef.current);
+        remoteLaunchTimerRef.current = null;
+      }
+
+      const launchSeq = ++remoteLaunchSeqRef.current;
+      remoteLaunchingRef.current = true;
+      const launchStartMs = Date.now();
+      let preparedSessionId = "";
+      let launchedSuccessfully = false;
+
+      const cleanupOrphanSession = (sessionId?: string) => {
+        if (!sessionId) return;
+        void client.stopRemoteSession({
+          session_id: sessionId,
+          immediate: false,
+          idle_shutdown_sec: 0,
+        });
+      };
+
       setRemoteBusy(true);
+      setRemoteLaunchElapsedSec(0);
       setRemoteError(null);
+      remoteLaunchTimerRef.current = window.setInterval(() => {
+        if (remoteLaunchSeqRef.current !== launchSeq) return;
+        setRemoteLaunchElapsedSec(Math.max(0, Math.floor((Date.now() - launchStartMs) / 1000)));
+      }, 1000);
+
       try {
         const androidConn = getAndroidConnectionState();
         const preferRelay =
@@ -2347,6 +2697,8 @@ export function App() {
               ? prefs.custom_height
               : primaryDisp?.height || 1600;
 
+        // Do not hard-abort prepareRemoteSession on UI cancel: keep its 25s timeout so a newly created
+        // session_id is received and explicitly stopped below without leaving an orphaned host session.
         const prepared = await client.prepareRemoteSession({
           device_id: device.device_id,
           display_mode: prefs.display_mode,
@@ -2356,6 +2708,12 @@ export function App() {
           bitrate_kbps: bitrateKbps,
           transport: effectiveTransport,
         });
+        preparedSessionId = prepared.session_id || "";
+
+        if (remoteLaunchSeqRef.current !== launchSeq) {
+          cleanupOrphanSession(preparedSessionId);
+          return;
+        }
 
         const lanEndpoints = prepared.lan_endpoints || [];
         let activeGatewayHost = "";
@@ -2384,15 +2742,18 @@ export function App() {
             : lanEp?.host || device.lan_hosts?.[0] || relayEp?.host || "";
 
         if (!hostAddress) {
+          cleanupOrphanSession(preparedSessionId);
           setRemoteError("未获取到可用远控地址，请先点击「立即对账」并确认目标电脑在线");
           return;
         }
         if (effectiveTransport === "relay_443") {
           if (!relayEp?.host || !relayEp?.cert_sha256 || !prepared.ticket) {
+            cleanupOrphanSession(preparedSessionId);
             setRemoteError("当前 5G 中继节点信息不完整（缺少钉扎指纹或票据），请先点击「立即对账」重试");
             return;
           }
           if (prepared.relay_tunnel && !prepared.relay_tunnel.spawned) {
+            cleanupOrphanSession(preparedSessionId);
             setRemoteError(
               `主机 5G 中继隧道未就绪（${prepared.relay_tunnel.reason || "spawn_failed"}），请稍后重试`
             );
@@ -2403,7 +2764,7 @@ export function App() {
         const primaryW = primaryDisp?.width || 2560;
         const primaryH = primaryDisp?.height || 1600;
 
-        // Reconcile once with native Android gesture prefs right before launch so drawer edits never roll back
+        // Reconcile once with native Android gesture & idle prefs right before launch so drawer edits never roll back
         let launchPrefs = prefs;
         const latestNativeGesture = readNativeRemoteGesturePrefs();
         if (latestNativeGesture) {
@@ -2433,9 +2794,17 @@ export function App() {
               ...(latestNativeGesture.long_press_drag_enabled !== undefined
                 ? { long_press_drag_enabled: latestNativeGesture.long_press_drag_enabled }
                 : {}),
+              ...(latestNativeGesture.idle_auto_disconnect_min !== undefined
+                ? { idle_auto_disconnect_min: latestNativeGesture.idle_auto_disconnect_min }
+                : {}),
             });
             mergeNativeRemoteGesturePrefs(latestNativeGesture);
           }
+        }
+
+        if (remoteLaunchSeqRef.current !== launchSeq) {
+          cleanupOrphanSession(preparedSessionId);
+          return;
         }
 
         const launchRes = launchAndroidRemoteSession({
@@ -2466,18 +2835,33 @@ export function App() {
           virtual_mouse_enabled: launchPrefs.virtual_mouse_enabled,
           clipboard_auto_sync: launchPrefs.clipboard_auto_sync,
           rail_dock: launchPrefs.rail_dock,
+          idle_auto_disconnect_min: launchPrefs.idle_auto_disconnect_min,
+          bg_auto_disconnect_sec: launchPrefs.bg_auto_disconnect_sec,
           relay_host: relayEp?.host || "",
           relay_port: relayEp?.https_port || 443,
           relay_sni: relayEp?.sni || "catremote-v1.internal",
           relay_cert_sha256: relayEp?.cert_sha256 || "",
           relay_node_id: relayEp?.node_id || "",
         });
-        if (!launchRes.ok && launchRes.error) {
-          setRemoteError(launchRes.error);
+        if (launchRes.ok) {
+          launchedSuccessfully = true;
+          if (remoteWarmupSessionRef.current?.deviceId === device.device_id) {
+            remoteWarmupSessionRef.current.launched = true;
+          }
+          setRemoteWarmupState((prev) => (prev === "unsupported" ? prev : "ready"));
+        } else {
+          cleanupOrphanSession(preparedSessionId);
+          setRemoteError(launchRes.error || "启动远控桌面失败，请稍后重试");
         }
         const refreshed = await client.fetchRemoteDevices();
         if (refreshed.supported && refreshed.ok) setRemoteDevices(refreshed.devices);
       } catch (err) {
+        if (preparedSessionId && !launchedSuccessfully) {
+          cleanupOrphanSession(preparedSessionId);
+        }
+        if (isAbortError(err) || remoteLaunchSeqRef.current !== launchSeq) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err || "建立远控会话失败");
         setRemoteError(
           /404|NOT_FOUND/i.test(msg)
@@ -2485,7 +2869,15 @@ export function App() {
             : msg
         );
       } finally {
-        setRemoteBusy(false);
+        if (remoteLaunchSeqRef.current === launchSeq) {
+          remoteLaunchingRef.current = false;
+          if (remoteLaunchTimerRef.current !== null) {
+            window.clearInterval(remoteLaunchTimerRef.current);
+            remoteLaunchTimerRef.current = null;
+          }
+          setRemoteBusy(false);
+          setRemoteLaunchElapsedSec(0);
+        }
       }
     },
     [mergeNativeRemoteGesturePrefs]
@@ -2494,6 +2886,9 @@ export function App() {
   const handleStopRemoteSession = useCallback(async (_device: RemoteDeviceCard) => {
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
+    handleCancelRemoteLaunch();
+    remoteWarmupSessionRef.current = null;
+    setRemoteWarmupState((prev) => (prev === "unsupported" ? prev : "idle"));
     setRemoteBusy(true);
     setRemoteError(null);
     try {
@@ -2507,7 +2902,7 @@ export function App() {
     } finally {
       setRemoteBusy(false);
     }
-  }, []);
+  }, [handleCancelRemoteLaunch]);
 
   // Refresh live backend storage stats when opening Settings or Appearance so transfer/cache quotas are always up-to-date
   useEffect(() => {
@@ -3731,7 +4126,10 @@ export function App() {
               connected={connected}
               status={gatewayStatus}
               remoteDevices={remoteDevices}
+              remoteDevicesLoading={remoteDevicesLoading}
               remoteBusy={remoteBusy}
+              remoteLaunchElapsedSec={remoteLaunchElapsedSec}
+              remoteWarmupState={remoteWarmupState}
               remoteError={remoteError}
               selectedDeviceId={selectedRemoteDeviceId}
               remotePrefs={remotePrefs}
@@ -3742,6 +4140,7 @@ export function App() {
               }}
               resolveWallpaperUrl={(dev) => clientRef.current?.buildRemoteWallpaperUrl(dev) || null}
               onLaunchRemoteDesktop={handleLaunchRemoteDesktop}
+              onCancelRemoteLaunch={handleCancelRemoteLaunch}
               onStopRemoteSession={handleStopRemoteSession}
               onOpenTransferAssistant={() => {
                 setSelectedEntityId(TRANSFER_ENTITY_ID);
@@ -3750,10 +4149,15 @@ export function App() {
               }}
               onSyncNow={async () => {
                 if (clientRef.current) {
-                  await clientRef.current.triggerSync();
-                  await refreshDirectoryAndStatus(clientRef.current, true);
-                  const r = await clientRef.current.fetchRemoteDevices();
-                  if (r.supported && r.ok) setRemoteDevices(r.devices);
+                  setRemoteDevicesLoading(true);
+                  try {
+                    await clientRef.current.triggerSync();
+                    await refreshDirectoryAndStatus(clientRef.current, true);
+                    const r = await clientRef.current.fetchRemoteDevices();
+                    if (r.supported && r.ok) setRemoteDevices(r.devices);
+                  } finally {
+                    setRemoteDevicesLoading(false);
+                  }
                 }
               }}
             />

@@ -119,6 +119,8 @@ object RemoteSessionConfig {
         val longPressDragEnabled: Boolean = true,
         val virtualMouseEnabled: Boolean = true,
         val clipboardAutoSync: Boolean = true,
+        val idleAutoDisconnectMin: Int = RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN,
+        val bgAutoDisconnectSec: Int = RemoteIdleGuard.DEFAULT_BG_GRACE_SEC,
         val railDock: RemoteAntiMisclickLayout.RailDockPreference =
             RemoteAntiMisclickLayout.RailDockPreference.AUTO_OPPOSITE,
         val relayHost: String = "",
@@ -155,6 +157,8 @@ object RemoteSessionConfig {
             .put("long_press_drag_enabled", longPressDragEnabled)
             .put("virtual_mouse_enabled", virtualMouseEnabled)
             .put("clipboard_auto_sync", clipboardAutoSync)
+            .put("idle_auto_disconnect_min", RemoteIdleGuard.normalizeIdleTimeoutMin(idleAutoDisconnectMin))
+            .put("bg_auto_disconnect_sec", RemoteIdleGuard.normalizeBgGraceSec(bgAutoDisconnectSec))
             .put("rail_dock", railDock.wireValue)
             .put("relay_host", relayHost)
             .put("relay_port", relayPort)
@@ -224,6 +228,12 @@ object RemoteSessionConfig {
                 longPressDragEnabled = obj.optBoolean("long_press_drag_enabled", true),
                 virtualMouseEnabled = obj.optBoolean("virtual_mouse_enabled", true),
                 clipboardAutoSync = obj.optBoolean("clipboard_auto_sync", true),
+                idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(
+                    obj.optInt("idle_auto_disconnect_min", RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN)
+                ),
+                bgAutoDisconnectSec = RemoteIdleGuard.normalizeBgGraceSec(
+                    obj.optInt("bg_auto_disconnect_sec", RemoteIdleGuard.DEFAULT_BG_GRACE_SEC)
+                ),
                 railDock = RemoteAntiMisclickLayout.RailDockPreference.fromWire(obj.optString("rail_dock")),
                 relayHost = obj.optString("relay_host", "").trim(),
                 relayPort = obj.optInt("relay_port", 443).coerceIn(1, 65535),

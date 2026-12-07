@@ -1,15 +1,26 @@
 import type {
+  NativeRemoteGesturePrefs,
   RemoteDeviceCard,
   RemoteDoubleTapDragMode,
+  RemoteIdleAutoDisconnectMin,
   RemoteQualityPreset,
   RemoteSessionPrefs,
   RemoteSingleFingerDragMode,
   RemoteTransportKind,
+  RemoteWarmupResult,
 } from "../api/remoteTypes";
 
 const REMOTE_PREFS_STORAGE_KEY = "catlink.remote_prefs.v1";
 
 export const REMOTE_ALLOWED_FPS: readonly (30 | 60 | 90 | 120 | 144)[] = [30, 60, 90, 120, 144];
+export const REMOTE_ALLOWED_IDLE_AUTO_DISCONNECT_MIN: readonly RemoteIdleAutoDisconnectMin[] = [
+  0, 5, 10, 15, 30,
+];
+export const REMOTE_BG_AUTO_DISCONNECT_MIN_SEC = 30;
+export const REMOTE_BG_AUTO_DISCONNECT_MAX_SEC = 600;
+export const REMOTE_BG_AUTO_DISCONNECT_DEFAULT_SEC = 60;
+export const REMOTE_WARMUP_MAX_POLL_ATTEMPTS = 14;
+export const REMOTE_WARMUP_POLL_INTERVAL_MS = 2_000;
 
 export const QUALITY_PRESET_META: Record<
   RemoteQualityPreset,
@@ -41,7 +52,281 @@ export const DEFAULT_REMOTE_PREFS: RemoteSessionPrefs = {
   clipboard_auto_sync: true,
   rail_dock: "auto_opposite",
   transport_pref: "auto",
+  idle_auto_disconnect_min: 15,
+  bg_auto_disconnect_sec: REMOTE_BG_AUTO_DISCONNECT_DEFAULT_SEC,
 };
+
+export function isValidIdleAutoDisconnectMin(raw: unknown): raw is RemoteIdleAutoDisconnectMin {
+  return (
+    typeof raw === "number" &&
+    Number.isFinite(raw) &&
+    Number.isInteger(raw) &&
+    REMOTE_ALLOWED_IDLE_AUTO_DISCONNECT_MIN.includes(raw as RemoteIdleAutoDisconnectMin)
+  );
+}
+
+export function sanitizeIdleAutoDisconnectMin(raw: unknown): RemoteIdleAutoDisconnectMin {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const rounded = Math.round(raw);
+    if (
+      REMOTE_ALLOWED_IDLE_AUTO_DISCONNECT_MIN.includes(
+        rounded as RemoteIdleAutoDisconnectMin
+      )
+    ) {
+      return rounded as RemoteIdleAutoDisconnectMin;
+    }
+  }
+  return DEFAULT_REMOTE_PREFS.idle_auto_disconnect_min;
+}
+
+export function sanitizeBgAutoDisconnectSec(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(
+      REMOTE_BG_AUTO_DISCONNECT_MIN_SEC,
+      Math.min(REMOTE_BG_AUTO_DISCONNECT_MAX_SEC, Math.round(raw))
+    );
+  }
+  return DEFAULT_REMOTE_PREFS.bg_auto_disconnect_sec;
+}
+
+export function formatRemoteLaunchProgressLabel(elapsedSec: number): string {
+  const sec = Number.isFinite(elapsedSec) ? Math.max(0, Math.floor(elapsedSec)) : 0;
+  if (sec < 2) {
+    return "正在连接电脑网关...";
+  }
+  if (sec < 8) {
+    return `正在唤醒电脑高刷引擎 (${sec}s)...`;
+  }
+  return `首次冷启约需 10~15 秒，请稍候 (${sec}s)...`;
+}
+
+export function parseNativeRemoteGesturePrefs(raw: unknown): NativeRemoteGesturePrefs | null {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return null;
+
+  const out: NativeRemoteGesturePrefs = {};
+  let hasAnyField = false;
+
+  if (obj.touch_mode === "direct" || obj.touch_mode === "trackpad") {
+    out.touch_mode = obj.touch_mode;
+    hasAnyField = true;
+  }
+  if (
+    obj.single_finger_drag_mode === "pan_screen" ||
+    obj.single_finger_drag_mode === "move_cursor" ||
+    obj.single_finger_drag_mode === "left_drag"
+  ) {
+    out.single_finger_drag_mode = obj.single_finger_drag_mode;
+    hasAnyField = true;
+  }
+  if (obj.double_tap_drag_mode === "left_hold_drag" || obj.double_tap_drag_mode === "off") {
+    out.double_tap_drag_mode = obj.double_tap_drag_mode;
+    hasAnyField = true;
+  }
+  if (typeof obj.auto_keyboard_on_input === "boolean") {
+    out.auto_keyboard_on_input = obj.auto_keyboard_on_input;
+    hasAnyField = true;
+  }
+  if (typeof obj.long_press_drag_enabled === "boolean") {
+    out.long_press_drag_enabled = obj.long_press_drag_enabled;
+    hasAnyField = true;
+  }
+  if (isValidIdleAutoDisconnectMin(obj.idle_auto_disconnect_min)) {
+    out.idle_auto_disconnect_min = obj.idle_auto_disconnect_min;
+    hasAnyField = true;
+  }
+  if (
+    typeof obj.updated_at_ms === "number" &&
+    Number.isFinite(obj.updated_at_ms) &&
+    obj.updated_at_ms >= 0
+  ) {
+    out.updated_at_ms = Math.round(obj.updated_at_ms);
+  }
+
+  return hasAnyField ? out : null;
+}
+
+export function buildNativeRemoteGesturePrefsPayload(
+  prefs: NativeRemoteGesturePrefs,
+  nowMs = Date.now()
+): Record<string, unknown> | null {
+  const payload: Record<string, unknown> = {};
+  if (prefs.touch_mode === "direct" || prefs.touch_mode === "trackpad") {
+    payload.touch_mode = prefs.touch_mode;
+  }
+  if (
+    prefs.single_finger_drag_mode === "pan_screen" ||
+    prefs.single_finger_drag_mode === "move_cursor" ||
+    prefs.single_finger_drag_mode === "left_drag"
+  ) {
+    payload.single_finger_drag_mode = prefs.single_finger_drag_mode;
+  }
+  if (prefs.double_tap_drag_mode === "left_hold_drag" || prefs.double_tap_drag_mode === "off") {
+    payload.double_tap_drag_mode = prefs.double_tap_drag_mode;
+  }
+  if (typeof prefs.auto_keyboard_on_input === "boolean") {
+    payload.auto_keyboard_on_input = prefs.auto_keyboard_on_input;
+  }
+  if (typeof prefs.long_press_drag_enabled === "boolean") {
+    payload.long_press_drag_enabled = prefs.long_press_drag_enabled;
+  }
+  if (isValidIdleAutoDisconnectMin(prefs.idle_auto_disconnect_min)) {
+    payload.idle_auto_disconnect_min = prefs.idle_auto_disconnect_min;
+  }
+  if (Object.keys(payload).length === 0) {
+    return null;
+  }
+  payload.updated_at_ms =
+    typeof prefs.updated_at_ms === "number" &&
+    Number.isFinite(prefs.updated_at_ms) &&
+    prefs.updated_at_ms > 0
+      ? Math.round(prefs.updated_at_ms)
+      : Math.round(nowMs);
+  return payload;
+}
+
+export function normalizeRemoteWarmupResponse(
+  raw: Record<string, unknown> | null | undefined,
+  cancelRequested = false
+): RemoteWarmupResult {
+  const data = raw && typeof raw === "object" ? raw : {};
+  const apolloObj =
+    data.apollo && typeof data.apollo === "object" && data.apollo !== null
+      ? (data.apollo as { running?: unknown; launching?: unknown; installed?: unknown })
+      : null;
+  const warmed = typeof data.warmed === "boolean" ? data.warmed : undefined;
+  const alreadyRunning =
+    typeof data.already_running === "boolean" ? data.already_running : undefined;
+  const apolloInstalled =
+    typeof data.apollo_installed === "boolean"
+      ? data.apollo_installed
+      : typeof apolloObj?.installed === "boolean"
+        ? apolloObj.installed
+        : undefined;
+  const apolloRunning =
+    typeof data.apollo_running === "boolean"
+      ? data.apollo_running
+      : typeof apolloObj?.running === "boolean"
+        ? apolloObj.running
+        : undefined;
+  const launching =
+    typeof data.launching === "boolean"
+      ? data.launching
+      : typeof apolloObj?.launching === "boolean"
+        ? apolloObj.launching
+        : undefined;
+  const reason = typeof data.reason === "string" ? data.reason : undefined;
+  const action = typeof data.action === "string" ? data.action : undefined;
+  const cancelled =
+    typeof data.cancelled === "boolean"
+      ? data.cancelled
+      : Boolean(cancelRequested) || action === "cancelled";
+
+  const result: RemoteWarmupResult = {
+    ok: true,
+    supported: true,
+    apollo_running: apolloRunning,
+    launching,
+    cancelled,
+  };
+  if (warmed !== undefined) result.warmed = warmed;
+  if (alreadyRunning !== undefined) result.already_running = alreadyRunning;
+  if (apolloInstalled !== undefined) result.apollo_installed = apolloInstalled;
+  if (reason !== undefined) result.reason = reason;
+  if (action !== undefined) result.action = action;
+  return result;
+}
+
+export function isRemoteWarmupSkipped(res: RemoteWarmupResult): boolean {
+  return res.warmed === false || res.apollo_installed === false;
+}
+
+export function isRemoteWarmupReady(res: RemoteWarmupResult): boolean {
+  return (
+    res.launching !== true &&
+    (res.apollo_running === true ||
+      res.already_running === true ||
+      (res.warmed === true && res.launching === false))
+  );
+}
+
+export function isUnsupportedWarmupStatus(
+  status?: number,
+  message?: string,
+  errorCode?: string
+): boolean {
+  const normalizedCode = typeof errorCode === "string" ? errorCode.trim().toUpperCase() : "";
+  if (normalizedCode === "DEVICE_NOT_FOUND") return false;
+  if (
+    typeof message === "string" &&
+    /DEVICE_NOT_FOUND|Unknown remote device/i.test(message)
+  ) {
+    return false;
+  }
+  if (status === 404 || status === 405 || status === 501) return true;
+  if (
+    typeof message === "string" &&
+    /404|405|501|NOT_FOUND|METHOD_NOT_ALLOWED|NOT_IMPLEMENTED/i.test(message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatRemoteMachineLabel(machineId?: string): string {
+  if (!machineId) return "未连接";
+  if (machineId === "development") return "开发机";
+  if (machineId === "training") return "训练机";
+  return machineId;
+}
+
+export function resolveEffectiveRemoteDevices(
+  remoteDevices: RemoteDeviceCard[],
+  statusMachineId?: string | null,
+  connected = false
+): RemoteDeviceCard[] {
+  if (remoteDevices.length > 0) return remoteDevices;
+  const machineId = typeof statusMachineId === "string" ? statusMachineId.trim() : "";
+  if (!machineId) return [];
+  return [
+    {
+      device_id: machineId,
+      machine_id: machineId,
+      name: formatRemoteMachineLabel(machineId),
+      platform: "windows",
+      online: connected,
+      apollo_installed: false,
+      apollo_running: false,
+      is_fallback: true,
+    },
+  ];
+}
+
+export function findEffectiveRemoteDevice(
+  effectiveDevices: RemoteDeviceCard[],
+  selectedDeviceId: string | null | undefined
+): RemoteDeviceCard | null {
+  if (!selectedDeviceId) return null;
+  return (
+    effectiveDevices.find((d) => d.device_id === selectedDeviceId) ||
+    effectiveDevices.find((d) => d.machine_id === selectedDeviceId) ||
+    null
+  );
+}
 
 function sanitizeSingleFingerDragMode(raw: unknown): RemoteSingleFingerDragMode {
   if (raw === "pan_screen" || raw === "move_cursor" || raw === "left_drag") {
@@ -124,6 +409,8 @@ export function sanitizeRemotePrefs(raw: Partial<RemoteSessionPrefs> | null | un
       src.transport_pref === "auto"
         ? src.transport_pref
         : "auto",
+    idle_auto_disconnect_min: sanitizeIdleAutoDisconnectMin(src.idle_auto_disconnect_min),
+    bg_auto_disconnect_sec: sanitizeBgAutoDisconnectSec(src.bg_auto_disconnect_sec),
   };
 }
 

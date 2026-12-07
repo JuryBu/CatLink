@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -34,6 +35,8 @@ import io.github.jurybu.catlink.CatLinkDiagLogger
 import io.github.jurybu.catlink.RelayConfigStore
 import io.github.jurybu.catlink.RelayPushService
 import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -54,6 +57,7 @@ import kotlin.math.roundToInt
  */
 class RemoteSessionActivity : ComponentActivity() {
 
+    @Volatile
     private lateinit var spec: RemoteSessionConfig.SessionLaunchSpec
     private lateinit var store: RelayConfigStore
     private lateinit var gesturePrefs: RemoteGesturePrefs
@@ -71,10 +75,16 @@ class RemoteSessionActivity : ComponentActivity() {
 
     @Volatile
     private var engine: RemoteMoonlightEngine? = null
+    @Volatile
+    private var activeLanProbeSocket: Socket? = null
     private val sessionGeneration = AtomicLong(0L)
     private var surfaceReady = false
     private val released = AtomicBoolean(false)
     private val lanAutoFallbackAttempted = AtomicBoolean(false)
+    private var isActivityInForeground = false
+    private var heartbeatLoopRunning = false
+    private var lastActivityMarkMs = 0L
+    private lateinit var idleGuard: RemoteIdleGuard
 
     // Viewport & exact coordinate state
     private var stageWidthPx = 0f
@@ -95,6 +105,7 @@ class RemoteSessionActivity : ComponentActivity() {
     private lateinit var topHudRow: LinearLayout
     private lateinit var statusPill: TextView
     private lateinit var zoomPill: TextView
+    private lateinit var idleWarningBanner: TextView
     private lateinit var antiMisclickRail: RemoteAntiMisclickRail
     private lateinit var virtualMouseView: RemoteVirtualMouseView
     private lateinit var keyboardPanel: RemoteKeyboardPanel
@@ -104,6 +115,11 @@ class RemoteSessionActivity : ComponentActivity() {
     private var keyboardVisible = false
     private var keyboardAutoOpened = false
     private var userManuallyClosedImeWhileEditable = false
+    private var lastTapProbeX = Float.NaN
+    private var lastTapProbeY = Float.NaN
+    private var manualCloseSuppressAnchorX = Float.NaN
+    private var manualCloseSuppressAnchorY = Float.NaN
+    private var manualCloseSuppressUntilMs = 0L
     private var pendingInputFocusRunnable: Runnable? = null
     private val inputFocusQuerySeq = AtomicLong(0L)
     private var lastSelectionAnchor = RemoteCoordinateMapper.ViewPoint(0f, 0f)
@@ -114,6 +130,7 @@ class RemoteSessionActivity : ComponentActivity() {
     private var scalePrevFocusX = 0f
     private var scalePrevFocusY = 0f
     private var touchSlopPx = 18f
+    private var activePointerCount = 0
     private var isMultiTouchGesture = false
     private var longPressRunnable: Runnable? = null
     private var rubberBandActive = false
@@ -126,11 +143,34 @@ class RemoteSessionActivity : ComponentActivity() {
     // Fallback clipboard sync polling (realtime pushes handle immediate updates with 0 delay)
     private val clipboardPollRunnable = object : Runnable {
         override fun run() {
-            if (released.get() || isFinishing || isDestroyed) return
+            if (released.get() || isFinishing || isDestroyed || !isActivityInForeground) return
             if (spec.clipboardAutoSync && engine?.isConnected() == true) {
                 submitBgSafe { clipboardBridge.pullPcClipboardToPhone() }
             }
             mainHandler.postDelayed(this, 8000L)
+        }
+    }
+
+    // Event-driven exact-deadline idle & background auto-disconnect evaluator (zero wasted wakeups)
+    private val idleGuardTickRunnable = Runnable {
+        if (released.get() || isFinishing || isDestroyed || !::idleGuard.isInitialized) return@Runnable
+        evaluateAndRescheduleIdleGuard()
+    }
+
+    // Lightweight foreground active-session heartbeat (stops immediately on background or disconnect)
+    private val remoteHeartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (released.get() || isFinishing || isDestroyed || !isActivityInForeground) {
+                heartbeatLoopRunning = false
+                return
+            }
+            if (engine?.isConnected() == true) {
+                val curSpec = spec
+                clipboardBridge.sendRemoteHeartbeat(curSpec.deviceId, curSpec.sessionId)
+                mainHandler.postDelayed(this, REMOTE_HEARTBEAT_INTERVAL_MS)
+            } else {
+                heartbeatLoopRunning = false
+            }
         }
     }
 
@@ -181,6 +221,51 @@ class RemoteSessionActivity : ComponentActivity() {
             touchSlopPx = touchSlopPx,
             doubleTapSlopPx = dp(RemoteGestureLogic.DOUBLE_TAP_SLOP_DP),
         )
+        val initNowMs = SystemClock.elapsedRealtime()
+        lastActivityMarkMs = initNowMs
+        idleGuard = RemoteIdleGuard(
+            idleTimeoutMin = spec.idleAutoDisconnectMin,
+            bgGraceSec = spec.bgAutoDisconnectSec,
+            initialNowMs = initNowMs,
+            callbacks = object : RemoteIdleGuard.Callbacks {
+                override fun onIdleWarning(remainingSec: Int) {
+                    if (released.get() || isFinishing || isDestroyed || !::idleWarningBanner.isInitialized) return
+                    idleWarningBanner.text = "长时间未操作，${remainingSec}s 后自动断开释放电脑 · 点此继续"
+                    idleWarningBanner.visibility = View.VISIBLE
+                }
+
+                override fun onIdleWarningCleared() {
+                    if (::idleWarningBanner.isInitialized) {
+                        idleWarningBanner.visibility = View.GONE
+                    }
+                }
+
+                override fun onIdleTimeout() {
+                    if (::idleWarningBanner.isInitialized) {
+                        idleWarningBanner.visibility = View.GONE
+                    }
+                    CatLinkDiagLogger.log(
+                        "INFO",
+                        "RemoteIdle",
+                        "Foreground idle timeout (${spec.idleAutoDisconnectMin}m), releasing PC immediately"
+                    )
+                    showShortToast("长时间未操作，已自动断开并释放电脑占用")
+                    disconnectAndFinish(releaseGpuImmediately = true)
+                }
+
+                override fun onBackgroundTimeout() {
+                    if (::idleWarningBanner.isInitialized) {
+                        idleWarningBanner.visibility = View.GONE
+                    }
+                    CatLinkDiagLogger.log(
+                        "INFO",
+                        "RemoteIdle",
+                        "Background grace timeout (${spec.bgAutoDisconnectSec}s), releasing PC immediately"
+                    )
+                    disconnectAndFinish(releaseGpuImmediately = true)
+                }
+            },
+        )
 
         RelayPushService.registerRealtimeListener(realtimeEventListener)
         configureImmersiveHighRefreshWindow()
@@ -216,11 +301,25 @@ class RemoteSessionActivity : ComponentActivity() {
         cancelPendingInputFocusProbe()
         releaseActiveLeftDragIfNeeded()
         userManuallyClosedImeWhileEditable = false
+        clearManualCloseSuppressAnchor()
+        lastTapProbeX = Float.NaN
+        lastTapProbeY = Float.NaN
         setKeyboardPanelVisible(false)
         oneXPanHintShown = false
 
         spec = gesturePrefs.resolveAndPersistForLaunch(rawSpec, parsed)
         lanAutoFallbackAttempted.set(false)
+        val nowMs = SystemClock.elapsedRealtime()
+        lastActivityMarkMs = nowMs
+        if (::idleGuard.isInitialized) {
+            idleGuard.updateIdleTimeoutMin(spec.idleAutoDisconnectMin, nowMs)
+            idleGuard.updateBgGraceSec(spec.bgAutoDisconnectSec)
+            idleGuard.reset(nowMs)
+            evaluateAndRescheduleIdleGuard()
+        }
+        if (::idleWarningBanner.isInitialized) {
+            idleWarningBanner.visibility = View.GONE
+        }
         streamWidth = spec.width
         streamHeight = spec.height
         viewportTransform = RemoteCoordinateMapper.ViewportTransform()
@@ -228,6 +327,7 @@ class RemoteSessionActivity : ComponentActivity() {
         updateZoomPillText()
         virtualMouseView.visibility = if (spec.virtualMouseEnabled && !spec.viewOnly) View.VISIBLE else View.GONE
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
+        updateIdleWarningBannerLayout()
         applySurfaceGeometry()
         startOrRestartEngine()
     }
@@ -307,6 +407,9 @@ class RemoteSessionActivity : ComponentActivity() {
                 stageHeightPx = h
                 applySurfaceGeometry()
                 virtualMouseView.post { virtualMouseView.clampIntoSafeBounds() }
+                if (::keyboardPanel.isInitialized) {
+                    applyKeyboardBottomInset(keyboardBottomMarginPx)
+                }
             }
         }
         rootLayout.addView(
@@ -368,12 +471,14 @@ class RemoteSessionActivity : ComponentActivity() {
         // 3. Zero-drift 4-corner adaptive floating virtual mouse overlay
         virtualMouseView = RemoteVirtualMouseView(this, object : RemoteVirtualMouseView.Listener {
             override fun onTipMoved(tipViewX: Float, tipViewY: Float) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
                 engine?.sendAbsoluteMousePosition(mapped)
             }
 
             override fun onLeftButton(down: Boolean, tipViewX: Float, tipViewY: Float) {
+                markUserActivity()
                 if (spec.viewOnly && down) return
                 dismissSelectionBubble()
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
@@ -382,6 +487,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onRightClick(tipViewX: Float, tipViewY: Float) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 dismissSelectionBubble()
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
@@ -389,11 +495,13 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onScrollVertical(wheelDelta: Short) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 engine?.sendHighResScroll(wheelDelta)
             }
 
             override fun onDragSelectionReleased(tipViewX: Float, tipViewY: Float) {
+                markUserActivity()
                 showSelectionBubbleNear(tipViewX, tipViewY)
             }
 
@@ -427,15 +535,18 @@ class RemoteSessionActivity : ComponentActivity() {
         // 4. Modular anti-misclick dockable toolbar rail (strictly opposite system 3-button nav bar)
         antiMisclickRail = RemoteAntiMisclickRail(this, object : RemoteAntiMisclickRail.Listener {
             override fun onOpenSettings() {
+                markUserActivity()
                 openQualityDrawer()
             }
 
             override fun onToggleKeyboard() {
+                markUserActivity()
                 if (!spec.viewOnly) {
                     if (keyboardVisible) {
                         setKeyboardPanelVisible(false, manualClose = true)
                     } else {
                         userManuallyClosedImeWhileEditable = false
+                        clearManualCloseSuppressAnchor()
                         setKeyboardPanelVisible(true)
                     }
                 } else {
@@ -444,6 +555,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onToggleVirtualMouse() {
+                markUserActivity()
                 if (spec.viewOnly) {
                     showShortToast("当前为仅观看模式")
                     return
@@ -458,12 +570,14 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onPastePhoneClipboard() {
+                markUserActivity()
                 if (!spec.viewOnly) {
                     pastePhoneClipboardToPc()
                 }
             }
 
             override fun onScreenshot() {
+                markUserActivity()
                 if (!spec.viewOnly) {
                     val snip = RemoteKeyboardLayout.defaultShortcuts().first { it.id == "snip" }
                     engine?.sendShortcutCombo(snip)
@@ -472,6 +586,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onShowDesktop() {
+                markUserActivity()
                 if (!spec.viewOnly) {
                     val winD = RemoteKeyboardLayout.defaultShortcuts().first { it.id == "win_d" }
                     engine?.sendShortcutCombo(winD)
@@ -519,16 +634,19 @@ class RemoteSessionActivity : ComponentActivity() {
         // 5. Three-tab PC Keyboard & Shortcuts & Phone IME panel
         keyboardPanel = RemoteKeyboardPanel(this, object : RemoteKeyboardPanel.Listener {
             override fun onSendKey(vkCode: Int, modifiers: Byte) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 engine?.sendKeyTap(vkCode, modifiers)
             }
 
             override fun onModifierHoldChanged(modBit: Byte, down: Boolean, activeMask: Byte) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 engine?.sendModifierHold(modBit, down, activeMask)
             }
 
             override fun onSendShortcut(combo: RemoteKeyboardLayout.ShortcutCombo) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 engine?.sendShortcutCombo(combo)
                 if (combo.id == "copy" || combo.id == "cut" || combo.id == "ime_copy") {
@@ -537,16 +655,23 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onSendUtf8Text(text: String) {
+                markUserActivity()
                 if (spec.viewOnly) return
                 engine?.sendUtf8Text(text)
             }
 
             override fun onPastePhoneClipboard() {
+                markUserActivity()
                 if (spec.viewOnly) return
                 pastePhoneClipboardToPc()
             }
 
+            override fun onImeDraftActivity() {
+                markUserActivity()
+            }
+
             override fun onDismissPanel() {
+                markUserActivity()
                 setKeyboardPanelVisible(false, manualClose = true)
             }
         }).apply {
@@ -559,6 +684,35 @@ class RemoteSessionActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM,
             )
+        )
+
+        // 6. Clickable idle countdown warning pill directly below the top HUD
+        idleWarningBanner = TextView(this).apply {
+            text = ""
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#FEF3C7"))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16f)
+                setColor(Color.parseColor("#EB78350F"))
+                setStroke(dpInt(1.2f), Color.parseColor("#CCFBBF24"))
+            }
+            elevation = dp(15f)
+            setPadding(dpInt(14f), dpInt(6f), dpInt(14f), dpInt(6f))
+            visibility = View.GONE
+            setOnClickListener {
+                markUserActivity(forceImmediate = true)
+                showShortToast("已继续保持远控连接")
+            }
+        }
+        rootLayout.addView(
+            idleWarningBanner,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply { topMargin = dpInt(42f) }
         )
 
         setContentView(rootLayout)
@@ -597,14 +751,18 @@ class RemoteSessionActivity : ComponentActivity() {
                 keyboardBottomMarginPx = effectiveBottom
                 if (navLayoutChanged) {
                     antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
+                    updateIdleWarningBannerLayout()
                     virtualMouseView.post { virtualMouseView.clampIntoSafeBounds() }
                 }
                 applyKeyboardBottomInset(effectiveBottom)
+            } else if (::keyboardPanel.isInitialized && rootLayout.height > 0) {
+                keyboardPanel.updateAvailableHeightForIme(rootLayout.height - effectiveBottom)
             }
             insets
         }
         ViewCompat.requestApplyInsets(rootLayout)
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
+        updateIdleWarningBannerLayout()
         applyKeyboardBottomInset(keyboardBottomMarginPx)
     }
 
@@ -612,12 +770,14 @@ class RemoteSessionActivity : ComponentActivity() {
     private fun setupTouchAndGestures() {
         scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                if (activePointerCount < 2 || !isMultiTouchGesture || gestureLogic.isLeftHoldDragActive()) return false
                 scalePrevFocusX = detector.focusX
                 scalePrevFocusY = detector.focusY
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (activePointerCount < 2 || !isMultiTouchGesture || gestureLogic.isLeftHoldDragActive()) return false
                 val dPanX = detector.focusX - scalePrevFocusX
                 val dPanY = detector.focusY - scalePrevFocusY
                 scalePrevFocusX = detector.focusX
@@ -642,12 +802,40 @@ class RemoteSessionActivity : ComponentActivity() {
                 return true
             }
         })
+        scaleDetector.isQuickScaleEnabled = false
+        scaleDetector.isStylusScaleEnabled = false
 
         videoStage.setOnTouchListener { _, ev ->
+            markUserActivity()
+            activePointerCount = when (ev.actionMasked) {
+                MotionEvent.ACTION_POINTER_UP -> (ev.pointerCount - 1).coerceAtLeast(0)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 0
+                else -> ev.pointerCount
+            }
+            if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                // Transition to multi-touch & release any active left-hold drag BEFORE feeding scaleDetector
+                // so ACTION_POINTER_DOWN is never dropped and the first pinch frame never jumps or gets rejected.
+                handleMultiTouchPointerDown(ev)
+                scaleDetector.onTouchEvent(ev)
+                return@setOnTouchListener true
+            }
             scaleDetector.onTouchEvent(ev)
             handleStageTouch(ev)
             true
         }
+    }
+
+    private fun handleMultiTouchPointerDown(ev: MotionEvent) {
+        isMultiTouchGesture = true
+        val midX = if (ev.pointerCount >= 2) (ev.getX(0) + ev.getX(1)) * 0.5f else ev.x
+        val midY = if (ev.pointerCount >= 2) (ev.getY(0) + ev.getY(1)) * 0.5f else ev.y
+        dispatchGestureActions(
+            gestureLogic.onMultiTouchPointerDown(
+                pointerCount = ev.pointerCount,
+                midX = midX,
+                midY = midY,
+            )
+        )
     }
 
     private fun isInsideNavDeadZone(xPx: Float, yPx: Float): Boolean =
@@ -670,6 +858,7 @@ class RemoteSessionActivity : ComponentActivity() {
         )
 
     private fun handleStageTouch(ev: MotionEvent) {
+        markUserActivity()
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (rubberBandActive) {
@@ -690,16 +879,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                isMultiTouchGesture = true
-                val midX = if (ev.pointerCount >= 2) (ev.getX(0) + ev.getX(1)) * 0.5f else ev.x
-                val midY = if (ev.pointerCount >= 2) (ev.getY(0) + ev.getY(1)) * 0.5f else ev.y
-                dispatchGestureActions(
-                    gestureLogic.onMultiTouchPointerDown(
-                        pointerCount = ev.pointerCount,
-                        midX = midX,
-                        midY = midY,
-                    )
-                )
+                handleMultiTouchPointerDown(ev)
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -931,7 +1111,7 @@ class RemoteSessionActivity : ComponentActivity() {
                         clickSent = true
                     }
                     if (clickSent) {
-                        scheduleInputFocusProbe()
+                        scheduleInputFocusProbe(action.x, action.y)
                     }
                 }
             }
@@ -956,6 +1136,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 applySurfaceGeometry()
             }
         }
+        activePointerCount = 0
         isMultiTouchGesture = false
     }
 
@@ -970,9 +1151,31 @@ class RemoteSessionActivity : ComponentActivity() {
         inputFocusQuerySeq.incrementAndGet()
     }
 
-    private fun scheduleInputFocusProbe() {
+    private fun clearManualCloseSuppressAnchor() {
+        manualCloseSuppressAnchorX = Float.NaN
+        manualCloseSuppressAnchorY = Float.NaN
+        manualCloseSuppressUntilMs = 0L
+    }
+
+    private fun scheduleInputFocusProbe(tapX: Float, tapY: Float) {
         if (!spec.autoKeyboardOnInput || spec.viewOnly || engine?.isConnected() != true) return
         if (!RemoteClipboardBridge.isValidTargetHostId(spec.deviceId)) return
+        lastTapProbeX = tapX
+        lastTapProbeY = tapY
+        val nowMs = SystemClock.elapsedRealtime()
+        val nearManualCloseAnchor = !manualCloseSuppressAnchorX.isNaN() &&
+            !manualCloseSuppressAnchorY.isNaN() &&
+            hypot(tapX - manualCloseSuppressAnchorX, tapY - manualCloseSuppressAnchorY) <= dp(MANUAL_CLOSE_SUPPRESS_RADIUS_DP)
+        if (userManuallyClosedImeWhileEditable && nearManualCloseAnchor) {
+            // Stay silent when the user re-taps the same area right after manually closing IME
+            return
+        }
+        if (!nearManualCloseAnchor) {
+            userManuallyClosedImeWhileEditable = false
+            clearManualCloseSuppressAnchor()
+        } else if (nowMs < manualCloseSuppressUntilMs) {
+            return
+        }
         cancelPendingInputFocusProbe()
         val seq = inputFocusQuerySeq.incrementAndGet()
         val hostId = spec.deviceId
@@ -981,7 +1184,7 @@ class RemoteSessionActivity : ComponentActivity() {
             if (released.get() || isFinishing || isDestroyed) return@Runnable
             if (!spec.autoKeyboardOnInput || spec.viewOnly || engine?.isConnected() != true) return@Runnable
             if (seq != inputFocusQuerySeq.get()) return@Runnable
-            clipboardBridge.queryInputFocus(hostId) { editable, _ ->
+            clipboardBridge.queryInputFocus(hostId, sessionId = spec.sessionId) { editable, _ ->
                 mainHandler.post {
                     if (released.get() || isFinishing || isDestroyed) return@post
                     if (seq != inputFocusQuerySeq.get()) return@post
@@ -1003,6 +1206,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
             false -> {
                 userManuallyClosedImeWhileEditable = false
+                clearManualCloseSuppressAnchor()
                 if (keyboardVisible && keyboardAutoOpened && !keyboardPanel.hasUnsentImeText()) {
                     setKeyboardPanelVisible(false, manualClose = false)
                 }
@@ -1029,7 +1233,41 @@ class RemoteSessionActivity : ComponentActivity() {
             keyboardPanel.layoutParams = lp
         }
         val remainingNavBottomPad = (navBottomInsetPx - clampedBottom).coerceAtLeast(0)
+        keyboardPanel.setImeCompactMode(imeBottomInsetPx > 0)
         keyboardPanel.updateSafeInsets(navSide, effectiveDeadZonePx.roundToInt(), remainingNavBottomPad)
+        val rootHeight = if (::rootLayout.isInitialized) rootLayout.height else 0
+        if (rootHeight > 0) {
+            keyboardPanel.updateAvailableHeightForIme(rootHeight - clampedBottom)
+        }
+    }
+
+    private fun updateIdleWarningBannerLayout() {
+        if (!::idleWarningBanner.isInitialized || !::spec.isInitialized) return
+        val lp = idleWarningBanner.layoutParams as? FrameLayout.LayoutParams ?: return
+        val decision = RemoteAntiMisclickLayout.resolveEffectiveRailDock(spec.railDock, navSide)
+        val targetTop = if (decision.dock == RemoteAntiMisclickLayout.EffectiveRailDock.TOP) {
+            dpInt(84f)
+        } else {
+            dpInt(42f)
+        }
+        val baseSideMargin = dpInt(10f)
+        val deadZoneSideMargin = effectiveDeadZonePx.roundToInt() + dpInt(8f)
+        val targetLeft = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.LEFT) {
+            maxOf(baseSideMargin, deadZoneSideMargin)
+        } else {
+            baseSideMargin
+        }
+        val targetRight = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.RIGHT) {
+            maxOf(baseSideMargin, deadZoneSideMargin)
+        } else {
+            baseSideMargin
+        }
+        if (lp.topMargin != targetTop || lp.leftMargin != targetLeft || lp.rightMargin != targetRight) {
+            lp.topMargin = targetTop
+            lp.leftMargin = targetLeft
+            lp.rightMargin = targetRight
+            idleWarningBanner.layoutParams = lp
+        }
     }
 
     private fun applyQuickZoom(targetScale: Float) {
@@ -1199,6 +1437,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     private fun handleSelectionBubbleAction(action: RemoteKeyboardLayout.SelectionBubbleAction) {
+        markUserActivity()
         when (action) {
             RemoteKeyboardLayout.SelectionBubbleAction.COPY -> {
                 engine?.sendKeyTap('C'.code, RemoteKeyboardLayout.MOD_CTRL)
@@ -1232,6 +1471,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     private fun pastePhoneClipboardToPc() {
+        markUserActivity()
         val text = clipboardBridge.readPhoneClipboardText()
         if (text.isEmpty()) {
             engine?.sendKeyTap('V'.code, RemoteKeyboardLayout.MOD_CTRL)
@@ -1288,6 +1528,7 @@ class RemoteSessionActivity : ComponentActivity() {
         if (visible) {
             if (!autoOpened) {
                 userManuallyClosedImeWhileEditable = false
+                clearManualCloseSuppressAnchor()
             }
             applyKeyboardBottomInset(keyboardBottomMarginPx)
             keyboardPanel.visibility = View.VISIBLE
@@ -1295,6 +1536,9 @@ class RemoteSessionActivity : ComponentActivity() {
         } else {
             if (manualClose) {
                 userManuallyClosedImeWhileEditable = true
+                manualCloseSuppressAnchorX = lastTapProbeX
+                manualCloseSuppressAnchorY = lastTapProbeY
+                manualCloseSuppressUntilMs = SystemClock.elapsedRealtime() + MANUAL_CLOSE_SUPPRESS_COOLDOWN_MS
             }
             keyboardPanel.visibility = View.GONE
             cancelPendingInputFocusProbe()
@@ -1312,33 +1556,50 @@ class RemoteSessionActivity : ComponentActivity() {
             initialZoomScale = viewportTransform.scale,
             listener = object : RemoteQualityDrawer.Listener {
                 override fun onApplyStreamRestart(nextSpec: RemoteSessionConfig.SessionLaunchSpec) {
-                    spec = nextSpec
+                    markUserActivity()
+                    val current = spec
+                    spec = nextSpec.copy(
+                        sessionId = current.sessionId,
+                        ticket = current.ticket,
+                        transport = current.transport,
+                        bitrateKbps = RemoteSessionConfig.clampBitrateForTransport(nextSpec.bitrateKbps, current.transport),
+                        relayHost = current.relayHost,
+                        relayPort = current.relayPort,
+                        relaySni = current.relaySni,
+                        relayCertSha256 = current.relayCertSha256,
+                        relayNodeId = current.relayNodeId,
+                    )
                     gesturePrefs.saveFromSpec(spec)
-                    streamWidth = nextSpec.width
-                    streamHeight = nextSpec.height
+                    streamWidth = spec.width
+                    streamHeight = spec.height
                     closeQualityDrawer()
                     startOrRestartEngine()
                 }
 
                 override fun onTouchModeChanged(mode: RemoteSessionConfig.TouchControlMode) {
+                    markUserActivity()
                     spec = spec.copy(touchMode = mode)
                     gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onSingleFingerDragModeChanged(mode: RemoteSessionConfig.SingleFingerDragMode) {
+                    markUserActivity()
                     spec = spec.copy(singleFingerDragMode = mode)
                     gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onDoubleTapDragModeChanged(mode: RemoteSessionConfig.DoubleTapDragMode) {
+                    markUserActivity()
                     spec = spec.copy(doubleTapDragMode = mode)
                     gestureLogic.clearLastTap()
                     gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onAutoKeyboardOnInputToggled(enabled: Boolean) {
+                    markUserActivity()
                     spec = spec.copy(autoKeyboardOnInput = enabled)
                     userManuallyClosedImeWhileEditable = false
+                    clearManualCloseSuppressAnchor()
                     if (!enabled) {
                         cancelPendingInputFocusProbe()
                     }
@@ -1346,6 +1607,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 override fun onLongPressDragToggled(enabled: Boolean) {
+                    markUserActivity()
                     spec = spec.copy(longPressDragEnabled = enabled)
                     if (!enabled) {
                         cancelPendingLongPress()
@@ -1354,6 +1616,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 override fun onVirtualMouseToggled(enabled: Boolean) {
+                    markUserActivity()
                     if (!enabled) {
                         virtualMouseView.resetInteractionState()
                     }
@@ -1362,14 +1625,17 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 override fun onAudioToggled(enabled: Boolean) {
+                    markUserActivity()
                     spec = spec.copy(audioEnabled = enabled)
                     engine?.setAudioEnabled(enabled)
                 }
 
                 override fun onViewOnlyToggled(viewOnly: Boolean) {
+                    markUserActivity()
                     if (viewOnly) {
                         releaseActiveLeftDragIfNeeded()
                         userManuallyClosedImeWhileEditable = false
+                        clearManualCloseSuppressAnchor()
                         setKeyboardPanelVisible(false)
                     }
                     spec = spec.copy(viewOnly = viewOnly)
@@ -1377,23 +1643,41 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 override fun onClipboardSyncToggled(enabled: Boolean) {
+                    markUserActivity()
                     spec = spec.copy(clipboardAutoSync = enabled)
                 }
 
                 override fun onRailDockChanged(pref: RemoteAntiMisclickLayout.RailDockPreference) {
+                    markUserActivity()
                     spec = spec.copy(railDock = pref)
                     antiMisclickRail.updatePlacement(pref, navSide, effectiveDeadZonePx)
+                    updateIdleWarningBannerLayout()
+                }
+
+                override fun onIdleAutoDisconnectChanged(minutes: Int) {
+                    val normalized = RemoteIdleGuard.normalizeIdleTimeoutMin(minutes)
+                    spec = spec.copy(idleAutoDisconnectMin = normalized)
+                    gesturePrefs.saveFromSpec(spec)
+                    val nowMs = SystemClock.elapsedRealtime()
+                    lastActivityMarkMs = nowMs
+                    if (::idleGuard.isInitialized) {
+                        idleGuard.updateIdleTimeoutMin(normalized, nowMs)
+                        evaluateAndRescheduleIdleGuard()
+                    }
                 }
 
                 override fun onQuickZoomSelected(scale: Float) {
+                    markUserActivity()
                     applyQuickZoom(scale)
                 }
 
                 override fun onResetZoom() {
+                    markUserActivity()
                     applyQuickZoom(1.0f)
                 }
 
                 override fun onPastePhoneClipboardNow() {
+                    markUserActivity()
                     pastePhoneClipboardToPc()
                 }
 
@@ -1423,16 +1707,65 @@ class RemoteSessionActivity : ComponentActivity() {
         qualityDrawer = null
     }
 
+    private fun mergeConnectionFields(
+        base: RemoteSessionConfig.SessionLaunchSpec,
+        conn: RemoteSessionConfig.SessionLaunchSpec,
+    ): RemoteSessionConfig.SessionLaunchSpec = base.copy(
+        sessionId = conn.sessionId,
+        ticket = conn.ticket,
+        transport = conn.transport,
+        bitrateKbps = conn.bitrateKbps,
+        relayHost = conn.relayHost,
+        relayPort = conn.relayPort,
+        relaySni = conn.relaySni,
+        relayCertSha256 = conn.relayCertSha256,
+        relayNodeId = conn.relayNodeId,
+    )
+
+    private fun releaseSupersededSessionIfNeeded(oldSid: String, newSid: String) {
+        val cleanOld = oldSid.trim()
+        val cleanNew = newSid.trim()
+        if (cleanOld.isNotEmpty() && cleanOld != cleanNew) {
+            clipboardBridge.trackSessionId(cleanOld)
+            submitBgSafe { clipboardBridge.stopSessionQuietly(cleanOld, immediate = false) }
+        }
+    }
+
+    private fun applyConnectionSpecUpdateOnMain(
+        gen: Long,
+        connSpec: RemoteSessionConfig.SessionLaunchSpec,
+        alreadyReleasedOldSid: String = "",
+        onApplied: (() -> Unit)? = null,
+    ) {
+        val updateTask = Runnable {
+            if (gen != sessionGeneration.get() || released.get()) return@Runnable
+            val prevSid = spec.sessionId
+            val merged = mergeConnectionFields(spec, connSpec)
+            spec = merged
+            if (prevSid != alreadyReleasedOldSid) {
+                releaseSupersededSessionIfNeeded(prevSid, merged.sessionId)
+            }
+            onApplied?.invoke()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            updateTask.run()
+        } else {
+            mainHandler.post(updateTask)
+        }
+    }
+
     /**
      * Strictly serialized session restart on sessionLifecycleExecutor:
      * guarantees previous MediaCodec/Surface/MoonBridge instance is 100% stopped before launching next.
      */
     private fun startOrRestartEngine() {
+        closeActiveLanProbeSocket()
         if (!surfaceReady || released.get()) return
         val surface = surfaceView.holder.surface
         if (surface == null || !surface.isValid) return
         val gen = sessionGeneration.incrementAndGet()
         val launchSpec = spec
+        stopRemoteHeartbeatLoop()
 
         submitLifecycleSafe {
             val prev = engine
@@ -1445,7 +1778,70 @@ class RemoteSessionActivity : ComponentActivity() {
             }
             if (released.get() || gen != sessionGeneration.get() || !surface.isValid) return@submitLifecycleSafe
 
-            if (launchSpec.transport != RemoteSessionConfig.TransportKind.LAN) {
+            var effectiveLaunchSpec = launchSpec
+            var didFastLanFallback = false
+            if (effectiveLaunchSpec.transport == RemoteSessionConfig.TransportKind.LAN) {
+                val lanReachable = probeLanHttpReachable(
+                    host = effectiveLaunchSpec.hostAddress,
+                    port = effectiveLaunchSpec.httpPort,
+                    timeoutMs = LAN_FAST_PROBE_TIMEOUT_MS,
+                )
+                if (released.get() || gen != sessionGeneration.get() || !surface.isValid) return@submitLifecycleSafe
+                if (!lanReachable && lanAutoFallbackAttempted.compareAndSet(false, true)) {
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "RemoteActivity",
+                        "LAN ${LAN_FAST_PROBE_TIMEOUT_MS}ms probe to ${effectiveLaunchSpec.hostAddress}:${effectiveLaunchSpec.httpPort} failed, switching immediately to TCP 443 relay"
+                    )
+                    mainHandler.post {
+                        if (gen == sessionGeneration.get() && !released.get()) {
+                            statusPill.text = "局域网直连受阻，秒切双云 443 加密通道..."
+                            topHudRow.alpha = 0.96f
+                        }
+                    }
+                    val fallbackReq = effectiveLaunchSpec.copy(
+                        transport = RemoteSessionConfig.TransportKind.RELAY_443,
+                        bitrateKbps = RemoteSessionConfig.clampBitrateForTransport(
+                            effectiveLaunchSpec.bitrateKbps,
+                            RemoteSessionConfig.TransportKind.RELAY_443,
+                        ),
+                    )
+                    val relaySpec = clipboardBridge.prepareFreshRelaySession(fallbackReq)
+                    if (released.get() || gen != sessionGeneration.get() || !surface.isValid) {
+                        if (relaySpec == null) {
+                            lanAutoFallbackAttempted.set(false)
+                        } else if (relaySpec.sessionId.isNotBlank() && relaySpec.sessionId != effectiveLaunchSpec.sessionId) {
+                            submitBgSafe { clipboardBridge.stopSessionQuietly(relaySpec.sessionId, immediate = false) }
+                        }
+                        return@submitLifecycleSafe
+                    }
+                    if (relaySpec != null) {
+                        val prevLanSid = effectiveLaunchSpec.sessionId
+                        releaseSupersededSessionIfNeeded(prevLanSid, relaySpec.sessionId)
+                        effectiveLaunchSpec = mergeConnectionFields(spec, relaySpec)
+                        applyConnectionSpecUpdateOnMain(
+                            gen = gen,
+                            connSpec = relaySpec,
+                            alreadyReleasedOldSid = prevLanSid,
+                        )
+                        didFastLanFallback = true
+                    } else {
+                        lanAutoFallbackAttempted.set(false)
+                        val hint = "局域网直连受阻且双云 443 通道暂不可用（请放行电脑 ${effectiveLaunchSpec.httpPort} 局域网防火墙，或确认中继在线）"
+                        CatLinkDiagLogger.log("ERROR", "RemoteActivity", "LAN fast fallback prepareFreshRelaySession failed")
+                        mainHandler.post {
+                            if (gen == sessionGeneration.get() && !released.get()) {
+                                statusPill.text = hint
+                                topHudRow.alpha = 1.0f
+                                showShortToast(hint)
+                            }
+                        }
+                        return@submitLifecycleSafe
+                    }
+                }
+            }
+
+            if (!didFastLanFallback && effectiveLaunchSpec.transport != RemoteSessionConfig.TransportKind.LAN) {
                 mainHandler.post {
                     if (gen == sessionGeneration.get() && !released.get()) {
                         statusPill.text = "正在建立双云 443 加密隧道..."
@@ -1455,7 +1851,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             val resolved = try {
-                tunnelProxy.resolveOrStart(launchSpec) { oldSpec ->
+                tunnelProxy.resolveOrStart(effectiveLaunchSpec) { oldSpec ->
                     clipboardBridge.prepareFreshRelaySession(oldSpec)
                 }
             } catch (t: Throwable) {
@@ -1473,11 +1869,23 @@ class RemoteSessionActivity : ComponentActivity() {
             if (released.get() || gen != sessionGeneration.get() || !surface.isValid) {
                 if (released.get()) {
                     tunnelProxy.close()
+                } else if (resolved.effectiveSpec.sessionId.isNotBlank() &&
+                    resolved.effectiveSpec.sessionId != effectiveLaunchSpec.sessionId
+                ) {
+                    submitBgSafe { clipboardBridge.stopSessionQuietly(resolved.effectiveSpec.sessionId, immediate = false) }
                 }
                 return@submitLifecycleSafe
             }
-            // Write refreshed relay ticket/node/sessionId back to spec so subsequent restarts stay aligned
-            spec = resolved.effectiveSpec
+            // Merge refreshed relay ticket/node/sessionId back into spec on main thread without
+            // clobbering concurrent user settings edits, and release any superseded old session ID.
+            val prevLaunchSid = effectiveLaunchSpec.sessionId
+            releaseSupersededSessionIfNeeded(prevLaunchSid, resolved.effectiveSpec.sessionId)
+            val engineLaunchSpec = mergeConnectionFields(spec, resolved.effectiveSpec)
+            applyConnectionSpecUpdateOnMain(
+                gen = gen,
+                connSpec = resolved.effectiveSpec,
+                alreadyReleasedOldSid = prevLaunchSid,
+            )
 
             val newEngine = RemoteMoonlightEngine(
                 appContext = applicationContext,
@@ -1489,6 +1897,16 @@ class RemoteSessionActivity : ComponentActivity() {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             statusPill.text = stageText
                             topHudRow.alpha = if (isConnected) 0.72f else 0.96f
+                            if (isConnected) {
+                                startRemoteHeartbeatLoop()
+                                if (isActivityInForeground) {
+                                    mainHandler.removeCallbacks(clipboardPollRunnable)
+                                    mainHandler.postDelayed(clipboardPollRunnable, 8000L)
+                                }
+                            } else {
+                                stopRemoteHeartbeatLoop()
+                                mainHandler.removeCallbacks(clipboardPollRunnable)
+                            }
                         }
                     }
 
@@ -1540,11 +1958,23 @@ class RemoteSessionActivity : ComponentActivity() {
                                     ),
                                 )
                                 val relaySpec = clipboardBridge.prepareFreshRelaySession(fallbackReq)
+                                if (relaySpec == null) {
+                                    lanAutoFallbackAttempted.set(false)
+                                }
                                 mainHandler.post {
-                                    if (gen != sessionGeneration.get() || released.get()) return@post
+                                    if (gen != sessionGeneration.get() || released.get()) {
+                                        if (relaySpec != null &&
+                                            relaySpec.sessionId.isNotBlank() &&
+                                            relaySpec.sessionId != resolved.effectiveSpec.sessionId
+                                        ) {
+                                            submitBgSafe { clipboardBridge.stopSessionQuietly(relaySpec.sessionId, immediate = false) }
+                                        }
+                                        return@post
+                                    }
                                     if (relaySpec != null) {
-                                        spec = relaySpec
-                                        startOrRestartEngine()
+                                        applyConnectionSpecUpdateOnMain(gen = gen, connSpec = relaySpec) {
+                                            startOrRestartEngine()
+                                        }
                                     } else {
                                         val hint = "$message（请放行电脑 47989 局域网防火墙，或确认双云 443 中继在线）"
                                         statusPill.text = hint
@@ -1557,6 +1987,9 @@ class RemoteSessionActivity : ComponentActivity() {
                         }
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
+                            if (fatal) {
+                                stopRemoteHeartbeatLoop()
+                            }
                             statusPill.text = message
                             topHudRow.alpha = 1.0f
                             showShortToast(message)
@@ -1566,6 +1999,7 @@ class RemoteSessionActivity : ComponentActivity() {
                     override fun onSessionTerminated(errorCode: Int) {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
+                            stopRemoteHeartbeatLoop()
                             if (!isFinishing) {
                                 showShortToast("远控连接已结束（代码 $errorCode）")
                                 disconnectAndFinish(releaseGpuImmediately = false)
@@ -1581,14 +2015,14 @@ class RemoteSessionActivity : ComponentActivity() {
             }
             engine = newEngine
             newEngine.startSession(
-                spec = resolved.effectiveSpec,
+                spec = engineLaunchSpec,
                 endpointHost = resolved.host,
                 endpointHttpPort = resolved.httpPort,
                 endpointHttpsPort = resolved.httpsPort,
                 surface = surface,
             )
             mainHandler.post {
-                if (gen == sessionGeneration.get() && !released.get()) {
+                if (gen == sessionGeneration.get() && !released.get() && isActivityInForeground) {
                     mainHandler.removeCallbacks(clipboardPollRunnable)
                     mainHandler.postDelayed(clipboardPollRunnable, 8000L)
                 }
@@ -1598,6 +2032,8 @@ class RemoteSessionActivity : ComponentActivity() {
 
     private fun stopEngineSerializedForSurfaceLoss() {
         sessionGeneration.incrementAndGet()
+        stopRemoteHeartbeatLoop()
+        closeActiveLanProbeSocket()
         submitLifecycleSafe {
             val prev = engine
             engine = null
@@ -1606,6 +2042,74 @@ class RemoteSessionActivity : ComponentActivity() {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    private fun probeLanHttpReachable(host: String, port: Int, timeoutMs: Int): Boolean {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty() || port !in 1..65535) return false
+        val probeSocket = Socket()
+        activeLanProbeSocket = probeSocket
+        return try {
+            probeSocket.connect(InetSocketAddress(cleanHost, port), timeoutMs)
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (activeLanProbeSocket === probeSocket) {
+                activeLanProbeSocket = null
+            }
+            try {
+                probeSocket.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun closeActiveLanProbeSocket() {
+        val sock = activeLanProbeSocket
+        activeLanProbeSocket = null
+        if (sock != null) {
+            try {
+                sock.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun markUserActivity(forceImmediate: Boolean = false) {
+        if (released.get() || isFinishing || isDestroyed || !::idleGuard.isInitialized) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val mustImmediate = forceImmediate || idleGuard.isWarningActive()
+        if (!mustImmediate && nowMs - lastActivityMarkMs < USER_ACTIVITY_THROTTLE_MS) {
+            return
+        }
+        lastActivityMarkMs = nowMs
+        idleGuard.recordUserActivity(nowMs)
+        evaluateAndRescheduleIdleGuard()
+    }
+
+    private fun evaluateAndRescheduleIdleGuard() {
+        if (released.get() || isFinishing || isDestroyed || !::idleGuard.isInitialized) return
+        mainHandler.removeCallbacks(idleGuardTickRunnable)
+        val snap = idleGuard.evaluate(SystemClock.elapsedRealtime())
+        val nextDelay = snap.nextCheckDelayMs
+        if (!snap.timedOut && nextDelay != null && nextDelay > 0L) {
+            mainHandler.postDelayed(idleGuardTickRunnable, nextDelay)
+        }
+    }
+
+    private fun startRemoteHeartbeatLoop() {
+        if (released.get() || isFinishing || isDestroyed || !isActivityInForeground) return
+        if (engine?.isConnected() != true) return
+        if (heartbeatLoopRunning) return
+        heartbeatLoopRunning = true
+        mainHandler.removeCallbacks(remoteHeartbeatRunnable)
+        mainHandler.postDelayed(remoteHeartbeatRunnable, REMOTE_HEARTBEAT_INTERVAL_MS)
+    }
+
+    private fun stopRemoteHeartbeatLoop() {
+        heartbeatLoopRunning = false
+        mainHandler.removeCallbacks(remoteHeartbeatRunnable)
     }
 
     private fun submitBgSafe(block: () -> Unit) {
@@ -1647,6 +2151,9 @@ class RemoteSessionActivity : ComponentActivity() {
     private fun releaseAllResources(releaseGpuImmediately: Boolean) {
         if (!released.compareAndSet(false, true)) return
         sessionGeneration.incrementAndGet()
+        isActivityInForeground = false
+        stopRemoteHeartbeatLoop()
+        closeActiveLanProbeSocket()
         RelayPushService.unregisterRealtimeListener(realtimeEventListener)
         releaseActiveLeftDragIfNeeded()
         cancelPendingInputFocusProbe()
@@ -1660,20 +2167,25 @@ class RemoteSessionActivity : ComponentActivity() {
         val sid = if (::spec.isInitialized) spec.sessionId else ""
 
         Thread({
-            // Close tunnel FIRST so any in-flight handshake unblocks and loopback ports free immediately
+            // 1. Close tunnel FIRST so any in-flight handshake unblocks and loopback ports free immediately
             try {
                 tunnelProxy.close()
             } catch (_: Throwable) {
             }
-            try {
-                activeEngine?.stopAndRelease()
-            } catch (_: Throwable) {
-            }
+            // 2. Notify PC host BEFORE MoonBridge.stopConnection (which can block 1~2s)
             if (::clipboardBridge.isInitialized) {
                 try {
                     clipboardBridge.notifyAllSessionsStopped(sid, immediate = releaseGpuImmediately)
                 } catch (_: Throwable) {
                 }
+            }
+            // 3. Stop and release native Moonlight/MediaCodec resources
+            try {
+                activeEngine?.stopAndRelease()
+            } catch (_: Throwable) {
+            }
+            // 4. Finally shut down OkHttp dispatcher & connection pool
+            if (::clipboardBridge.isInitialized) {
                 try {
                     clipboardBridge.shutdown()
                 } catch (_: Throwable) {
@@ -1687,6 +2199,36 @@ class RemoteSessionActivity : ComponentActivity() {
         bgExecutor.shutdownNow()
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        markUserActivity()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (released.get() || isFinishing || isDestroyed) return
+        if (::idleGuard.isInitialized) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val eval = idleGuard.evaluate(nowMs)
+            if (eval.timedOut) {
+                showShortToast("后台超时已自动断开并释放电脑，请重新进入桌面")
+                disconnectAndFinish(releaseGpuImmediately = true)
+                return
+            }
+            isActivityInForeground = true
+            lastActivityMarkMs = nowMs
+            idleGuard.onReturnForeground(nowMs)
+            evaluateAndRescheduleIdleGuard()
+        } else {
+            isActivityInForeground = true
+        }
+        if (!released.get() && engine?.isConnected() == true) {
+            startRemoteHeartbeatLoop()
+            mainHandler.removeCallbacks(clipboardPollRunnable)
+            mainHandler.postDelayed(clipboardPollRunnable, 8000L)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -1696,6 +2238,17 @@ class RemoteSessionActivity : ComponentActivity() {
     override fun onPause() {
         releaseActiveLeftDragIfNeeded()
         super.onPause()
+    }
+
+    override fun onStop() {
+        isActivityInForeground = false
+        stopRemoteHeartbeatLoop()
+        mainHandler.removeCallbacks(clipboardPollRunnable)
+        if (!released.get() && !isFinishing && ::idleGuard.isInitialized) {
+            idleGuard.onEnterBackground(SystemClock.elapsedRealtime())
+            evaluateAndRescheduleIdleGuard()
+        }
+        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1736,6 +2289,11 @@ class RemoteSessionActivity : ComponentActivity() {
     companion object {
         const val EXTRA_LAUNCH_SPEC_JSON = "catlink.remote.launch_spec_json"
         private const val INPUT_FOCUS_PROBE_DEBOUNCE_MS = 130L
+        private const val LAN_FAST_PROBE_TIMEOUT_MS = 450
+        private const val REMOTE_HEARTBEAT_INTERVAL_MS = 45_000L
+        private const val USER_ACTIVITY_THROTTLE_MS = 500L
+        private const val MANUAL_CLOSE_SUPPRESS_RADIUS_DP = 72f
+        private const val MANUAL_CLOSE_SUPPRESS_COOLDOWN_MS = 4_000L
 
         fun createLaunchIntent(context: Context, specJson: String): Intent =
             Intent(context, RemoteSessionActivity::class.java).apply {

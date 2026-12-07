@@ -42,6 +42,8 @@ class RemoteClipboardBridge(
     data class InputFocusResult(
         val editable: Boolean?,
         val cursorKind: String?,
+        val pointerInFocusRect: Boolean? = null,
+        val pointEditable: Boolean? = null,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -347,6 +349,10 @@ class RemoteClipboardBridge(
                 }
                 if (newTicket.isEmpty() || chosenHost.isEmpty() || chosenPin.length != 64) {
                     CatLinkDiagLogger.log("WARN", "RemoteTunnel", "prepareFreshRelaySession missing matched node/pin")
+                    if (newSid.isNotEmpty() && newSid != spec.sessionId) {
+                        extraSessionIds.remove(newSid)
+                        stopSingleSessionQuietly(base, token, newSid, immediate = false)
+                    }
                     return null
                 }
                 spec.copy(
@@ -365,41 +371,93 @@ class RemoteClipboardBridge(
         }
     }
 
+    fun trackSessionId(sessionId: String) {
+        val clean = sessionId.trim()
+        if (clean.isNotEmpty()) {
+            extraSessionIds.add(clean)
+        }
+    }
+
+    fun stopSessionQuietly(sessionId: String, immediate: Boolean = false) {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return
+        val base = localBaseUrl()
+        val token = authTokenProvider().trim()
+        if (base == null || token.isEmpty()) {
+            extraSessionIds.add(clean)
+            return
+        }
+        val ok = stopSingleSessionQuietly(base, token, sessionId = clean, immediate = immediate)
+        if (ok) {
+            extraSessionIds.remove(clean)
+        } else {
+            extraSessionIds.add(clean)
+        }
+    }
+
     fun notifyAllSessionsStopped(primarySessionId: String, immediate: Boolean = false) {
-        val allIds = LinkedHashSet<String>()
-        if (primarySessionId.isNotBlank()) allIds.add(primarySessionId)
-        synchronized(extraSessionIds) {
-            allIds.addAll(extraSessionIds)
+        val snapshotExtra = synchronized(extraSessionIds) {
+            val copy = extraSessionIds.toList()
             extraSessionIds.clear()
+            copy
         }
         val base = localBaseUrl() ?: return
         val token = authTokenProvider().trim()
         if (token.isEmpty()) return
 
-        if (immediate) {
-            // Omit session_id so Bridge clears ALL active/orphaned remote sessions and stops Apollo right away
-            stopSingleSessionQuietly(base, token, sessionId = null, immediate = true)
-            return
-        }
-        for (sid in allIds) {
-            stopSingleSessionQuietly(base, token, sessionId = sid, immediate = false)
+        val targets = resolveStopSessionTargets(
+            primarySessionId = primarySessionId,
+            extraSessionIds = snapshotExtra,
+            immediate = immediate,
+        )
+        for (sid in targets) {
+            stopSingleSessionQuietly(base, token, sessionId = sid, immediate = immediate)
         }
     }
 
-    private fun stopSingleSessionQuietly(base: String, token: String, sessionId: String?, immediate: Boolean) {
-        try {
-            val bodyObj = JSONObject()
-                .put("immediate", immediate)
-                .put("idle_shutdown_sec", if (immediate) 0 else 120)
-            if (!sessionId.isNullOrBlank()) {
-                bodyObj.put("session_id", sessionId)
-            }
+    private fun stopSingleSessionQuietly(
+        base: String,
+        token: String,
+        sessionId: String?,
+        immediate: Boolean,
+    ): Boolean {
+        return try {
+            val payload = buildStopSessionPayload(sessionId = sessionId, immediate = immediate)
             val req = Request.Builder()
                 .url("$base/api/v1/remote/session/stop")
                 .header("Authorization", "Bearer $token")
-                .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            http.newCall(req).execute().close()
+            http.newCall(req).execute().use { resp -> resp.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Non-blocking lightweight active-session heartbeat sent while the remote session is connected
+     * in the foreground. Failures or 404 responses on older hosts are silently ignored.
+     */
+    fun sendRemoteHeartbeat(hostId: String, sessionId: String) {
+        val base = localBaseUrl() ?: return
+        val token = authTokenProvider().trim()
+        if (token.isEmpty()) return
+        val payload = buildRemoteHeartbeatPayload(hostId, sessionId) ?: return
+        try {
+            val req = Request.Builder()
+                .url("$base/api/v1/remote/signal")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            fastProbeHttp.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    // Best-effort heartbeat; silently ignore transient failures
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.close()
+                }
+            })
         } catch (_: Exception) {
         }
     }
@@ -408,25 +466,25 @@ class RemoteClipboardBridge(
      * Non-blocking lightweight query to the local Bridge endpoint (which transparently routes
      * over LAN or 5G 443) asking whether the remote Windows foreground focus is an editable text input.
      *
+     * Sends `require_pointer_hit=true` (backwards-compatible with older Bridges) so clicking a
+     * non-editable area while focus lingers in a bottom composer does not falsely trigger IME.
+     *
      * Timeouts (connect=600ms, read=1500ms, call=2200ms); invalid/placeholder host_id, network
      * failures, or legacy Bridge 400/404/unsupported responses silently deliver (null, null).
      */
     fun queryInputFocus(
         hostId: String,
+        sessionId: String = "",
         callback: (editable: Boolean?, cursorKind: String?) -> Unit,
     ) {
         val base = localBaseUrl()
         val token = authTokenProvider().trim()
-        val effectiveHostId = hostId.trim()
-        if (base == null || token.isEmpty() || !isValidTargetHostId(effectiveHostId)) {
+        val payload = buildInputFocusQueryPayload(hostId, sessionId)
+        if (base == null || token.isEmpty() || payload == null) {
             callback(null, null)
             return
         }
         try {
-            val payload = JSONObject()
-                .put("host_id", effectiveHostId)
-                .put("action", "query_input_focus")
-                .toString()
             val req = Request.Builder()
                 .url("$base/api/v1/remote/signal")
                 .header("Authorization", "Bearer $token")
@@ -478,6 +536,8 @@ class RemoteClipboardBridge(
     }
 
     companion object {
+        const val NON_IMMEDIATE_IDLE_SHUTDOWN_SEC = 45
+
         /**
          * Validates that a target host ID refers to a real remote PC rather than an empty string
          * or local placeholder ("dev_local"). Prevents accidentally querying with the phone's ID.
@@ -487,10 +547,85 @@ class RemoteClipboardBridge(
             return trimmed.isNotEmpty() && !trimmed.equals("dev_local", ignoreCase = true)
         }
 
+        fun resolveStopSessionTargets(
+            primarySessionId: String,
+            extraSessionIds: Collection<String>,
+            immediate: Boolean,
+        ): List<String?> {
+            val allIds = LinkedHashSet<String>()
+            val primaryClean = primarySessionId.trim()
+            if (primaryClean.isNotEmpty()) allIds.add(primaryClean)
+            for (raw in extraSessionIds) {
+                val clean = raw.trim()
+                if (clean.isNotEmpty()) allIds.add(clean)
+            }
+            if (allIds.isEmpty()) {
+                return if (immediate) listOf(null) else emptyList()
+            }
+            return allIds.toList()
+        }
+
+        fun buildStopSessionPayload(sessionId: String?, immediate: Boolean): String {
+            val bodyObj = JSONObject()
+                .put("immediate", immediate)
+                .put("idle_shutdown_sec", if (immediate) 0 else NON_IMMEDIATE_IDLE_SHUTDOWN_SEC)
+            val cleanSid = sessionId?.trim().orEmpty()
+            if (cleanSid.isNotEmpty()) {
+                bodyObj.put("session_id", cleanSid)
+            }
+            return bodyObj.toString()
+        }
+
+        fun buildInputFocusQueryPayload(hostId: String?, sessionId: String? = null): String? {
+            val effectiveHostId = hostId?.trim().orEmpty()
+            if (!isValidTargetHostId(effectiveHostId)) return null
+            val obj = JSONObject()
+                .put("host_id", effectiveHostId)
+                .put("action", "query_input_focus")
+                .put("require_pointer_hit", true)
+            val effectiveSessionId = sessionId?.trim().orEmpty()
+            if (effectiveSessionId.isNotEmpty()) {
+                obj.put("session_id", effectiveSessionId)
+            }
+            return obj.toString()
+        }
+
+        fun buildRemoteHeartbeatPayload(hostId: String?, sessionId: String?): String? {
+            val effectiveHostId = hostId?.trim().orEmpty()
+            if (!isValidTargetHostId(effectiveHostId)) return null
+            return JSONObject()
+                .put("host_id", effectiveHostId)
+                .put("session_id", sessionId?.trim().orEmpty())
+                .put("action", "heartbeat")
+                .toString()
+        }
+
+        private fun extractOptionalBoolean(target: JSONObject, keys: List<String>): Boolean? =
+            keys.firstNotNullOfOrNull { key ->
+                if (target.has(key) && !target.isNull(key)) {
+                    when (val rawVal = target.opt(key)) {
+                        is Boolean -> rawVal
+                        is Number -> rawVal.toInt() != 0
+                        is String -> when (rawVal.trim().lowercase()) {
+                            "true", "1", "yes" -> true
+                            "false", "0", "no" -> false
+                            else -> null
+                        }
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+            }
+
         /**
          * Pure parser for `/api/v1/remote/signal` (`query_input_focus`) JSON responses.
-         * Supports both `{ok, data: {editable, cursor_kind}}` and flat `{editable, cursor_kind}` envelopes.
-         * Returns `(null, null)` for unsupported/error payloads.
+         * Supports both `{ok, data: {editable, cursor_kind, pointer_in_focus_rect, point_editable}}`
+         * and flat envelopes. Trusts the authoritative `editable` verdict returned by newer Bridges
+         * when `require_pointer_hit=true` (preserving contenteditable / Monaco / xterm inputs where
+         * `point_editable` can be false while the pointer is inside the focused input or unknown),
+         * and falls back to `false` only when `pointer_in_focus_rect == false && point_editable != true`.
+         * Older hosts omitting pointer-hit fields continue to work smoothly via `editable` / `cursor_kind`.
          */
         fun parseInputFocusResponse(rawJson: String): InputFocusResult {
             if (rawJson.isBlank()) return InputFocusResult(null, null)
@@ -514,26 +649,20 @@ class RemoteClipboardBridge(
                         }
                     }
 
-                val explicitEditable: Boolean? = listOf("editable", "is_editable", "focused_editable", "input_focus")
-                    .firstNotNullOfOrNull { key ->
-                        if (target.has(key) && !target.isNull(key)) {
-                            val rawVal = target.opt(key)
-                            when (rawVal) {
-                                is Boolean -> rawVal
-                                is Number -> rawVal.toInt() != 0
-                                is String -> when (rawVal.trim().lowercase()) {
-                                    "true", "1", "yes" -> true
-                                    "false", "0", "no" -> false
-                                    else -> null
-                                }
-                                else -> null
-                            }
-                        } else {
-                            null
-                        }
-                    }
+                val explicitEditable = extractOptionalBoolean(
+                    target,
+                    listOf("editable", "is_editable", "focused_editable", "input_focus"),
+                )
+                val pointerInFocusRect = extractOptionalBoolean(
+                    target,
+                    listOf("pointer_in_focus_rect", "pointerInFocusRect", "cursor_inside_focus", "cursorInsideFocus"),
+                )
+                val pointEditable = extractOptionalBoolean(
+                    target,
+                    listOf("point_editable", "pointEditable", "pointer_editable", "pointerEditable"),
+                )
 
-                val inferredEditable = explicitEditable ?: when {
+                val inferredEditable = when {
                     cursorKind == null -> null
                     cursorKind.equals("ibeam", ignoreCase = true) ||
                         cursorKind.equals("i-beam", ignoreCase = true) ||
@@ -541,7 +670,19 @@ class RemoteClipboardBridge(
                     else -> null
                 }
 
-                InputFocusResult(editable = inferredEditable, cursorKind = cursorKind)
+                val resolvedEditable = when {
+                    explicitEditable == false -> false
+                    pointerInFocusRect == false && pointEditable != true -> false
+                    explicitEditable != null -> explicitEditable
+                    else -> inferredEditable ?: pointEditable
+                }
+
+                InputFocusResult(
+                    editable = resolvedEditable,
+                    cursorKind = cursorKind,
+                    pointerInFocusRect = pointerInFocusRect,
+                    pointEditable = pointEditable,
+                )
             } catch (_: Exception) {
                 InputFocusResult(null, null)
             }

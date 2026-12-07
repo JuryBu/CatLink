@@ -1,3 +1,5 @@
+mod html_preview;
+
 #[cfg(target_os = "windows")]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -2214,6 +2216,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(TrayRuntimeState::default())
+        .manage(html_preview::HtmlPreviewStore::default())
+        .register_uri_scheme_protocol(
+            html_preview::PREVIEW_PROTOCOL_SCHEME,
+            |ctx, request| {
+                let store = ctx.app_handle().state::<html_preview::HtmlPreviewStore>();
+                html_preview::handle_preview_http_request(&request, &store)
+            },
+        )
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             // Wake existing main window if user clicks desktop shortcut a second time
@@ -2313,7 +2323,9 @@ pub fn run() {
             open_attachment_with_system,
             save_attachment_to_downloads,
             fetch_https_text,
-            install_desktop_update
+            install_desktop_update,
+            html_preview::register_html_preview,
+            html_preview::revoke_html_preview
         ])
         .run(tauri::generate_context!())
         .expect("error while running CatLink desktop application");

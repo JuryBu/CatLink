@@ -457,9 +457,10 @@ export function MessageBubble({
 
   const hasEffectiveBody = effectiveBody.length > 0;
 
-  // Pure sticker mode: borderless clean sticker presentation when there is no extra body/attachments/refs
+  // Pure sticker mode: borderless clean sticker presentation when there is no reply quote, extra body, attachments, or refs
   const isPureSticker =
     Boolean(sticker) &&
+    !repliedMessage &&
     !effectiveBody &&
     images.length === 0 &&
     voices.length === 0 &&
@@ -583,7 +584,7 @@ export function MessageBubble({
         <div
           className={`group relative max-w-full min-w-0 ${
             isPureSticker
-              ? "px-1 py-0.5"
+              ? `flex flex-col ${isOut ? "items-end" : "items-start"} px-1 py-0.5`
               : `rounded-[20px] ${
                   isPureFileCard
                     ? "p-1.5"
@@ -600,7 +601,7 @@ export function MessageBubble({
           {/* Quote / Reply reference block */}
           {repliedMessage && (
             <div
-              className="mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full"
+              className="mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
               style={{
                 background: "rgba(var(--surface-rgb), 0.36)",
                 borderColor: "var(--accent)",
@@ -811,22 +812,30 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Custom Sticker rendering (clean borderless image <= 120px + hover label) */}
+          {/* Custom Sticker rendering (clean borderless image <= 120px + floating hover label) */}
           {sticker && (
-            <div className="group/sticker relative inline-flex flex-col items-start mb-1">
+            <div
+              className={`group/sticker relative inline-flex flex-col ${
+                isPureSticker && isOut ? "items-end" : "items-start"
+              } ${isPureSticker ? "" : "mb-1.5"}`}
+            >
               <img
                 src={sticker.dataUrl}
                 alt={sticker.label}
                 title={`表情包：${sticker.label}`}
                 loading="lazy"
-                className="max-w-[120px] max-h-[120px] w-auto h-auto object-contain rounded-xl select-none drop-shadow-sm"
+                className="block max-w-[120px] max-h-[120px] w-auto h-auto object-contain rounded-xl select-none drop-shadow-sm"
               />
-              <span
-                className="pointer-events-none opacity-0 group-hover/sticker:opacity-100 transition-opacity mt-1 px-2 py-0.5 rounded-full text-[10px] glass-chrome"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {sticker.label}
-              </span>
+              {sticker.label ? (
+                <span
+                  className={`pointer-events-none opacity-0 group-hover/sticker:opacity-100 transition-opacity absolute z-20 bottom-full ${
+                    isPureSticker && isOut ? "right-0" : "left-0"
+                  } mb-1 max-w-[min(200px,70vw)] truncate whitespace-nowrap px-2 py-0.5 rounded-full text-[10px] glass-chrome shadow-sm`}
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {sticker.label}
+                </span>
+              ) : null}
             </div>
           )}
 
@@ -901,10 +910,10 @@ export function MessageBubble({
 
           {/* Footer meta: mid-turn interrupt badge + reply action + timestamp + 5-stage tick */}
           <div
-            className={`mt-1.5 flex items-center justify-end gap-1.5 sm:gap-2 catlink-scaled-preview flex-wrap ${
+            className={`mt-1.5 flex items-center gap-1.5 sm:gap-2 catlink-scaled-preview flex-wrap ${
               isPureSticker
-                ? "glass-chrome px-2 py-0.5 rounded-full inline-flex float-right clear-both"
-                : "opacity-85"
+                ? `glass-chrome px-2 py-0.5 rounded-full ${isOut ? "justify-end" : "justify-start"}`
+                : "justify-end opacity-85"
             }`}
           >
             {isInterruptedMidTurn && (
