@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 import type {
   BoardMemberInfo,
   CleanMessageView,
@@ -34,6 +35,7 @@ import {
   formatRelativeTimeShort,
   getFriendlyDisplayTitle,
   parseEntityCoordinates,
+  resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
@@ -123,6 +125,16 @@ export function MentionContextPicker({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const convFetchSeqRef = useRef(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    return registerCatLinkBackHandler(() => {
+      onCloseRef.current();
+      return true;
+    }, 20);
+  }, [open]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1117,9 +1129,15 @@ export function MentionContextPicker({
                                       const disabled =
                                         !picked && selectedConvMsgIds.length >= MAX_PICKED_MESSAGES;
                                       const who =
-                                        m.origin_kind === "human_owner"
+                                        m.origin_kind === "human_owner" ||
+                                        (m.sender_display?.title || "").includes("catlink_bridge") ||
+                                        m.from_peer.includes("catlink_bridge")
                                           ? "主人"
-                                          : m.sender_display?.title || m.from_peer;
+                                          : resolveSafeMessageSenderTitle(
+                                              m,
+                                              friendlyTitle,
+                                              ent.conversation_id
+                                            );
                                       const snippet =
                                         (m.body || "").replace(/\s+/g, " ").trim() || "[附件消息]";
                                       return (

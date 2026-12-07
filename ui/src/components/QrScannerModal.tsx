@@ -1,6 +1,7 @@
 import jsQR from "jsqr";
 import { Camera, CameraOff, ImagePlus, Loader2, RefreshCw, ScanLine, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type JSX } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 
 export interface QrScannerModalProps {
   title?: string;
@@ -150,7 +151,7 @@ export function QrScannerModal({
     [stopCamera]
   );
 
-  // Esc dismissal
+  // Esc & Android back dismissal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -159,7 +160,14 @@ export function QrScannerModal({
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      handleClose();
+      return true;
+    }, 30);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+    };
   }, [handleClose]);
 
   // Camera stream lifecycle + rAF throttled (~180ms) jsQR decoder

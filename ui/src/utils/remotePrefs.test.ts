@@ -36,6 +36,53 @@ test("sanitizeRemotePrefs clamps invalid values and unlocks 120/144fps + 80Mbps 
   assert.equal(clamped.custom_height, 480);
 });
 
+test("sanitizeRemotePrefs preserves and validates gesture & auto-keyboard preferences", () => {
+  assert.equal(DEFAULT_REMOTE_PREFS.single_finger_drag_mode, "pan_screen");
+  assert.equal(DEFAULT_REMOTE_PREFS.double_tap_drag_mode, "left_hold_drag");
+  assert.equal(DEFAULT_REMOTE_PREFS.auto_keyboard_on_input, true);
+  assert.equal(DEFAULT_REMOTE_PREFS.long_press_drag_enabled, true);
+
+  const customized = sanitizeRemotePrefs({
+    touch_mode: "trackpad",
+    single_finger_drag_mode: "left_drag",
+    double_tap_drag_mode: "off",
+    auto_keyboard_on_input: false,
+    long_press_drag_enabled: false,
+    transport_pref: "relay_443",
+  });
+  assert.equal(customized.touch_mode, "trackpad");
+  assert.equal(customized.single_finger_drag_mode, "left_drag");
+  assert.equal(customized.double_tap_drag_mode, "off");
+  assert.equal(customized.auto_keyboard_on_input, false);
+  assert.equal(customized.long_press_drag_enabled, false);
+  assert.equal(customized.transport_pref, "relay_443");
+
+  const moveCursor = sanitizeRemotePrefs({
+    single_finger_drag_mode: "move_cursor",
+    double_tap_drag_mode: "left_hold_drag",
+  });
+  assert.equal(moveCursor.single_finger_drag_mode, "move_cursor");
+  assert.equal(moveCursor.double_tap_drag_mode, "left_hold_drag");
+
+  // Invalid / legacy missing values fall back safely to defaults
+  const fallback = sanitizeRemotePrefs({
+    single_finger_drag_mode: "invalid_mode" as unknown as "pan_screen",
+    double_tap_drag_mode: "right_drag" as unknown as "left_hold_drag",
+    auto_keyboard_on_input: "yes" as unknown as boolean,
+    long_press_drag_enabled: 0 as unknown as boolean,
+  });
+  assert.equal(fallback.single_finger_drag_mode, "pan_screen");
+  assert.equal(fallback.double_tap_drag_mode, "left_hold_drag");
+  assert.equal(fallback.auto_keyboard_on_input, true);
+  assert.equal(fallback.long_press_drag_enabled, true);
+
+  const legacyEmpty = sanitizeRemotePrefs({});
+  assert.equal(legacyEmpty.single_finger_drag_mode, "pan_screen");
+  assert.equal(legacyEmpty.double_tap_drag_mode, "left_hold_drag");
+  assert.equal(legacyEmpty.auto_keyboard_on_input, true);
+  assert.equal(legacyEmpty.long_press_drag_enabled, true);
+});
+
 test("resolveEffectiveBitrateKbps protects 5G TCP 443 relay ceiling while allowing full LAN bitrate", () => {
   const rawPrefs = sanitizeRemotePrefs({ quality_preset: "custom", custom_bitrate_kbps: 60_000 });
   assert.equal(resolveEffectiveBitrateKbps(rawPrefs, "lan"), 60_000);

@@ -7,6 +7,7 @@ import {
   type ThemeMode,
   type UiPersonalization,
 } from "./types";
+import type { RemoteSessionPrefs } from "./remoteTypes";
 import {
   playNotificationSound,
   type NotificationSoundPreset,
@@ -58,6 +59,8 @@ interface AndroidBridge {
   setBackgroundKeepAlive?(enabled: boolean): boolean;
   launchRemoteSession?(specJson: string): string;
   getRemoteCapabilities?(): string;
+  getNativeRemoteGesturePrefs?(): string;
+  saveNativeRemoteGesturePrefs?(json: string): boolean | string;
   openAttachmentInApp?(rawUrl: string, fileName: string, mimeHint: string, expectedBytes: number): string;
   openAttachmentExternal?(rawUrl: string, fileName: string, mimeHint: string): string;
   saveAttachmentToDownloads?(rawUrl: string, fileName: string, mimeHint: string): string;
@@ -842,6 +845,140 @@ export function openAndroidNotificationSettings(): void {
     } catch {
       // ignore
     }
+  }
+}
+
+export function parseNativeRemoteGesturePrefsPayload(
+  raw: unknown
+): (Partial<RemoteSessionPrefs> & { updated_at_ms?: number }) | null {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return null;
+
+  const out: Partial<RemoteSessionPrefs> & { updated_at_ms?: number } = {};
+  let hasAnyGestureField = false;
+
+  if (obj.touch_mode === "direct" || obj.touch_mode === "trackpad") {
+    out.touch_mode = obj.touch_mode;
+    hasAnyGestureField = true;
+  }
+  if (
+    obj.single_finger_drag_mode === "pan_screen" ||
+    obj.single_finger_drag_mode === "move_cursor" ||
+    obj.single_finger_drag_mode === "left_drag"
+  ) {
+    out.single_finger_drag_mode = obj.single_finger_drag_mode;
+    hasAnyGestureField = true;
+  }
+  if (obj.double_tap_drag_mode === "left_hold_drag" || obj.double_tap_drag_mode === "off") {
+    out.double_tap_drag_mode = obj.double_tap_drag_mode;
+    hasAnyGestureField = true;
+  }
+  if (typeof obj.auto_keyboard_on_input === "boolean") {
+    out.auto_keyboard_on_input = obj.auto_keyboard_on_input;
+    hasAnyGestureField = true;
+  }
+  if (typeof obj.long_press_drag_enabled === "boolean") {
+    out.long_press_drag_enabled = obj.long_press_drag_enabled;
+    hasAnyGestureField = true;
+  }
+  if (
+    typeof obj.updated_at_ms === "number" &&
+    Number.isFinite(obj.updated_at_ms) &&
+    obj.updated_at_ms >= 0
+  ) {
+    out.updated_at_ms = Math.round(obj.updated_at_ms);
+  }
+
+  return hasAnyGestureField ? out : null;
+}
+
+export function readNativeRemoteGesturePrefs():
+  | (Partial<RemoteSessionPrefs> & { updated_at_ms?: number })
+  | null {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.getNativeRemoteGesturePrefs !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getNativeRemoteGesturePrefs();
+    return parseNativeRemoteGesturePrefsPayload(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function writeNativeRemoteGesturePrefs(
+  prefs: Partial<RemoteSessionPrefs> & { updated_at_ms?: number }
+): boolean {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.saveNativeRemoteGesturePrefs !== "function"
+  ) {
+    return false;
+  }
+  const payload: Record<string, unknown> = {};
+  if (prefs.touch_mode === "direct" || prefs.touch_mode === "trackpad") {
+    payload.touch_mode = prefs.touch_mode;
+  }
+  if (
+    prefs.single_finger_drag_mode === "pan_screen" ||
+    prefs.single_finger_drag_mode === "move_cursor" ||
+    prefs.single_finger_drag_mode === "left_drag"
+  ) {
+    payload.single_finger_drag_mode = prefs.single_finger_drag_mode;
+  }
+  if (prefs.double_tap_drag_mode === "left_hold_drag" || prefs.double_tap_drag_mode === "off") {
+    payload.double_tap_drag_mode = prefs.double_tap_drag_mode;
+  }
+  if (typeof prefs.auto_keyboard_on_input === "boolean") {
+    payload.auto_keyboard_on_input = prefs.auto_keyboard_on_input;
+  }
+  if (typeof prefs.long_press_drag_enabled === "boolean") {
+    payload.long_press_drag_enabled = prefs.long_press_drag_enabled;
+  }
+  if (Object.keys(payload).length === 0) {
+    return false;
+  }
+  payload.updated_at_ms =
+    typeof prefs.updated_at_ms === "number" &&
+    Number.isFinite(prefs.updated_at_ms) &&
+    prefs.updated_at_ms > 0
+      ? Math.round(prefs.updated_at_ms)
+      : Date.now();
+
+  try {
+    const res = window.CatLinkAndroid.saveNativeRemoteGesturePrefs(JSON.stringify(payload));
+    if (typeof res === "boolean") return res;
+    if (typeof res === "string") {
+      const trimmed = res.trim().toLowerCase();
+      if (trimmed === "true") return true;
+      if (trimmed === "false") return false;
+      try {
+        const parsed = JSON.parse(res) as { ok?: boolean };
+        return parsed?.ok !== false;
+      } catch {
+        return true;
+      }
+    }
+    return Boolean(res);
+  } catch {
+    return false;
   }
 }
 

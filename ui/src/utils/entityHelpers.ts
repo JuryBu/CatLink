@@ -44,6 +44,30 @@ export function parseEntityCoordinates(
   return { machine_id, host, conversation_id, board_id };
 }
 
+const GENERIC_PLACEHOLDER_TITLES = new Set([
+  "主人",
+  "unknown",
+  "未知",
+  "system",
+  "agent",
+  "assistant",
+  "member",
+  "成员",
+  "bridge",
+  "antigravity",
+  "ag",
+  "codex",
+  "windsurf",
+  "wsf",
+  "devin",
+  "claude-code",
+  "claude",
+  "cc",
+  "deepseek-harness",
+  "dsh",
+  "qq",
+]);
+
 export function looksLikeRawConversationId(title: string, convId?: string): boolean {
   const t = title.trim();
   if (!t) return true;
@@ -52,6 +76,31 @@ export function looksLikeRawConversationId(title: string, convId?: string): bool
   // WSF / Devin random two-word slug IDs only when they equal the conversation_id itself
   if (convId && t === convId && /^[a-z]+-[a-z]+(?:-[a-z0-9]{1,8})?$/.test(t)) return true;
   return false;
+}
+
+export function isGenericOrRawTitle(title: string, convId?: string): boolean {
+  if (typeof title !== "string") return true;
+  const t = title.trim();
+  if (!t) return true;
+  if (looksLikeRawConversationId(t, convId)) return true;
+  if (/^(?:conv|board):[^:\s]+:[^:\s]+/i.test(t)) return true;
+  if (GENERIC_PLACEHOLDER_TITLES.has(t.toLowerCase())) return true;
+  return false;
+}
+
+export function sanitizeResolvedTitles(
+  map?: Record<string, string>
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!map || typeof map !== "object") return out;
+  for (const [eid, rawTitle] of Object.entries(map)) {
+    if (typeof rawTitle !== "string") continue;
+    const trimmed = rawTitle.trim();
+    const convId = parseEntityCoordinates({ entity_id: eid }).conversation_id;
+    if (!trimmed || isGenericOrRawTitle(trimmed, convId)) continue;
+    out[eid] = trimmed;
+  }
+  return out;
 }
 
 export function hostFilterToApiValue(hostFilter?: string): string | undefined {
@@ -91,30 +140,125 @@ export const NOTIFY_MODE_META: Record<
   },
 };
 
+function buildFallbackEntityTitle(
+  entity: Pick<DirectoryEntity, "entity_id" | "conversation_id"> &
+    Partial<Pick<DirectoryEntity, "machine_id" | "host">>
+): string {
+  if (entity.entity_id === TRANSFER_ENTITY_ID) return "文件传输助手";
+  if (entity.entity_id === INBOX_ENTITY_ID) return "主人通知收件箱";
+  const coords = parseEntityCoordinates(entity);
+  const m = formatMachineName(coords.machine_id);
+  const h = formatHostName(coords.host);
+  const rawTail =
+    coords.conversation_id ||
+    coords.board_id ||
+    entity.entity_id.replace(/^(?:conv|board):[^:]+:(?:[^:]+:)?/, "") ||
+    entity.entity_id;
+  const shortId = rawTail.trim().slice(0, 8) || entity.entity_id.slice(0, 8);
+  return h ? `${m} ${h} · ${shortId}` : `${m} · ${shortId}`;
+}
+
 export function getDisplayTitle(
-  entity: Pick<DirectoryEntity, "entity_id" | "title" | "alias" | "conversation_id">,
+  entity: Pick<DirectoryEntity, "entity_id" | "title" | "alias" | "conversation_id"> &
+    Partial<Pick<DirectoryEntity, "machine_id" | "host">>,
   personalization: Pick<UiPersonalization, "entity_aliases" | "resolved_titles">
 ): string {
   const customAlias = personalization.entity_aliases?.[entity.entity_id]?.trim();
   if (customAlias) return customAlias;
+  const convId = entity.conversation_id || parseEntityCoordinates(entity).conversation_id;
   const resolved = personalization.resolved_titles?.[entity.entity_id]?.trim();
-  if (resolved && !looksLikeRawConversationId(resolved, entity.conversation_id)) {
+  if (resolved && !isGenericOrRawTitle(resolved, convId)) {
     return resolved;
   }
-  if (entity.alias?.trim()) return entity.alias.trim();
-  return entity.title || entity.entity_id;
+  const entityAlias = entity.alias?.trim();
+  if (entityAlias && !isGenericOrRawTitle(entityAlias, convId)) {
+    return entityAlias;
+  }
+  const entityTitle = entity.title?.trim();
+  if (entityTitle && !isGenericOrRawTitle(entityTitle, convId)) {
+    return entityTitle;
+  }
+  return buildFallbackEntityTitle(entity);
 }
 
 export function getFriendlyDisplayTitle(
   entity: Pick<DirectoryEntity, "entity_id" | "title" | "alias" | "conversation_id" | "machine_id" | "host">,
   personalization: Pick<UiPersonalization, "entity_aliases" | "resolved_titles">
 ): string {
+  const customAlias = personalization.entity_aliases?.[entity.entity_id]?.trim();
+  if (customAlias) return customAlias;
   const raw = getDisplayTitle(entity, personalization);
-  if (!looksLikeRawConversationId(raw, entity.conversation_id)) return raw;
-  const m = formatMachineName(entity.machine_id);
-  const h = formatHostName(entity.host);
-  const shortId = raw.slice(0, 8);
-  return h ? `${m} ${h} · ${shortId}` : `${m} · ${shortId}`;
+  const convId = entity.conversation_id || parseEntityCoordinates(entity).conversation_id;
+  if (!isGenericOrRawTitle(raw, convId)) return raw;
+  return buildFallbackEntityTitle(entity);
+}
+
+export function resolveSafeMessageSenderTitle(
+  msg: {
+    sender_display?: { title?: string; host?: string; machine_id?: string } | null;
+    from_peer?: string;
+    from_machine?: string;
+    target_entity?: string;
+    op?: string;
+  },
+  fallbackEntityTitle?: string,
+  explicitConvId?: string
+): string {
+  const coords = parseEntityCoordinates({
+    entity_id: msg.target_entity || "",
+    machine_id: msg.sender_display?.machine_id || msg.from_machine,
+    host: msg.sender_display?.host,
+    conversation_id: explicitConvId,
+  });
+  const convId = explicitConvId || coords.conversation_id;
+  const rawSenderTitle = msg.sender_display?.title?.trim() || "";
+  if (rawSenderTitle && !isGenericOrRawTitle(rawSenderTitle, convId)) {
+    return rawSenderTitle;
+  }
+
+  const isBoardMsg =
+    msg.op === "board_post" ||
+    Boolean(
+      msg.target_entity &&
+        (msg.target_entity.startsWith("board:") || msg.target_entity.startsWith("L_board"))
+    );
+
+  const cleanEntityTitle = fallbackEntityTitle?.trim() || "";
+  if (!isBoardMsg && cleanEntityTitle && !isGenericOrRawTitle(cleanEntityTitle, convId)) {
+    return cleanEntityTitle;
+  }
+
+  const machineLabel = coords.machine_id ? formatMachineName(coords.machine_id) : "";
+  const hostLabel = formatHostName(coords.host);
+  const formattedHostFallback = [machineLabel, hostLabel].filter(Boolean).join(" ").trim();
+  if (formattedHostFallback) {
+    return formattedHostFallback;
+  }
+
+  if (cleanEntityTitle && !isGenericOrRawTitle(cleanEntityTitle, convId)) {
+    return cleanEntityTitle;
+  }
+
+  const rawPeer = msg.from_peer?.trim() || "";
+  if (
+    rawPeer &&
+    !rawPeer.includes("catlink_bridge") &&
+    !/^P_[a-zA-Z0-9_-]+$/.test(rawPeer) &&
+    !isGenericOrRawTitle(rawPeer, convId)
+  ) {
+    return rawPeer;
+  }
+
+  if (msg.target_entity) {
+    return buildFallbackEntityTitle({
+      entity_id: msg.target_entity,
+      conversation_id: convId,
+      machine_id: coords.machine_id,
+      host: coords.host,
+    });
+  }
+
+  return isBoardMsg ? "协作板成员" : "对话成员";
 }
 
 export function formatMachineName(machineId?: string): string {

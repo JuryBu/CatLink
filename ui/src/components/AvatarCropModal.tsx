@@ -9,6 +9,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type JSX } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 import { exportCroppedAvatarDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
 
@@ -74,17 +75,27 @@ export function AvatarCropModal({
     };
   }, [file]);
 
-  // Esc key to dismiss
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+
+  // Esc key & Android back dismissal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onCancel();
+        onCancelRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onCancel]);
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      onCancelRef.current();
+      return true;
+    }, 30);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+    };
+  }, []);
 
   const baseScale = naturalSize
     ? CROP_DIAMETER / Math.max(1, Math.min(naturalSize.w, naturalSize.h))

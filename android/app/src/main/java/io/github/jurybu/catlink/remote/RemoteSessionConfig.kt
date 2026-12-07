@@ -56,6 +56,29 @@ object RemoteSessionConfig {
         }
     }
 
+    enum class SingleFingerDragMode(val wireValue: String, val label: String) {
+        PAN_SCREEN("pan_screen", "平移屏幕"),
+        MOVE_CURSOR("move_cursor", "移动光标"),
+        LEFT_DRAG("left_drag", "左键拖动");
+
+        companion object {
+            fun fromWire(raw: String?): SingleFingerDragMode =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: PAN_SCREEN
+        }
+    }
+
+    enum class DoubleTapDragMode(val wireValue: String, val label: String) {
+        LEFT_HOLD_DRAG("left_hold_drag", "左键选中/拖动"),
+        OFF("off", "关闭");
+
+        companion object {
+            fun fromWire(raw: String?): DoubleTapDragMode =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: LEFT_HOLD_DRAG
+        }
+    }
+
     enum class QualityPreset(val wireValue: String, val label: String, val defaultKbps: Int) {
         AUTO("auto", "自动", 14_000),
         HD_8M("hd_8m", "高清 8M", 8_000),
@@ -90,6 +113,10 @@ object RemoteSessionConfig {
         val audioEnabled: Boolean = true,
         val viewOnly: Boolean = false,
         val touchMode: TouchControlMode = TouchControlMode.DIRECT,
+        val singleFingerDragMode: SingleFingerDragMode = SingleFingerDragMode.PAN_SCREEN,
+        val doubleTapDragMode: DoubleTapDragMode = DoubleTapDragMode.LEFT_HOLD_DRAG,
+        val autoKeyboardOnInput: Boolean = true,
+        val longPressDragEnabled: Boolean = true,
         val virtualMouseEnabled: Boolean = true,
         val clipboardAutoSync: Boolean = true,
         val railDock: RemoteAntiMisclickLayout.RailDockPreference =
@@ -122,6 +149,10 @@ object RemoteSessionConfig {
             .put("audio_enabled", audioEnabled)
             .put("view_only", viewOnly)
             .put("touch_mode", touchMode.wireValue)
+            .put("single_finger_drag_mode", singleFingerDragMode.wireValue)
+            .put("double_tap_drag_mode", doubleTapDragMode.wireValue)
+            .put("auto_keyboard_on_input", autoKeyboardOnInput)
+            .put("long_press_drag_enabled", longPressDragEnabled)
             .put("virtual_mouse_enabled", virtualMouseEnabled)
             .put("clipboard_auto_sync", clipboardAutoSync)
             .put("rail_dock", railDock.wireValue)
@@ -187,6 +218,10 @@ object RemoteSessionConfig {
                 audioEnabled = obj.optBoolean("audio_enabled", true),
                 viewOnly = obj.optBoolean("view_only", false),
                 touchMode = TouchControlMode.fromWire(obj.optString("touch_mode", "direct")),
+                singleFingerDragMode = SingleFingerDragMode.fromWire(obj.optString("single_finger_drag_mode", "pan_screen")),
+                doubleTapDragMode = DoubleTapDragMode.fromWire(obj.optString("double_tap_drag_mode", "left_hold_drag")),
+                autoKeyboardOnInput = obj.optBoolean("auto_keyboard_on_input", true),
+                longPressDragEnabled = obj.optBoolean("long_press_drag_enabled", true),
                 virtualMouseEnabled = obj.optBoolean("virtual_mouse_enabled", true),
                 clipboardAutoSync = obj.optBoolean("clipboard_auto_sync", true),
                 railDock = RemoteAntiMisclickLayout.RailDockPreference.fromWire(obj.optString("rail_dock")),

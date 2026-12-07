@@ -129,10 +129,10 @@ export function NavRail({
       {/* Mobile Telegram-Style Floating Liquid Glass Bottom Pill Bar */}
       {!hideMobileBar && (
         <nav
-          className="md:hidden fixed left-2.5 right-2.5 z-30 flex justify-center pointer-events-none"
+          className="md:hidden fixed left-2.5 right-2.5 z-30 flex justify-center pointer-events-none select-none touch-none overscroll-none"
           style={{ bottom: "calc(10px + var(--safe-bottom))" }}
         >
-          <div className="glass-nav-pill pointer-events-auto w-full max-w-[420px] rounded-full p-1.5 flex items-center justify-between gap-0.5">
+          <div className="glass-nav-pill pointer-events-auto touch-none overscroll-none w-full max-w-[420px] rounded-full p-1.5 flex items-center justify-between gap-0.5">
             {MOBILE_PILL_ITEMS.map(({ id, label, Icon }) => {
               const active = activeTab === id;
               const badge = badgeFor(id);

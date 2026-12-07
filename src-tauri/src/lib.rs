@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,8 +18,15 @@ use tauri_plugin_notification::NotificationExt;
 const TRAY_ID: &str = "catlink-main-tray";
 const SINGLE_INSTANCE_PORT: u16 = 47831;
 const SINGLE_INSTANCE_TOKEN: &str = "CATLINK_WAKE_V1";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MIN_DESKTOP_UPDATE_BYTES: u64 = 512 * 1024;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MAX_DESKTOP_UPDATE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UPDATE_CANDIDATE_URLS: usize = 8;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const DESKTOP_UPDATE_LOW_SPEED_LIMIT_BPS: u64 = 184_320;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const DESKTOP_UPDATE_LOW_SPEED_TIME_SECS: u64 = 6;
 const MAX_PREVIEW_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ATTACHMENT_URL_LEN: usize = 4096;
 const MAX_ATTACHMENT_FILENAME_CHARS: usize = 140;
@@ -33,6 +41,14 @@ struct UpdateProgressPayload {
     downloaded_bytes: u64,
     total_bytes: u64,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_bytes_per_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_total: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1343,7 +1359,7 @@ fn validate_https_url_list(urls: &[String]) -> Result<Vec<String>, String> {
         if let Ok(clean) = validate_https_url(raw) {
             if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&clean)) {
                 out.push(clean);
-                if out.len() >= 6 {
+                if out.len() >= MAX_UPDATE_CANDIDATE_URLS {
                     break;
                 }
             }
@@ -1353,6 +1369,258 @@ fn validate_https_url_list(urls: &[String]) -> Result<Vec<String>, String> {
         return Err("缺少有效的 HTTPS 更新地址".to_string());
     }
     Ok(out)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn describe_desktop_update_channel(url: &str) -> &'static str {
+    let after_scheme = url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_only = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    if host_only == "github.com"
+        || host_only.ends_with(".github.com")
+        || host_only.ends_with(".githubusercontent.com")
+    {
+        "GitHub 官方直连"
+    } else if host_only == "cdn.gh-proxy.org" {
+        "优选加速通道 · CDN"
+    } else if host_only == "edgeone.gh-proxy.com" {
+        "优选加速通道 · EdgeOne"
+    } else if host_only == "hk.gh-proxy.com" {
+        "优选加速通道 · 香港"
+    } else if host_only == "gh-proxy.com" || host_only == "gh-proxy.org" {
+        "优选加速通道"
+    } else if !host_only.is_empty() {
+        "自定义加速通道"
+    } else {
+        "高速下载通道"
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_desktop_update_curl_args(
+    dl_url: &str,
+    target_path: &Path,
+    is_last_channel: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--fail".into(),
+        "--location".into(),
+        "--silent".into(),
+        "--show-error".into(),
+        "--connect-timeout".into(),
+        (if is_last_channel { "12" } else { "6" }).into(),
+        "--max-time".into(),
+        (if is_last_channel { "300" } else { "120" }).into(),
+        "--max-filesize".into(),
+        MAX_DESKTOP_UPDATE_BYTES.to_string().into(),
+        "--proto".into(),
+        "=https".into(),
+        "--proto-redir".into(),
+        "=https".into(),
+    ];
+    if !is_last_channel {
+        args.push("--speed-limit".into());
+        args.push(DESKTOP_UPDATE_LOW_SPEED_LIMIT_BPS.to_string().into());
+        args.push("--speed-time".into());
+        args.push(DESKTOP_UPDATE_LOW_SPEED_TIME_SECS.to_string().into());
+    }
+    args.push("-o".into());
+    args.push(target_path.as_os_str().to_os_string());
+    args.push("--".into());
+    args.push(dl_url.into());
+    args
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone)]
+struct DesktopChannelProbe {
+    url: String,
+    original_index: usize,
+    reachable: bool,
+    bytes_read: u64,
+    elapsed_ms: u64,
+    throughput_bps: u64,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn rank_desktop_channel_probes_with_unprobed(
+    probes: Vec<DesktopChannelProbe>,
+    unprobed: &[String],
+) -> Vec<String> {
+    let (mut reachable, mut failed): (Vec<DesktopChannelProbe>, Vec<DesktopChannelProbe>) = probes
+        .into_iter()
+        .partition(|p| p.reachable && p.bytes_read > 0);
+    reachable.sort_by(|a, b| {
+        b.throughput_bps
+            .cmp(&a.throughput_bps)
+            .then_with(|| a.elapsed_ms.cmp(&b.elapsed_ms))
+            .then_with(|| a.original_index.cmp(&b.original_index))
+    });
+    failed.sort_by(|a, b| a.original_index.cmp(&b.original_index));
+
+    let mut ordered = Vec::with_capacity(reachable.len() + unprobed.len() + failed.len());
+    for p in reachable {
+        ordered.push(p.url);
+    }
+    for tail in unprobed {
+        if !ordered
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tail))
+            && !failed.iter().any(|f| f.url.eq_ignore_ascii_case(tail))
+        {
+            ordered.push(tail.clone());
+        }
+    }
+    for p in failed {
+        if !ordered
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(p.url.as_str()))
+        {
+            ordered.push(p.url);
+        }
+    }
+    ordered
+}
+
+#[cfg(test)]
+fn rank_desktop_channel_probes(probes: Vec<DesktopChannelProbe>) -> Vec<String> {
+    rank_desktop_channel_probes_with_unprobed(probes, &[])
+}
+
+#[cfg(target_os = "windows")]
+fn probe_fastest_desktop_channels(candidates: &[String]) -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROBE_MAX_CONCURRENCY: usize = MAX_UPDATE_CANDIDATE_URLS;
+    const PROBE_LIMIT_BYTES: usize = 64 * 1024;
+
+    if candidates.len() <= 1 {
+        return candidates.to_vec();
+    }
+
+    let probe_count = candidates.len().min(PROBE_MAX_CONCURRENCY);
+    let mut handles = Vec::with_capacity(probe_count);
+
+    for (idx, raw_url) in candidates.iter().take(probe_count).enumerate() {
+        let url_owned = raw_url.clone();
+        handles.push(std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut child = match std::process::Command::new("curl.exe")
+                .args([
+                    "--fail",
+                    "--location",
+                    "--silent",
+                    "--connect-timeout",
+                    "3",
+                    "--max-time",
+                    "4",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--range",
+                    "0-65535",
+                    "--",
+                ])
+                .arg(&url_owned)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    return DesktopChannelProbe {
+                        url: url_owned,
+                        original_index: idx,
+                        reachable: false,
+                        bytes_read: 0,
+                        elapsed_ms: 4000,
+                        throughput_bps: 0,
+                    };
+                }
+            };
+
+            let mut total_read: usize = 0;
+            let mut header = [0u8; 2];
+            let mut header_filled: usize = 0;
+            let mut header_valid = true;
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut buf = [0u8; 16_384];
+                while total_read < PROBE_LIMIT_BYTES {
+                    let want = (PROBE_LIMIT_BYTES - total_read).min(buf.len());
+                    match stdout.read(&mut buf[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if header_filled < 2 {
+                                let take = (2 - header_filled).min(n);
+                                header[header_filled..header_filled + take]
+                                    .copy_from_slice(&buf[..take]);
+                                header_filled += take;
+                                if header_filled == 2 && (header[0] != b'M' || header[1] != b'Z') {
+                                    header_valid = false;
+                                    break;
+                                }
+                            }
+                            total_read += n;
+                        }
+                        Err(_) => {
+                            header_valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+
+            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+            let ok = header_valid && header_filled == 2 && total_read >= 2;
+            let throughput_bps = if ok {
+                (total_read as u64).saturating_mul(1000) / elapsed_ms
+            } else {
+                0
+            };
+
+            DesktopChannelProbe {
+                url: url_owned,
+                original_index: idx,
+                reachable: ok,
+                bytes_read: if ok { total_read as u64 } else { 0 },
+                elapsed_ms,
+                throughput_bps,
+            }
+        }));
+    }
+
+    let mut probes = Vec::with_capacity(probe_count);
+    for (idx, handle) in handles.into_iter().enumerate() {
+        match handle.join() {
+            Ok(p) => probes.push(p),
+            Err(_) => probes.push(DesktopChannelProbe {
+                url: candidates[idx].clone(),
+                original_index: idx,
+                reachable: false,
+                bytes_read: 0,
+                elapsed_ms: 4000,
+                throughput_bps: 0,
+            }),
+        }
+    }
+
+    rank_desktop_channel_probes_with_unprobed(probes, &candidates[probe_count..])
 }
 
 fn validate_desktop_update_request(download_url: &str, expected_sha256: &str) -> Result<(String, String), String> {
@@ -1437,6 +1705,7 @@ async fn fetch_https_text(urls: Vec<String>) -> Result<String, String> {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn constant_time_hex_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -1450,6 +1719,7 @@ fn constant_time_hex_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn verify_pe_and_sha256(path: &Path, expected_sha256_lower: &str) -> Result<u64, String> {
     let meta = fs::metadata(path).map_err(|e| format!("无法读取已下载安装包：{e}"))?;
     let size = meta.len();
@@ -1505,13 +1775,17 @@ fn cleanup_stale_update_artifacts() {
     }
 }
 
-fn emit_update_progress<R: Runtime>(
+fn emit_update_progress_detailed<R: Runtime>(
     app: &AppHandle<R>,
     phase: &str,
     percent: u8,
     downloaded_bytes: u64,
     total_bytes: u64,
     message: impl Into<String>,
+    speed_bytes_per_sec: Option<u64>,
+    channel_label: Option<String>,
+    channel_index: Option<u32>,
+    channel_total: Option<u32>,
 ) {
     let _ = app.emit(
         "catlink://update-progress",
@@ -1521,7 +1795,33 @@ fn emit_update_progress<R: Runtime>(
             downloaded_bytes,
             total_bytes,
             message: message.into(),
+            speed_bytes_per_sec,
+            channel_label,
+            channel_index,
+            channel_total,
         },
+    );
+}
+
+fn emit_update_progress<R: Runtime>(
+    app: &AppHandle<R>,
+    phase: &str,
+    percent: u8,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    message: impl Into<String>,
+) {
+    emit_update_progress_detailed(
+        app,
+        phase,
+        percent,
+        downloaded_bytes,
+        total_bytes,
+        message,
+        None,
+        None,
+        None,
+        None,
     );
 }
 
@@ -1651,53 +1951,115 @@ async fn install_desktop_update<R: Runtime>(
 
             let total_hint = expected_bytes.unwrap_or(0);
             let label = version_tag.unwrap_or_else(|| "最新版本".to_string());
-            let total_channels = candidate_urls.len();
+
+            let ordered_urls = if candidate_urls.len() >= 2 {
+                emit_update_progress_detailed(
+                    &app,
+                    "downloading",
+                    1,
+                    0,
+                    total_hint,
+                    "正在并发测速优选最快加速通道...",
+                    None,
+                    Some("通道并发测速中".to_string()),
+                    Some(1),
+                    Some(candidate_urls.len() as u32),
+                );
+                let probe_input = candidate_urls.clone();
+                tokio::task::spawn_blocking(move || probe_fastest_desktop_channels(&probe_input))
+                    .await
+                    .unwrap_or(candidate_urls)
+            } else {
+                candidate_urls
+            };
+
+            struct PollerCancelGuard(std::sync::Arc<AtomicBool>);
+            impl Drop for PollerCancelGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+
+            let total_channels = ordered_urls.len();
+            let total_channels_u32 = total_channels as u32;
             let mut last_download_err = String::from("所有更新下载通道均失败");
             let mut verified_final_size: Option<u64> = None;
 
-            for (idx, dl_url) in candidate_urls.iter().enumerate() {
+            for (idx, dl_url) in ordered_urls.iter().enumerate() {
                 let _ = fs::remove_file(&staged_exe);
+                let is_last_channel = idx + 1 == total_channels;
+                let channel_label = describe_desktop_update_channel(dl_url);
+                let channel_idx_u32 = (idx + 1) as u32;
                 let channel_note = if idx == 0 {
-                    format!("正在后台下载 {label} 安装包...")
+                    format!("正在通过{channel_label}下载 {label} 安装包...")
                 } else {
-                    format!("前序通道连接较慢，已自动切换高速通道 ({}/{total_channels}) 下载 {label}...", idx + 1)
+                    format!(
+                        "正在通过{channel_label} ({channel_idx_u32}/{total_channels}) 下载 {label}..."
+                    )
                 };
-                emit_update_progress(
+                emit_update_progress_detailed(
                     &app,
                     "downloading",
                     2,
                     0,
                     total_hint,
                     channel_note,
+                    None,
+                    Some(channel_label.to_string()),
+                    Some(channel_idx_u32),
+                    Some(total_channels_u32),
                 );
 
                 let download_done = std::sync::Arc::new(AtomicBool::new(false));
+                let _poller_cancel_guard = PollerCancelGuard(download_done.clone());
                 let poller_done = download_done.clone();
                 let poller_app = app.clone();
                 let poller_staged = staged_exe.clone();
                 let poller_label = label.clone();
-                let poller_idx = idx;
                 let poller_handle = std::thread::spawn(move || {
-                    while !poller_done.load(Ordering::Relaxed) {
+                    let mut window: std::collections::VecDeque<(std::time::Instant, u64)> =
+                        std::collections::VecDeque::new();
+                    while !poller_done.load(Ordering::SeqCst) {
                         if let Ok(meta) = fs::metadata(&poller_staged) {
                             let dl = meta.len();
+                            let now = std::time::Instant::now();
+                            window.push_back((now, dl));
+                            while window.len() > 2 {
+                                if let Some(&(second_ts, _)) = window.get(1) {
+                                    if now.saturating_duration_since(second_ts)
+                                        >= Duration::from_secs(3)
+                                    {
+                                        window.pop_front();
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            let speed_bps = window.front().and_then(|&(base_ts, base_dl)| {
+                                let dt_ms = now.saturating_duration_since(base_ts).as_millis() as u64;
+                                if dt_ms >= 250 && dl > base_dl {
+                                    Some((dl - base_dl).saturating_mul(1000) / dt_ms)
+                                } else {
+                                    None
+                                }
+                            });
                             let pct = if total_hint > 0 {
                                 ((dl.saturating_mul(92)) / total_hint).min(92) as u8
                             } else {
                                 ((dl / (80 * 1024)).min(88) as u8).max(4)
                             };
-                            let msg = if poller_idx == 0 {
-                                format!("正在下载 {poller_label}...")
-                            } else {
-                                format!("正在通过高速通道 ({}/{total_channels}) 下载 {poller_label}...", poller_idx + 1)
-                            };
-                            emit_update_progress(
+                            let msg = format!("正在通过{channel_label}下载 {poller_label}...");
+                            emit_update_progress_detailed(
                                 &poller_app,
                                 "downloading",
                                 pct,
                                 dl,
                                 total_hint,
                                 msg,
+                                speed_bps,
+                                Some(channel_label.to_string()),
+                                Some(channel_idx_u32),
+                                Some(total_channels_u32),
                             );
                         }
                         std::thread::sleep(Duration::from_millis(250));
@@ -1706,36 +2068,23 @@ async fn install_desktop_update<R: Runtime>(
 
                 let dl_url_owned = dl_url.clone();
                 let dl_target = staged_exe.clone();
-                let curl_res = tokio::task::spawn_blocking(move || {
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let curl_args =
+                        build_desktop_update_curl_args(&dl_url_owned, &dl_target, is_last_channel);
                     std::process::Command::new("curl.exe")
-                        .args([
-                            "--fail",
-                            "--location",
-                            "--silent",
-                            "--show-error",
-                            "--connect-timeout",
-                            "8",
-                            "--max-time",
-                            "120",
-                            "--max-filesize",
-                            &MAX_DESKTOP_UPDATE_BYTES.to_string(),
-                            "--proto",
-                            "=https",
-                            "--proto-redir",
-                            "=https",
-                            "-o",
-                        ])
-                        .arg(&dl_target)
-                        .arg("--")
-                        .arg(&dl_url_owned)
+                        .args(&curl_args)
                         .creation_flags(CREATE_NO_WINDOW)
                         .output()
                 })
-                .await
-                .map_err(|e| format!("下载线程异常：{e}"))?;
+                .await;
 
-                download_done.store(true, Ordering::Relaxed);
+                download_done.store(true, Ordering::SeqCst);
                 let _ = poller_handle.join();
+
+                let curl_res = join_res.map_err(|e| {
+                    let _ = fs::remove_file(&staged_exe);
+                    format!("下载线程异常：{e}")
+                })?;
 
                 let output = match curl_res {
                     Ok(out) => out,
@@ -1748,11 +2097,39 @@ async fn install_desktop_update<R: Runtime>(
                 if !output.status.success() {
                     let _ = fs::remove_file(&staged_exe);
                     let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    let is_low_speed_abort = output.status.code() == Some(28)
+                        || err_msg.to_ascii_lowercase().contains("too slow");
                     last_download_err = if err_msg.is_empty() {
                         format!("下载更新包失败（退出码 {:?}）", output.status.code())
                     } else {
                         format!("下载更新包失败：{err_msg}")
                     };
+                    if !is_last_channel {
+                        let next_label = describe_desktop_update_channel(&ordered_urls[idx + 1]);
+                        let switch_msg = if is_low_speed_abort {
+                            format!(
+                                "当前通道偏慢，自动切换更优加速通道 ({}/{total_channels})...",
+                                idx + 2
+                            )
+                        } else {
+                            format!(
+                                "当前通道连接异常，正在自动切换加速通道 ({}/{total_channels})...",
+                                idx + 2
+                            )
+                        };
+                        emit_update_progress_detailed(
+                            &app,
+                            "downloading",
+                            2,
+                            0,
+                            total_hint,
+                            switch_msg,
+                            None,
+                            Some(next_label.to_string()),
+                            Some((idx + 2) as u32),
+                            Some(total_channels_u32),
+                        );
+                    }
                     continue;
                 }
 
@@ -2173,5 +2550,132 @@ mod tests {
         assert!(inflight_tmp.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_update_curl_args_enable_low_speed_breaker_only_before_last_channel() {
+        let target = Path::new("CatLink.exe.new.123");
+        let url = "https://cdn.gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink-desktop.exe";
+
+        let limit_str = DESKTOP_UPDATE_LOW_SPEED_LIMIT_BPS.to_string();
+        let time_str = DESKTOP_UPDATE_LOW_SPEED_TIME_SECS.to_string();
+        let non_last: Vec<String> = build_desktop_update_curl_args(url, target, false)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(non_last.iter().any(|a| a == "--speed-limit"));
+        assert!(non_last.iter().any(|a| a == &limit_str));
+        assert!(non_last.iter().any(|a| a == "--speed-time"));
+        assert!(non_last.iter().any(|a| a == &time_str));
+        assert!(non_last.iter().any(|a| a == "=https"));
+
+        let last_fallback: Vec<String> = build_desktop_update_curl_args(url, target, true)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(!last_fallback.iter().any(|a| a == "--speed-limit"));
+        assert!(!last_fallback.iter().any(|a| a == "--speed-time"));
+    }
+
+    #[test]
+    fn desktop_channel_probe_ranking_and_labels_work() {
+        assert_eq!(
+            describe_desktop_update_channel("https://cdn.gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/a.exe"),
+            "优选加速通道 · CDN"
+        );
+        assert_eq!(
+            describe_desktop_update_channel("https://edgeone.gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/a.exe"),
+            "优选加速通道 · EdgeOne"
+        );
+        assert_eq!(
+            describe_desktop_update_channel("https://hk.gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/a.exe"),
+            "优选加速通道 · 香港"
+        );
+        assert_eq!(
+            describe_desktop_update_channel("https://gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/a.exe"),
+            "优选加速通道"
+        );
+        assert_eq!(
+            describe_desktop_update_channel("https://github.com/JuryBu/CatLink/releases/download/v0.4.1/a.exe"),
+            "GitHub 官方直连"
+        );
+
+        let ranked = rank_desktop_channel_probes(vec![
+            DesktopChannelProbe {
+                url: "https://hk.gh-proxy.com/a.exe".to_string(),
+                original_index: 0,
+                reachable: true,
+                bytes_read: 65_536,
+                elapsed_ms: 340,
+                throughput_bps: 192_000,
+            },
+            DesktopChannelProbe {
+                url: "https://broken.example/a.exe".to_string(),
+                original_index: 1,
+                reachable: false,
+                bytes_read: 0,
+                elapsed_ms: 4000,
+                throughput_bps: 0,
+            },
+            DesktopChannelProbe {
+                url: "https://cdn.gh-proxy.org/a.exe".to_string(),
+                original_index: 2,
+                reachable: true,
+                bytes_read: 65_536,
+                elapsed_ms: 82,
+                throughput_bps: 800_000,
+            },
+            DesktopChannelProbe {
+                url: "https://github.com/a.exe".to_string(),
+                original_index: 3,
+                reachable: false,
+                bytes_read: 0,
+                elapsed_ms: 4000,
+                throughput_bps: 0,
+            },
+        ]);
+        assert_eq!(
+            ranked,
+            vec![
+                "https://cdn.gh-proxy.org/a.exe".to_string(),
+                "https://hk.gh-proxy.com/a.exe".to_string(),
+                "https://broken.example/a.exe".to_string(),
+                "https://github.com/a.exe".to_string(),
+            ]
+        );
+
+        let ranked_with_unprobed = rank_desktop_channel_probes_with_unprobed(
+            vec![
+                DesktopChannelProbe {
+                    url: "https://broken.example/a.exe".to_string(),
+                    original_index: 0,
+                    reachable: false,
+                    bytes_read: 0,
+                    elapsed_ms: 4000,
+                    throughput_bps: 0,
+                },
+                DesktopChannelProbe {
+                    url: "https://cdn.gh-proxy.org/a.exe".to_string(),
+                    original_index: 1,
+                    reachable: true,
+                    bytes_read: 65_536,
+                    elapsed_ms: 90,
+                    throughput_bps: 720_000,
+                },
+            ],
+            &[
+                "https://unprobed.example/a.exe".to_string(),
+                "https://github.com/a.exe".to_string(),
+            ],
+        );
+        assert_eq!(
+            ranked_with_unprobed,
+            vec![
+                "https://cdn.gh-proxy.org/a.exe".to_string(),
+                "https://unprobed.example/a.exe".to_string(),
+                "https://github.com/a.exe".to_string(),
+                "https://broken.example/a.exe".to_string(),
+            ]
+        );
     }
 }

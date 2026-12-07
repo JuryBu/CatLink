@@ -10,10 +10,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Unthrottled remote quality, display, control, and anti-misclick rail settings drawer.
+ * Unthrottled remote quality, display, control, gesture habits, and anti-misclick rail settings drawer.
  * Zero VIP paywalls: unlocks 30/60/90/120/144fps and 8M/14M/30M/custom up to 80M.
  */
 @SuppressLint("ViewConstructor")
@@ -22,16 +23,22 @@ class RemoteQualityDrawer(
     private val initialSpec: RemoteSessionConfig.SessionLaunchSpec,
     private val navSide: RemoteAntiMisclickLayout.SystemNavSide,
     private val listener: Listener,
+    initialZoomScale: Float = 1.0f,
 ) : ScrollView(context) {
 
     interface Listener {
         fun onApplyStreamRestart(nextSpec: RemoteSessionConfig.SessionLaunchSpec)
         fun onTouchModeChanged(mode: RemoteSessionConfig.TouchControlMode)
+        fun onSingleFingerDragModeChanged(mode: RemoteSessionConfig.SingleFingerDragMode)
+        fun onDoubleTapDragModeChanged(mode: RemoteSessionConfig.DoubleTapDragMode)
+        fun onAutoKeyboardOnInputToggled(enabled: Boolean)
+        fun onLongPressDragToggled(enabled: Boolean)
         fun onVirtualMouseToggled(enabled: Boolean)
         fun onAudioToggled(enabled: Boolean)
         fun onViewOnlyToggled(viewOnly: Boolean)
         fun onClipboardSyncToggled(enabled: Boolean)
         fun onRailDockChanged(pref: RemoteAntiMisclickLayout.RailDockPreference)
+        fun onQuickZoomSelected(scale: Float)
         fun onResetZoom()
         fun onPastePhoneClipboardNow()
         fun onDisconnect(releaseGpuImmediately: Boolean)
@@ -43,6 +50,7 @@ class RemoteQualityDrawer(
     private fun dpInt(v: Float): Int = (v * density).roundToInt()
 
     private var workingSpec: RemoteSessionConfig.SessionLaunchSpec = initialSpec
+    private var currentZoomScale: Float = initialZoomScale
     private var currentFpsStat = 0
     private var currentDecodeMs = 0.0
     private var currentRttMs = -1
@@ -58,9 +66,14 @@ class RemoteQualityDrawer(
 
     private val fpsButtons = mutableMapOf<Int, TextView>()
     private val displayButtons = mutableMapOf<RemoteSessionConfig.DisplayMode, TextView>()
+    private val singleDragButtons = mutableMapOf<RemoteSessionConfig.SingleFingerDragMode, TextView>()
+    private val zoomPresetButtons = mutableMapOf<Float, TextView>()
     private val dockButtons = mutableMapOf<RemoteAntiMisclickLayout.RailDockPreference, TextView>()
     private val touchDirectBtn: TextView
     private val touchTrackpadBtn: TextView
+    private val doubleTapDragToggleBtn: TextView
+    private val autoKeyboardToggleBtn: TextView
+    private val longPressDragToggleBtn: TextView
     private val vMouseToggleBtn: TextView
     private val audioToggleBtn: TextView
     private val viewOnlyToggleBtn: TextView
@@ -227,8 +240,8 @@ class RemoteQualityDrawer(
         }
         contentRoot.addView(dispRow, lpBottom(10f))
 
-        // Section 4: Touch & Virtual Mouse & Audio & View-Only & Clipboard
-        contentRoot.addView(sectionLabel("交互与操控"))
+        // Section 4: Touch & Gesture Habits (applied immediately without reconnecting)
+        contentRoot.addView(sectionLabel("交互与手势习惯（即时生效并自动记忆）"))
         val touchRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         touchDirectBtn = TextView(context).apply {
             text = "屏幕直触（0误差）"
@@ -256,6 +269,69 @@ class RemoteQualityDrawer(
         touchRow.addView(touchTrackpadBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         contentRoot.addView(touchRow, lpBottom(6f))
 
+        // Single-finger drag behavior (3-way selector)
+        contentRoot.addView(sectionLabel("单指拖动行为"))
+        val singleDragRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            RemoteSessionConfig.SingleFingerDragMode.PAN_SCREEN to "平移屏幕",
+            RemoteSessionConfig.SingleFingerDragMode.MOVE_CURSOR to "移动光标",
+            RemoteSessionConfig.SingleFingerDragMode.LEFT_DRAG to "左键拖动",
+        ).forEachIndexed { idx, (mode, label) ->
+            val btn = TextView(context).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dpInt(6f), dpInt(7f), dpInt(6f), dpInt(7f))
+                setOnClickListener {
+                    workingSpec = workingSpec.copy(singleFingerDragMode = mode)
+                    refreshUi()
+                    listener.onSingleFingerDragModeChanged(mode)
+                }
+            }
+            singleDragButtons[mode] = btn
+            singleDragRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 2) marginEnd = dpInt(5f)
+                }
+            )
+        }
+        contentRoot.addView(singleDragRow, lpBottom(6f))
+
+        // Gesture switches row: double-tap hold drag / auto keyboard on input / long-press drag
+        val gestureToggleRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        doubleTapDragToggleBtn = makeToggleChip {
+            val nextMode = if (workingSpec.doubleTapDragMode == RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG) {
+                RemoteSessionConfig.DoubleTapDragMode.OFF
+            } else {
+                RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG
+            }
+            workingSpec = workingSpec.copy(doubleTapDragMode = nextMode)
+            refreshUi()
+            listener.onDoubleTapDragModeChanged(nextMode)
+        }
+        autoKeyboardToggleBtn = makeToggleChip {
+            val next = !workingSpec.autoKeyboardOnInput
+            workingSpec = workingSpec.copy(autoKeyboardOnInput = next)
+            refreshUi()
+            listener.onAutoKeyboardOnInputToggled(next)
+        }
+        longPressDragToggleBtn = makeToggleChip {
+            val next = !workingSpec.longPressDragEnabled
+            workingSpec = workingSpec.copy(longPressDragEnabled = next)
+            refreshUi()
+            listener.onLongPressDragToggled(next)
+        }
+        listOf(doubleTapDragToggleBtn, autoKeyboardToggleBtn, longPressDragToggleBtn).forEachIndexed { idx, btn ->
+            gestureToggleRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 2) marginEnd = dpInt(4f)
+                }
+            )
+        }
+        contentRoot.addView(gestureToggleRow, lpBottom(6f))
+
         val toggleRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         vMouseToggleBtn = makeToggleChip {
             val next = !workingSpec.virtualMouseEnabled
@@ -281,10 +357,40 @@ class RemoteQualityDrawer(
             refreshUi()
             listener.onClipboardSyncToggled(next)
         }
-        listOf(vMouseToggleBtn, audioToggleBtn, viewOnlyToggleBtn, clipToggleBtn).forEach {
-            toggleRow.addView(it, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpInt(4f) })
+        listOf(vMouseToggleBtn, audioToggleBtn, viewOnlyToggleBtn, clipToggleBtn).forEachIndexed { idx, btn ->
+            toggleRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 3) marginEnd = dpInt(4f)
+                }
+            )
         }
         contentRoot.addView(toggleRow, lpBottom(10f))
+
+        // Quick zoom presets (1.0x / 1.5x / 2.0x) for effortless single-finger panning on small screens
+        contentRoot.addView(sectionLabel("画面快捷缩放（放大后单指随时自由平移看细节）"))
+        val zoomRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(1.0f to "1.0x 全览", 1.5f to "1.5x 清晰", 2.0f to "2.0x 细节").forEachIndexed { idx, (scaleVal, label) ->
+            val btn = TextView(context).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dpInt(6f), dpInt(7f), dpInt(6f), dpInt(7f))
+                setOnClickListener {
+                    currentZoomScale = scaleVal
+                    refreshUi()
+                    listener.onQuickZoomSelected(scaleVal)
+                }
+            }
+            zoomPresetButtons[scaleVal] = btn
+            zoomRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 2) marginEnd = dpInt(5f)
+                }
+            )
+        }
+        contentRoot.addView(zoomRow, lpBottom(10f))
 
         // Section 5: Anti-misclick Rail Dock
         contentRoot.addView(sectionLabel("工具条停靠位置（已检测三大键位于：${navSideLabel(navSide)}）"))
@@ -381,6 +487,19 @@ class RemoteQualityDrawer(
         styleSelectable(touchDirectBtn, workingSpec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT)
         styleSelectable(touchTrackpadBtn, workingSpec.touchMode == RemoteSessionConfig.TouchControlMode.TRACKPAD)
 
+        for ((mode, btn) in singleDragButtons) {
+            styleSelectable(btn, workingSpec.singleFingerDragMode == mode)
+        }
+        val dtDragOn = workingSpec.doubleTapDragMode == RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG
+        doubleTapDragToggleBtn.text = if (dtDragOn) "双击拖动 开" else "双击拖动 关"
+        styleSelectable(doubleTapDragToggleBtn, dtDragOn)
+
+        autoKeyboardToggleBtn.text = if (workingSpec.autoKeyboardOnInput) "自动键盘 开" else "自动键盘 关"
+        styleSelectable(autoKeyboardToggleBtn, workingSpec.autoKeyboardOnInput)
+
+        longPressDragToggleBtn.text = if (workingSpec.longPressDragEnabled) "长按划选 开" else "长按划选 关"
+        styleSelectable(longPressDragToggleBtn, workingSpec.longPressDragEnabled)
+
         vMouseToggleBtn.text = if (workingSpec.virtualMouseEnabled) "虚拟鼠 开" else "虚拟鼠 关"
         styleSelectable(vMouseToggleBtn, workingSpec.virtualMouseEnabled)
         audioToggleBtn.text = if (workingSpec.audioEnabled) "声音 开" else "声音 关"
@@ -389,6 +508,10 @@ class RemoteQualityDrawer(
         styleSelectable(viewOnlyToggleBtn, workingSpec.viewOnly)
         clipToggleBtn.text = if (workingSpec.clipboardAutoSync) "剪贴板 开" else "剪贴板 关"
         styleSelectable(clipToggleBtn, workingSpec.clipboardAutoSync)
+
+        for ((scaleVal, btn) in zoomPresetButtons) {
+            styleSelectable(btn, abs(currentZoomScale - scaleVal) < 0.08f)
+        }
 
         for ((pref, btn) in dockButtons) {
             styleSelectable(btn, workingSpec.railDock == pref)

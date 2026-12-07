@@ -23,8 +23,9 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { looksLikeRawConversationId } from "../api/client";
 import type {
+  CleanMessageView,
+  ContextReference,
   DirectoryEntity,
   EntityPresenceState,
   NotifyMode,
@@ -39,6 +40,9 @@ import {
   formatRelativeTimeShort,
   getDisplayTitle,
   getEffectiveNotifyMode,
+  getFriendlyDisplayTitle,
+  isGenericOrRawTitle,
+  parseEntityCoordinates,
   shouldShowInMainMessages,
 } from "../utils/entityHelpers";
 import { formatDraftPreview } from "../utils/drafts";
@@ -54,6 +58,10 @@ export interface ConversationListProps {
   chattedEntityIds: Set<string>;
   presenceByEntity: Record<string, EntityPresenceState>;
   draftByEntity?: Record<string, string>;
+  pendingUploadsByEntity?: Record<string, Array<{ id: string; name?: string; mime_type?: string }>>;
+  replyTargetByEntity?: Record<string, CleanMessageView>;
+  mentionsByEntity?: Record<string, Array<{ alias: string; label: string }>>;
+  contextRefsByEntity?: Record<string, ContextReference[]>;
   defaultFilter?: ListFilterKind;
   connected: boolean;
   inAssistantView?: boolean;
@@ -97,23 +105,33 @@ function getReadableEntityTitle(
   entity: DirectoryEntity,
   personalization: UiPersonalization
 ): { title: string; isFallbackShortId: boolean } {
-  const raw = getDisplayTitle(entity, personalization);
-  if (!looksLikeRawConversationId(raw, entity.conversation_id)) {
-    return { title: raw, isFallbackShortId: false };
+  const customAlias = personalization.entity_aliases?.[entity.entity_id]?.trim();
+  if (customAlias) {
+    return { title: customAlias, isFallbackShortId: false };
   }
-  const shortTail = (entity.conversation_id || entity.entity_id).replace(/^conv:[^:]+:/, "").slice(0, 8);
-  const host = formatHostName(entity.host);
-  const machine = entity.machine_id ? formatMachineName(entity.machine_id) : "";
+  const convId = entity.conversation_id || parseEntityCoordinates(entity).conversation_id;
+  const resolved = personalization.resolved_titles?.[entity.entity_id]?.trim();
+  if (resolved && !isGenericOrRawTitle(resolved, convId)) {
+    return { title: resolved, isFallbackShortId: false };
+  }
+  const entityAlias = entity.alias?.trim();
+  if (entityAlias && !isGenericOrRawTitle(entityAlias, convId)) {
+    return { title: entityAlias, isFallbackShortId: false };
+  }
+  const entityTitle = entity.title?.trim();
+  if (entityTitle && !isGenericOrRawTitle(entityTitle, convId)) {
+    return { title: entityTitle, isFallbackShortId: false };
+  }
+  const shortTail = (entity.conversation_id || entity.entity_id)
+    .replace(/^(?:conv|board):[^:]+:(?:[^:]+:)?/, "")
+    .slice(0, 8);
   if (entity.workspace) {
     return { title: `${entity.workspace} · ${shortTail}`, isFallbackShortId: true };
   }
-  if (host || machine) {
-    return {
-      title: `${[machine, host].filter(Boolean).join(" ")} · ${shortTail}`,
-      isFallbackShortId: true,
-    };
-  }
-  return { title: `会话 ${shortTail}`, isFallbackShortId: true };
+  return {
+    title: getFriendlyDisplayTitle(entity, personalization),
+    isFallbackShortId: true,
+  };
 }
 
 function getPresenceDisplay(
@@ -153,6 +171,10 @@ export function ConversationList({
   chattedEntityIds,
   presenceByEntity,
   draftByEntity,
+  pendingUploadsByEntity,
+  replyTargetByEntity,
+  mentionsByEntity,
+  contextRefsByEntity,
   defaultFilter = "all",
   connected,
   inAssistantView: inAssistantViewProp,
@@ -273,10 +295,40 @@ export function ConversationList({
         formatMachineName(e.machine_id).toLowerCase().includes(q) ||
         formatHostName(e.host).toLowerCase().includes(q) ||
         (e.last_preview || "").toLowerCase().includes(q) ||
-        formatDraftPreview(draftByEntity?.[e.entity_id]).toLowerCase().includes(q)
+        formatDraftPreview(draftByEntity?.[e.entity_id]).toLowerCase().includes(q) ||
+        ((pendingUploadsByEntity?.[e.entity_id]?.length || 0) > 0 &&
+          ("草稿 待发附件".includes(q) ||
+            (pendingUploadsByEntity?.[e.entity_id] || []).some((u) =>
+              (u.name || "").toLowerCase().includes(q)
+            ))) ||
+        (Boolean(replyTargetByEntity?.[e.entity_id]) &&
+          ("草稿 回复引用".includes(q) ||
+            (replyTargetByEntity?.[e.entity_id]?.body || "").toLowerCase().includes(q))) ||
+        ((mentionsByEntity?.[e.entity_id]?.length || 0) > 0 &&
+          ("草稿 提及 @".includes(q) ||
+            (mentionsByEntity?.[e.entity_id] || []).some(
+              (m) =>
+                m.label.toLowerCase().includes(q) || m.alias.toLowerCase().includes(q)
+            ))) ||
+        ((contextRefsByEntity?.[e.entity_id]?.length || 0) > 0 &&
+          ("草稿 上下文引用".includes(q) ||
+            (contextRefsByEntity?.[e.entity_id] || []).some((r) =>
+              (r.label || r.title || "").toLowerCase().includes(q)
+            )))
       );
     };
-  }, [query, machineFilter, hostFilter, workspaceFilter, personalization, draftByEntity]);
+  }, [
+    query,
+    machineFilter,
+    hostFilter,
+    workspaceFilter,
+    personalization,
+    draftByEntity,
+    pendingUploadsByEntity,
+    replyTargetByEntity,
+    mentionsByEntity,
+    contextRefsByEntity,
+  ]);
 
   const sortEntities = useMemo(() => {
     const pinnedSet = new Set(personalization.pinned_entities || []);
@@ -1079,15 +1131,53 @@ export function ConversationList({
                   <div className="flex items-center justify-between gap-2 mt-1">
                     {(() => {
                       const draftPreview = formatDraftPreview(draftByEntity?.[item.entity_id]);
-                      if (draftPreview) {
+                      const pendingUploadCount = pendingUploadsByEntity?.[item.entity_id]?.length || 0;
+                      const replyTarget = replyTargetByEntity?.[item.entity_id];
+                      const entityMentions = mentionsByEntity?.[item.entity_id] || [];
+                      const entityContextRefs = contextRefsByEntity?.[item.entity_id] || [];
+                      const hasDraftExtras =
+                        pendingUploadCount > 0 ||
+                        Boolean(replyTarget) ||
+                        entityMentions.length > 0 ||
+                        entityContextRefs.length > 0;
+                      if (draftPreview || hasDraftExtras) {
+                        const tags: string[] = [];
+                        if (replyTarget) {
+                          tags.push("[回复引用]");
+                        }
+                        if (entityMentions.length > 0) {
+                          tags.push(
+                            entityMentions.length > 1
+                              ? `[@提及×${entityMentions.length}]`
+                              : `[@${entityMentions[0].label || entityMentions[0].alias}]`
+                          );
+                        }
+                        if (entityContextRefs.length > 0) {
+                          tags.push(
+                            entityContextRefs.length > 1
+                              ? `[上下文引用×${entityContextRefs.length}]`
+                              : "[上下文引用]"
+                          );
+                        }
+                        if (pendingUploadCount > 0) {
+                          tags.push(
+                            pendingUploadCount > 1
+                              ? `[待发附件×${pendingUploadCount}]`
+                              : "[待发附件]"
+                          );
+                        }
+                        if (draftPreview) {
+                          tags.push(draftPreview);
+                        }
+                        const combinedPreview = tags.join(" ");
                         return (
                           <div className="flex items-center gap-1 catlink-scaled-preview min-w-0">
                             <Pencil className="w-3 h-3 shrink-0" style={{ color: "#f97316" }} />
                             <span className="font-semibold shrink-0" style={{ color: "#f97316" }}>
-                              草稿
+                              [草稿]
                             </span>
                             <span className="truncate" style={{ color: "var(--text-secondary)" }}>
-                              {draftPreview}
+                              {combinedPreview}
                             </span>
                           </div>
                         );

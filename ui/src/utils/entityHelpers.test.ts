@@ -5,10 +5,14 @@ import {
   TRANSFER_ENTITY_ID,
   getDisplayTitle,
   getEffectiveNotifyMode,
+  getFriendlyDisplayTitle,
   hostFilterToApiValue,
   isEntityInMyContacts,
+  isGenericOrRawTitle,
   looksLikeRawConversationId,
   parseEntityCoordinates,
+  resolveSafeMessageSenderTitle,
+  sanitizeResolvedTitles,
   shouldShowInMainMessages,
 } from "./entityHelpers.ts";
 
@@ -126,4 +130,178 @@ test("parseEntityCoordinates extracts missing machine/host/conversation_id from 
   assert.equal(fromBoard.machine_id, "development");
   assert.equal(fromBoard.board_id, "b-2c5314f6a39d4792");
   assert.equal(fromBoard.conversation_id, "b-2c5314f6a39d4792");
+});
+
+test("isGenericOrRawTitle detects placeholders, bare host names and raw IDs without blocking real titles", () => {
+  const genericCases = [
+    "",
+    "   ",
+    "主人",
+    "unknown",
+    "UNKNOWN",
+    "未知",
+    "system",
+    "agent",
+    "assistant",
+    "member",
+    "成员",
+    "bridge",
+    "antigravity",
+    "Antigravity",
+    "AG",
+    "codex",
+    "Codex",
+    "windsurf",
+    "WSF",
+    "devin",
+    "claude-code",
+    "claude",
+    "CC",
+    "deepseek-harness",
+    "DSH",
+    "QQ",
+    "11111111-2222-3333-4444-555555555555",
+    "conv:development:antigravity:11111111-2222-3333-4444-555555555555",
+  ];
+  for (const sample of genericCases) {
+    assert.equal(isGenericOrRawTitle(sample), true, `expected generic/raw: ${sample}`);
+  }
+  assert.equal(isGenericOrRawTitle("elated-shadow", "elated-shadow"), true);
+
+  const realTitles = [
+    "[开发机系统巡查] 底座健康检查",
+    "Antigravity 规则维护主线",
+    "开发机 Codex 协作窗口",
+    "cloud-relay",
+    "memory-store",
+    "前端交互打磨",
+    "catlink",
+    "CatLink",
+  ];
+  for (const sample of realTitles) {
+    assert.equal(isGenericOrRawTitle(sample, "conv-uuid-123"), false, `expected real title: ${sample}`);
+  }
+});
+
+test("sanitizeResolvedTitles strips polluted host/placeholder/raw entries and preserves valid titles", () => {
+  const dirty: Record<string, string> = {
+    "conv:development:antigravity:11111111-2222-3333-4444-555555555555": "antigravity",
+    "conv:development:codex:22222222-3333-4444-5555-666666666666": "Codex",
+    "conv:development:windsurf:elated-shadow": "elated-shadow",
+    "conv:training:antigravity:33333333-4444-5555-6666-777777777777": "  unknown ",
+    "conv:development:antigravity:44444444-5555-6666-7777-888888888888": " [开发机系统巡查] 联调 ",
+  };
+  const clean = sanitizeResolvedTitles(dirty);
+  assert.deepEqual(clean, {
+    "conv:development:antigravity:44444444-5555-6666-7777-888888888888": "[开发机系统巡查] 联调",
+  });
+  assert.deepEqual(sanitizeResolvedTitles(undefined), {});
+});
+
+test("getDisplayTitle and getFriendlyDisplayTitle ignore generic/raw fields and recover or fall back cleanly", () => {
+  const pollutedReal: DirectoryEntity = {
+    entity_id: "conv:development:antigravity:11111111-2222-3333-4444-555555555555",
+    conversation_id: "11111111-2222-3333-4444-555555555555",
+    machine_id: "development",
+    host: "antigravity",
+    alias: "ag",
+    title: "[开发机系统巡查] 巡检主线",
+    kind: "conversation",
+  };
+  const pollutedPrefs = {
+    entity_aliases: {},
+    resolved_titles: {
+      [pollutedReal.entity_id]: "antigravity",
+    },
+  };
+  assert.equal(getDisplayTitle(pollutedReal, pollutedPrefs), "[开发机系统巡查] 巡检主线");
+  assert.equal(getFriendlyDisplayTitle(pollutedReal, pollutedPrefs), "[开发机系统巡查] 巡检主线");
+
+  const allGeneric: DirectoryEntity = {
+    entity_id: "conv:development:antigravity:abcdef12-3456-7890-abcd-ef1234567890",
+    conversation_id: "abcdef12-3456-7890-abcd-ef1234567890",
+    machine_id: "development",
+    host: "antigravity",
+    alias: "assistant",
+    title: "antigravity",
+    kind: "conversation",
+  };
+  assert.equal(
+    getDisplayTitle(allGeneric, {
+      entity_aliases: {},
+      resolved_titles: { [allGeneric.entity_id]: "AG" },
+    }),
+    "开发机 AG · abcdef12"
+  );
+  assert.equal(
+    getFriendlyDisplayTitle(allGeneric, {
+      entity_aliases: {},
+      resolved_titles: { [allGeneric.entity_id]: "antigravity" },
+    }),
+    "开发机 AG · abcdef12"
+  );
+
+  // Explicit user custom alias always wins
+  assert.equal(
+    getFriendlyDisplayTitle(allGeneric, {
+      entity_aliases: { [allGeneric.entity_id]: "自定义对话备注" },
+      resolved_titles: { [allGeneric.entity_id]: "antigravity" },
+    }),
+    "自定义对话备注"
+  );
+});
+
+test("resolveSafeMessageSenderTitle replaces bare host/UUID sender titles with clean entity or formatted fallback", () => {
+  assert.equal(
+    resolveSafeMessageSenderTitle(
+      {
+        target_entity: "conv:development:antigravity:11111111-2222-3333-4444-555555555555",
+        from_peer: "antigravity",
+        sender_display: { title: "antigravity", machine_id: "development", host: "antigravity" },
+      },
+      "应用端联调主线"
+    ),
+    "应用端联调主线"
+  );
+
+  assert.equal(
+    resolveSafeMessageSenderTitle(
+      {
+        target_entity: "conv:development:codex:22222222-3333-4444-5555-666666666666",
+        from_peer: "22222222-3333-4444-5555-666666666666",
+        sender_display: {
+          title: "22222222-3333-4444-5555-666666666666",
+          machine_id: "development",
+          host: "codex",
+        },
+      },
+      "codex"
+    ),
+    "开发机 Codex"
+  );
+
+  assert.equal(
+    resolveSafeMessageSenderTitle(
+      {
+        target_entity: "board:development:b-abc123",
+        op: "board_post",
+        from_peer: "ag",
+        sender_display: { title: "antigravity", machine_id: "training", host: "antigravity" },
+      },
+      "双审联调交流板"
+    ),
+    "训练机 AG"
+  );
+
+  assert.equal(
+    resolveSafeMessageSenderTitle(
+      {
+        target_entity: "conv:development:antigravity:33333333-4444-5555-6666-777777777777",
+        from_peer: "P_dev_ag",
+        sender_display: { title: "CatLink", machine_id: "development", host: "antigravity" },
+      },
+      "应用端联调主线"
+    ),
+    "CatLink"
+  );
 });

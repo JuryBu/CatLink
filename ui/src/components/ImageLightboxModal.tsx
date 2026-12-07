@@ -10,7 +10,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
-import { detectPlatform } from "../api/platform";
+import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 
 export interface LightboxImageItem {
   url: string;
@@ -89,6 +89,17 @@ export function ImageLightboxModal({
     py: number;
   } | null>(null);
   const suppressCloseClickRef = useRef<boolean>(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // High-priority Android back handler so system back closes lightbox before leaving chat
+  useEffect(() => {
+    if (safeCount <= 0) return;
+    return registerCatLinkBackHandler(() => {
+      onCloseRef.current();
+      return true;
+    }, 45);
+  }, [safeCount]);
 
   const clampPan = useCallback(
     (x: number, y: number, targetScale: number): { x: number; y: number } => {
@@ -502,7 +513,7 @@ export function ImageLightboxModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex flex-col select-none"
+      className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-md flex flex-col select-none"
       onClick={() => {
         if (suppressCloseClickRef.current) {
           suppressCloseClickRef.current = false;

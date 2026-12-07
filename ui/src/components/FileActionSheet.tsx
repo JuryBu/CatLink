@@ -92,7 +92,7 @@ export function FileActionSheet({
     const unregisterBack = registerCatLinkBackHandler(() => {
       onCloseRef.current();
       return true;
-    }, 20);
+    }, 65);
 
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);

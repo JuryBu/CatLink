@@ -21,6 +21,7 @@ import type { UiPersonalization } from "../../api/types";
 import { formatBytes } from "../../utils/themeSchedule";
 import {
   GITHUB_RELEASES_PAGE_URL,
+  formatTransferSpeed,
   isValidMirrorPrefix,
   type UpdateCheckResult,
   type UpdateProgressEvent,
@@ -121,22 +122,41 @@ export function SettingsUpdatesSection({
   const mirrorDraftTrimmed = mirrorDraft.trim();
   const mirrorDraftValid = isValidMirrorPrefix(mirrorDraftTrimmed);
   const mirrorDirty = mirrorDraftTrimmed !== savedMirrorPrefix.trim();
+  const formattedDownloadSpeed =
+    updateProgress?.phase === "downloading"
+      ? formatTransferSpeed(updateProgress.speed_bytes_per_sec)
+      : "";
+  const activeChannelLabel =
+    updateProgress?.phase === "downloading" ? updateProgress.channel_label?.trim() || "" : "";
+  const isSlowDownloadSpeed =
+    typeof updateProgress?.speed_bytes_per_sec === "number" &&
+    updateProgress.speed_bytes_per_sec > 0 &&
+    updateProgress.speed_bytes_per_sec < 180 * 1024;
+  const isFastDownloadSpeed =
+    typeof updateProgress?.speed_bytes_per_sec === "number" &&
+    updateProgress.speed_bytes_per_sec >= 512 * 1024;
+  const channelSpeedBadgeText =
+    activeChannelLabel && formattedDownloadSpeed
+      ? `${activeChannelLabel} · ${formattedDownloadSpeed}`
+      : activeChannelLabel || formattedDownloadSpeed;
 
   const handleSaveMirrorPrefix = () => {
     if (!mirrorDraftValid) {
-      onNotifyTip("下载加速镜像前缀必须是合法的 https:// 地址（或留空以直连 GitHub）");
+      onNotifyTip("下载加速镜像前缀必须是合法的公网 https:// 地址（或留空使用自动优选）");
       return;
     }
     onUpdatePersonalization({ update_mirror_prefix: mirrorDraftTrimmed }, { skipCloudSync: true });
     onNotifyTip(
-      mirrorDraftTrimmed ? "下载加速镜像前缀已保存，立即生效" : "已恢复直连 GitHub 官方下载通道"
+      mirrorDraftTrimmed
+        ? "下载加速镜像前缀已保存，立即生效"
+        : "已恢复自动优选加速通道（含官方直连兜底）"
     );
   };
 
   const handleClearMirrorPrefix = () => {
     setMirrorDraft("");
     onUpdatePersonalization({ update_mirror_prefix: "" }, { skipCloudSync: true });
-    onNotifyTip("已清空镜像前缀，恢复直连 GitHub");
+    onNotifyTip("已清空自定义镜像，恢复自动优选加速通道");
   };
 
   return (
@@ -311,6 +331,48 @@ export function SettingsUpdatesSection({
                 )}
             </div>
           </div>
+
+          {updateProgress.phase === "downloading" && channelSpeedBadgeText && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span
+                className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full text-[11px] font-semibold tabular-nums"
+                style={{
+                  background: isFastDownloadSpeed
+                    ? "rgba(16, 185, 129, 0.14)"
+                    : isSlowDownloadSpeed
+                      ? "rgba(229, 153, 24, 0.15)"
+                      : "var(--accent-soft)",
+                  color: isFastDownloadSpeed
+                    ? "var(--ok)"
+                    : isSlowDownloadSpeed
+                      ? "var(--warn)"
+                      : "var(--accent-strong)",
+                  border: isFastDownloadSpeed
+                    ? "1px solid rgba(16, 185, 129, 0.28)"
+                    : isSlowDownloadSpeed
+                      ? "1px solid rgba(229, 153, 24, 0.30)"
+                      : "1px solid transparent",
+                }}
+              >
+                <Zap className="w-3 h-3 shrink-0" />
+                <span className="truncate">{channelSpeedBadgeText}</span>
+              </span>
+              {updateProgress.channel_index &&
+                updateProgress.channel_total &&
+                updateProgress.channel_total > 1 && (
+                  <span
+                    className="px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.52)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    通道 {updateProgress.channel_index}/{updateProgress.channel_total}
+                  </span>
+                )}
+            </div>
+          )}
 
           {updateProgress.phase !== "error" && (
             <div className="h-2.5 rounded-full bg-black/10 overflow-hidden">
@@ -665,7 +727,7 @@ export function SettingsUpdatesSection({
                 color: savedMirrorPrefix ? "var(--accent-strong)" : "var(--text-secondary)",
               }}
             >
-              {savedMirrorPrefix ? "已启用自定义镜像" : "智能直连 + 自动高速切换"}
+              {savedMirrorPrefix ? "已启用自定义镜像" : "自动优选加速 + 官方兜底"}
             </span>
           </div>
           <span className="opacity-70 shrink-0">
@@ -676,9 +738,9 @@ export function SettingsUpdatesSection({
         {mirrorExpanded && (
           <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
             <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              默认留空会自动直连并在受阻时无感切换到内置高速加速通道；如需指定个人镜像，可填入合法的{" "}
+              默认留空会自动并发测速优选内置多路 HTTPS 加速通道，遇低速自动熔断切源，并以 GitHub 官方直连保底兜底；如需指定个人镜像，可填入合法的{" "}
               <code className="font-mono">https://</code> 前缀（如{" "}
-              <code className="font-mono">https://gh-proxy.com/</code>
+              <code className="font-mono">https://cdn.gh-proxy.org/</code>
               ），仅保存在本机。无论走哪条通道，安装前都会强制核验 SHA-256 指纹。
             </p>
 
@@ -687,7 +749,7 @@ export function SettingsUpdatesSection({
                 type="url"
                 value={mirrorDraft}
                 onChange={(e) => setMirrorDraft(e.target.value)}
-                placeholder="留空自动选路，或填入 https://gh-proxy.com/"
+                placeholder="留空自动测速优选，或填入 https://cdn.gh-proxy.org/"
                 className="flex-1 min-w-0 w-full px-3 py-2 rounded-2xl bg-black/5 outline-none text-[12px] font-mono"
                 style={{
                   color: "var(--text-primary)",
@@ -710,7 +772,7 @@ export function SettingsUpdatesSection({
                     onClick={handleClearMirrorPrefix}
                     className="glass-chrome spring-btn px-3.5 py-2 rounded-full text-[12px] font-medium cursor-pointer"
                   >
-                    恢复直连
+                    恢复自动优选
                   </button>
                 )}
               </div>
@@ -718,7 +780,7 @@ export function SettingsUpdatesSection({
 
             {!mirrorDraftValid && (
               <div className="text-[11px]" style={{ color: "var(--danger)" }}>
-                请输入合法的 https:// 镜像前缀（例如 https://ghfast.top/），不能使用 http:// 或包含空格。
+                请输入合法的公网 https:// 镜像前缀（例如 https://cdn.gh-proxy.org/），不能使用 http://、内网地址或包含空格。
               </div>
             )}
           </div>

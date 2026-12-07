@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CatLinkGatewayClient, looksLikeRawConversationId, type GatewayRealtimeEvent } from "./api/client";
+import { CatLinkGatewayClient, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
   fetchNativeHttpsText,
@@ -13,9 +13,11 @@ import {
   markAndroidCrashReportUploaded,
   markAndroidWebOtaHealthy,
   notifyActiveEntityToNative,
+  parseNativeRemoteGesturePrefsPayload,
   playSoftNotificationChime,
   pushDesktopNotification,
   readLocalGatewayBootstrap,
+  readNativeRemoteGesturePrefs,
   registerCatLinkBackHandler,
   resumePendingAndroidInstall,
   saveStoredState,
@@ -23,6 +25,7 @@ import {
   syncAndroidNotificationSound,
   syncSystemStatusBar,
   syncTrayStatus,
+  writeNativeRemoteGesturePrefs,
   type AppRuntimeInfo,
 } from "./api/platform";
 import {
@@ -52,9 +55,14 @@ import {
   type UiPersonalization,
 } from "./api/types";
 import type { RemoteDeviceCard, RemoteSessionPrefs } from "./api/remoteTypes";
-import { resolveEffectiveBitrateKbps } from "./utils/remotePrefs";
+import {
+  loadRemotePrefs,
+  resolveEffectiveBitrateKbps,
+  sanitizeRemotePrefs,
+  saveRemotePrefs,
+} from "./utils/remotePrefs";
 import { AppearancePage } from "./components/AppearancePage";
-import { ChatView } from "./components/ChatView";
+import { ChatView, type PendingUpload, type SelectedMention } from "./components/ChatView";
 import { ContactsView } from "./components/ContactsView";
 import { ConversationList } from "./components/ConversationList";
 import { DevicesPage } from "./components/DevicesPage";
@@ -66,10 +74,12 @@ import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
 import {
   TRANSFER_ENTITY_ID,
-  getDisplayTitle,
   getEffectiveNotifyMode,
+  getFriendlyDisplayTitle,
   isEntityInMyContacts,
+  isGenericOrRawTitle,
   parseEntityCoordinates,
+  sanitizeResolvedTitles,
 } from "./utils/entityHelpers";
 import {
   loadCollapsedDoneBanners,
@@ -110,11 +120,36 @@ interface QueuedBurstItem {
   target_entity_id?: string;
   body: string;
   in_reply_to: string | null;
+  reply_target?: CleanMessageView | null;
   file_ids: string[];
   bundle_ref: BundleRef | null;
   context_refs?: ContextReference[];
   mentions?: string[];
   meta?: Record<string, unknown>;
+}
+
+const REMOTE_GESTURE_UPDATED_AT_KEY = "catlink.remote_gesture_updated_at.v1";
+
+function loadLocalRemoteGestureUpdatedAt(): number {
+  if (typeof localStorage === "undefined") return 0;
+  try {
+    const raw = localStorage.getItem(REMOTE_GESTURE_UPDATED_AT_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveLocalRemoteGestureUpdatedAt(tsMs: number): void {
+  if (typeof localStorage === "undefined") return;
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return;
+  try {
+    localStorage.setItem(REMOTE_GESTURE_UPDATED_AT_KEY, String(Math.round(tsMs)));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPayload {
@@ -206,6 +241,9 @@ export function App() {
   const [entities, setEntities] = useState<DirectoryEntity[]>([]);
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [mobileInChat, setMobileInChat] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : detectPlatform() === "android"
+  );
 
   const [messagesByEntity, setMessagesByEntity] = useState<Record<string, CleanMessageView[]>>({});
   const [presenceByEntity, setPresenceByEntity] = useState<Record<string, EntityPresenceState>>({});
@@ -213,14 +251,20 @@ export function App() {
   const [hasMoreByEntity, setHasMoreByEntity] = useState<Record<string, boolean>>({});
   const [sendingCountByEntity, setSendingCountByEntity] = useState<Record<string, number>>({});
   const [sendErrorByEntity, setSendErrorByEntity] = useState<Record<string, string | null>>({});
-  const [recoveredDraft, setRecoveredDraft] = useState<{
-    entityId: string;
-    text: string;
-    seq: number;
-  } | null>(null);
   const [draftByEntity, setDraftByEntity] = useState<Record<string, string>>(() =>
     loadPersistedDrafts()
   );
+  const [pendingUploadsByEntity, setPendingUploadsByEntity] = useState<
+    Record<string, PendingUpload[]>
+  >({});
+  const [uploadingCountByEntity, setUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [replyTargetByEntity, setReplyTargetByEntity] = useState<
+    Record<string, CleanMessageView>
+  >({});
+  const [mentionsByEntity, setMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
+  const [contextRefsByEntity, setContextRefsByEntity] = useState<
+    Record<string, ContextReference[]>
+  >({});
   const [collapsedDoneBanners, setCollapsedDoneBanners] = useState<Record<string, string>>(() =>
     loadCollapsedDoneBanners()
   );
@@ -228,6 +272,7 @@ export function App() {
   const [queuedBurstDeadlineByEntity, setQueuedBurstDeadlineByEntity] = useState<Record<string, number>>({});
   const [queuedBurstPreviewByEntity, setQueuedBurstPreviewByEntity] = useState<Record<string, string>>({});
   const [imeNonce, setImeNonce] = useState(0);
+  const [imeVisible, setImeVisible] = useState(false);
   const [appResumeNonce, setAppResumeNonce] = useState(0);
   const [imageCacheBytes, setImageCacheBytes] = useState(0);
   const [backendStorage, setBackendStorage] = useState<BackendStorageStats | null>(null);
@@ -249,6 +294,7 @@ export function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
   const [selectedRemoteDeviceId, setSelectedRemoteDeviceId] = useState<string | null>(null);
+  const [remotePrefs, setRemotePrefs] = useState<RemoteSessionPrefs>(() => loadRemotePrefs());
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
 
@@ -283,6 +329,12 @@ export function App() {
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const autoCrashUploadedRef = useRef(false);
   const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
+  const appMountedRef = useRef<boolean>(true);
+  const remotePrefsRef = useRef<RemoteSessionPrefs>(remotePrefs);
+  remotePrefsRef.current = remotePrefs;
+  const remoteGestureUpdatedAtRef = useRef<number>(loadLocalRemoteGestureUpdatedAt());
+  const pendingUploadsByEntityRef = useRef<Record<string, PendingUpload[]>>(pendingUploadsByEntity);
+  pendingUploadsByEntityRef.current = pendingUploadsByEntity;
   const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null; deadlineMs: number }>>(
     new Map()
   );
@@ -303,9 +355,29 @@ export function App() {
 
   // Install global frontend error hooks once and confirm Android Web OTA boot health
   useEffect(() => {
+    appMountedRef.current = true;
     installGlobalFrontendErrorHooks();
     markAndroidWebOtaHealthy();
     appendDiagLog("INFO", "BOOT", `platform=${detectPlatform()} version=${APP_FALLBACK_VERSION}`);
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
+
+  // Track narrow vs wide viewport so mobile chat visibility stays accurate across orientation/window resizes
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const sync = () => {
+      setIsNarrowViewport(mq.matches || window.innerWidth < 768);
+    };
+    sync();
+    mq.addEventListener?.("change", sync);
+    window.addEventListener("resize", sync);
+    return () => {
+      mq.removeEventListener?.("change", sync);
+      window.removeEventListener("resize", sync);
+    };
   }, []);
 
   const handleUpdateDraft = useCallback(
@@ -320,6 +392,176 @@ export function App() {
     },
     []
   );
+
+  const handleSetReplyTarget = useCallback(
+    (
+      targetEntityId: string,
+      updater: CleanMessageView | null | ((prev: CleanMessageView | null) => CleanMessageView | null)
+    ) => {
+      if (!targetEntityId) return;
+      setReplyTargetByEntity((prev) => {
+        const cur = prev[targetEntityId] || null;
+        const nextVal = typeof updater === "function" ? updater(cur) : updater;
+        if (nextVal === cur) return prev;
+        if (!nextVal) {
+          if (!(targetEntityId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetEntityId];
+          return copy;
+        }
+        return { ...prev, [targetEntityId]: nextVal };
+      });
+    },
+    []
+  );
+
+  const restoreBurstItemsToDraft = useCallback(
+    (eid: string, items: QueuedBurstItem[]) => {
+      if (!eid || items.length === 0) return;
+      const mergedText = items
+        .map((it) => it.body.trim())
+        .filter(Boolean)
+        .join("\n");
+      if (mergedText) {
+        handleUpdateDraft(eid, (existing) =>
+          existing.trim() ? `${mergedText}\n${existing}` : mergedText
+        );
+      }
+      const firstReplyItem = items.find((it) => it.reply_target || it.in_reply_to);
+      if (firstReplyItem) {
+        const resolvedReplyTarget =
+          firstReplyItem.reply_target ||
+          (firstReplyItem.in_reply_to
+            ? (messagesByEntityRef.current[eid] || []).find(
+                (m) => m.msg_id === firstReplyItem.in_reply_to
+              ) || null
+            : null);
+        if (resolvedReplyTarget) {
+          handleSetReplyTarget(eid, (prev) => prev || resolvedReplyTarget);
+        }
+      }
+    },
+    [handleSetReplyTarget, handleUpdateDraft]
+  );
+
+  const mergeNativeRemoteGesturePrefs = useCallback(
+    (
+      incoming: (Partial<RemoteSessionPrefs> & { updated_at_ms?: number }) | null,
+      options?: { forceApply?: boolean }
+    ) => {
+      if (!incoming) return;
+      const nativeTs =
+        typeof incoming.updated_at_ms === "number" && Number.isFinite(incoming.updated_at_ms)
+          ? Math.round(incoming.updated_at_ms)
+          : undefined;
+      const localTs = remoteGestureUpdatedAtRef.current;
+
+      // Native prefs still at factory initial state (updated_at_ms === 0): preserve newer local web prefs and sync them down.
+      if (!options?.forceApply && nativeTs === 0) {
+        if (localTs > 0) {
+          writeNativeRemoteGesturePrefs({
+            touch_mode: remotePrefsRef.current.touch_mode,
+            single_finger_drag_mode: remotePrefsRef.current.single_finger_drag_mode,
+            double_tap_drag_mode: remotePrefsRef.current.double_tap_drag_mode,
+            auto_keyboard_on_input: remotePrefsRef.current.auto_keyboard_on_input,
+            long_press_drag_enabled: remotePrefsRef.current.long_press_drag_enabled,
+            updated_at_ms: localTs,
+          });
+        }
+        return;
+      }
+
+      if (!options?.forceApply && nativeTs !== undefined && nativeTs > 0 && localTs > nativeTs) {
+        writeNativeRemoteGesturePrefs({
+          touch_mode: remotePrefsRef.current.touch_mode,
+          single_finger_drag_mode: remotePrefsRef.current.single_finger_drag_mode,
+          double_tap_drag_mode: remotePrefsRef.current.double_tap_drag_mode,
+          auto_keyboard_on_input: remotePrefsRef.current.auto_keyboard_on_input,
+          long_press_drag_enabled: remotePrefsRef.current.long_press_drag_enabled,
+          updated_at_ms: localTs,
+        });
+        return;
+      }
+
+      const gesturePatch: Partial<RemoteSessionPrefs> = {};
+      if (incoming.touch_mode !== undefined) gesturePatch.touch_mode = incoming.touch_mode;
+      if (incoming.single_finger_drag_mode !== undefined) {
+        gesturePatch.single_finger_drag_mode = incoming.single_finger_drag_mode;
+      }
+      if (incoming.double_tap_drag_mode !== undefined) {
+        gesturePatch.double_tap_drag_mode = incoming.double_tap_drag_mode;
+      }
+      if (incoming.auto_keyboard_on_input !== undefined) {
+        gesturePatch.auto_keyboard_on_input = incoming.auto_keyboard_on_input;
+      }
+      if (incoming.long_press_drag_enabled !== undefined) {
+        gesturePatch.long_press_drag_enabled = incoming.long_press_drag_enabled;
+      }
+      if (Object.keys(gesturePatch).length === 0) return;
+
+      const effectiveTs = nativeTs !== undefined && nativeTs > 0 ? nativeTs : Date.now();
+      remoteGestureUpdatedAtRef.current = Math.max(localTs, effectiveTs);
+      saveLocalRemoteGestureUpdatedAt(remoteGestureUpdatedAtRef.current);
+
+      setRemotePrefs((prev) => {
+        const next = sanitizeRemotePrefs({ ...prev, ...gesturePatch });
+        if (
+          prev.touch_mode === next.touch_mode &&
+          prev.single_finger_drag_mode === next.single_finger_drag_mode &&
+          prev.double_tap_drag_mode === next.double_tap_drag_mode &&
+          prev.auto_keyboard_on_input === next.auto_keyboard_on_input &&
+          prev.long_press_drag_enabled === next.long_press_drag_enabled
+        ) {
+          return prev;
+        }
+        saveRemotePrefs(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const pullNativeRemoteGesturePrefs = useCallback(
+    (options?: { forceApply?: boolean }) => {
+      const nativePrefs = readNativeRemoteGesturePrefs();
+      if (nativePrefs) {
+        mergeNativeRemoteGesturePrefs(nativePrefs, options);
+      }
+    },
+    [mergeNativeRemoteGesturePrefs]
+  );
+
+  const handleUpdateRemotePrefs = useCallback((patch: Partial<RemoteSessionPrefs>) => {
+    const touchesGesture =
+      patch.touch_mode !== undefined ||
+      patch.single_finger_drag_mode !== undefined ||
+      patch.double_tap_drag_mode !== undefined ||
+      patch.auto_keyboard_on_input !== undefined ||
+      patch.long_press_drag_enabled !== undefined;
+    const nowMs = Date.now();
+    setRemotePrefs((prev) => {
+      const next = sanitizeRemotePrefs({ ...prev, ...patch });
+      saveRemotePrefs(next);
+      if (touchesGesture) {
+        remoteGestureUpdatedAtRef.current = nowMs;
+        saveLocalRemoteGestureUpdatedAt(nowMs);
+        writeNativeRemoteGesturePrefs({
+          touch_mode: next.touch_mode,
+          single_finger_drag_mode: next.single_finger_drag_mode,
+          double_tap_drag_mode: next.double_tap_drag_mode,
+          auto_keyboard_on_input: next.auto_keyboard_on_input,
+          long_press_drag_enabled: next.long_press_drag_enabled,
+          updated_at_ms: nowMs,
+        });
+      }
+      return next;
+    });
+  }, []);
+
+  // Sync native Android remote gesture prefs on app boot
+  useEffect(() => {
+    pullNativeRemoteGesturePrefs();
+  }, [pullNativeRemoteGesturePrefs]);
 
   const handleToggleDoneBannerCollapse = useCallback(
     (entityId: string, bannerKey: string, collapsed: boolean) => {
@@ -477,11 +719,18 @@ export function App() {
         }
         if (!alive) return;
         const isNarrowInit = typeof window !== "undefined" && window.innerWidth < 1024;
-        setConnection(conn);
-        setPersonalization({
+        const rawResolvedTitles = stored.personalization.resolved_titles || {};
+        const sanitizedResolvedTitles = sanitizeResolvedTitles(rawResolvedTitles);
+        const nextPersonalization: UiPersonalization = {
           ...stored.personalization,
+          resolved_titles: sanitizedResolvedTitles,
           show_right_drawer: isNarrowInit ? false : stored.personalization.show_right_drawer,
-        });
+        };
+        setConnection(conn);
+        setPersonalization(nextPersonalization);
+        if (Object.keys(sanitizedResolvedTitles).length !== Object.keys(rawResolvedTitles).length) {
+          void saveStoredState({ connection: conn, personalization: nextPersonalization });
+        }
       } catch {
         // fallback cleanly to defaults rather than hanging on boot
       } finally {
@@ -1020,6 +1269,7 @@ export function App() {
           entity_aliases: { ...(remote.entity_aliases || {}), ...cur.entity_aliases },
           entity_avatars: { ...safeRemoteAvatars, ...sanitizeAvatarMap(cur.entity_avatars) },
           entity_notify_modes: { ...(remote.entity_notify_modes || {}), ...cur.entity_notify_modes },
+          resolved_titles: sanitizeResolvedTitles(cur.resolved_titles),
           pinned_entities: Array.from(new Set([...(remote.pinned_entities || []), ...cur.pinned_entities])),
           my_contact_ids: Array.from(new Set([...(remote.my_contact_ids || []), ...cur.my_contact_ids])),
           removed_contact_ids: Array.from(new Set([...(remote.removed_contact_ids || []), ...cur.removed_contact_ids])),
@@ -1040,6 +1290,7 @@ export function App() {
             remote.entity_notify_modes && typeof remote.entity_notify_modes === "object"
               ? remote.entity_notify_modes
               : {},
+          resolved_titles: sanitizeResolvedTitles(cur.resolved_titles),
           pinned_entities: Array.isArray(remote.pinned_entities) ? remote.pinned_entities : [],
           my_contact_ids: Array.isArray(remote.my_contact_ids) ? remote.my_contact_ids : [],
           removed_contact_ids: Array.isArray(remote.removed_contact_ids) ? remote.removed_contact_ids : [],
@@ -1127,16 +1378,57 @@ export function App() {
             setProfileSyncStatus("local_only");
           }
           if (dir.length > 0) {
+            const rawPrevResolved = personalizationRef.current.resolved_titles || {};
+            const nextResolved = sanitizeResolvedTitles(rawPrevResolved);
+            let resolvedChanged =
+              Object.keys(nextResolved).length !== Object.keys(rawPrevResolved).length;
+
+            for (const item of dir) {
+              const convId =
+                item.conversation_id || parseEntityCoordinates(item).conversation_id;
+              const incomingTitle = (item.title || "").trim();
+              if (
+                item.entity_id.startsWith("conv:") &&
+                incomingTitle &&
+                !isGenericOrRawTitle(incomingTitle, convId) &&
+                nextResolved[item.entity_id] !== incomingTitle
+              ) {
+                nextResolved[item.entity_id] = incomingTitle;
+                resolvedChanged = true;
+              }
+            }
+
             setEntities((prev) => {
-              const prevUnread = new Map(prev.map((e) => [e.entity_id, e.unread_count ?? 0]));
-              return dir.map((item) => ({
-                ...item,
-                unread_count:
-                  item.entity_id === TRANSFER_ENTITY_ID
-                    ? 0
-                    : item.unread_count ?? prevUnread.get(item.entity_id) ?? 0,
-              }));
+              const prevById = new Map(prev.map((e) => [e.entity_id, e]));
+              return dir.map((item) => {
+                const prevItem = prevById.get(item.entity_id);
+                const convId =
+                  item.conversation_id || parseEntityCoordinates(item).conversation_id;
+                const incomingTitle = (item.title || "").trim();
+                let finalTitle = item.title;
+                if (isGenericOrRawTitle(incomingTitle, convId)) {
+                  const prevTitle = (prevItem?.title || "").trim();
+                  const cachedTitle = nextResolved[item.entity_id]?.trim() || "";
+                  if (prevTitle && !isGenericOrRawTitle(prevTitle, convId)) {
+                    finalTitle = prevTitle;
+                  } else if (cachedTitle && !isGenericOrRawTitle(cachedTitle, convId)) {
+                    finalTitle = cachedTitle;
+                  }
+                }
+                return {
+                  ...item,
+                  title: finalTitle,
+                  unread_count:
+                    item.entity_id === TRANSFER_ENTITY_ID
+                      ? 0
+                      : item.unread_count ?? prevItem?.unread_count ?? 0,
+                };
+              });
             });
+
+            if (resolvedChanged) {
+              updatePersonalization({ resolved_titles: nextResolved }, { skipCloudSync: true });
+            }
             if (!selectedEntityRef.current && dir[0]) {
               setSelectedEntityId(dir[0].entity_id);
             }
@@ -1154,7 +1446,7 @@ export function App() {
       }
       return task;
     },
-    [applyRemoteProfile]
+    [applyRemoteProfile, updatePersonalization]
   );
 
   const cacheResolvedTitleFromMessage = useCallback(
@@ -1164,11 +1456,17 @@ export function App() {
         msg.origin_kind === "human_owner" || msg.from_peer === connectionRef.current.owner_peer_id;
       if (isSelf) return;
       const candidate = msg.sender_display?.title?.trim();
-      if (!candidate || candidate === "主人" || looksLikeRawConversationId(candidate)) return;
+      const entityConvId = parseEntityCoordinates({ entity_id: eid }).conversation_id;
+      if (!candidate || isGenericOrRawTitle(candidate, entityConvId)) return;
       const prev = personalizationRef.current.resolved_titles?.[eid];
       if (prev !== candidate) {
         updatePersonalization(
-          { resolved_titles: { ...personalizationRef.current.resolved_titles, [eid]: candidate } },
+          {
+            resolved_titles: sanitizeResolvedTitles({
+              ...personalizationRef.current.resolved_titles,
+              [eid]: candidate,
+            }),
+          },
           { skipCloudSync: true }
         );
       }
@@ -1556,6 +1854,20 @@ export function App() {
               machine_id: msg.sender_display?.machine_id || msg.from_machine,
               host: msg.sender_display?.host,
             });
+            const rawSenderTitle = msg.sender_display?.title?.trim() || "";
+            const safeDynamicTitle =
+              rawSenderTitle && !isGenericOrRawTitle(rawSenderTitle, coords.conversation_id)
+                ? rawSenderTitle
+                : getFriendlyDisplayTitle(
+                    {
+                      entity_id: eid,
+                      title: rawSenderTitle || eid,
+                      conversation_id: coords.conversation_id,
+                      machine_id: coords.machine_id,
+                      host: coords.host,
+                    },
+                    personalizationRef.current
+                  );
             return [
               {
                 entity_id: eid,
@@ -1564,7 +1876,7 @@ export function App() {
                     ? "文件传输助手"
                     : eid === "owner:inbox"
                       ? "主人通知收件箱"
-                      : msg.sender_display?.title || eid,
+                      : safeDynamicTitle,
                 kind:
                   eid === TRANSFER_ENTITY_ID
                     ? "transfer"
@@ -1611,10 +1923,30 @@ export function App() {
           personalizationRef.current.global_notify_mode !== "dnd" &&
           notifyMode === "notify"
         ) {
-          const title =
-            personalizationRef.current.entity_aliases?.[eid] ||
-            msg.sender_display?.title ||
-            msg.from_peer;
+          const existingEntity = entitiesRef.current.find((e) => e.entity_id === eid);
+          const coords = parseEntityCoordinates({
+            entity_id: eid,
+            machine_id:
+              existingEntity?.machine_id || msg.sender_display?.machine_id || msg.from_machine,
+            host: existingEntity?.host || msg.sender_display?.host,
+            conversation_id: existingEntity?.conversation_id,
+          });
+          const rawSenderTitle = msg.sender_display?.title?.trim() || "";
+          const preferredTitle =
+            rawSenderTitle && !isGenericOrRawTitle(rawSenderTitle, coords.conversation_id)
+              ? rawSenderTitle
+              : existingEntity?.title || msg.from_peer || eid;
+          const title = getFriendlyDisplayTitle(
+            {
+              entity_id: eid,
+              title: preferredTitle,
+              alias: existingEntity?.alias,
+              conversation_id: coords.conversation_id,
+              machine_id: coords.machine_id,
+              host: coords.host,
+            },
+            personalizationRef.current
+          );
           const bodyText = personalizationRef.current.show_notif_preview
             ? msg.body || "收到一条新附件消息"
             : "收到一条新消息";
@@ -1763,11 +2095,21 @@ export function App() {
         }
       } else if (ev.type === "ime_changed" && ev.data) {
         const d = ev.data as { visible?: boolean };
-        if (d.visible) {
+        const visible = Boolean(d.visible);
+        setImeVisible(visible);
+        if (visible) {
           setImeNonce((n) => n + 1);
+        }
+      } else if (ev.type === "remote_gesture_prefs_changed") {
+        const parsed = parseNativeRemoteGesturePrefsPayload(ev.data);
+        if (parsed) {
+          mergeNativeRemoteGesturePrefs(parsed, { forceApply: true });
+        } else {
+          pullNativeRemoteGesturePrefs({ forceApply: true });
         }
       } else if (ev.type === "app_resumed") {
         setAppResumeNonce((n) => n + 1);
+        pullNativeRemoteGesturePrefs();
         triggerSilentUpdateCheckIfDue(120_000);
         if (connectedRef.current) {
           const curEid = selectedEntityRef.current;
@@ -1836,6 +2178,8 @@ export function App() {
     updatePersonalization,
     handleSaveConnection,
     isActivelyViewingEntity,
+    mergeNativeRemoteGesturePrefs,
+    pullNativeRemoteGesturePrefs,
     triggerSilentUpdateCheckIfDue,
     handleSyncDiagnosticLogs,
   ]);
@@ -1940,9 +2284,10 @@ export function App() {
     notifyActiveEntityToNative(viewingChat && selectedEntityId ? selectedEntityId : "");
   }, [activeTab, mobileInChat, selectedEntityId]);
 
-  // Refresh remote control device cards whenever entering the Devices tab
+  // Refresh remote control device cards & sync native gesture prefs whenever entering the Devices tab
   useEffect(() => {
     if (activeTab !== "devices") return;
+    pullNativeRemoteGesturePrefs();
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
     let alive = true;
@@ -1954,7 +2299,7 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, [activeTab, connected]);
+  }, [activeTab, connected, pullNativeRemoteGesturePrefs]);
 
   const handleLaunchRemoteDesktop = useCallback(
     async (
@@ -2058,6 +2403,41 @@ export function App() {
         const primaryW = primaryDisp?.width || 2560;
         const primaryH = primaryDisp?.height || 1600;
 
+        // Reconcile once with native Android gesture prefs right before launch so drawer edits never roll back
+        let launchPrefs = prefs;
+        const latestNativeGesture = readNativeRemoteGesturePrefs();
+        if (latestNativeGesture) {
+          const nativeTs =
+            typeof latestNativeGesture.updated_at_ms === "number" &&
+            Number.isFinite(latestNativeGesture.updated_at_ms)
+              ? Math.round(latestNativeGesture.updated_at_ms)
+              : undefined;
+          if (
+            (nativeTs !== undefined && nativeTs > 0 && nativeTs >= remoteGestureUpdatedAtRef.current) ||
+            (nativeTs === undefined && remoteGestureUpdatedAtRef.current === 0)
+          ) {
+            launchPrefs = sanitizeRemotePrefs({
+              ...prefs,
+              ...(latestNativeGesture.touch_mode !== undefined
+                ? { touch_mode: latestNativeGesture.touch_mode }
+                : {}),
+              ...(latestNativeGesture.single_finger_drag_mode !== undefined
+                ? { single_finger_drag_mode: latestNativeGesture.single_finger_drag_mode }
+                : {}),
+              ...(latestNativeGesture.double_tap_drag_mode !== undefined
+                ? { double_tap_drag_mode: latestNativeGesture.double_tap_drag_mode }
+                : {}),
+              ...(latestNativeGesture.auto_keyboard_on_input !== undefined
+                ? { auto_keyboard_on_input: latestNativeGesture.auto_keyboard_on_input }
+                : {}),
+              ...(latestNativeGesture.long_press_drag_enabled !== undefined
+                ? { long_press_drag_enabled: latestNativeGesture.long_press_drag_enabled }
+                : {}),
+            });
+            mergeNativeRemoteGesturePrefs(latestNativeGesture);
+          }
+        }
+
         const launchRes = launchAndroidRemoteSession({
           device_id: device.device_id,
           device_name: prepared.host_name || device.name,
@@ -2067,20 +2447,25 @@ export function App() {
           session_id: prepared.session_id,
           ticket: prepared.ticket,
           transport: effectiveTransport,
-          display_mode: prepared.display_mode || prefs.display_mode,
+          display_mode: prepared.display_mode || launchPrefs.display_mode,
           width: prepared.width || reqWidth,
           height: prepared.height || reqHeight,
           primary_width: primaryW,
           primary_height: primaryH,
-          fps: prepared.fps || prefs.fps,
+          fps: prepared.fps || launchPrefs.fps,
           bitrate_kbps: prepared.bitrate_kbps || bitrateKbps,
-          prefer_hevc: prefs.prefer_hevc,
-          audio_enabled: prefs.audio_enabled,
-          view_only: override?.viewOnly ?? prefs.view_only,
-          touch_mode: prefs.touch_mode,
-          virtual_mouse_enabled: prefs.virtual_mouse_enabled,
-          clipboard_auto_sync: prefs.clipboard_auto_sync,
-          rail_dock: prefs.rail_dock,
+          prefer_hevc: launchPrefs.prefer_hevc,
+          audio_enabled: launchPrefs.audio_enabled,
+          view_only: override?.viewOnly ?? launchPrefs.view_only,
+          touch_mode: launchPrefs.touch_mode,
+          single_finger_drag_mode: launchPrefs.single_finger_drag_mode,
+          double_tap_drag_mode: launchPrefs.double_tap_drag_mode,
+          auto_keyboard_on_input: launchPrefs.auto_keyboard_on_input,
+          long_press_drag_enabled: launchPrefs.long_press_drag_enabled,
+          gesture_prefs_updated_at_ms: remoteGestureUpdatedAtRef.current,
+          virtual_mouse_enabled: launchPrefs.virtual_mouse_enabled,
+          clipboard_auto_sync: launchPrefs.clipboard_auto_sync,
+          rail_dock: launchPrefs.rail_dock,
           relay_host: relayEp?.host || "",
           relay_port: relayEp?.https_port || 443,
           relay_sni: relayEp?.sni || "catremote-v1.internal",
@@ -2103,7 +2488,7 @@ export function App() {
         setRemoteBusy(false);
       }
     },
-    []
+    [mergeNativeRemoteGesturePrefs]
   );
 
   const handleStopRemoteSession = useCallback(async (_device: RemoteDeviceCard) => {
@@ -2220,6 +2605,11 @@ export function App() {
       unscaled.clear();
       cache.clear();
       origCache.clear();
+      for (const list of Object.values(pendingUploadsByEntityRef.current)) {
+        for (const item of list) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+      }
     };
   }, []);
 
@@ -2435,8 +2825,8 @@ export function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : "消息发送失败，请检查网络连接";
         setSendErrorByEntity((prev) => ({ ...prev, [entityId]: `发送失败：${msg}` }));
-        if (recoverOnError && mergedBody) {
-          setRecoveredDraft({ entityId, text: mergedBody, seq: Date.now() });
+        if (recoverOnError) {
+          restoreBurstItemsToDraft(entityId, items);
         }
         if (!recoverOnError) {
           throw err;
@@ -2448,7 +2838,7 @@ export function App() {
         }));
       }
     },
-    [loadMessagesForEntity, updatePersonalization]
+    [loadMessagesForEntity, restoreBurstItemsToDraft, updatePersonalization]
   );
 
   const handleFlushBurstQueue = useCallback(
@@ -2494,17 +2884,9 @@ export function App() {
         delete copy[eid];
         return copy;
       });
-      const mergedText = curQ.items
-        .map((it) => it.body.trim())
-        .filter(Boolean)
-        .join("\n");
-      if (mergedText) {
-        handleUpdateDraft(eid, (existing) =>
-          existing.trim() ? `${mergedText}\n${existing}` : mergedText
-        );
-      }
+      restoreBurstItemsToDraft(eid, curQ.items);
     },
-    [handleUpdateDraft]
+    [restoreBurstItemsToDraft]
   );
 
   const handleDisableBurstAndFlush = useCallback(
@@ -2533,7 +2915,8 @@ export function App() {
         const existingQueue = burstQueuesRef.current.get(eid);
         if (existingQueue && existingQueue.items.length > 0) {
           if (existingQueue.timer !== null) window.clearTimeout(existingQueue.timer);
-          const flushed = [...existingQueue.items, payload];
+          const queuedPrefix = [...existingQueue.items];
+          const flushed = [...queuedPrefix, payload];
           burstQueuesRef.current.delete(eid);
           setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
           setQueuedBurstDeadlineByEntity((prev) => {
@@ -2548,7 +2931,12 @@ export function App() {
             delete copy[eid];
             return copy;
           });
-          await dispatchSendBatch(eid, flushed, false);
+          try {
+            await dispatchSendBatch(eid, flushed, false);
+          } catch (err) {
+            restoreBurstItemsToDraft(eid, queuedPrefix);
+            throw err;
+          }
         } else {
           await dispatchSendBatch(eid, [payload], false);
         }
@@ -2591,7 +2979,7 @@ export function App() {
       }, mergeMs);
       burstQueuesRef.current.set(eid, q);
     },
-    [dispatchSendBatch]
+    [dispatchSendBatch, restoreBurstItemsToDraft]
   );
 
   const buildFileUrl = useCallback(
@@ -2732,6 +3120,20 @@ export function App() {
           host: fallbackRef?.host,
           conversation_id: fallbackRef?.conversation_id,
         });
+        const rawFallbackTitle = fallbackRef?.title?.trim() || "";
+        const safeFallbackTitle =
+          rawFallbackTitle && !isGenericOrRawTitle(rawFallbackTitle, coords.conversation_id)
+            ? rawFallbackTitle
+            : getFriendlyDisplayTitle(
+                {
+                  entity_id: targetEid,
+                  title: rawFallbackTitle || targetEid,
+                  conversation_id: coords.conversation_id,
+                  machine_id: coords.machine_id,
+                  host: coords.host,
+                },
+                personalizationRef.current
+              );
         const fallbackEntity: DirectoryEntity = {
           entity_id: targetEid,
           title:
@@ -2739,7 +3141,7 @@ export function App() {
               ? "文件传输助手"
               : targetEid === "owner:inbox"
                 ? "主人通知收件箱"
-                : fallbackRef?.title || targetEid,
+                : safeFallbackTitle,
           kind:
             targetEid === TRANSFER_ENTITY_ID
               ? "transfer"
@@ -2792,8 +3194,145 @@ export function App() {
     []
   );
 
-  const handleClearSendError = useCallback(() => {
-    const eid = selectedEntityRef.current;
+  // Lifted composer attachment upload & ObjectURL lifecycle (survives tab switches / ChatView unmount)
+  const handleQueueUploadFiles = useCallback(
+    async (
+      targetEntityId: string,
+      files: File[],
+      options?: { scope?: "uploads" | "transfer" }
+    ): Promise<void> => {
+      if (!targetEntityId || files.length === 0) return;
+      setUploadingCountByEntity((prev) => ({
+        ...prev,
+        [targetEntityId]: (prev[targetEntityId] || 0) + 1,
+      }));
+      try {
+        for (const file of files) {
+          const res = await handleUploadFile(file, file.name, options);
+          if (!appMountedRef.current) return;
+          const isPreviewableImage =
+            (file.type.toLowerCase().startsWith("image/") &&
+              !file.type.toLowerCase().includes("svg")) ||
+            /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(res.name || file.name || "");
+          const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
+          const item: PendingUpload = {
+            id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            name: res.name || file.name,
+            bytes: res.bytes || file.size,
+            file_id: res.file_id,
+            mime_type: res.mime_type || file.type,
+            previewUrl,
+          };
+          setPendingUploadsByEntity((prev) => ({
+            ...prev,
+            [targetEntityId]: [...(prev[targetEntityId] || []), item],
+          }));
+        }
+      } catch (err) {
+        if (appMountedRef.current) {
+          const msg = err instanceof Error ? err.message : "附件上传失败";
+          setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: msg }));
+        }
+        throw err;
+      } finally {
+        if (appMountedRef.current) {
+          setUploadingCountByEntity((prev) => {
+            const next = Math.max(0, (prev[targetEntityId] || 1) - 1);
+            if (next === 0) {
+              const copy = { ...prev };
+              delete copy[targetEntityId];
+              return copy;
+            }
+            return { ...prev, [targetEntityId]: next };
+          });
+        }
+      }
+    },
+    [handleUploadFile]
+  );
+
+  const handleRemovePendingUpload = useCallback((targetEntityId: string, uploadId: string) => {
+    const target = (pendingUploadsByEntityRef.current[targetEntityId] || []).find(
+      (u) => u.id === uploadId
+    );
+    if (target?.previewUrl) {
+      URL.revokeObjectURL(target.previewUrl);
+    }
+    setPendingUploadsByEntity((prev) => {
+      const list = prev[targetEntityId] || [];
+      const remaining = list.filter((u) => u.id !== uploadId);
+      if (remaining.length === 0) {
+        if (!(targetEntityId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[targetEntityId];
+        return copy;
+      }
+      return { ...prev, [targetEntityId]: remaining };
+    });
+  }, []);
+
+  const handleConsumePendingUploads = useCallback((targetEntityId: string, uploadIds: string[]) => {
+    if (!targetEntityId || uploadIds.length === 0) return;
+    const idSet = new Set(uploadIds);
+    const currentList = pendingUploadsByEntityRef.current[targetEntityId] || [];
+    for (const item of currentList) {
+      if (idSet.has(item.id) && item.previewUrl) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    }
+    setPendingUploadsByEntity((prev) => {
+      const list = prev[targetEntityId] || [];
+      const remaining = list.filter((u) => !idSet.has(u.id));
+      if (remaining.length === list.length) return prev;
+      if (remaining.length === 0) {
+        const copy = { ...prev };
+        delete copy[targetEntityId];
+        return copy;
+      }
+      return { ...prev, [targetEntityId]: remaining };
+    });
+  }, []);
+
+  const handleUpdateMentions = useCallback(
+    (targetEntityId: string, updater: (prev: SelectedMention[]) => SelectedMention[]) => {
+      if (!targetEntityId) return;
+      setMentionsByEntity((prev) => {
+        const cur = prev[targetEntityId] || [];
+        const nextList = updater(cur);
+        if (nextList === cur) return prev;
+        if (nextList.length === 0) {
+          if (!(targetEntityId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetEntityId];
+          return copy;
+        }
+        return { ...prev, [targetEntityId]: nextList };
+      });
+    },
+    []
+  );
+
+  const handleUpdateContextRefs = useCallback(
+    (targetEntityId: string, updater: (prev: ContextReference[]) => ContextReference[]) => {
+      if (!targetEntityId) return;
+      setContextRefsByEntity((prev) => {
+        const cur = prev[targetEntityId] || [];
+        const nextList = updater(cur);
+        if (nextList === cur) return prev;
+        if (nextList.length === 0) {
+          if (!(targetEntityId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetEntityId];
+          return copy;
+        }
+        return { ...prev, [targetEntityId]: nextList };
+      });
+    },
+    []
+  );
+
+  const handleClearSendError = useCallback((targetEid?: string) => {
+    const eid = targetEid || selectedEntityRef.current;
     if (eid) {
       setSendErrorByEntity((prev) => ({ ...prev, [eid]: null }));
     }
@@ -2838,7 +3377,7 @@ export function App() {
   const isChatMode = activeTab === "messages" || activeTab === "boards";
 
   const selectedDisplayTitle = selectedEntity
-    ? getDisplayTitle(selectedEntity, personalization)
+    ? getFriendlyDisplayTitle(selectedEntity, personalization)
     : "";
 
   const isSelectedSending = selectedEntityId
@@ -2855,8 +3394,25 @@ export function App() {
     return null;
   }, [personalization.entity_wallpapers, safePageWallpapers.chat, selectedEntityId]);
 
+  // Lock root window scroll at (0,0) so mobile upward swipes on fixed chrome never reveal dark WebView backdrop
+  useEffect(() => {
+    const resetRootScroll = () => {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (document.documentElement.scrollTop !== 0) {
+        document.documentElement.scrollTop = 0;
+      }
+      if (document.body.scrollTop !== 0) {
+        document.body.scrollTop = 0;
+      }
+    };
+    window.addEventListener("scroll", resetRootScroll, { passive: true });
+    return () => window.removeEventListener("scroll", resetRootScroll);
+  }, []);
+
   return (
-    <div className={`relative w-full h-full flex flex-col overflow-hidden ${wallpaperClass}`}>
+    <div className={`relative w-full h-full flex flex-col overflow-hidden overscroll-none ${wallpaperClass}`}>
       {/* Full-Bleed Edge-to-Edge Custom / Per-Page Wallpaper Layer */}
       {activeRouteBackdropWallpaper && (
         <div
@@ -2906,7 +3462,7 @@ export function App() {
             unreadMessages={unreadMessages}
             unreadBoards={unreadBoards}
             hasUpdateAvailable={updateCheckResult?.status === "available"}
-            hideMobileBar={isChatMode && mobileInChat}
+            hideMobileBar={(isChatMode && mobileInChat) || imeVisible}
             onSelect={(tab) => {
               setActiveTab(tab);
               setMobileInChat(false);
@@ -2915,7 +3471,7 @@ export function App() {
 
           {isChatMode && (
             <>
-              <div className={`${mobileInChat ? "hidden md:flex" : "flex"} w-full md:w-auto min-h-0`}>
+              <div className={`${mobileInChat ? "hidden md:flex" : "flex"} w-full md:w-auto h-full min-h-0 overflow-hidden`}>
                 <ConversationList
                   entities={entities}
                   selectedEntityId={selectedEntityId}
@@ -2924,6 +3480,10 @@ export function App() {
                   chattedEntityIds={chattedEntityIds}
                   presenceByEntity={presenceByEntity}
                   draftByEntity={draftByEntity}
+                  pendingUploadsByEntity={pendingUploadsByEntity}
+                  replyTargetByEntity={replyTargetByEntity}
+                  mentionsByEntity={mentionsByEntity}
+                  contextRefsByEntity={contextRefsByEntity}
                   defaultFilter={activeTab === "boards" ? "board" : "all"}
                   connected={connected}
                   inAssistantView={inAssistantView}
@@ -2985,15 +3545,26 @@ export function App() {
                     if (selectedEntityId) handleDisableBurstAndFlush(selectedEntityId);
                   }}
                   mobileVisibleKey={`${activeTab}:${mobileInChat ? 1 : 0}:${selectedEntityId || ""}`}
+                  isActiveChatVisible={isChatMode && (!isNarrowViewport || mobileInChat)}
                   imeNonce={imeNonce}
                   appResumeNonce={appResumeNonce}
+                  uploadsByEntity={pendingUploadsByEntity}
+                  uploadingCountByEntity={uploadingCountByEntity}
+                  replyTargetByEntity={replyTargetByEntity}
+                  mentionsByEntity={mentionsByEntity}
+                  contextRefsByEntity={contextRefsByEntity}
+                  onQueueUploadFiles={handleQueueUploadFiles}
+                  onRemovePendingUpload={handleRemovePendingUpload}
+                  onConsumePendingUploads={handleConsumePendingUploads}
+                  onSetReplyTarget={handleSetReplyTarget}
+                  onUpdateMentions={handleUpdateMentions}
+                  onUpdateContextRefs={handleUpdateContextRefs}
                   presence={selectedEntityId ? presenceByEntity[selectedEntityId] || null : null}
                   customStickers={personalization.custom_stickers || []}
                   loadingMore={loadingMore}
                   hasMoreHistory={selectedEntityId ? Boolean(hasMoreByEntity[selectedEntityId]) : false}
                   sending={isSelectedSending}
                   sendError={selectedEntityId ? sendErrorByEntity[selectedEntityId] || null : null}
-                  recoveredDraft={recoveredDraft}
                   draftByEntity={draftByEntity}
                   onUpdateDraft={handleUpdateDraft}
                   collapsedDoneBanners={collapsedDoneBanners}
@@ -3163,6 +3734,8 @@ export function App() {
               remoteBusy={remoteBusy}
               remoteError={remoteError}
               selectedDeviceId={selectedRemoteDeviceId}
+              remotePrefs={remotePrefs}
+              onChangeRemotePrefs={handleUpdateRemotePrefs}
               onSelectDevice={(nextId) => {
                 setSelectedRemoteDeviceId(nextId);
                 setRemoteError(null);
@@ -3248,7 +3821,7 @@ export function App() {
         aria-hidden="true"
         className="md:hidden fixed top-0 left-0 right-0 z-40 pointer-events-none"
         style={{
-          height: "var(--catlink-safe-top, env(safe-area-inset-top, 0px))",
+          height: "var(--safe-top, 0px)",
           background:
             "linear-gradient(180deg, rgba(var(--surface-rgb), 0.78) 0%, rgba(var(--surface-rgb), 0.35) 75%, rgba(var(--surface-rgb), 0) 100%)",
           backdropFilter: "blur(10px)",

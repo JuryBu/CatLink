@@ -7,11 +7,15 @@ import android.os.Handler
 import android.os.Looper
 import io.github.jurybu.catlink.CatLinkDiagLogger
 import io.github.jurybu.catlink.RelayPushService
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -35,11 +39,25 @@ class RemoteClipboardBridge(
         val createdSessionId: String? = null,
     )
 
+    data class InputFocusResult(
+        val editable: Boolean?,
+        val cursorKind: String?,
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    // Dedicated lightweight probe client sharing the same Dispatcher and ConnectionPool
+    // Sized for Bridge 90s idle cold-restart and 5G TCP 443 round-trip latency
+    private val fastProbeHttp = http.newBuilder()
+        .connectTimeout(600, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .writeTimeout(600, TimeUnit.MILLISECONDS)
+        .callTimeout(2200, TimeUnit.MILLISECONDS)
         .build()
 
     @Volatile
@@ -386,6 +404,60 @@ class RemoteClipboardBridge(
         }
     }
 
+    /**
+     * Non-blocking lightweight query to the local Bridge endpoint (which transparently routes
+     * over LAN or 5G 443) asking whether the remote Windows foreground focus is an editable text input.
+     *
+     * Timeouts (connect=600ms, read=1500ms, call=2200ms); invalid/placeholder host_id, network
+     * failures, or legacy Bridge 400/404/unsupported responses silently deliver (null, null).
+     */
+    fun queryInputFocus(
+        hostId: String,
+        callback: (editable: Boolean?, cursorKind: String?) -> Unit,
+    ) {
+        val base = localBaseUrl()
+        val token = authTokenProvider().trim()
+        val effectiveHostId = hostId.trim()
+        if (base == null || token.isEmpty() || !isValidTargetHostId(effectiveHostId)) {
+            callback(null, null)
+            return
+        }
+        try {
+            val payload = JSONObject()
+                .put("host_id", effectiveHostId)
+                .put("action", "query_input_focus")
+                .toString()
+            val req = Request.Builder()
+                .url("$base/api/v1/remote/signal")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            fastProbeHttp.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    callback(null, null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            callback(null, null)
+                            return
+                        }
+                        val raw = try {
+                            resp.body?.string().orEmpty()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        val parsed = parseInputFocusResponse(raw)
+                        callback(parsed.editable, parsed.cursorKind)
+                    }
+                }
+            })
+        } catch (_: Exception) {
+            callback(null, null)
+        }
+    }
+
     fun shutdown() {
         try {
             http.dispatcher.cancelAll()
@@ -403,5 +475,76 @@ class RemoteClipboardBridge(
             sb.append(String.format("%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
+    }
+
+    companion object {
+        /**
+         * Validates that a target host ID refers to a real remote PC rather than an empty string
+         * or local placeholder ("dev_local"). Prevents accidentally querying with the phone's ID.
+         */
+        fun isValidTargetHostId(hostId: String?): Boolean {
+            val trimmed = hostId?.trim().orEmpty()
+            return trimmed.isNotEmpty() && !trimmed.equals("dev_local", ignoreCase = true)
+        }
+
+        /**
+         * Pure parser for `/api/v1/remote/signal` (`query_input_focus`) JSON responses.
+         * Supports both `{ok, data: {editable, cursor_kind}}` and flat `{editable, cursor_kind}` envelopes.
+         * Returns `(null, null)` for unsupported/error payloads.
+         */
+        fun parseInputFocusResponse(rawJson: String): InputFocusResult {
+            if (rawJson.isBlank()) return InputFocusResult(null, null)
+            return try {
+                val root = JSONObject(rawJson)
+                if (root.has("ok") && !root.optBoolean("ok", true)) {
+                    return InputFocusResult(null, null)
+                }
+                val data = root.optJSONObject("data") ?: root
+                if (data.has("supported") && !data.optBoolean("supported", true)) {
+                    return InputFocusResult(null, null)
+                }
+                val target = data.optJSONObject("result") ?: data
+
+                val cursorKind = listOf("cursor_kind", "cursorKind", "cursor")
+                    .firstNotNullOfOrNull { key ->
+                        if (target.has(key) && !target.isNull(key)) {
+                            target.optString(key, "").trim().takeIf { it.isNotEmpty() }
+                        } else {
+                            null
+                        }
+                    }
+
+                val explicitEditable: Boolean? = listOf("editable", "is_editable", "focused_editable", "input_focus")
+                    .firstNotNullOfOrNull { key ->
+                        if (target.has(key) && !target.isNull(key)) {
+                            val rawVal = target.opt(key)
+                            when (rawVal) {
+                                is Boolean -> rawVal
+                                is Number -> rawVal.toInt() != 0
+                                is String -> when (rawVal.trim().lowercase()) {
+                                    "true", "1", "yes" -> true
+                                    "false", "0", "no" -> false
+                                    else -> null
+                                }
+                                else -> null
+                            }
+                        } else {
+                            null
+                        }
+                    }
+
+                val inferredEditable = explicitEditable ?: when {
+                    cursorKind == null -> null
+                    cursorKind.equals("ibeam", ignoreCase = true) ||
+                        cursorKind.equals("i-beam", ignoreCase = true) ||
+                        cursorKind.equals("text", ignoreCase = true) -> true
+                    else -> null
+                }
+
+                InputFocusResult(editable = inferredEditable, cursorKind = cursorKind)
+            } catch (_: Exception) {
+                InputFocusResult(null, null)
+            }
+        }
     }
 }

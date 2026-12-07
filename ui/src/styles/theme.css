@@ -123,11 +123,14 @@
 html,
 body,
 #root {
+  position: fixed;
+  inset: 0;
   margin: 0;
   padding: 0;
   width: 100%;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   font-size: calc(14px * var(--font-scale));
   font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
   color: var(--text-primary);
@@ -204,6 +207,7 @@ body,
 /* Soft feathering masks so scrolled text gracefully fades before reaching floating pills & system status bar */
 @media (max-width: 767px) {
   .catlink-mobile-list-fade {
+    overscroll-behavior-y: contain;
     -webkit-mask-image: linear-gradient(
       to bottom,
       #000 0%,
@@ -219,6 +223,7 @@ body,
   }
 
   .catlink-mobile-page-fade {
+    overscroll-behavior-y: contain;
     -webkit-mask-image: linear-gradient(
       to bottom,
       transparent 0px,
@@ -239,6 +244,7 @@ body,
 }
 
 .catlink-chat-scroll-fade {
+  overscroll-behavior-y: contain;
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0px,
@@ -374,6 +380,21 @@ body,
 .catlink-scroll-x::-webkit-scrollbar-track {
   background: rgba(148, 163, 184, 0.12);
   border-radius: 999px;
+}
+
+/* Custom-scrollbar horizontal container: hide native thin scrollbar so HorizontalScrollShell renders one high-hit-target slider */
+.catlink-scroll-x-custom {
+  touch-action: pan-x pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.catlink-scroll-x-custom::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 /* Soft frosted-glass range sliders matching Theme D */

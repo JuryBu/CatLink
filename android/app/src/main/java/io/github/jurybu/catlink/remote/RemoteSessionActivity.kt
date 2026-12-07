@@ -56,6 +56,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
     private lateinit var spec: RemoteSessionConfig.SessionLaunchSpec
     private lateinit var store: RelayConfigStore
+    private lateinit var gesturePrefs: RemoteGesturePrefs
     private lateinit var cryptoProvider: RemoteCryptoProvider
     private lateinit var clipboardBridge: RemoteClipboardBridge
     private val tunnelProxy = RemoteTunnelProxy()
@@ -84,12 +85,16 @@ class RemoteSessionActivity : ComponentActivity() {
     private var navSide = RemoteAntiMisclickLayout.SystemNavSide.NONE
     private var effectiveDeadZonePx = 0f
     private var navBottomInsetPx = 0
+    private var imeBottomInsetPx = 0
+    private var keyboardBottomMarginPx = 0
 
     // Interactive views
     private lateinit var rootLayout: FrameLayout
     private lateinit var videoStage: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var topHudRow: LinearLayout
     private lateinit var statusPill: TextView
+    private lateinit var zoomPill: TextView
     private lateinit var antiMisclickRail: RemoteAntiMisclickRail
     private lateinit var virtualMouseView: RemoteVirtualMouseView
     private lateinit var keyboardPanel: RemoteKeyboardPanel
@@ -97,26 +102,22 @@ class RemoteSessionActivity : ComponentActivity() {
     private var selectionBubble: LinearLayout? = null
 
     private var keyboardVisible = false
+    private var keyboardAutoOpened = false
+    private var userManuallyClosedImeWhileEditable = false
+    private var pendingInputFocusRunnable: Runnable? = null
+    private val inputFocusQuerySeq = AtomicLong(0L)
     private var lastSelectionAnchor = RemoteCoordinateMapper.ViewPoint(0f, 0f)
 
     // Touch & gesture state
     private lateinit var scaleDetector: ScaleGestureDetector
+    private lateinit var gestureLogic: RemoteGestureLogic
     private var scalePrevFocusX = 0f
     private var scalePrevFocusY = 0f
     private var touchSlopPx = 18f
     private var isMultiTouchGesture = false
-    private var twoFingerStartMidX = 0f
-    private var twoFingerStartMidY = 0f
-    private var twoFingerLastMidX = 0f
-    private var twoFingerLastMidY = 0f
-    private var twoFingerMoved = false
-    private var singleDownX = 0f
-    private var singleDownY = 0f
-    private var singleLastX = 0f
-    private var singleLastY = 0f
-    private var singleMoved = false
-    private var singleDragSelectActive = false
     private var longPressRunnable: Runnable? = null
+    private var rubberBandActive = false
+    private var oneXPanHintShown = false
 
     private val density by lazy { resources.displayMetrics.density }
     private fun dp(v: Float): Float = v * density
@@ -162,7 +163,8 @@ class RemoteSessionActivity : ComponentActivity() {
             finish()
             return
         }
-        spec = parsed
+        gesturePrefs = RemoteGesturePrefs(this)
+        spec = gesturePrefs.resolveAndPersistForLaunch(rawSpec, parsed)
         lanAutoFallbackAttempted.set(false)
         streamWidth = spec.width
         streamHeight = spec.height
@@ -175,6 +177,10 @@ class RemoteSessionActivity : ComponentActivity() {
             deviceId = CatLinkDiagLogger.resolveDeviceId(this),
         )
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop.toFloat().coerceAtLeast(dp(8f))
+        gestureLogic = RemoteGestureLogic(
+            touchSlopPx = touchSlopPx,
+            doubleTapSlopPx = dp(RemoteGestureLogic.DOUBLE_TAP_SLOP_DP),
+        )
 
         RelayPushService.registerRealtimeListener(realtimeEventListener)
         configureImmersiveHighRefreshWindow()
@@ -207,15 +213,19 @@ class RemoteSessionActivity : ComponentActivity() {
         }
         closeQualityDrawer()
         dismissSelectionBubble()
+        cancelPendingInputFocusProbe()
+        releaseActiveLeftDragIfNeeded()
+        userManuallyClosedImeWhileEditable = false
         setKeyboardPanelVisible(false)
-        virtualMouseView.resetInteractionState()
+        oneXPanHintShown = false
 
-        spec = parsed
+        spec = gesturePrefs.resolveAndPersistForLaunch(rawSpec, parsed)
         lanAutoFallbackAttempted.set(false)
         streamWidth = spec.width
         streamHeight = spec.height
         viewportTransform = RemoteCoordinateMapper.ViewportTransform()
         statusPill.text = "正在连接 ${spec.deviceName}..."
+        updateZoomPillText()
         virtualMouseView.visibility = if (spec.virtualMouseEnabled && !spec.viewOnly) View.VISIBLE else View.GONE
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
         applySurfaceGeometry()
@@ -307,7 +317,11 @@ class RemoteSessionActivity : ComponentActivity() {
             )
         )
 
-        // 2. Top lightweight telemetry/status pill (auto-fades subtle once connected)
+        // 2. Top lightweight telemetry/status pill + quick zoom preset chip (1.0x / 1.5x / 2.0x)
+        topHudRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         statusPill = TextView(this).apply {
             text = "正在连接 ${spec.deviceName}..."
             textSize = 11f
@@ -321,8 +335,29 @@ class RemoteSessionActivity : ComponentActivity() {
             setPadding(dpInt(12f), dpInt(4f), dpInt(12f), dpInt(4f))
             setOnClickListener { openQualityDrawer() }
         }
+        zoomPill = TextView(this).apply {
+            textSize = 11f
+            setPadding(dpInt(9f), dpInt(4f), dpInt(9f), dpInt(4f))
+            setOnClickListener {
+                val nextScale = when {
+                    viewportTransform.scale < 1.35f -> 1.5f
+                    viewportTransform.scale < 1.85f -> 2.0f
+                    else -> 1.0f
+                }
+                applyQuickZoom(nextScale)
+            }
+        }
+        updateZoomPillText()
+        topHudRow.addView(statusPill)
+        topHudRow.addView(
+            zoomPill,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dpInt(6f) }
+        )
         rootLayout.addView(
-            statusPill,
+            topHudRow,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -339,7 +374,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onLeftButton(down: Boolean, tipViewX: Float, tipViewY: Float) {
-                if (spec.viewOnly) return
+                if (spec.viewOnly && down) return
                 dismissSelectionBubble()
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
                 engine?.sendAbsoluteMousePosition(mapped)
@@ -397,7 +432,12 @@ class RemoteSessionActivity : ComponentActivity() {
 
             override fun onToggleKeyboard() {
                 if (!spec.viewOnly) {
-                    setKeyboardPanelVisible(!keyboardVisible)
+                    if (keyboardVisible) {
+                        setKeyboardPanelVisible(false, manualClose = true)
+                    } else {
+                        userManuallyClosedImeWhileEditable = false
+                        setKeyboardPanelVisible(true)
+                    }
                 } else {
                     showShortToast("当前为仅观看模式，可在操控面板解除")
                 }
@@ -447,7 +487,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 effectiveDock: RemoteAntiMisclickLayout.EffectiveRailDock,
             ) {
                 // Keep status pill legible while expanded TOP rail sits cleanly below it
-                statusPill.alpha = if (expanded && effectiveDock == RemoteAntiMisclickLayout.EffectiveRailDock.TOP) {
+                topHudRow.alpha = if (expanded && effectiveDock == RemoteAntiMisclickLayout.EffectiveRailDock.TOP) {
                     0.55f
                 } else if (engine?.isConnected() == true) {
                     0.72f
@@ -507,7 +547,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
 
             override fun onDismissPanel() {
-                setKeyboardPanelVisible(false)
+                setKeyboardPanelVisible(false, manualClose = true)
             }
         }).apply {
             visibility = View.GONE
@@ -523,40 +563,49 @@ class RemoteSessionActivity : ComponentActivity() {
 
         setContentView(rootLayout)
 
-        // Live WindowInsets listener: detect Android 3-button nav bar side & true pixel thickness
+        // Live WindowInsets listener: detect Android 3-button nav bar side, true pixel thickness, and soft IME height
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
-            val navBars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            val navBarsIgnoring = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val effectiveBottom = maxOf(navBottom, imeBottom)
             val isLand = resources.displayMetrics.widthPixels >= resources.displayMetrics.heightPixels
             val detected = RemoteAntiMisclickLayout.detectSystemNavSide(
-                navInsetLeftPx = navBars.left,
-                navInsetRightPx = navBars.right,
-                navInsetBottomPx = navBars.bottom,
+                navInsetLeftPx = navBarsIgnoring.left,
+                navInsetRightPx = navBarsIgnoring.right,
+                navInsetBottomPx = navBarsIgnoring.bottom,
                 isLandscape = isLand,
             )
             val rawSideInset = when (detected) {
-                RemoteAntiMisclickLayout.SystemNavSide.LEFT -> navBars.left.toFloat()
-                RemoteAntiMisclickLayout.SystemNavSide.RIGHT -> navBars.right.toFloat()
-                RemoteAntiMisclickLayout.SystemNavSide.BOTTOM -> navBars.bottom.toFloat()
+                RemoteAntiMisclickLayout.SystemNavSide.LEFT -> navBarsIgnoring.left.toFloat()
+                RemoteAntiMisclickLayout.SystemNavSide.RIGHT -> navBarsIgnoring.right.toFloat()
+                RemoteAntiMisclickLayout.SystemNavSide.BOTTOM -> navBarsIgnoring.bottom.toFloat()
                 RemoteAntiMisclickLayout.SystemNavSide.NONE -> 0f
             }
             val nextDeadZone = maxOf(dp(RemoteAntiMisclickLayout.NAV_DEAD_ZONE_DP.toFloat()), rawSideInset)
-            val changed = detected != navSide ||
+            val navLayoutChanged = detected != navSide ||
                 abs(nextDeadZone - effectiveDeadZonePx) > 1f ||
-                navBars.bottom != navBottomInsetPx ||
+                navBarsIgnoring.bottom != navBottomInsetPx ||
                 antiMisclickRail.childCount == 0
-            if (changed) {
+            val imeOrBottomChanged = imeBottom != imeBottomInsetPx ||
+                effectiveBottom != keyboardBottomMarginPx
+            if (navLayoutChanged || imeOrBottomChanged) {
                 navSide = detected
                 effectiveDeadZonePx = nextDeadZone
-                navBottomInsetPx = navBars.bottom
-                antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
-                keyboardPanel.updateSafeInsets(navSide, effectiveDeadZonePx.roundToInt(), navBottomInsetPx)
-                virtualMouseView.post { virtualMouseView.clampIntoSafeBounds() }
+                navBottomInsetPx = navBarsIgnoring.bottom
+                imeBottomInsetPx = imeBottom
+                keyboardBottomMarginPx = effectiveBottom
+                if (navLayoutChanged) {
+                    antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
+                    virtualMouseView.post { virtualMouseView.clampIntoSafeBounds() }
+                }
+                applyKeyboardBottomInset(effectiveBottom)
             }
             insets
         }
         ViewCompat.requestApplyInsets(rootLayout)
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
-        keyboardPanel.updateSafeInsets(navSide, effectiveDeadZonePx.roundToInt(), navBottomInsetPx)
+        applyKeyboardBottomInset(keyboardBottomMarginPx)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -573,6 +622,8 @@ class RemoteSessionActivity : ComponentActivity() {
                 val dPanY = detector.focusY - scalePrevFocusY
                 scalePrevFocusX = detector.focusX
                 scalePrevFocusY = detector.focusY
+                surfaceView.animate().cancel()
+                rubberBandActive = false
                 viewportTransform = RemoteCoordinateMapper.applyPinchZoom(
                     prev = viewportTransform,
                     focusX = detector.focusX,
@@ -586,7 +637,8 @@ class RemoteSessionActivity : ComponentActivity() {
                     deltaPanY = dPanY,
                 )
                 applySurfaceGeometry()
-                twoFingerMoved = true
+                updateZoomPillText()
+                gestureLogic.onScaleGestureMoved()
                 return true
             }
         })
@@ -608,81 +660,73 @@ class RemoteSessionActivity : ComponentActivity() {
             deadZonePx = effectiveDeadZonePx,
         )
 
+    private fun currentGestureConfig(): RemoteGestureLogic.GestureConfig =
+        RemoteGestureLogic.GestureConfig(
+            viewOnly = spec.viewOnly,
+            touchMode = spec.touchMode,
+            singleFingerDragMode = spec.singleFingerDragMode,
+            doubleTapDragMode = spec.doubleTapDragMode,
+            longPressDragEnabled = spec.longPressDragEnabled,
+        )
+
     private fun handleStageTouch(ev: MotionEvent) {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (rubberBandActive) {
+                    surfaceView.animate().cancel()
+                    rubberBandActive = false
+                    applySurfaceGeometry()
+                }
                 dismissSelectionBubble()
                 isMultiTouchGesture = false
-                singleMoved = false
-                singleDragSelectActive = false
-                singleDownX = ev.x
-                singleDownY = ev.y
-                singleLastX = ev.x
-                singleLastY = ev.y
-                cancelPendingLongPress()
-
-                if (!spec.viewOnly && !isInsideNavDeadZone(ev.x, ev.y)) {
-                    val downX = ev.x
-                    val downY = ev.y
-                    val lpTask = Runnable {
-                        if (!isMultiTouchGesture && !singleMoved && !spec.viewOnly) {
-                            val pt = mapStagePointToStream(downX, downY)
-                            if (!pt.insideContent) return@Runnable
-                            singleDragSelectActive = true
-                            videoStage.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                            engine?.sendAbsoluteMousePosition(pt)
-                            engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
-                            showShortToast("划选模式：拖动选中文字，松手自动弹复制菜单")
-                        }
-                    }
-                    longPressRunnable = lpTask
-                    mainHandler.postDelayed(lpTask, 380L)
-                }
+                val actions = gestureLogic.onSingleDown(
+                    x = ev.x,
+                    y = ev.y,
+                    nowMs = ev.eventTime,
+                    insideNavDeadZone = isInsideNavDeadZone(ev.x, ev.y),
+                    config = currentGestureConfig(),
+                )
+                dispatchGestureActions(actions)
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                cancelPendingLongPress()
-                if (singleDragSelectActive) {
-                    engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
-                    singleDragSelectActive = false
-                }
                 isMultiTouchGesture = true
-                twoFingerMoved = false
-                if (ev.pointerCount >= 2) {
-                    twoFingerStartMidX = (ev.getX(0) + ev.getX(1)) * 0.5f
-                    twoFingerStartMidY = (ev.getY(0) + ev.getY(1)) * 0.5f
-                    twoFingerLastMidX = twoFingerStartMidX
-                    twoFingerLastMidY = twoFingerStartMidY
-                }
+                val midX = if (ev.pointerCount >= 2) (ev.getX(0) + ev.getX(1)) * 0.5f else ev.x
+                val midY = if (ev.pointerCount >= 2) (ev.getY(0) + ev.getY(1)) * 0.5f else ev.y
+                dispatchGestureActions(
+                    gestureLogic.onMultiTouchPointerDown(
+                        pointerCount = ev.pointerCount,
+                        midX = midX,
+                        midY = midY,
+                    )
+                )
             }
 
             MotionEvent.ACTION_MOVE -> {
                 if (isMultiTouchGesture && ev.pointerCount >= 2) {
                     val midX = (ev.getX(0) + ev.getX(1)) * 0.5f
                     val midY = (ev.getY(0) + ev.getY(1)) * 0.5f
-                    val dx = midX - twoFingerLastMidX
-                    val dy = midY - twoFingerLastMidY
-                    twoFingerLastMidX = midX
-                    twoFingerLastMidY = midY
-
-                    if (hypot(midX - twoFingerStartMidX, midY - twoFingerStartMidY) > touchSlopPx) {
-                        twoFingerMoved = true
-                    }
-                    if (!scaleDetector.isInProgress) {
+                    val delta = gestureLogic.onMultiTouchMove(
+                        pointerCount = ev.pointerCount,
+                        midX = midX,
+                        midY = midY,
+                    )
+                    if (ev.pointerCount == 2 && !scaleDetector.isInProgress) {
                         if (viewportTransform.scale > 1.02f) {
-                            viewportTransform = RemoteCoordinateMapper.clampTransform(
-                                scale = viewportTransform.scale,
-                                panX = viewportTransform.panX + dx,
-                                panY = viewportTransform.panY + dy,
+                            val panRes = RemoteCoordinateMapper.panViewportBy(
+                                transform = viewportTransform,
                                 viewWidth = stageWidthPx,
                                 viewHeight = stageHeightPx,
                                 streamWidth = streamWidth,
                                 streamHeight = streamHeight,
+                                dx = delta.dx,
+                                dy = delta.dy,
                             )
+                            viewportTransform = panRes.transform
                             applySurfaceGeometry()
-                        } else if (!spec.viewOnly && abs(dy) >= 2f) {
+                        } else if (!spec.viewOnly && !gestureLogic.hasHadThreeOrMoreFingers() && abs(delta.dy) >= 2f) {
                             // Two-finger vertical drag at 1x -> smooth high-res Windows scroll wheel
-                            val scrollDelta = (dy * 1.8f).roundToInt().coerceIn(-360, 360).toShort()
+                            val scrollDelta = (delta.dy * 1.8f).roundToInt().coerceIn(-360, 360).toShort()
                             engine?.sendHighResScroll(scrollDelta)
                         }
                     }
@@ -690,88 +734,333 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
 
                 if (!isMultiTouchGesture) {
-                    val dx = ev.x - singleLastX
-                    val dy = ev.y - singleLastY
-                    singleLastX = ev.x
-                    singleLastY = ev.y
-                    if (hypot(ev.x - singleDownX, ev.y - singleDownY) > touchSlopPx) {
-                        if (!singleDragSelectActive) {
-                            singleMoved = true
-                            cancelPendingLongPress()
-                        }
-                    }
-                    if (spec.viewOnly) {
-                        if (viewportTransform.scale > 1.02f) {
-                            viewportTransform = RemoteCoordinateMapper.clampTransform(
-                                scale = viewportTransform.scale,
-                                panX = viewportTransform.panX + dx,
-                                panY = viewportTransform.panY + dy,
-                                viewWidth = stageWidthPx,
-                                viewHeight = stageHeightPx,
-                                streamWidth = streamWidth,
-                                streamHeight = streamHeight,
-                            )
-                            applySurfaceGeometry()
-                        }
-                        return
-                    }
-                    if (singleDragSelectActive) {
-                        val pt = mapStagePointToStream(ev.x, ev.y)
-                        engine?.sendAbsoluteMousePosition(pt)
-                    } else if (singleMoved) {
-                        if (spec.touchMode == RemoteSessionConfig.TouchControlMode.TRACKPAD) {
-                            engine?.sendRelativeMouseMove(dx * 1.35f, dy * 1.35f)
-                        } else {
-                            val pt = mapStagePointToStream(ev.x, ev.y)
-                            engine?.sendAbsoluteMousePosition(pt)
-                        }
-                    }
+                    val actions = gestureLogic.onSingleMove(
+                        x = ev.x,
+                        y = ev.y,
+                        config = currentGestureConfig(),
+                    )
+                    dispatchGestureActions(actions)
                 }
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                if (isMultiTouchGesture && ev.pointerCount == 2 && !twoFingerMoved && !spec.viewOnly) {
-                    if (!isInsideNavDeadZone(twoFingerStartMidX, twoFingerStartMidY)) {
-                        val pt = mapStagePointToStream(twoFingerStartMidX, twoFingerStartMidY)
-                        if (pt.insideContent) {
-                            engine?.sendRightClickAt(pt)
-                        }
+                val rightClickAnchor = gestureLogic.onMultiTouchPointerUp(
+                    pointerCount = ev.pointerCount,
+                    config = currentGestureConfig(),
+                )
+                if (rightClickAnchor != null && !isInsideNavDeadZone(rightClickAnchor.x, rightClickAnchor.y)) {
+                    val pt = mapStagePointToStream(rightClickAnchor.x, rightClickAnchor.y)
+                    if (pt.insideContent) {
+                        engine?.sendRightClickAt(pt)
+                    }
+                }
+                if (ev.pointerCount >= 3) {
+                    val upIdx = ev.actionIndex
+                    var sumX = 0f
+                    var sumY = 0f
+                    var picked = 0
+                    for (i in 0 until ev.pointerCount) {
+                        if (i == upIdx) continue
+                        sumX += ev.getX(i)
+                        sumY += ev.getY(i)
+                        picked++
+                        if (picked == 2) break
+                    }
+                    if (picked == 2) {
+                        gestureLogic.syncMultiTouchMidpoint(sumX * 0.5f, sumY * 0.5f)
                     }
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                cancelPendingLongPress()
-                if (singleDragSelectActive) {
-                    val pt = mapStagePointToStream(ev.x, ev.y)
-                    engine?.sendAbsoluteMousePosition(pt)
-                    engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
-                    singleDragSelectActive = false
-                    if (ev.actionMasked == MotionEvent.ACTION_UP) {
-                        showSelectionBubbleNear(ev.x, ev.y)
+                val actions = gestureLogic.onSingleUpOrCancel(
+                    x = ev.x,
+                    y = ev.y,
+                    nowMs = ev.eventTime,
+                    isCancel = ev.actionMasked == MotionEvent.ACTION_CANCEL,
+                    config = currentGestureConfig(),
+                )
+                dispatchGestureActions(actions)
+                isMultiTouchGesture = false
+            }
+        }
+    }
+
+    private fun dispatchGestureActions(actions: List<RemoteGestureLogic.GestureAction>) {
+        for (action in actions) {
+            when (action) {
+                is RemoteGestureLogic.GestureAction.ScheduleLongPress -> {
+                    cancelPendingLongPress()
+                    val lpTask = Runnable {
+                        val next = gestureLogic.onLongPressTimeout(currentGestureConfig())
+                        dispatchGestureActions(next)
                     }
-                } else if (!isMultiTouchGesture && !singleMoved && !spec.viewOnly && ev.actionMasked == MotionEvent.ACTION_UP) {
-                    if (!isInsideNavDeadZone(ev.x, ev.y)) {
-                        if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
-                            val pt = mapStagePointToStream(ev.x, ev.y)
-                            if (pt.insideContent) {
-                                engine?.sendLeftClickAt(pt)
-                            }
+                    longPressRunnable = lpTask
+                    mainHandler.postDelayed(lpTask, RemoteGestureLogic.LONG_PRESS_TIMEOUT_MS)
+                }
+
+                RemoteGestureLogic.GestureAction.CancelLongPress -> {
+                    cancelPendingLongPress()
+                }
+
+                RemoteGestureLogic.GestureAction.CancelInputFocusProbe -> {
+                    cancelPendingInputFocusProbe()
+                }
+
+                is RemoteGestureLogic.GestureAction.StartLeftHoldDrag -> {
+                    if (spec.viewOnly) {
+                        gestureLogic.abortActiveDrag()
+                        continue
+                    }
+                    if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
+                        val pt = mapStagePointToStream(action.downX, action.downY)
+                        if (!pt.insideContent) {
+                            gestureLogic.abortActiveDrag()
+                            continue
+                        }
+                        val haptic = when (action.trigger) {
+                            RemoteGestureLogic.DragTrigger.LONG_PRESS -> HapticFeedbackConstants.LONG_PRESS
+                            RemoteGestureLogic.DragTrigger.DOUBLE_TAP_HOLD,
+                            RemoteGestureLogic.DragTrigger.SINGLE_LEFT_DRAG -> HapticFeedbackConstants.CLOCK_TICK
+                        }
+                        videoStage.performHapticFeedback(haptic)
+                        engine?.sendAbsoluteMousePosition(pt)
+                        engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
+                    } else {
+                        val haptic = if (action.trigger == RemoteGestureLogic.DragTrigger.LONG_PRESS) {
+                            HapticFeedbackConstants.LONG_PRESS
                         } else {
-                            engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
-                            engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
+                            HapticFeedbackConstants.CLOCK_TICK
+                        }
+                        videoStage.performHapticFeedback(haptic)
+                        engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
+                    }
+                    if (action.trigger == RemoteGestureLogic.DragTrigger.LONG_PRESS) {
+                        showShortToast("划选模式：拖动选中文字，松手自动弹复制菜单")
+                    }
+                }
+
+                is RemoteGestureLogic.GestureAction.MoveLeftHoldDrag -> {
+                    if (spec.viewOnly || !gestureLogic.isLeftHoldDragActive()) continue
+                    if (spec.touchMode == RemoteSessionConfig.TouchControlMode.TRACKPAD) {
+                        engine?.sendRelativeMouseMove(action.dx * 1.35f, action.dy * 1.35f)
+                    } else {
+                        val pt = mapStagePointToStream(action.x, action.y)
+                        engine?.sendAbsoluteMousePosition(pt)
+                    }
+                }
+
+                is RemoteGestureLogic.GestureAction.EndLeftHoldDrag -> {
+                    if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
+                        val pt = mapStagePointToStream(action.x, action.y)
+                        engine?.sendAbsoluteMousePosition(pt)
+                    }
+                    engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
+                    if (action.showSelectionBubble) {
+                        showSelectionBubbleNear(action.x, action.y)
+                    }
+                }
+
+                is RemoteGestureLogic.GestureAction.PanScreen -> {
+                    val panRes = RemoteCoordinateMapper.panViewportBy(
+                        transform = viewportTransform,
+                        viewWidth = stageWidthPx,
+                        viewHeight = stageHeightPx,
+                        streamWidth = streamWidth,
+                        streamHeight = streamHeight,
+                        dx = action.dx,
+                        dy = action.dy,
+                    )
+                    if (panRes.hasAnyPanRoom) {
+                        rubberBandActive = false
+                        viewportTransform = panRes.transform
+                        applySurfaceGeometry()
+                    } else {
+                        // Subtle rubber-band feedback at 1.0x when screen is completely filled
+                        val maxBounce = dp(18f)
+                        val offX = (action.totalDx * 0.14f).coerceIn(-maxBounce, maxBounce)
+                        val offY = (action.totalDy * 0.14f).coerceIn(-maxBounce, maxBounce)
+                        rubberBandActive = true
+                        surfaceView.translationX = viewportTransform.panX + offX
+                        surfaceView.translationY = viewportTransform.panY + offY
+                        if (!oneXPanHintShown && hypot(action.totalDx, action.totalDy) > dp(48f)) {
+                            oneXPanHintShown = true
+                            showShortToast("当前 1.0x 已全览，双指放大或点顶部倍率即可自由平移")
                         }
                     }
                 }
-                isMultiTouchGesture = false
-                singleMoved = false
+
+                RemoteGestureLogic.GestureAction.EndPanScreen -> {
+                    if (rubberBandActive) {
+                        rubberBandActive = false
+                        surfaceView.animate()
+                            .translationX(viewportTransform.panX)
+                            .translationY(viewportTransform.panY)
+                            .setDuration(160L)
+                            .start()
+                    }
+                }
+
+                is RemoteGestureLogic.GestureAction.MoveCursorAbsolute -> {
+                    if (!spec.viewOnly) {
+                        val pt = mapStagePointToStream(action.x, action.y)
+                        engine?.sendAbsoluteMousePosition(pt)
+                    }
+                }
+
+                is RemoteGestureLogic.GestureAction.MoveCursorRelative -> {
+                    if (!spec.viewOnly) {
+                        engine?.sendRelativeMouseMove(action.dx * 1.35f, action.dy * 1.35f)
+                    }
+                }
+
+                is RemoteGestureLogic.GestureAction.SendLeftClick -> {
+                    if (spec.viewOnly) continue
+                    var clickSent = false
+                    if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
+                        val pt = mapStagePointToStream(action.x, action.y)
+                        if (pt.insideContent) {
+                            engine?.sendLeftClickAt(pt)
+                            clickSent = true
+                        } else {
+                            gestureLogic.clearLastTap()
+                        }
+                    } else {
+                        engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
+                        engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
+                        clickSent = true
+                    }
+                    if (clickSent) {
+                        scheduleInputFocusProbe()
+                    }
+                }
             }
         }
+    }
+
+    private fun releaseActiveLeftDragIfNeeded() {
+        cancelPendingLongPress()
+        if (::gestureLogic.isInitialized) {
+            if (gestureLogic.isLeftHoldDragActive()) {
+                engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
+            }
+            gestureLogic.resetAll()
+        }
+        if (::virtualMouseView.isInitialized) {
+            virtualMouseView.resetInteractionState()
+        }
+        if (rubberBandActive) {
+            rubberBandActive = false
+            if (::surfaceView.isInitialized) {
+                surfaceView.animate().cancel()
+                applySurfaceGeometry()
+            }
+        }
+        isMultiTouchGesture = false
     }
 
     private fun cancelPendingLongPress() {
         longPressRunnable?.let { mainHandler.removeCallbacks(it) }
         longPressRunnable = null
+    }
+
+    private fun cancelPendingInputFocusProbe() {
+        pendingInputFocusRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingInputFocusRunnable = null
+        inputFocusQuerySeq.incrementAndGet()
+    }
+
+    private fun scheduleInputFocusProbe() {
+        if (!spec.autoKeyboardOnInput || spec.viewOnly || engine?.isConnected() != true) return
+        if (!RemoteClipboardBridge.isValidTargetHostId(spec.deviceId)) return
+        cancelPendingInputFocusProbe()
+        val seq = inputFocusQuerySeq.incrementAndGet()
+        val hostId = spec.deviceId
+        val task = Runnable {
+            pendingInputFocusRunnable = null
+            if (released.get() || isFinishing || isDestroyed) return@Runnable
+            if (!spec.autoKeyboardOnInput || spec.viewOnly || engine?.isConnected() != true) return@Runnable
+            if (seq != inputFocusQuerySeq.get()) return@Runnable
+            clipboardBridge.queryInputFocus(hostId) { editable, _ ->
+                mainHandler.post {
+                    if (released.get() || isFinishing || isDestroyed) return@post
+                    if (seq != inputFocusQuerySeq.get()) return@post
+                    if (!spec.autoKeyboardOnInput || spec.viewOnly) return@post
+                    handleInputFocusProbeResult(editable)
+                }
+            }
+        }
+        pendingInputFocusRunnable = task
+        mainHandler.postDelayed(task, INPUT_FOCUS_PROBE_DEBOUNCE_MS)
+    }
+
+    private fun handleInputFocusProbeResult(editable: Boolean?) {
+        when (editable) {
+            true -> {
+                if (!keyboardVisible && qualityDrawer == null && !userManuallyClosedImeWhileEditable) {
+                    openPhoneImeForAutoInput()
+                }
+            }
+            false -> {
+                userManuallyClosedImeWhileEditable = false
+                if (keyboardVisible && keyboardAutoOpened && !keyboardPanel.hasUnsentImeText()) {
+                    setKeyboardPanelVisible(false, manualClose = false)
+                }
+            }
+            null -> {
+                // Legacy Bridge or transient timeout: silently ignore
+            }
+        }
+    }
+
+    private fun openPhoneImeForAutoInput() {
+        if (spec.viewOnly) return
+        dismissSelectionBubble()
+        setKeyboardPanelVisible(visible = true, autoOpened = true)
+        keyboardPanel.openPhoneImeDirectly()
+    }
+
+    private fun applyKeyboardBottomInset(effectiveBottomPx: Int) {
+        if (!::keyboardPanel.isInitialized) return
+        val clampedBottom = effectiveBottomPx.coerceAtLeast(0)
+        val lp = keyboardPanel.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && lp.bottomMargin != clampedBottom) {
+            lp.bottomMargin = clampedBottom
+            keyboardPanel.layoutParams = lp
+        }
+        val remainingNavBottomPad = (navBottomInsetPx - clampedBottom).coerceAtLeast(0)
+        keyboardPanel.updateSafeInsets(navSide, effectiveDeadZonePx.roundToInt(), remainingNavBottomPad)
+    }
+
+    private fun applyQuickZoom(targetScale: Float) {
+        surfaceView.animate().cancel()
+        rubberBandActive = false
+        viewportTransform = RemoteCoordinateMapper.applyQuickZoomPreset(
+            prev = viewportTransform,
+            targetScale = targetScale,
+            viewWidth = stageWidthPx,
+            viewHeight = stageHeightPx,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        applySurfaceGeometry()
+        updateZoomPillText()
+    }
+
+    private fun updateZoomPillText() {
+        if (!::zoomPill.isInitialized) return
+        val zoomed = viewportTransform.scale > 1.02f
+        zoomPill.text = String.format(java.util.Locale.US, "%.1fx", viewportTransform.scale)
+        zoomPill.setTextColor(if (zoomed) Color.parseColor("#7DD3FC") else Color.parseColor("#CBD5E1"))
+        zoomPill.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14f)
+            setColor(if (zoomed) Color.parseColor("#B30C4A6E") else Color.parseColor("#990F172A"))
+            setStroke(
+                dpInt(1f),
+                if (zoomed) Color.parseColor("#8838BDF8") else Color.parseColor("#4494A3B8"),
+            )
+        }
     }
 
     private fun applySurfaceGeometry() {
@@ -989,23 +1278,42 @@ class RemoteSessionActivity : ComponentActivity() {
         }
     }
 
-    private fun setKeyboardPanelVisible(visible: Boolean) {
+    private fun setKeyboardPanelVisible(
+        visible: Boolean,
+        autoOpened: Boolean = false,
+        manualClose: Boolean = false,
+    ) {
         keyboardVisible = visible
-        keyboardPanel.visibility = if (visible) View.VISIBLE else View.GONE
-        if (!visible) {
+        keyboardAutoOpened = if (visible) autoOpened else false
+        if (visible) {
+            if (!autoOpened) {
+                userManuallyClosedImeWhileEditable = false
+            }
+            applyKeyboardBottomInset(keyboardBottomMarginPx)
+            keyboardPanel.visibility = View.VISIBLE
+            ViewCompat.requestApplyInsets(rootLayout)
+        } else {
+            if (manualClose) {
+                userManuallyClosedImeWhileEditable = true
+            }
+            keyboardPanel.visibility = View.GONE
+            cancelPendingInputFocusProbe()
             keyboardPanel.releaseModifiersAndHideIme()
         }
     }
 
     private fun openQualityDrawer() {
+        releaseActiveLeftDragIfNeeded()
         closeQualityDrawer()
         val drawer = RemoteQualityDrawer(
             context = this,
             initialSpec = spec,
             navSide = navSide,
+            initialZoomScale = viewportTransform.scale,
             listener = object : RemoteQualityDrawer.Listener {
                 override fun onApplyStreamRestart(nextSpec: RemoteSessionConfig.SessionLaunchSpec) {
                     spec = nextSpec
+                    gesturePrefs.saveFromSpec(spec)
                     streamWidth = nextSpec.width
                     streamHeight = nextSpec.height
                     closeQualityDrawer()
@@ -1014,6 +1322,35 @@ class RemoteSessionActivity : ComponentActivity() {
 
                 override fun onTouchModeChanged(mode: RemoteSessionConfig.TouchControlMode) {
                     spec = spec.copy(touchMode = mode)
+                    gesturePrefs.saveFromSpec(spec)
+                }
+
+                override fun onSingleFingerDragModeChanged(mode: RemoteSessionConfig.SingleFingerDragMode) {
+                    spec = spec.copy(singleFingerDragMode = mode)
+                    gesturePrefs.saveFromSpec(spec)
+                }
+
+                override fun onDoubleTapDragModeChanged(mode: RemoteSessionConfig.DoubleTapDragMode) {
+                    spec = spec.copy(doubleTapDragMode = mode)
+                    gestureLogic.clearLastTap()
+                    gesturePrefs.saveFromSpec(spec)
+                }
+
+                override fun onAutoKeyboardOnInputToggled(enabled: Boolean) {
+                    spec = spec.copy(autoKeyboardOnInput = enabled)
+                    userManuallyClosedImeWhileEditable = false
+                    if (!enabled) {
+                        cancelPendingInputFocusProbe()
+                    }
+                    gesturePrefs.saveFromSpec(spec)
+                }
+
+                override fun onLongPressDragToggled(enabled: Boolean) {
+                    spec = spec.copy(longPressDragEnabled = enabled)
+                    if (!enabled) {
+                        cancelPendingLongPress()
+                    }
+                    gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onVirtualMouseToggled(enabled: Boolean) {
@@ -1031,7 +1368,8 @@ class RemoteSessionActivity : ComponentActivity() {
 
                 override fun onViewOnlyToggled(viewOnly: Boolean) {
                     if (viewOnly) {
-                        virtualMouseView.resetInteractionState()
+                        releaseActiveLeftDragIfNeeded()
+                        userManuallyClosedImeWhileEditable = false
                         setKeyboardPanelVisible(false)
                     }
                     spec = spec.copy(viewOnly = viewOnly)
@@ -1047,9 +1385,12 @@ class RemoteSessionActivity : ComponentActivity() {
                     antiMisclickRail.updatePlacement(pref, navSide, effectiveDeadZonePx)
                 }
 
+                override fun onQuickZoomSelected(scale: Float) {
+                    applyQuickZoom(scale)
+                }
+
                 override fun onResetZoom() {
-                    viewportTransform = RemoteCoordinateMapper.ViewportTransform()
-                    applySurfaceGeometry()
+                    applyQuickZoom(1.0f)
                 }
 
                 override fun onPastePhoneClipboardNow() {
@@ -1108,7 +1449,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 mainHandler.post {
                     if (gen == sessionGeneration.get() && !released.get()) {
                         statusPill.text = "正在建立双云 443 加密隧道..."
-                        statusPill.alpha = 0.96f
+                        topHudRow.alpha = 0.96f
                     }
                 }
             }
@@ -1123,7 +1464,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 mainHandler.post {
                     if (gen == sessionGeneration.get() && !released.get()) {
                         statusPill.text = msg
-                        statusPill.alpha = 1.0f
+                        topHudRow.alpha = 1.0f
                         showShortToast(msg)
                     }
                 }
@@ -1147,7 +1488,7 @@ class RemoteSessionActivity : ComponentActivity() {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             statusPill.text = stageText
-                            statusPill.alpha = if (isConnected) 0.72f else 0.96f
+                            topHudRow.alpha = if (isConnected) 0.72f else 0.96f
                         }
                     }
 
@@ -1187,7 +1528,7 @@ class RemoteSessionActivity : ComponentActivity() {
                             mainHandler.post {
                                 if (gen != sessionGeneration.get() || released.get()) return@post
                                 statusPill.text = "局域网直连受阻，正在自动切换 443 加密通道..."
-                                statusPill.alpha = 1.0f
+                                topHudRow.alpha = 1.0f
                                 showShortToast("局域网端口受阻，正在自动切换双云 443 通道...")
                             }
                             submitBgSafe {
@@ -1207,7 +1548,7 @@ class RemoteSessionActivity : ComponentActivity() {
                                     } else {
                                         val hint = "$message（请放行电脑 47989 局域网防火墙，或确认双云 443 中继在线）"
                                         statusPill.text = hint
-                                        statusPill.alpha = 1.0f
+                                        topHudRow.alpha = 1.0f
                                         showShortToast(hint)
                                     }
                                 }
@@ -1217,7 +1558,7 @@ class RemoteSessionActivity : ComponentActivity() {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             statusPill.text = message
-                            statusPill.alpha = 1.0f
+                            topHudRow.alpha = 1.0f
                             showShortToast(message)
                         }
                     }
@@ -1288,7 +1629,7 @@ class RemoteSessionActivity : ComponentActivity() {
             override fun handleOnBackPressed() {
                 when {
                     qualityDrawer != null -> closeQualityDrawer()
-                    keyboardVisible -> setKeyboardPanelVisible(false)
+                    keyboardVisible -> setKeyboardPanelVisible(false, manualClose = true)
                     selectionBubble != null -> dismissSelectionBubble()
                     else -> disconnectAndFinish(releaseGpuImmediately = false)
                 }
@@ -1307,11 +1648,9 @@ class RemoteSessionActivity : ComponentActivity() {
         if (!released.compareAndSet(false, true)) return
         sessionGeneration.incrementAndGet()
         RelayPushService.unregisterRealtimeListener(realtimeEventListener)
-        cancelPendingLongPress()
+        releaseActiveLeftDragIfNeeded()
+        cancelPendingInputFocusProbe()
         mainHandler.removeCallbacksAndMessages(null)
-        if (::virtualMouseView.isInitialized) {
-            virtualMouseView.resetInteractionState()
-        }
         if (::keyboardPanel.isInitialized) {
             keyboardPanel.releaseModifiersAndHideIme()
         }
@@ -1354,8 +1693,16 @@ class RemoteSessionActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    override fun onPause() {
+        releaseActiveLeftDragIfNeeded()
+        super.onPause()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && !released.get()) {
+            releaseActiveLeftDragIfNeeded()
+        }
         if (hasFocus && !released.get() && ::spec.isInitialized && spec.clipboardAutoSync && engine?.isConnected() == true) {
             submitBgSafe { clipboardBridge.pushPhoneClipboardToPc() }
         }
@@ -1388,6 +1735,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_LAUNCH_SPEC_JSON = "catlink.remote.launch_spec_json"
+        private const val INPUT_FOCUS_PROBE_DEBOUNCE_MS = 130L
 
         fun createLaunchIntent(context: Context, specJson: String): Intent =
             Intent(context, RemoteSessionActivity::class.java).apply {

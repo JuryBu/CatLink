@@ -203,7 +203,7 @@ export function FileAttachmentModal({
     };
   }, [revokeActiveBlobUrl]);
 
-  // Escape & Android back button handling via ordered back stack (priority 10 < ActionSheet 20)
+  // Escape & Android back button handling via ordered back stack (priority 55 < ActionSheet 65)
   useEffect(() => {
     if (!file || hasOverlayAbove) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -217,7 +217,7 @@ export function FileAttachmentModal({
     const unregisterBack = registerCatLinkBackHandler(() => {
       onCloseRef.current();
       return true;
-    }, 10);
+    }, 55);
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);

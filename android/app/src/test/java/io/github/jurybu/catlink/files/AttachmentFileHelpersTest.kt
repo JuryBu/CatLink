@@ -5,9 +5,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.charset.Charset
 import java.nio.file.Files
+import java.util.Locale
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -43,7 +47,25 @@ class AttachmentFileHelpersTest {
         assertEquals(AttachmentFileHelpers.ViewerMode.XLSX, AttachmentFileHelpers.resolveViewerMode("metrics.xlsx"))
         assertEquals(AttachmentFileHelpers.ViewerMode.PPTX, AttachmentFileHelpers.resolveViewerMode("slides.pptx"))
         assertEquals(AttachmentFileHelpers.ViewerMode.TEXT_CODE, AttachmentFileHelpers.resolveViewerMode("shader.glsl"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.VIDEO, AttachmentFileHelpers.resolveViewerMode("demo.mp4"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.VIDEO, AttachmentFileHelpers.resolveViewerMode("clip.mkv"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.VIDEO, AttachmentFileHelpers.resolveViewerMode("unnamed", "video/mp4"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("song.flac"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("voice.opus"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("unnamed", "audio/mpeg"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.LATEX, AttachmentFileHelpers.resolveViewerMode("paper.tex"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.LATEX, AttachmentFileHelpers.resolveViewerMode("refs.bib"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.LATEX, AttachmentFileHelpers.resolveViewerMode("ieee.cls"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.CSV, AttachmentFileHelpers.resolveViewerMode("metrics.csv"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.CSV, AttachmentFileHelpers.resolveViewerMode("scores.tsv"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.SVG, AttachmentFileHelpers.resolveViewerMode("diagram.svg"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.ARCHIVE_ZIP, AttachmentFileHelpers.resolveViewerMode("bundle.zip"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.ARCHIVE_ZIP, AttachmentFileHelpers.resolveViewerMode("lib.jar"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.ARCHIVE_ZIP, AttachmentFileHelpers.resolveViewerMode("pkg.whl"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.ARCHIVE_ZIP, AttachmentFileHelpers.resolveViewerMode("book.epub"))
         assertEquals(AttachmentFileHelpers.ViewerMode.UNSUPPORTED, AttachmentFileHelpers.resolveViewerMode("mesh.fbx"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.UNSUPPORTED, AttachmentFileHelpers.resolveViewerMode("design.psd"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.UNSUPPORTED, AttachmentFileHelpers.resolveViewerMode("archive.7z"))
     }
 
     @Test
@@ -197,6 +219,302 @@ class AttachmentFileHelpersTest {
         val (text, truncated) = AttachmentFileHelpers.readBoundedUtf8Text(ByteArrayInputStream(data), maxBytes = 100)
         assertEquals(100, text.length)
         assertTrue(truncated)
+    }
+
+    @Test
+    fun readerVirtualHostInterceptionAllowsOnlyReaderEntryAssetAndInlineImages() {
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.SERVE_HTML,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = AttachmentFileHelpers.READER_ENTRY_URL,
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = AttachmentFileHelpers.READER_ENTRY_PATH,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.SERVE_EXTRA_ASSET,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = AttachmentFileHelpers.READER_SVG_ASSET_URL,
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = AttachmentFileHelpers.READER_SVG_ASSET_PATH,
+                allowedExtraAssetPath = AttachmentFileHelpers.READER_SVG_ASSET_PATH,
+            ),
+        )
+        // Extra asset path must be rejected when not explicitly registered for current viewer session
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = AttachmentFileHelpers.READER_SVG_ASSET_URL,
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = AttachmentFileHelpers.READER_SVG_ASSET_PATH,
+                allowedExtraAssetPath = null,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.ALLOW_INLINE_IMAGE,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "data:image/png;base64,iVBORw0KGgo=",
+                scheme = "data",
+                host = null,
+                path = null,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "data:text/html;charset=utf-8;base64,PGh0bWw+",
+                scheme = "data",
+                host = null,
+                path = null,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://tracker.example.com/pixel.gif",
+                scheme = "https",
+                host = "tracker.example.com",
+                path = "/pixel.gif",
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "file:///etc/hosts",
+                scheme = "file",
+                host = "",
+                path = "/etc/hosts",
+            ),
+        )
+        assertTrue(
+            AttachmentFileHelpers.isReaderEntryUrl(
+                "https",
+                AttachmentFileHelpers.VIEWER_HOST,
+                AttachmentFileHelpers.READER_ENTRY_PATH,
+            )
+        )
+        assertFalse(
+            AttachmentFileHelpers.isReaderEntryUrl(
+                "https",
+                AttachmentFileHelpers.VIEWER_HOST,
+                "/reader/other.html",
+            )
+        )
+    }
+
+    @Test
+    fun readBoundedTextWithFallbackDecodesGb18030WithoutMojibake() {
+        val sample = "中文Windows报告：实验数据,准确率98.5%\n第二行公式测试"
+        val gbBytes = sample.toByteArray(Charset.forName("GB18030"))
+        val res = AttachmentFileHelpers.readBoundedTextWithFallback(ByteArrayInputStream(gbBytes))
+        assertFalse(res.truncated)
+        assertEquals(sample, res.text)
+        assertFalse(res.text.contains('\uFFFD'))
+        assertTrue(res.charsetName.uppercase(Locale.ROOT).contains("GB"))
+
+        // Truncating right in the middle of a 2-byte GBK Chinese character must not emit replacement char
+        val gbTrunc = AttachmentFileHelpers.readBoundedTextWithFallback(
+            ByteArrayInputStream("中文测试".toByteArray(Charset.forName("GB18030"))),
+            maxBytes = 5,
+        )
+        assertTrue(gbTrunc.truncated)
+        assertEquals("中文", gbTrunc.text)
+        assertFalse(gbTrunc.text.contains('\uFFFD'))
+    }
+
+    @Test
+    fun latexRendererFormatsHeadingsMathBlocksCommentsAndBibtexSafely() {
+        val tex = """
+            \documentclass{article}
+            \title{Neural Rendering Survey}
+            \author{Alice \textbf{Smith}}
+            \begin{document}
+            % Leading comment line
+            \section{Introduction}
+            Accuracy reached 99\% on test set. % inline note
+            \subsection{Core Equation}
+            $$E = mc^2$$
+            \begin{equation}
+            \mathcal{L} = \sum_i (y_i - \hat{y}_i)^2
+            \end{equation}
+            <script>alert(1)</script>
+            \end{document}
+        """.trimIndent()
+        val html = AttachmentExtraRenderers.renderLatexToHtmlDocument("paper.tex", tex, darkTheme = true)
+        assertTrue(html.contains("支持源码阅读，完整排版请打开编译后的 PDF 或用外部编辑器"))
+        assertTrue(html.contains("Neural Rendering Survey"))
+        assertTrue(html.contains("<h2 class=\"tex-heading\">Introduction</h2>"))
+        assertTrue(html.contains("<h3 class=\"tex-heading\">Core Equation</h3>"))
+        assertTrue(html.contains("tex-math-block"))
+        assertTrue(html.contains("E = mc^2"))
+        assertTrue(html.contains("tex-comment"))
+        assertTrue(html.contains("99\\% on test set."))
+        assertFalse(html.contains("<script>alert(1)</script>"))
+        assertTrue(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+
+        val bib = """
+            @article{vaswani2017attention,
+              title = {{Attention Is All You Need}},
+              author = {Ashish Vaswani and Noam Shazeer},
+              year = {2017},
+              booktitle = {NeurIPS}
+            }
+        """.trimIndent()
+        val bibHtml = AttachmentExtraRenderers.renderLatexToHtmlDocument("refs.bib", bib, darkTheme = false)
+        assertTrue(bibHtml.contains("bib-card"))
+        assertTrue(bibHtml.contains("@ARTICLE"))
+        assertTrue(bibHtml.contains("vaswani2017attention"))
+        assertTrue(bibHtml.contains("Attention Is All You Need"))
+        assertTrue(bibHtml.contains("NeurIPS"))
+    }
+
+    @Test
+    fun csvParserHandlesRfc4180QuotesNewlinesAndRowColBounds() {
+        val csv = "Name,Notes,Score\r\n\"Smith, \"\"Al\"\"\",\"line1\nline2\",98.5\r\nBob,,80\r\n"
+        val parsed = AttachmentExtraRenderers.parseDelimitedTable(csv, delimiter = ',')
+        assertFalse(parsed.rowsTruncated)
+        assertFalse(parsed.colsTruncated)
+        assertEquals(3, parsed.rows.size)
+        assertEquals(3, parsed.columnCount)
+        assertEquals("Smith, \"Al\"", parsed.rows[1][0])
+        assertEquals("line1\nline2", parsed.rows[1][1])
+        assertEquals("", parsed.rows[2][1])
+
+        // Bound enforcement: 210 rows x 45 cols -> capped at 200 x 40
+        val wideRow = (1..45).joinToString(",") { "c$it" }
+        val bigCsv = (1..210).joinToString("\n") { wideRow }
+        val capped = AttachmentExtraRenderers.parseDelimitedTable(bigCsv, delimiter = ',')
+        assertEquals(AttachmentExtraRenderers.MAX_CSV_ROWS, capped.rows.size)
+        assertEquals(AttachmentExtraRenderers.MAX_CSV_COLS, capped.columnCount)
+        assertTrue(capped.rowsTruncated)
+        assertTrue(capped.colsTruncated)
+
+        val tsvHtml = AttachmentExtraRenderers.renderCsvToHtmlDocument(
+            title = "data.tsv",
+            content = "Key\tVal\n<tag>\t123",
+            isTsv = true,
+            darkTheme = true,
+        )
+        assertTrue(tsvHtml.contains("<th>Key</th><th>Val</th>"))
+        assertTrue(tsvHtml.contains("<td>&lt;tag&gt;</td><td>123</td>"))
+    }
+
+    @Test
+    fun jsonFormatterPrettyPrintsValidJsonAndFallsBackOnInvalid() {
+        val compact = """{"name":"catlink","items":[1,true,null,{"k":"v"}],"empty":{}}"""
+        val (pretty, ok) = AttachmentExtraRenderers.formatJsonBounded(compact)
+        assertTrue(ok)
+        assertTrue(pretty.contains("\n  \"name\": \"catlink\","))
+        assertTrue(pretty.contains("\n  \"empty\": {}"))
+
+        val broken = """{"name": "catlink",}"""
+        val (fallback, brokenOk) = AttachmentExtraRenderers.formatJsonBounded(broken)
+        assertFalse(brokenOk)
+        assertEquals(broken, fallback)
+
+        // Deep nesting past maxDepth falls back cleanly without StackOverflowError
+        val deep = "[".repeat(80) + "]".repeat(80)
+        val (deepFallback, deepOk) = AttachmentExtraRenderers.formatJsonBounded(deep)
+        assertFalse(deepOk)
+        assertEquals(deep, deepFallback)
+    }
+
+    @Test
+    fun svgPreviewInjectsXmlnsStripsScriptsAndSupportsVirtualAsset() {
+        val rawSvg = """<svg viewBox="0 0 100 100"><script>alert(1)</script><circle cx="50" cy="50" r="40"/></svg>"""
+        val res = AttachmentExtraRenderers.prepareSvgPreview(
+            title = "logo.svg",
+            rawBytes = rawSvg.toByteArray(Charsets.UTF_8),
+            darkTheme = true,
+            assetUrl = AttachmentFileHelpers.READER_SVG_ASSET_URL,
+        )
+        assertTrue(res.ok)
+        val normalizedStr = String(res.normalizedSvgBytes, Charsets.UTF_8)
+        assertTrue(normalizedStr.contains("xmlns=\"http://www.w3.org/2000/svg\""))
+        assertFalse(normalizedStr.contains("<script"))
+        assertTrue(res.htmlDocument.contains(AttachmentFileHelpers.READER_SVG_ASSET_URL))
+
+        val invalid = AttachmentExtraRenderers.prepareSvgPreview(
+            title = "not_svg.svg",
+            rawBytes = "plain text".toByteArray(Charsets.UTF_8),
+            darkTheme = false,
+        )
+        assertFalse(invalid.ok)
+    }
+
+    @Test
+    fun zipManifestListingEnforces500EntryCapWithoutExtractingContent() {
+        val bos = ByteArrayOutputStream()
+        ZipOutputStream(bos).use { zos ->
+            zos.putNextEntry(ZipEntry("docs/"))
+            zos.closeEntry()
+            for (i in 1..520) {
+                val payload = "entry-$i".toByteArray(Charsets.UTF_8)
+                val entry = ZipEntry(String.format(Locale.ROOT, "docs/file_%03d.txt", i)).apply {
+                    method = ZipEntry.STORED
+                    size = payload.size.toLong()
+                    compressedSize = payload.size.toLong()
+                    crc = CRC32().apply { update(payload) }.value
+                }
+                zos.putNextEntry(entry)
+                zos.write(payload)
+                zos.closeEntry()
+            }
+        }
+
+        val zipBytes = bos.toByteArray()
+        val result = AttachmentExtraRenderers.renderZipStreamToHtml(
+            title = "archive.zip",
+            input = ByteArrayInputStream(zipBytes),
+            darkTheme = true,
+        )
+        assertTrue(result.ok)
+        assertTrue(result.truncated)
+        assertEquals(521, result.totalEntryCount)
+        assertEquals(520, result.totalFileCount)
+        assertEquals(1, result.totalDirCount)
+        assertEquals(AttachmentExtraRenderers.MAX_ZIP_LIST_ENTRIES, result.entries.size)
+        assertTrue(result.htmlDocument.contains("外部解压应用"))
+        assertTrue(result.htmlDocument.contains("docs/file_001.txt"))
+
+        val tempDir = Files.createTempDirectory("catlink-zip-manifest-test").toFile()
+        try {
+            val zipFile = File(tempDir, "bundle.zip")
+            zipFile.writeBytes(zipBytes)
+            val fileRes = AttachmentExtraRenderers.renderZipArchiveToHtml(zipFile, darkTheme = false)
+            assertTrue(fileRes.ok)
+            assertTrue(fileRes.truncated)
+            assertEquals(521, fileRes.totalEntryCount)
+            assertEquals(AttachmentExtraRenderers.MAX_ZIP_LIST_ENTRIES, fileRes.entries.size)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        val corrupt = AttachmentExtraRenderers.renderZipStreamToHtml(
+            title = "bad.zip",
+            input = ByteArrayInputStream("not a zip".toByteArray(Charsets.UTF_8)),
+            darkTheme = false,
+        )
+        assertFalse(corrupt.ok)
+    }
+
+    @Test
+    fun externalAppHintsAndMediaDurationFormattingMatchFormats() {
+        assertEquals("系统播放器 / 相册等", AttachmentFileHelpers.resolveExternalAppHint("movie.mp4"))
+        assertEquals("播放器 / 相册", AttachmentFileHelpers.resolveExternalAppShortHint("movie.mkv"))
+        assertEquals("音乐 / 系统播放器等", AttachmentFileHelpers.resolveExternalAppHint("track.flac"))
+        assertEquals("解压 / 文件管理等", AttachmentFileHelpers.resolveExternalAppHint("backup.7z"))
+        assertEquals("解压 / 文件管理", AttachmentFileHelpers.resolveExternalAppShortHint("bundle.rar"))
+        assertEquals("WPS / 浏览器等", AttachmentFileHelpers.resolveExternalAppHint("report.docx"))
+        assertEquals("系统默认应用", AttachmentFileHelpers.resolveExternalAppHint("scene.blend"))
+        assertEquals("系统默认应用", AttachmentFileHelpers.resolveExternalAppShortHint("design.psd"))
+
+        assertEquals("00:00", AttachmentFileHelpers.formatMediaDurationMs(0L))
+        assertEquals("01:05", AttachmentFileHelpers.formatMediaDurationMs(65_000L))
+        assertEquals("1:01:01", AttachmentFileHelpers.formatMediaDurationMs(3_661_000L))
     }
 
     private fun writeZip(target: File, entries: Map<String, String>) {

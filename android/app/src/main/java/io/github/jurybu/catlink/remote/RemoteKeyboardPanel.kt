@@ -178,7 +178,9 @@ class RemoteKeyboardPanel(
             setTextColor(Color.WHITE)
             textSize = 13.5f
             isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            imeOptions = EditorInfo.IME_ACTION_SEND or
+                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+                EditorInfo.IME_FLAG_NO_FULLSCREEN
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = pillBg(Color.parseColor("#331E293B"), 12f)
             setPadding(dpInt(12f), dpInt(8f), dpInt(12f), dpInt(8f))
@@ -260,6 +262,20 @@ class RemoteKeyboardPanel(
         selectTab(tab)
     }
 
+    /**
+     * Switches directly to the Phone IME tab, focuses the input field, and raises the system soft keyboard.
+     * Used when auto-keyboard detects an editable Windows input area.
+     */
+    fun openPhoneImeDirectly() {
+        selectTab(TabMode.PHONE_IME)
+    }
+
+    /**
+     * Returns true if the Phone IME draft box currently holds unsent text typed by the user.
+     */
+    fun hasUnsentImeText(): Boolean =
+        !imeInputField.text?.toString()?.trim().isNullOrEmpty()
+
     fun releaseModifiersAndHideIme() {
         for (bit in heldLockedModifiers.toList()) {
             heldLockedModifiers.remove(bit)
@@ -282,10 +298,15 @@ class RemoteKeyboardPanel(
         pcKeyboardContainer.visibility = if (tab == TabMode.FULL_PC_KEYBOARD) VISIBLE else GONE
 
         if (tab == TabMode.PHONE_IME) {
+            imeInputField.isFocusable = true
+            imeInputField.isFocusableInTouchMode = true
             imeInputField.requestFocus()
             postDelayed({
-                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(imeInputField, InputMethodManager.SHOW_IMPLICIT)
+                if (visibility == VISIBLE && activeTab == TabMode.PHONE_IME) {
+                    imeInputField.requestFocus()
+                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(imeInputField, InputMethodManager.SHOW_IMPLICIT)
+                }
             }, 80L)
         } else {
             hideSoftIme()

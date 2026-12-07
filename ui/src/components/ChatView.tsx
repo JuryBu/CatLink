@@ -56,6 +56,7 @@ import {
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
+  isGenericOrRawTitle,
 } from "../utils/entityHelpers";
 import {
   stripAuthTokenFromUrl,
@@ -85,12 +86,11 @@ export interface ChatViewProps {
   autoDownloadMedia?: boolean;
   voiceToTextEnabled?: boolean;
   sendError?: string | null;
-  recoveredDraft?: { entityId: string; text: string; seq: number } | null;
   draftByEntity?: Record<string, string>;
   onUpdateDraft?: (entityId: string, updater: string | ((prev: string) => string)) => void;
   collapsedDoneBanners?: Record<string, string>;
   onToggleDoneBannerCollapse?: (entityId: string, bannerKey: string, collapsed: boolean) => void;
-  onClearSendError?: () => void;
+  onClearSendError?: (entityId?: string) => void;
   notifyMode: NotifyMode;
   sendOnEnter: boolean;
   burstMergeMs: number;
@@ -101,8 +101,33 @@ export interface ChatViewProps {
   onCancelBurstQueue?: () => void;
   onDisableBurstAndFlush?: () => void;
   mobileVisibleKey?: string;
+  isActiveChatVisible?: boolean;
   imeNonce?: number;
   appResumeNonce?: number;
+  uploadsByEntity?: Record<string, PendingUpload[]>;
+  uploadingCountByEntity?: Record<string, number>;
+  replyTargetByEntity?: Record<string, CleanMessageView>;
+  mentionsByEntity?: Record<string, SelectedMention[]>;
+  contextRefsByEntity?: Record<string, ContextReference[]>;
+  onQueueUploadFiles?: (
+    entityId: string,
+    files: File[],
+    options?: { scope?: "uploads" | "transfer" }
+  ) => Promise<void>;
+  onRemovePendingUpload?: (entityId: string, uploadId: string) => void;
+  onConsumePendingUploads?: (entityId: string, uploadIds: string[]) => void;
+  onSetReplyTarget?: (
+    entityId: string,
+    updater: CleanMessageView | null | ((prev: CleanMessageView | null) => CleanMessageView | null)
+  ) => void;
+  onUpdateMentions?: (
+    entityId: string,
+    updater: (prev: SelectedMention[]) => SelectedMention[]
+  ) => void;
+  onUpdateContextRefs?: (
+    entityId: string,
+    updater: (prev: ContextReference[]) => ContextReference[]
+  ) => void;
   presence: EntityPresenceState | null;
   customStickers: CustomSticker[];
   loadingMore: boolean;
@@ -137,6 +162,7 @@ export interface ChatViewProps {
     target_entity_id: string;
     body: string;
     in_reply_to: string | null;
+    reply_target?: CleanMessageView | null;
     file_ids: string[];
     bundle_ref: BundleRef | null;
     context_refs?: ContextReference[];
@@ -145,7 +171,7 @@ export interface ChatViewProps {
   }) => Promise<void>;
 }
 
-interface PendingUpload {
+export interface PendingUpload {
   id: string;
   name: string;
   bytes: number;
@@ -160,7 +186,7 @@ interface DraftStickerState {
   label: string;
 }
 
-interface SelectedMention {
+export interface SelectedMention {
   alias: string;
   label: string;
 }
@@ -427,7 +453,6 @@ export function ChatView({
   autoDownloadMedia = true,
   voiceToTextEnabled = false,
   sendError = null,
-  recoveredDraft = null,
   draftByEntity: controlledDraftByEntity,
   onUpdateDraft,
   collapsedDoneBanners,
@@ -443,8 +468,20 @@ export function ChatView({
   onCancelBurstQueue,
   onDisableBurstAndFlush,
   mobileVisibleKey = "",
+  isActiveChatVisible = true,
   imeNonce = 0,
   appResumeNonce = 0,
+  uploadsByEntity: controlledUploadsByEntity,
+  uploadingCountByEntity: controlledUploadingCountByEntity,
+  replyTargetByEntity: controlledReplyTargetByEntity,
+  mentionsByEntity: controlledMentionsByEntity,
+  contextRefsByEntity: controlledContextRefsByEntity,
+  onQueueUploadFiles,
+  onRemovePendingUpload,
+  onConsumePendingUploads,
+  onSetReplyTarget,
+  onUpdateMentions,
+  onUpdateContextRefs,
   presence,
   customStickers,
   loadingMore,
@@ -479,17 +516,26 @@ export function ChatView({
   );
   const isBoardEntity = Boolean(entity && entity.kind === "board");
 
-  // Per-conversation isolated draft (persisted in parent App when controlled), uploads, @mentions & context refs
+  // Per-conversation isolated draft, uploads, reply target, @mentions & context refs (lifted to App when controlled)
   const [localDraftByEntity, setLocalDraftByEntity] = useState<Record<string, string>>({});
   const draftByEntity = controlledDraftByEntity ?? localDraftByEntity;
-  const [uploadsByEntity, setUploadsByEntity] = useState<Record<string, PendingUpload[]>>({});
-  const [uploadingCountByEntity, setUploadingCountByEntity] = useState<Record<string, number>>({});
-  const [mentionsByEntity, setMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
-  const [contextRefsByEntity, setContextRefsByEntity] = useState<Record<string, ContextReference[]>>({});
+  const [localUploadsByEntity, setLocalUploadsByEntity] = useState<Record<string, PendingUpload[]>>({});
+  const [localUploadingCountByEntity, setLocalUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [localReplyTargetByEntity, setLocalReplyTargetByEntity] = useState<Record<string, CleanMessageView>>({});
+  const [localMentionsByEntity, setLocalMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
+  const [localContextRefsByEntity, setLocalContextRefsByEntity] = useState<Record<string, ContextReference[]>>({});
+
+  const isUploadsControlled = controlledUploadsByEntity !== undefined;
+  const uploadsByEntity = controlledUploadsByEntity ?? localUploadsByEntity;
+  const uploadingCountByEntity = controlledUploadingCountByEntity ?? localUploadingCountByEntity;
+  const replyTargetByEntity = controlledReplyTargetByEntity ?? localReplyTargetByEntity;
+  const mentionsByEntity = controlledMentionsByEntity ?? localMentionsByEntity;
+  const contextRefsByEntity = controlledContextRefsByEntity ?? localContextRefsByEntity;
 
   const draft = activeEntityId ? draftByEntity[activeEntityId] || "" : "";
   const uploads = activeEntityId ? uploadsByEntity[activeEntityId] || [] : [];
   const uploading = activeEntityId ? (uploadingCountByEntity[activeEntityId] || 0) > 0 : false;
+  const replyTarget = activeEntityId ? replyTargetByEntity[activeEntityId] || null : null;
   const activeMentions = activeEntityId ? mentionsByEntity[activeEntityId] || [] : [];
   const activeContextRefs = activeEntityId ? contextRefsByEntity[activeEntityId] || [] : [];
 
@@ -501,8 +547,7 @@ export function ChatView({
   const [loadingBoardMembers, setLoadingBoardMembers] = useState(false);
   const dismissedTriggerKeyRef = useRef<string | null>(null);
 
-  const [replyTarget, setReplyTarget] = useState<CleanMessageView | null>(null);
-  const [errorTip, setErrorTip] = useState<string | null>(null);
+  const [errorTipByEntity, setErrorTipByEntity] = useState<Record<string, string>>({});
   const [expandedTrackMsgId, setExpandedTrackMsgId] = useState<string | null>(null);
   const [localDoneBannerCollapsed, setLocalDoneBannerCollapsed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -537,10 +582,13 @@ export function ChatView({
   const [draftSticker, setDraftSticker] = useState<DraftStickerState | null>(null);
   const [compressingSticker, setCompressingSticker] = useState(false);
 
-  // Voice recording state
+  // Voice recording & per-entity async send state
   const [recording, setRecording] = useState(false);
   const [recordElapsedMs, setRecordElapsedMs] = useState(0);
-  const [sendingVoice, setSendingVoice] = useState(false);
+  const [sendingVoiceByEntity, setSendingVoiceByEntity] = useState<Record<string, boolean>>({});
+  const [submittingByEntity, setSubmittingByEntity] = useState<Record<string, boolean>>({});
+  const sendingVoice = activeEntityId ? Boolean(sendingVoiceByEntity[activeEntityId]) : false;
+  const isSubmitting = activeEntityId ? Boolean(submittingByEntity[activeEntityId]) : false;
 
   // Scroll-to-bottom floating helper & burst live countdown
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
@@ -566,8 +614,10 @@ export function ChatView({
   const composerMoreButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const mountedRef = useRef<boolean>(true);
+  const activeEntityIdRef = useRef<string | null>(activeEntityId);
+  activeEntityIdRef.current = activeEntityId;
   const isComposingRef = useRef<boolean>(false);
-  const submittingRef = useRef<boolean>(false);
+  const submittingEntitiesRef = useRef<Set<string>>(new Set());
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
@@ -576,12 +626,17 @@ export function ChatView({
   const recordCanceledRef = useRef<boolean>(false);
   const recordSessionSeqRef = useRef<number>(0);
   const requestingMicRef = useRef<boolean>(false);
-  const lastRecoveredSeqRef = useRef<number>(0);
   const fileToastTimerRef = useRef<number | null>(null);
   const fileProgressTimersRef = useRef<Map<string, number>>(new Map());
   const messageFileItemsRef = useRef<TrackedMessageFileItem[]>([]);
   const uploadsByEntityRef = useRef<Record<string, PendingUpload[]>>(uploadsByEntity);
   uploadsByEntityRef.current = uploadsByEntity;
+  const localUploadsByEntityRef = useRef<Record<string, PendingUpload[]>>(localUploadsByEntity);
+  localUploadsByEntityRef.current = localUploadsByEntity;
+  const isUploadsControlledRef = useRef<boolean>(isUploadsControlled);
+  isUploadsControlledRef.current = isUploadsControlled;
+  const replyTargetByEntityRef = useRef<Record<string, CleanMessageView>>(replyTargetByEntity);
+  replyTargetByEntityRef.current = replyTargetByEntity;
   const mentionsByEntityRef = useRef<Record<string, SelectedMention[]>>(mentionsByEntity);
   mentionsByEntityRef.current = mentionsByEntity;
   const contextRefsByEntityRef = useRef<Record<string, ContextReference[]>>(contextRefsByEntity);
@@ -672,23 +727,101 @@ export function ChatView({
     [onUpdateDraft]
   );
 
+  const setReplyTargetForEntity = useCallback(
+    (
+      targetId: string,
+      updater: CleanMessageView | null | ((prev: CleanMessageView | null) => CleanMessageView | null)
+    ) => {
+      if (!targetId) return;
+      if (onSetReplyTarget) {
+        onSetReplyTarget(targetId, updater);
+        return;
+      }
+      setLocalReplyTargetByEntity((prev) => {
+        const cur = prev[targetId] || null;
+        const nextVal = typeof updater === "function" ? updater(cur) : updater;
+        if (nextVal === cur) return prev;
+        if (!nextVal) {
+          if (!(targetId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetId];
+          return copy;
+        }
+        return { ...prev, [targetId]: nextVal };
+      });
+    },
+    [onSetReplyTarget]
+  );
+
+  const updateMentionsForEntity = useCallback(
+    (targetId: string, updater: (prev: SelectedMention[]) => SelectedMention[]) => {
+      if (!targetId) return;
+      if (onUpdateMentions) {
+        onUpdateMentions(targetId, updater);
+        return;
+      }
+      setLocalMentionsByEntity((prev) => {
+        const cur = prev[targetId] || [];
+        const nextList = updater(cur);
+        if (nextList === cur) return prev;
+        if (nextList.length === 0) {
+          if (!(targetId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetId];
+          return copy;
+        }
+        return { ...prev, [targetId]: nextList };
+      });
+    },
+    [onUpdateMentions]
+  );
+
+  const updateContextRefsForEntity = useCallback(
+    (targetId: string, updater: (prev: ContextReference[]) => ContextReference[]) => {
+      if (!targetId) return;
+      if (onUpdateContextRefs) {
+        onUpdateContextRefs(targetId, updater);
+        return;
+      }
+      setLocalContextRefsByEntity((prev) => {
+        const cur = prev[targetId] || [];
+        const nextList = updater(cur);
+        if (nextList === cur) return prev;
+        if (nextList.length === 0) {
+          if (!(targetId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetId];
+          return copy;
+        }
+        return { ...prev, [targetId]: nextList };
+      });
+    },
+    [onUpdateContextRefs]
+  );
+
+  const setEntityErrorTip = useCallback(
+    (targetEid: string | null | undefined, msg: string | null) => {
+      const eid = targetEid || activeEntityIdRef.current;
+      if (!eid) return;
+      setErrorTipByEntity((prev) => {
+        if (!msg) {
+          if (!(eid in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[eid];
+          return copy;
+        }
+        if (prev[eid] === msg) return prev;
+        return { ...prev, [eid]: msg };
+      });
+    },
+    []
+  );
+
   // Hydrate bottom done banner from either live presence or the trailing persisted done message
   const trailingDoneBanner = useMemo(
     () => (isTransferEntity ? null : deriveTrailingDoneBanner(messages, ownerPeerId)),
     [isTransferEntity, messages, ownerPeerId]
   );
-
-  // Recover failed burst draft back into its exact target entity
-  useEffect(() => {
-    if (!recoveredDraft || !recoveredDraft.entityId || !recoveredDraft.text) return;
-    if (recoveredDraft.seq === lastRecoveredSeqRef.current) return;
-    lastRecoveredSeqRef.current = recoveredDraft.seq;
-    const { entityId, text } = recoveredDraft;
-    updateDraftForEntity(entityId, (existing) => {
-      if (!existing.trim()) return text;
-      return `${text}\n${existing}`;
-    });
-  }, [recoveredDraft, updateDraftForEntity]);
 
   // ResizeObserver for clean single-line placeholder without truncation on narrow viewports
   useEffect(() => {
@@ -788,14 +921,16 @@ export function ChatView({
     setRecordElapsedMs(0);
   }, [stopRecordingResources]);
 
-  // Cleanup on unmount: pending upload previews across all entities & microphone
+  // Cleanup on unmount: only revoke uncontrolled local previews (lifted App uploads survive tab switches)
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      for (const list of Object.values(uploadsByEntityRef.current)) {
-        for (const u of list) {
-          if (u.previewUrl) URL.revokeObjectURL(u.previewUrl);
+      if (!isUploadsControlledRef.current) {
+        for (const list of Object.values(localUploadsByEntityRef.current)) {
+          for (const u of list) {
+            if (u.previewUrl) URL.revokeObjectURL(u.previewUrl);
+          }
         }
       }
       recordSessionSeqRef.current += 1;
@@ -948,23 +1083,36 @@ export function ChatView({
     }
   }, [isTransferEntity, presence?.phase, presence?.text, entity?.entity_id]);
 
-  // Reset transient state when switching conversations (isolated per-entity drafts/refs/mentions remain intact)
+  // Reset transient overlays when switching conversations (per-entity drafts/uploads/reply/refs/mentions/errors remain intact)
   useEffect(() => {
-    setReplyTarget(null);
     setExpandedTrackMsgId(null);
     setLocalDoneBannerCollapsed(false);
-    setErrorTip(null);
     setNotifyMenuOpen(false);
     setStickerPanelOpen(false);
     setComposerMoreOpen(false);
     setActiveFileMenu(null);
     setPreviewFile(null);
+    setLightboxState(null);
     setDraftSticker(null);
     setMentionTrigger(null);
     dismissedTriggerKeyRef.current = null;
     isComposingRef.current = false;
     cancelVoiceRecording();
   }, [entity?.entity_id, cancelVoiceRecording]);
+
+  // Clear all transient overlays & modal back-stack hooks whenever off-screen ChatView leaves viewport
+  useEffect(() => {
+    if (!isActiveChatVisible) {
+      setLightboxState(null);
+      setActiveFileMenu(null);
+      setPreviewFile(null);
+      setMentionTrigger(null);
+      setNotifyMenuOpen(false);
+      setStickerPanelOpen(false);
+      setComposerMoreOpen(false);
+      setPendingAvatarCrop(null);
+    }
+  }, [isActiveChatVisible]);
 
   // Re-expand local fallback done banner whenever a fresh done_no_reply event arrives
   useEffect(() => {
@@ -1083,15 +1231,11 @@ export function ChatView({
       const cleanLabel = (label || cleanAlias).trim();
       if (!cleanAlias) return;
 
-      setMentionsByEntity((prev) => {
-        const list = prev[activeEntityId] || [];
+      updateMentionsForEntity(activeEntityId, (list) => {
         if (list.some((m) => m.alias.toLowerCase() === cleanAlias.toLowerCase())) {
-          return prev;
+          return list;
         }
-        return {
-          ...prev,
-          [activeEntityId]: [...list, { alias: cleanAlias, label: cleanLabel }],
-        };
+        return [...list, { alias: cleanAlias, label: cleanLabel }];
       });
 
       if (mentionTrigger && mentionTrigger.mode === "inline") {
@@ -1115,7 +1259,7 @@ export function ChatView({
       dismissedTriggerKeyRef.current = null;
       setMentionTrigger(null);
     },
-    [activeEntityId, mentionTrigger, updateDraftForEntity]
+    [activeEntityId, mentionTrigger, updateDraftForEntity, updateMentionsForEntity]
   );
 
   const handleAddContextRef = useCallback(
@@ -1126,15 +1270,11 @@ export function ChatView({
         : { ...ref, id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
       const sig = computeContextRefSignature(withId);
 
-      setContextRefsByEntity((prev) => {
-        const list = prev[activeEntityId] || [];
+      updateContextRefsForEntity(activeEntityId, (list) => {
         if (list.some((item) => computeContextRefSignature(item) === sig)) {
-          return prev;
+          return list;
         }
-        return {
-          ...prev,
-          [activeEntityId]: [...list, withId],
-        };
+        return [...list, withId];
       });
 
       // Remove temporary inline "@query" or "#query" token once converted into structured chip
@@ -1157,33 +1297,17 @@ export function ChatView({
       dismissedTriggerKeyRef.current = null;
       setMentionTrigger(null);
     },
-    [activeEntityId, mentionTrigger, updateDraftForEntity]
+    [activeEntityId, mentionTrigger, updateContextRefsForEntity, updateDraftForEntity]
   );
 
   const removeSelectedMention = (targetEntityId: string, alias: string) => {
-    setMentionsByEntity((prev) => {
-      const list = prev[targetEntityId] || [];
-      const remaining = list.filter((m) => m.alias !== alias);
-      if (remaining.length === 0) {
-        const copy = { ...prev };
-        delete copy[targetEntityId];
-        return copy;
-      }
-      return { ...prev, [targetEntityId]: remaining };
-    });
+    updateMentionsForEntity(targetEntityId, (list) => list.filter((m) => m.alias !== alias));
   };
 
   const removeSelectedContextRef = (targetEntityId: string, refIdOrIdx: string) => {
-    setContextRefsByEntity((prev) => {
-      const list = prev[targetEntityId] || [];
-      const remaining = list.filter((r, i) => (r.id || String(i)) !== refIdOrIdx);
-      if (remaining.length === 0) {
-        const copy = { ...prev };
-        delete copy[targetEntityId];
-        return copy;
-      }
-      return { ...prev, [targetEntityId]: remaining };
-    });
+    updateContextRefsForEntity(targetEntityId, (list) =>
+      list.filter((r, i) => (r.id || String(i)) !== refIdOrIdx)
+    );
   };
 
   const handleAvatarPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1213,17 +1337,29 @@ export function ChatView({
         .slice(0, 2)
         .map((f) => `${f.name} (${formatBytes(f.size)})`)
         .join("、");
-      setErrorTip(
+      setEntityErrorTip(
+        targetEntityId,
         `单个文件上限 64 MiB，已跳过超大文件：${previewNames}${
           oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
         }`
       );
     } else {
-      setErrorTip(null);
+      setEntityErrorTip(targetEntityId, null);
     }
     if (validFiles.length === 0) return;
 
-    setUploadingCountByEntity((prev) => ({
+    if (onQueueUploadFiles) {
+      try {
+        await onQueueUploadFiles(targetEntityId, validFiles, uploadOptions);
+      } catch (err) {
+        if (mountedRef.current) {
+          setEntityErrorTip(targetEntityId, err instanceof Error ? err.message : "附件上传失败");
+        }
+      }
+      return;
+    }
+
+    setLocalUploadingCountByEntity((prev) => ({
       ...prev,
       [targetEntityId]: (prev[targetEntityId] || 0) + 1,
     }));
@@ -1231,7 +1367,10 @@ export function ChatView({
       for (const file of validFiles) {
         const res = await onUploadFile(file, file.name, uploadOptions);
         if (!mountedRef.current) return;
-        const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+        const isPreviewableImage =
+          (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
+          CHAT_IMAGE_EXT_RE.test(res.name || file.name || "");
+        const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
         const item: PendingUpload = {
           id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           name: res.name || file.name,
@@ -1240,18 +1379,18 @@ export function ChatView({
           mime_type: res.mime_type || file.type,
           previewUrl,
         };
-        setUploadsByEntity((prev) => ({
+        setLocalUploadsByEntity((prev) => ({
           ...prev,
           [targetEntityId]: [...(prev[targetEntityId] || []), item],
         }));
       }
     } catch (err) {
       if (mountedRef.current) {
-        setErrorTip(err instanceof Error ? err.message : "附件上传失败");
+        setEntityErrorTip(targetEntityId, err instanceof Error ? err.message : "附件上传失败");
       }
     } finally {
       if (mountedRef.current) {
-        setUploadingCountByEntity((prev) => {
+        setLocalUploadingCountByEntity((prev) => {
           const next = Math.max(0, (prev[targetEntityId] || 1) - 1);
           if (next === 0) {
             const copy = { ...prev };
@@ -1265,9 +1404,13 @@ export function ChatView({
   };
 
   const removePendingUpload = (targetEntityId: string, id: string) => {
-    const target = (uploadsByEntityRef.current[targetEntityId] || []).find((u) => u.id === id);
+    if (onRemovePendingUpload) {
+      onRemovePendingUpload(targetEntityId, id);
+      return;
+    }
+    const target = (localUploadsByEntityRef.current[targetEntityId] || []).find((u) => u.id === id);
     if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    setUploadsByEntity((prev) => {
+    setLocalUploadsByEntity((prev) => {
       const list = prev[targetEntityId] || [];
       const remaining = list.filter((u) => u.id !== id);
       if (remaining.length === 0) {
@@ -1280,8 +1423,9 @@ export function ChatView({
   };
 
   const handleSubmit = async () => {
-    if (!entity || submittingRef.current) return;
+    if (!entity) return;
     const targetEntityId = entity.entity_id;
+    if (submittingEntitiesRef.current.has(targetEntityId)) return;
     const currentDraft = draftByEntity[targetEntityId] || "";
     const text = currentDraft.trim();
     const submittedUploads = [...(uploadsByEntityRef.current[targetEntityId] || [])];
@@ -1296,8 +1440,12 @@ export function ChatView({
       return;
     }
 
-    submittingRef.current = true;
-    const submittedReplyId = replyTarget?.msg_id ?? null;
+    submittingEntitiesRef.current.add(targetEntityId);
+    setSubmittingByEntity((prev) =>
+      prev[targetEntityId] ? prev : { ...prev, [targetEntityId]: true }
+    );
+    const submittedReplyTarget = replyTargetByEntityRef.current[targetEntityId] ?? null;
+    const submittedReplyId = submittedReplyTarget?.msg_id ?? null;
     const submittedUploadIds = new Set(submittedUploads.map((u) => u.id));
     const submittedMentionAliases = new Set(submittedMentions.map((m) => m.alias));
     const submittedRefIds = new Set(submittedContextRefs.map((r, i) => r.id || String(i)));
@@ -1312,15 +1460,16 @@ export function ChatView({
       payloadMeta.mentions = mentionAliases;
     }
 
-    setErrorTip(null);
+    setEntityErrorTip(targetEntityId, null);
     setMentionTrigger(null);
     setComposerMoreOpen(false);
-    onClearSendError?.();
+    onClearSendError?.(targetEntityId);
     try {
       await onSendMessage({
         target_entity_id: targetEntityId,
         body: text,
         in_reply_to: submittedReplyId,
+        reply_target: submittedReplyTarget,
         file_ids: fileIds,
         bundle_ref: null,
         ...(submittedContextRefs.length > 0 ? { context_refs: submittedContextRefs } : {}),
@@ -1332,53 +1481,56 @@ export function ChatView({
         existing === currentDraft ? "" : existing
       );
       if (submittedReplyId) {
-        setReplyTarget((prev) => (prev && prev.msg_id === submittedReplyId ? null : prev));
+        setReplyTargetForEntity(targetEntityId, (prev) =>
+          prev && prev.msg_id === submittedReplyId ? null : prev
+        );
       }
       if (submittedMentionAliases.size > 0) {
-        setMentionsByEntity((prev) => {
-          const list = prev[targetEntityId] || [];
-          const remaining = list.filter((m) => !submittedMentionAliases.has(m.alias));
-          if (remaining.length === 0) {
-            const copy = { ...prev };
-            delete copy[targetEntityId];
-            return copy;
-          }
-          return { ...prev, [targetEntityId]: remaining };
-        });
+        updateMentionsForEntity(targetEntityId, (list) =>
+          list.filter((m) => !submittedMentionAliases.has(m.alias))
+        );
       }
       if (submittedRefIds.size > 0) {
-        setContextRefsByEntity((prev) => {
-          const list = prev[targetEntityId] || [];
-          const remaining = list.filter((r, i) => !submittedRefIds.has(r.id || String(i)));
-          if (remaining.length === 0) {
-            const copy = { ...prev };
-            delete copy[targetEntityId];
-            return copy;
-          }
-          return { ...prev, [targetEntityId]: remaining };
-        });
+        updateContextRefsForEntity(targetEntityId, (list) =>
+          list.filter((r, i) => !submittedRefIds.has(r.id || String(i)))
+        );
       }
       if (submittedUploadIds.size > 0) {
-        for (const u of submittedUploads) {
-          if (u.previewUrl) URL.revokeObjectURL(u.previewUrl);
-        }
-        setUploadsByEntity((prev) => {
-          const list = prev[targetEntityId] || [];
-          const remaining = list.filter((u) => !submittedUploadIds.has(u.id));
-          if (remaining.length === 0) {
-            const copy = { ...prev };
-            delete copy[targetEntityId];
-            return copy;
+        if (onConsumePendingUploads) {
+          onConsumePendingUploads(targetEntityId, Array.from(submittedUploadIds));
+        } else {
+          for (const u of submittedUploads) {
+            if (u.previewUrl) URL.revokeObjectURL(u.previewUrl);
           }
-          return { ...prev, [targetEntityId]: remaining };
-        });
+          setLocalUploadsByEntity((prev) => {
+            const list = prev[targetEntityId] || [];
+            const remaining = list.filter((u) => !submittedUploadIds.has(u.id));
+            if (remaining.length === 0) {
+              const copy = { ...prev };
+              delete copy[targetEntityId];
+              return copy;
+            }
+            return { ...prev, [targetEntityId]: remaining };
+          });
+        }
       }
     } catch (err) {
       if (mountedRef.current) {
-        setErrorTip(err instanceof Error ? err.message : "发送失败，请检查链路状态");
+        setEntityErrorTip(
+          targetEntityId,
+          err instanceof Error ? err.message : "发送失败，请检查链路状态"
+        );
       }
     } finally {
-      submittingRef.current = false;
+      submittingEntitiesRef.current.delete(targetEntityId);
+      if (mountedRef.current) {
+        setSubmittingByEntity((prev) => {
+          if (!prev[targetEntityId]) return prev;
+          const copy = { ...prev };
+          delete copy[targetEntityId];
+          return copy;
+        });
+      }
     }
   };
 
@@ -1404,8 +1556,9 @@ export function ChatView({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const targetEntityId = activeEntityIdRef.current;
     setCompressingSticker(true);
-    setErrorTip(null);
+    setEntityErrorTip(targetEntityId, null);
     try {
       const compressed = await compressStickerFileToDataUrl(file, 180, 0.82);
       const baseName = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 16) || "我的表情";
@@ -1415,7 +1568,7 @@ export function ChatView({
         label: baseName,
       });
     } catch (err) {
-      setErrorTip(err instanceof Error ? err.message : "表情包图片压缩失败");
+      setEntityErrorTip(targetEntityId, err instanceof Error ? err.message : "表情包图片压缩失败");
     } finally {
       setCompressingSticker(false);
     }
@@ -1437,15 +1590,17 @@ export function ChatView({
   const handleSendSticker = async (sticker: CustomSticker) => {
     if (!entity || sending) return;
     const targetEntityId = entity.entity_id;
-    const submittedReplyId = replyTarget?.msg_id ?? null;
-    setErrorTip(null);
-    onClearSendError?.();
+    const submittedReplyTarget = replyTargetByEntityRef.current[targetEntityId] ?? null;
+    const submittedReplyId = submittedReplyTarget?.msg_id ?? null;
+    setEntityErrorTip(targetEntityId, null);
+    onClearSendError?.(targetEntityId);
     setStickerPanelOpen(false);
     try {
       await onSendMessage({
         target_entity_id: targetEntityId,
         body: `[表情包: ${sticker.label}]`,
         in_reply_to: submittedReplyId,
+        reply_target: submittedReplyTarget,
         file_ids: [],
         bundle_ref: null,
         meta: {
@@ -1457,11 +1612,13 @@ export function ChatView({
         },
       });
       if (submittedReplyId) {
-        setReplyTarget((prev) => (prev && prev.msg_id === submittedReplyId ? null : prev));
+        setReplyTargetForEntity(targetEntityId, (prev) =>
+          prev && prev.msg_id === submittedReplyId ? null : prev
+        );
       }
     } catch (err) {
       if (mountedRef.current) {
-        setErrorTip(err instanceof Error ? err.message : "表情包发送失败");
+        setEntityErrorTip(targetEntityId, err instanceof Error ? err.message : "表情包发送失败");
       }
     }
   };
@@ -1471,9 +1628,10 @@ export function ChatView({
     const targetEntityId = entity.entity_id;
     const isTransferAtRecord =
       targetEntityId === TRANSFER_ENTITY_ID || entity.kind === "transfer";
-    const replyMsgId = replyTarget?.msg_id ?? null;
-    setErrorTip(null);
-    onClearSendError?.();
+    const replyTargetSnapshot = replyTargetByEntityRef.current[targetEntityId] ?? null;
+    const replyMsgId = replyTargetSnapshot?.msg_id ?? null;
+    setEntityErrorTip(targetEntityId, null);
+    onClearSendError?.(targetEntityId);
     setStickerPanelOpen(false);
     setComposerMoreOpen(false);
     setMentionTrigger(null);
@@ -1484,7 +1642,7 @@ export function ChatView({
       typeof navigator.mediaDevices.getUserMedia !== "function" ||
       typeof MediaRecorder === "undefined"
     ) {
-      setErrorTip("当前环境不支持浏览器录音功能，请改用文字或文件发送语音");
+      setEntityErrorTip(targetEntityId, "当前环境不支持浏览器录音功能，请改用文字或文件发送语音");
       return;
     }
 
@@ -1535,7 +1693,7 @@ export function ChatView({
         if (mountedRef.current) {
           setRecording(false);
           setRecordElapsedMs(0);
-          setErrorTip("录音过程中发生异常，已自动停止，请重试");
+          setEntityErrorTip(targetEntityId, "录音过程中发生异常，已自动停止，请重试");
         }
       };
 
@@ -1559,13 +1717,15 @@ export function ChatView({
         const blob = new Blob(chunks, { type: actualMime });
         if (blob.size < 64) {
           if (mountedRef.current) {
-            setErrorTip("录音时间太短，请稍长一点再发送");
+            setEntityErrorTip(targetEntityId, "录音时间太短，请稍长一点再发送");
           }
           return;
         }
 
         const fileName = `voice-${Date.now()}.${ext}`;
-        if (mountedRef.current) setSendingVoice(true);
+        if (mountedRef.current) {
+          setSendingVoiceByEntity((prev) => ({ ...prev, [targetEntityId]: true }));
+        }
         void (async () => {
           try {
             const uploaded = await onUploadFile(
@@ -1577,6 +1737,7 @@ export function ChatView({
               target_entity_id: targetEntityId,
               body: "[语音消息]",
               in_reply_to: replyMsgId,
+              reply_target: replyTargetSnapshot,
               file_ids: [uploaded.file_id],
               bundle_ref: null,
               meta: {
@@ -1588,16 +1749,26 @@ export function ChatView({
                 },
               },
             });
-            if (mountedRef.current && replyMsgId) {
-              setReplyTarget((prev) => (prev && prev.msg_id === replyMsgId ? null : prev));
+            if (replyMsgId) {
+              setReplyTargetForEntity(targetEntityId, (prev) =>
+                prev && prev.msg_id === replyMsgId ? null : prev
+              );
             }
           } catch (err) {
             if (mountedRef.current) {
-              setErrorTip(err instanceof Error ? err.message : "语音发送失败，请稍后重试");
+              setEntityErrorTip(
+                targetEntityId,
+                err instanceof Error ? err.message : "语音发送失败，请稍后重试"
+              );
             }
           } finally {
             if (mountedRef.current) {
-              setSendingVoice(false);
+              setSendingVoiceByEntity((prev) => {
+                if (!prev[targetEntityId]) return prev;
+                const copy = { ...prev };
+                delete copy[targetEntityId];
+                return copy;
+              });
             }
           }
         })();
@@ -1634,11 +1805,11 @@ export function ChatView({
         setRecording(false);
         setRecordElapsedMs(0);
         if (err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
-          setErrorTip("未获得麦克风权限，请在浏览器或系统设置中允许访问麦克风后重试");
+          setEntityErrorTip(targetEntityId, "未获得麦克风权限，请在浏览器或系统设置中允许访问麦克风后重试");
         } else if (err instanceof DOMException && err.name === "NotFoundError") {
-          setErrorTip("未检测到可用麦克风设备");
+          setEntityErrorTip(targetEntityId, "未检测到可用麦克风设备");
         } else {
-          setErrorTip("无法开启语音录制，请检查麦克风权限或设备状态");
+          setEntityErrorTip(targetEntityId, "无法开启语音录制，请检查麦克风权限或设备状态");
         }
       }
     } finally {
@@ -2124,7 +2295,8 @@ export function ChatView({
         ? "输入消息（@ 引用文件/对话，Enter 发送，Shift+Enter 换行）"
         : "输入消息（@ 引用文件/对话，Ctrl+Enter 发送，Enter 换行）";
 
-  const activeErrorMessage = errorTip || sendError || null;
+  const currentErrorTip = activeEntityId ? errorTipByEntity[activeEntityId] || null : null;
+  const activeErrorMessage = currentErrorTip || sendError || null;
 
   return (
     <main
@@ -2455,7 +2627,9 @@ export function ChatView({
                 buildEntryUrl={buildEntryUrl}
                 loadCachedImageUrl={loadCachedImageUrl}
                 onClickEntityAvatar={() => avatarInputRef.current?.click()}
-                onReply={(target) => setReplyTarget(target)}
+                onReply={(target) => {
+                  if (activeEntityId) setReplyTargetForEntity(activeEntityId, target);
+                }}
                 onToggleExpandTrack={(id) =>
                   setExpandedTrackMsgId((prev) => (prev === id ? null : id))
                 }
@@ -2828,8 +3002,8 @@ export function ChatView({
               <button
                 type="button"
                 onClick={() => {
-                  setErrorTip(null);
-                  onClearSendError?.();
+                  setEntityErrorTip(activeEntityId, null);
+                  onClearSendError?.(activeEntityId || undefined);
                 }}
                 aria-label="关闭错误提示"
                 className="cursor-pointer shrink-0"
@@ -2901,14 +3075,19 @@ export function ChatView({
                   (replyTarget.sender_display?.title || "").includes("catlink_bridge") ||
                   replyTarget.from_peer.includes("catlink_bridge")
                     ? ownerDisplayName
-                    : replyTarget.sender_display?.title || replyTarget.from_peer}
+                    : replyTarget.sender_display?.title &&
+                        !isGenericOrRawTitle(replyTarget.sender_display.title, entity.conversation_id)
+                      ? replyTarget.sender_display.title
+                      : resolvedTitle}
                   :
                 </span>
                 <span className="opacity-85">{replyTarget.body || "[附件]"}</span>
               </div>
               <button
                 type="button"
-                onClick={() => setReplyTarget(null)}
+                onClick={() => {
+                  if (activeEntityId) setReplyTargetForEntity(activeEntityId, null);
+                }}
                 className="p-0.5 rounded-full hover:bg-black/10 cursor-pointer shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
@@ -3442,6 +3621,7 @@ export function ChatView({
                 disabled={
                   uploading ||
                   sendingVoice ||
+                  isSubmitting ||
                   (sending && (burstMergeMs <= 0 || uploads.length > 0)) ||
                   (!draft.trim() &&
                     uploads.length === 0 &&

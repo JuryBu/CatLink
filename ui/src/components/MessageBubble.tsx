@@ -33,7 +33,9 @@ import {
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
+  isGenericOrRawTitle,
   parseEntityCoordinates,
+  resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
 import {
   classifyFileAttachment,
@@ -510,7 +512,7 @@ export function MessageBubble({
     return lines.join("\n");
   }, [displayElapsedLabel, stageSummary, stateByStage]);
 
-  const senderTitle = message.sender_display?.title || entityTitle || message.from_peer;
+  const senderTitle = resolveSafeMessageSenderTitle(message, entityTitle);
   const ownerInitial = (ownerDisplayName || "我").trim().slice(0, 1).toUpperCase();
 
   return (
@@ -609,7 +611,7 @@ export function MessageBubble({
                 (repliedMessage.sender_display?.title || "").includes("catlink_bridge") ||
                 repliedMessage.from_peer.includes("catlink_bridge")
                   ? ownerDisplayName
-                  : repliedMessage.sender_display?.title || repliedMessage.from_peer}
+                  : resolveSafeMessageSenderTitle(repliedMessage, entityTitle)}
               </div>
               <div className="truncate opacity-80">{repliedMessage.body || "[附件]"}</div>
             </div>
@@ -710,8 +712,23 @@ export function MessageBubble({
                   );
                 }
 
+                const rawRefTitle = ref.title?.trim() || "";
+                const rawRefLabel = ref.label?.trim() || "";
+                const fallbackCoordTitle = [
+                  ref.machine_id ? formatMachineName(ref.machine_id) : "",
+                  ref.host ? formatHostName(ref.host) : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 const convTitle =
-                  ref.title || ref.label || ref.conversation_id || ref.entity_id || "引用对话";
+                  (rawRefTitle && !isGenericOrRawTitle(rawRefTitle, ref.conversation_id)
+                    ? rawRefTitle
+                    : "") ||
+                  (rawRefLabel && !isGenericOrRawTitle(rawRefLabel, ref.conversation_id)
+                    ? rawRefLabel
+                    : "") ||
+                  fallbackCoordTitle ||
+                  "引用对话";
                 const depthLabel = formatContextRefDepth(ref);
                 const coords = [
                   ref.machine_id ? formatMachineName(ref.machine_id) : null,

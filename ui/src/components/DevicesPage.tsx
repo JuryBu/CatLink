@@ -11,7 +11,7 @@ import {
 import type { GatewayStatusSnapshot } from "../api/types";
 import type { RemoteDeviceCard, RemoteSessionPrefs } from "../api/remoteTypes";
 import { formatBytes } from "../utils/themeSchedule";
-import { groupRemoteDevices, loadRemotePrefs, saveRemotePrefs } from "../utils/remotePrefs";
+import { groupRemoteDevices, loadRemotePrefs, sanitizeRemotePrefs, saveRemotePrefs } from "../utils/remotePrefs";
 import { DeviceDetailPanel } from "./DeviceDetailPanel";
 
 interface DevicesPageProps {
@@ -23,6 +23,8 @@ interface DevicesPageProps {
   remoteError?: string | null;
   selectedDeviceId?: string | null;
   onSelectDevice?: (deviceId: string | null) => void;
+  remotePrefs?: RemoteSessionPrefs;
+  onChangeRemotePrefs?: (patch: Partial<RemoteSessionPrefs>) => void;
   resolveWallpaperUrl?: (device: RemoteDeviceCard) => string | null;
   onLaunchRemoteDesktop?: (
     device: RemoteDeviceCard,
@@ -66,6 +68,8 @@ export function DevicesPage({
   remoteError = null,
   selectedDeviceId: controlledDeviceId,
   onSelectDevice,
+  remotePrefs: controlledRemotePrefs,
+  onChangeRemotePrefs,
   resolveWallpaperUrl,
   onLaunchRemoteDesktop,
   onStopRemoteSession,
@@ -84,7 +88,10 @@ export function DevicesPage({
   const [showOnline, setShowOnline] = useState(true);
   const [showOffline, setShowOffline] = useState(true);
   const [showTopology, setShowTopology] = useState(false);
-  const [remotePrefs, setRemotePrefs] = useState<RemoteSessionPrefs>(() => loadRemotePrefs());
+  const [uncontrolledRemotePrefs, setUncontrolledRemotePrefs] = useState<RemoteSessionPrefs>(() =>
+    loadRemotePrefs()
+  );
+  const remotePrefs = controlledRemotePrefs ?? uncontrolledRemotePrefs;
 
   const effectiveDevices = useMemo<RemoteDeviceCard[]>(() => {
     if (remoteDevices.length > 0) return remoteDevices;
@@ -109,8 +116,12 @@ export function DevicesPage({
   );
 
   const handleUpdatePrefs = (patch: Partial<RemoteSessionPrefs>) => {
-    setRemotePrefs((prev) => {
-      const next = { ...prev, ...patch };
+    if (onChangeRemotePrefs) {
+      onChangeRemotePrefs(patch);
+      return;
+    }
+    setUncontrolledRemotePrefs((prev) => {
+      const next = sanitizeRemotePrefs({ ...prev, ...patch });
       saveRemotePrefs(next);
       return next;
     });

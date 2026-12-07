@@ -1,7 +1,9 @@
 import type {
   RemoteDeviceCard,
+  RemoteDoubleTapDragMode,
   RemoteQualityPreset,
   RemoteSessionPrefs,
+  RemoteSingleFingerDragMode,
   RemoteTransportKind,
 } from "../api/remoteTypes";
 
@@ -28,6 +30,10 @@ export const DEFAULT_REMOTE_PREFS: RemoteSessionPrefs = {
   custom_width: 2480,
   custom_height: 1116,
   touch_mode: "direct",
+  single_finger_drag_mode: "pan_screen",
+  double_tap_drag_mode: "left_hold_drag",
+  auto_keyboard_on_input: true,
+  long_press_drag_enabled: true,
   virtual_mouse_enabled: true,
   view_only: false,
   audio_enabled: true,
@@ -36,6 +42,20 @@ export const DEFAULT_REMOTE_PREFS: RemoteSessionPrefs = {
   rail_dock: "auto_opposite",
   transport_pref: "auto",
 };
+
+function sanitizeSingleFingerDragMode(raw: unknown): RemoteSingleFingerDragMode {
+  if (raw === "pan_screen" || raw === "move_cursor" || raw === "left_drag") {
+    return raw;
+  }
+  return DEFAULT_REMOTE_PREFS.single_finger_drag_mode;
+}
+
+function sanitizeDoubleTapDragMode(raw: unknown): RemoteDoubleTapDragMode {
+  if (raw === "left_hold_drag" || raw === "off") {
+    return raw;
+  }
+  return DEFAULT_REMOTE_PREFS.double_tap_drag_mode;
+}
 
 export function sanitizeRemotePrefs(raw: Partial<RemoteSessionPrefs> | null | undefined): RemoteSessionPrefs {
   const src = raw && typeof raw === "object" ? raw : {};
@@ -70,6 +90,16 @@ export function sanitizeRemotePrefs(raw: Partial<RemoteSessionPrefs> | null | un
     custom_width: customW,
     custom_height: customH,
     touch_mode: src.touch_mode === "trackpad" ? "trackpad" : "direct",
+    single_finger_drag_mode: sanitizeSingleFingerDragMode(src.single_finger_drag_mode),
+    double_tap_drag_mode: sanitizeDoubleTapDragMode(src.double_tap_drag_mode),
+    auto_keyboard_on_input:
+      typeof src.auto_keyboard_on_input === "boolean"
+        ? src.auto_keyboard_on_input
+        : DEFAULT_REMOTE_PREFS.auto_keyboard_on_input,
+    long_press_drag_enabled:
+      typeof src.long_press_drag_enabled === "boolean"
+        ? src.long_press_drag_enabled
+        : DEFAULT_REMOTE_PREFS.long_press_drag_enabled,
     virtual_mouse_enabled:
       typeof src.virtual_mouse_enabled === "boolean"
         ? src.virtual_mouse_enabled

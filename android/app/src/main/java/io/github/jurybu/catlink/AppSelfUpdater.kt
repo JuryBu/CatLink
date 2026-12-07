@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,14 +17,23 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 object AppSelfUpdater {
@@ -31,21 +41,43 @@ object AppSelfUpdater {
     const val UPDATES_DIR_NAME: String = "updates"
     const val APK_FILE_NAME: String = "catlink-update.apk"
     const val APK_TEMP_FILE_NAME: String = "catlink-update.apk.tmp"
+    const val APK_PART_FILE_NAME: String = "catlink-update.apk.part"
     const val WEB_OTA_TEMP_FILE_NAME: String = "web-ota.zip.tmp"
+    const val WEB_OTA_PART_FILE_NAME: String = "web-ota.zip.part"
     const val MAX_APK_BYTES: Long = 64L * 1024L * 1024L
     const val MIN_APK_BYTES: Long = 64L * 1024L
-    const val MAX_CANDIDATE_URLS: Int = 6
+    const val MAX_CANDIDATE_URLS: Int = 8
     const val DEFAULT_MAX_FETCH_TEXT_BYTES: Long = 2L * 1024L * 1024L
+
+    const val PROBE_MAX_CONCURRENCY: Int = MAX_CANDIDATE_URLS
+    const val PROBE_RANGE_BYTES: Int = 64 * 1024
+    const val PROBE_CHANNEL_TIMEOUT_MS: Long = 3_500L
+    const val PROBE_OVERALL_BUDGET_MS: Long = 4_200L
+
+    const val LOW_SPEED_THRESHOLD_BYTES_PER_SEC: Long = 180L * 1024L
+    const val LOW_SPEED_WARMUP_MS: Long = 5_000L
+    const val LOW_SPEED_SUSTAIN_MS: Long = 5_000L
+    const val LOW_SPEED_WINDOW_MS: Long = 3_000L
+    const val LOW_SPEED_NEAR_COMPLETE_REMAINING_BYTES: Long = 512L * 1024L
+
+    const val PARALLEL_RANGE_MIN_BYTES: Long = 2L * 1024L * 1024L
+    const val PARALLEL_RANGE_THREADS: Int = 4
+    const val PARALLEL_RANGE_MAX_POOL_SIZE: Int = PARALLEL_RANGE_THREADS * 4
 
     private const val MAX_ALLOWED_FETCH_TEXT_BYTES: Long = 8L * 1024L * 1024L
     private const val STREAM_BUFFER_BYTES: Int = 64 * 1024
+    private const val PROBE_BUFFER_BYTES: Int = 16 * 1024
     private const val TEXT_BUFFER_BYTES: Int = 8 * 1024
     private const val PROGRESS_INTERVAL_NS: Long = 200_000_000L
     private const val APK_MIME_TYPE: String = "application/vnd.android.package-archive"
     private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val CONTENT_RANGE_EXACT_REGEX = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+)$", RegexOption.IGNORE_CASE)
 
     private val downloadInFlight = AtomicBoolean(false)
     private val pendingApkFile = AtomicReference<File?>(null)
+    private val probeThreadCounter = AtomicInteger(1)
+    private val rangeThreadCounter = AtomicInteger(1)
+    private val downloadAttemptSeq = AtomicLong(1L)
 
     @Volatile
     private var pendingVersionTag: String = ""
@@ -54,6 +86,36 @@ object AppSelfUpdater {
         Thread(runnable, "catlink-self-updater").apply {
             isDaemon = true
         }
+    }
+
+    private val probeExecutor = ThreadPoolExecutor(
+        PROBE_MAX_CONCURRENCY,
+        PROBE_MAX_CONCURRENCY,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { runnable ->
+            Thread(runnable, "catlink-updater-probe-${probeThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    private val rangeExecutor = ThreadPoolExecutor(
+        PARALLEL_RANGE_MAX_POOL_SIZE,
+        PARALLEL_RANGE_MAX_POOL_SIZE,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { runnable ->
+            Thread(runnable, "catlink-updater-range-${rangeThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
 
     private val cleanupExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -72,14 +134,582 @@ object AppSelfUpdater {
             .build()
     }
 
+    private val probeHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(2_500, TimeUnit.MILLISECONDS)
+            .readTimeout(2_500, TimeUnit.MILLISECONDS)
+            .writeTimeout(2_500, TimeUnit.MILLISECONDS)
+            .callTimeout(PROBE_CHANNEL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(false)
+            .build()
+    }
+
     private val fastSwitchHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val fallbackHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(false)
             .build()
+    }
+
+    data class ChannelProbeResult(
+        val url: String,
+        val originalIndex: Int,
+        val reachable: Boolean,
+        val bytesRead: Long,
+        val ttfbMs: Long,
+        val elapsedMs: Long,
+        val throughputBytesPerSec: Long,
+        val supportsRange: Boolean = false,
+        val totalContentLength: Long = -1L,
+    )
+
+    data class ByteRangeChunk(
+        val index: Int,
+        val start: Long,
+        val endInclusive: Long,
+    ) {
+        val expectedLength: Long
+            get() = (endInclusive - start + 1L).coerceAtLeast(0L)
+    }
+
+    data class LowSpeedEvaluation(
+        val speedBytesPerSec: Long,
+        val shouldBreak: Boolean,
+        val lowSpeedDurationMs: Long,
+    )
+
+    private class LowSpeedChannelException(
+        val speedBytesPerSec: Long,
+    ) : IOException("当前通道速度过低 (${formatSpeedText(speedBytesPerSec)})")
+
+    private class RangeParallelUnavailableException(
+        message: String,
+    ) : IOException(message)
+
+    /**
+     * Sliding-window throughput tracker and low-speed stall circuit breaker.
+     * Never breaks on the final fallback channel (hasNextChannel == false).
+     */
+    class LowSpeedStallBreaker(
+        private val thresholdBytesPerSec: Long = LOW_SPEED_THRESHOLD_BYTES_PER_SEC,
+        private val warmupMs: Long = LOW_SPEED_WARMUP_MS,
+        private val sustainMs: Long = LOW_SPEED_SUSTAIN_MS,
+        private val windowMs: Long = LOW_SPEED_WINDOW_MS,
+    ) {
+        private var hasStartTime: Boolean = false
+        private var startMs: Long = 0L
+        private var hasLowSpeedSince: Boolean = false
+        private var lowSpeedSinceMs: Long = 0L
+        private val samples = ArrayDeque<Pair<Long, Long>>()
+
+        fun evaluate(
+            nowMs: Long,
+            cumulativeBytes: Long,
+            hasNextChannel: Boolean,
+            remainingBytes: Long = -1L,
+        ): LowSpeedEvaluation {
+            val safeBytes = cumulativeBytes.coerceAtLeast(0L)
+            if (!hasStartTime) {
+                hasStartTime = true
+                startMs = nowMs
+                samples.addLast(nowMs to safeBytes)
+                return LowSpeedEvaluation(
+                    speedBytesPerSec = 0L,
+                    shouldBreak = false,
+                    lowSpeedDurationMs = 0L,
+                )
+            }
+
+            val lastSample = samples.lastOrNull()
+            if (lastSample == null || nowMs - lastSample.first >= 100L) {
+                samples.addLast(nowMs to safeBytes)
+            }
+            while (samples.size > 2 && nowMs - samples[1].first >= windowMs) {
+                samples.removeFirst()
+            }
+
+            val anchor = samples.first()
+            val dtMs = (nowMs - anchor.first).coerceAtLeast(0L)
+            val deltaBytes = (safeBytes - anchor.second).coerceAtLeast(0L)
+            val speedBps = if (dtMs >= 200L) {
+                (deltaBytes * 1000L) / dtMs
+            } else {
+                0L
+            }
+
+            val elapsedMs = (nowMs - startMs).coerceAtLeast(0L)
+            val nearCompletion = remainingBytes in 0L..LOW_SPEED_NEAR_COMPLETE_REMAINING_BYTES
+            if (!hasNextChannel || nearCompletion || elapsedMs < warmupMs) {
+                hasLowSpeedSince = false
+                lowSpeedSinceMs = 0L
+                return LowSpeedEvaluation(
+                    speedBytesPerSec = speedBps,
+                    shouldBreak = false,
+                    lowSpeedDurationMs = 0L,
+                )
+            }
+
+            if (speedBps < thresholdBytesPerSec) {
+                if (!hasLowSpeedSince) {
+                    hasLowSpeedSince = true
+                    lowSpeedSinceMs = nowMs
+                }
+                val lowDur = (nowMs - lowSpeedSinceMs).coerceAtLeast(0L)
+                val shouldBreak = shouldTriggerLowSpeedBreak(
+                    elapsedMs = elapsedMs,
+                    speedBytesPerSec = speedBps,
+                    lowSpeedDurationMs = lowDur,
+                    hasNextChannel = hasNextChannel,
+                    remainingBytes = remainingBytes,
+                    thresholdBytesPerSec = thresholdBytesPerSec,
+                    warmupMs = warmupMs,
+                    sustainMs = sustainMs,
+                )
+                return LowSpeedEvaluation(
+                    speedBytesPerSec = speedBps,
+                    shouldBreak = shouldBreak,
+                    lowSpeedDurationMs = lowDur,
+                )
+            }
+
+            hasLowSpeedSince = false
+            lowSpeedSinceMs = 0L
+            return LowSpeedEvaluation(
+                speedBytesPerSec = speedBps,
+                shouldBreak = false,
+                lowSpeedDurationMs = 0L,
+            )
+        }
+    }
+
+    fun computeProbeThroughputBytesPerSec(bytesRead: Long, elapsedMs: Long): Long {
+        if (bytesRead <= 0L) return 0L
+        val safeElapsed = elapsedMs.coerceAtLeast(1L)
+        return (bytesRead * 1000L) / safeElapsed
+    }
+
+    fun shouldTriggerLowSpeedBreak(
+        elapsedMs: Long,
+        speedBytesPerSec: Long,
+        lowSpeedDurationMs: Long,
+        hasNextChannel: Boolean,
+        remainingBytes: Long = -1L,
+        thresholdBytesPerSec: Long = LOW_SPEED_THRESHOLD_BYTES_PER_SEC,
+        warmupMs: Long = LOW_SPEED_WARMUP_MS,
+        sustainMs: Long = LOW_SPEED_SUSTAIN_MS,
+    ): Boolean {
+        if (!hasNextChannel) return false
+        if (remainingBytes in 0L..LOW_SPEED_NEAR_COMPLETE_REMAINING_BYTES) return false
+        if (elapsedMs < warmupMs) return false
+        if (speedBytesPerSec >= thresholdBytesPerSec) return false
+        return lowSpeedDurationMs >= sustainMs
+    }
+
+    fun parseContentRangeTotalBytes(contentRangeHeader: String?): Long {
+        if (contentRangeHeader.isNullOrBlank()) return -1L
+        val match = CONTENT_RANGE_EXACT_REGEX.matchEntire(contentRangeHeader.trim()) ?: return -1L
+        val parsed = match.groupValues[3].toLongOrNull() ?: return -1L
+        return if (parsed > 0L) parsed else -1L
+    }
+
+    fun matchesExpectedContentRange(
+        header: String?,
+        expectedStart: Long,
+        expectedEndInclusive: Long,
+        expectedTotal: Long,
+    ): Boolean {
+        if (expectedStart < 0L || expectedEndInclusive < expectedStart || expectedTotal <= expectedEndInclusive) {
+            return false
+        }
+        if (header.isNullOrBlank()) return false
+        val match = CONTENT_RANGE_EXACT_REGEX.matchEntire(header.trim()) ?: return false
+        val actualStart = match.groupValues[1].toLongOrNull() ?: return false
+        val actualEnd = match.groupValues[2].toLongOrNull() ?: return false
+        val actualTotal = match.groupValues[3].toLongOrNull() ?: return false
+        return actualStart == expectedStart &&
+            actualEnd == expectedEndInclusive &&
+            actualTotal == expectedTotal
+    }
+
+    fun shouldFallbackToSingleStreamOnRangeHttpStatus(httpCode: Int): Boolean {
+        return httpCode == 200 || httpCode == 416 || httpCode == 429
+    }
+
+    fun createAttemptPartFile(
+        updatesDir: File,
+        prefix: String = "catlink-update",
+    ): File {
+        val attemptId = "${System.currentTimeMillis()}-${downloadAttemptSeq.getAndIncrement()}"
+        return File(updatesDir, "$prefix.$attemptId.part")
+    }
+
+    fun buildRangeChunks(
+        totalBytes: Long,
+        threadCount: Int = PARALLEL_RANGE_THREADS,
+    ): List<ByteRangeChunk> {
+        if (totalBytes < PARALLEL_RANGE_MIN_BYTES || threadCount <= 1) {
+            return emptyList()
+        }
+        val parts = threadCount.coerceIn(2, PARALLEL_RANGE_THREADS)
+        val baseSize = totalBytes / parts.toLong()
+        if (baseSize <= 0L) return emptyList()
+        val chunks = ArrayList<ByteRangeChunk>(parts)
+        for (i in 0 until parts) {
+            val start = i.toLong() * baseSize
+            val endInclusive = if (i == parts - 1) {
+                totalBytes - 1L
+            } else {
+                (i + 1).toLong() * baseSize - 1L
+            }
+            chunks.add(ByteRangeChunk(index = i, start = start, endInclusive = endInclusive))
+        }
+        return chunks
+    }
+
+    fun rankProbedCandidateResults(results: List<ChannelProbeResult>): List<ChannelProbeResult> {
+        if (results.size <= 1) return results
+        return results.sortedWith(
+            Comparator { a, b ->
+                val aOk = a.reachable && a.bytesRead > 0L
+                val bOk = b.reachable && b.bytesRead > 0L
+                if (aOk != bOk) {
+                    return@Comparator if (aOk) -1 else 1
+                }
+                if (!aOk && !bOk) {
+                    return@Comparator a.originalIndex.compareTo(b.originalIndex)
+                }
+                val speedCmp = b.throughputBytesPerSec.compareTo(a.throughputBytesPerSec)
+                if (speedCmp != 0) return@Comparator speedCmp
+                val ttfbCmp = a.ttfbMs.compareTo(b.ttfbMs)
+                if (ttfbCmp != 0) return@Comparator ttfbCmp
+                a.originalIndex.compareTo(b.originalIndex)
+            },
+        )
+    }
+
+    fun rankProbedCandidates(results: List<ChannelProbeResult>): List<String> =
+        rankProbedCandidateResults(results).map { it.url }
+
+    fun describeChannelLabel(url: String): String {
+        val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            host == "github.com" || host.endsWith(".github.com") || host.endsWith(".githubusercontent.com") ->
+                "GitHub 官方直连"
+            host == "cdn.gh-proxy.org" ->
+                "优选加速通道 · CDN"
+            host == "edgeone.gh-proxy.com" ->
+                "优选加速通道 · EdgeOne"
+            host == "hk.gh-proxy.com" ->
+                "优选加速通道 · 香港"
+            host == "gh-proxy.com" || host == "gh-proxy.org" ->
+                "优选加速通道"
+            host.isNotEmpty() ->
+                "自定义加速通道"
+            else ->
+                "高速下载通道"
+        }
+    }
+
+    fun formatSpeedText(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0 KB/s"
+        if (bytesPerSec < 1024L) return "${bytesPerSec} B/s"
+        if (bytesPerSec < 1024L * 1024L) {
+            val kb = bytesPerSec.toDouble() / 1024.0
+            return if (kb >= 100.0) {
+                String.format(Locale.ROOT, "%.0f KB/s", kb)
+            } else {
+                String.format(Locale.ROOT, "%.1f KB/s", kb)
+            }
+        }
+        val mb = bytesPerSec.toDouble() / (1024.0 * 1024.0)
+        return String.format(Locale.ROOT, "%.1f MB/s", mb)
+    }
+
+    fun probeFastestCandidateResults(
+        candidateUrls: List<String>,
+        headerValidator: ((ByteArray) -> Boolean)? = null,
+        overallBudgetMs: Long = PROBE_OVERALL_BUDGET_MS,
+        probeRunner: ((url: String, originalIndex: Int) -> ChannelProbeResult)? = null,
+    ): List<ChannelProbeResult> {
+        if (candidateUrls.size <= 1) {
+            return candidateUrls.mapIndexed { idx, u ->
+                ChannelProbeResult(
+                    url = u,
+                    originalIndex = idx,
+                    reachable = false,
+                    bytesRead = 0L,
+                    ttfbMs = Long.MAX_VALUE,
+                    elapsedMs = 0L,
+                    throughputBytesPerSec = 0L,
+                )
+            }
+        }
+
+        val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+        val results = ConcurrentHashMap<Int, ChannelProbeResult>()
+        val latch = CountDownLatch(candidateUrls.size)
+        val futures = ArrayList<Future<*>>(candidateUrls.size)
+
+        for (index in candidateUrls.indices) {
+            val url = candidateUrls[index]
+            val future = probeExecutor.submit(Runnable {
+                try {
+                    val sample = if (probeRunner != null) {
+                        probeRunner(url, index)
+                    } else {
+                        probeSingleChannel(url, index, headerValidator, activeCalls)
+                    }
+                    results[index] = sample
+                } catch (_: Throwable) {
+                    results[index] = ChannelProbeResult(
+                        url = url,
+                        originalIndex = index,
+                        reachable = false,
+                        bytesRead = 0L,
+                        ttfbMs = Long.MAX_VALUE,
+                        elapsedMs = PROBE_CHANNEL_TIMEOUT_MS,
+                        throughputBytesPerSec = 0L,
+                    )
+                } finally {
+                    latch.countDown()
+                }
+            })
+            futures.add(future)
+        }
+
+        try {
+            latch.await(overallBudgetMs.coerceAtLeast(200L), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+
+        for (call in activeCalls) {
+            try {
+                call.cancel()
+            } catch (_: Exception) {
+            }
+        }
+        for (future in futures) {
+            if (!future.isDone) {
+                future.cancel(true)
+            }
+        }
+
+        val collected = candidateUrls.indices.map { idx ->
+            results[idx] ?: ChannelProbeResult(
+                url = candidateUrls[idx],
+                originalIndex = idx,
+                reachable = false,
+                bytesRead = 0L,
+                ttfbMs = Long.MAX_VALUE,
+                elapsedMs = overallBudgetMs,
+                throughputBytesPerSec = 0L,
+            )
+        }
+
+        val ranked = rankProbedCandidateResults(collected)
+        val summary = collected.joinToString(", ") { s ->
+            val label = describeChannelLabel(s.url)
+            if (s.reachable && s.bytesRead > 0L) {
+                val rangeFlag = if (s.supportsRange) ",206" else ""
+                "$label:${formatSpeedText(s.throughputBytesPerSec)}/ttfb=${s.ttfbMs}ms$rangeFlag"
+            } else {
+                "$label:fail"
+            }
+        }
+        CatLinkDiagLogger.log(
+            "INFO",
+            "AppSelfUpdater",
+            "Channel probe finished (${candidateUrls.size} candidates): [$summary] -> winner=${describeChannelLabel(ranked.first().url)}",
+        )
+        return ranked
+    }
+
+    fun probeFastestCandidateOrder(
+        candidateUrls: List<String>,
+        headerValidator: ((ByteArray) -> Boolean)? = null,
+        overallBudgetMs: Long = PROBE_OVERALL_BUDGET_MS,
+        probeRunner: ((url: String, originalIndex: Int) -> ChannelProbeResult)? = null,
+    ): List<String> {
+        if (candidateUrls.size <= 1) return candidateUrls
+        return probeFastestCandidateResults(
+            candidateUrls = candidateUrls,
+            headerValidator = headerValidator,
+            overallBudgetMs = overallBudgetMs,
+            probeRunner = probeRunner,
+        ).map { it.url }
+    }
+
+    private fun probeSingleChannel(
+        url: String,
+        originalIndex: Int,
+        headerValidator: ((ByteArray) -> Boolean)?,
+        activeCalls: MutableSet<Call>,
+    ): ChannelProbeResult {
+        val startedNs = System.nanoTime()
+        val request = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-${PROBE_RANGE_BYTES - 1}")
+            .header("Accept-Encoding", "identity")
+            .header("User-Agent", "CatLink-Android/${BuildConfig.VERSION_NAME}")
+            .get()
+            .build()
+
+        val call = probeHttpClient.newCall(request)
+        activeCalls.add(call)
+        var verifiedResult: ChannelProbeResult? = null
+        try {
+            call.execute().use { response ->
+                if (!response.request.url.isHttps || !response.isSuccessful) {
+                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs).coerceAtLeast(1L)
+                    return ChannelProbeResult(
+                        url = url,
+                        originalIndex = originalIndex,
+                        reachable = false,
+                        bytesRead = 0L,
+                        ttfbMs = Long.MAX_VALUE,
+                        elapsedMs = elapsedMs,
+                        throughputBytesPerSec = 0L,
+                    )
+                }
+
+                val acceptRangesHeader = response.header("Accept-Ranges").orEmpty()
+                val contentRangeHeader = response.header("Content-Range")
+                val contentRangeTotal = parseContentRangeTotalBytes(contentRangeHeader)
+                val expectedProbeEnd = if (contentRangeTotal > 0L) {
+                    minOf(PROBE_RANGE_BYTES.toLong() - 1L, contentRangeTotal - 1L)
+                } else {
+                    -1L
+                }
+                val rangeSupported = response.code == 206 &&
+                    contentRangeTotal > 0L &&
+                    matchesExpectedContentRange(contentRangeHeader, 0L, expectedProbeEnd, contentRangeTotal) &&
+                    (acceptRangesHeader.isBlank() || acceptRangesHeader.contains("bytes", ignoreCase = true))
+
+                val body = response.body ?: return ChannelProbeResult(
+                    url = url,
+                    originalIndex = originalIndex,
+                    reachable = false,
+                    bytesRead = 0L,
+                    ttfbMs = Long.MAX_VALUE,
+                    elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs).coerceAtLeast(1L),
+                    throughputBytesPerSec = 0L,
+                )
+
+                val buffer = ByteArray(PROBE_BUFFER_BYTES)
+                val headerMagic = ByteArray(4)
+                var headerFilled = 0
+                var totalRead = 0L
+                var ttfbMs = -1L
+                var headerRejected = false
+
+                try {
+                    body.byteStream().use { input ->
+                        while (totalRead < PROBE_RANGE_BYTES.toLong()) {
+                            val remaining = (PROBE_RANGE_BYTES.toLong() - totalRead).toInt().coerceAtMost(buffer.size)
+                            val read = input.read(buffer, 0, remaining)
+                            if (read < 0) break
+                            if (read == 0) continue
+
+                            if (ttfbMs < 0L) {
+                                ttfbMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs).coerceAtLeast(1L)
+                            }
+
+                            if (headerFilled < 4) {
+                                val take = minOf(4 - headerFilled, read)
+                                System.arraycopy(buffer, 0, headerMagic, headerFilled, take)
+                                headerFilled += take
+                                if (headerFilled == 4 && headerValidator != null && !headerValidator(headerMagic)) {
+                                    headerRejected = true
+                                    call.cancel()
+                                    break
+                                }
+                            }
+
+                            totalRead += read.toLong()
+                            if (totalRead >= PROBE_RANGE_BYTES.toLong()) {
+                                if (response.code != 206) {
+                                    // Actively abort full-body 200 response once 64 KiB probe is done
+                                    call.cancel()
+                                }
+                                break
+                            }
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (headerRejected || totalRead < PROBE_RANGE_BYTES.toLong()) {
+                        throw e
+                    }
+                }
+
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs).coerceAtLeast(1L)
+                val headerOk = !headerRejected &&
+                    headerFilled == 4 &&
+                    (headerValidator == null || headerValidator(headerMagic))
+                if (!headerOk || totalRead < 4L) {
+                    return ChannelProbeResult(
+                        url = url,
+                        originalIndex = originalIndex,
+                        reachable = false,
+                        bytesRead = 0L,
+                        ttfbMs = Long.MAX_VALUE,
+                        elapsedMs = elapsedMs,
+                        throughputBytesPerSec = 0L,
+                    )
+                }
+
+                verifiedResult = ChannelProbeResult(
+                    url = url,
+                    originalIndex = originalIndex,
+                    reachable = true,
+                    bytesRead = totalRead,
+                    ttfbMs = if (ttfbMs > 0L) ttfbMs else elapsedMs,
+                    elapsedMs = elapsedMs,
+                    throughputBytesPerSec = computeProbeThroughputBytesPerSec(totalRead, elapsedMs),
+                    supportsRange = rangeSupported,
+                    totalContentLength = contentRangeTotal,
+                )
+            }
+            return verifiedResult ?: ChannelProbeResult(
+                url = url,
+                originalIndex = originalIndex,
+                reachable = false,
+                bytesRead = 0L,
+                ttfbMs = Long.MAX_VALUE,
+                elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs).coerceAtLeast(1L),
+                throughputBytesPerSec = 0L,
+            )
+        } catch (_: Exception) {
+            if (verifiedResult != null) {
+                return verifiedResult!!
+            }
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs).coerceAtLeast(1L)
+            return ChannelProbeResult(
+                url = url,
+                originalIndex = originalIndex,
+                reachable = false,
+                bytesRead = 0L,
+                ttfbMs = Long.MAX_VALUE,
+                elapsedMs = elapsedMs,
+                throughputBytesPerSec = 0L,
+            )
+        } finally {
+            activeCalls.remove(call)
+        }
     }
 
     fun validateHttpsUrl(rawUrl: String): Result<String> {
@@ -318,7 +948,7 @@ object AppSelfUpdater {
         for (child in children) {
             if (!child.isFile) continue
             val lowerName = child.name.lowercase(Locale.ROOT)
-            if (lowerName.endsWith(".apk") || lowerName.endsWith(".tmp")) {
+            if (lowerName.endsWith(".apk") || lowerName.endsWith(".tmp") || lowerName.endsWith(".part")) {
                 if (child.delete()) {
                     deletedCount++
                 }
@@ -559,11 +1189,13 @@ object AppSelfUpdater {
     private data class StreamDownloadOutcome(
         val downloadedBytes: Long,
         val totalBytes: Long,
+        val finalSpeedBytesPerSec: Long,
+        val channelLabel: String,
     )
 
     private fun downloadVerifiedPackageFromChannel(
         url: String,
-        tmpFile: File,
+        partFile: File,
         expectedSha256: String,
         minBytes: Long,
         maxBytes: Long,
@@ -576,9 +1208,13 @@ object AppSelfUpdater {
         shaMismatchError: String,
         downloadingMessage: String,
         versionTag: String,
+        channelLabel: String,
+        channelIndex: Int,
+        channelTotal: Int,
+        hasNextChannel: Boolean,
         onProgress: (JSONObject) -> Unit,
     ): StreamDownloadOutcome {
-        deleteQuietly(tmpFile)
+        deleteQuietly(partFile)
 
         val request = Request.Builder()
             .url(url)
@@ -593,8 +1229,13 @@ object AppSelfUpdater {
         var downloadedBytes = 0L
         var totalBytes = 0L
         var expectedContentLength = -1L
+        var lastSpeedBytesPerSec = 0L
 
-        fastSwitchHttpClient.newCall(request).execute().use { response ->
+        val httpClient = if (hasNextChannel) fastSwitchHttpClient else fallbackHttpClient
+        val call = httpClient.newCall(request)
+        val stallBreaker = LowSpeedStallBreaker()
+
+        call.execute().use { response ->
             if (!response.request.url.isHttps) {
                 throw SecurityException("更新下载被重定向到非 HTTPS 地址，已自动拦截")
             }
@@ -611,9 +1252,32 @@ object AppSelfUpdater {
 
             val buffer = ByteArray(STREAM_BUFFER_BYTES)
             var lastEmitNs = System.nanoTime()
+            val startMs = TimeUnit.NANOSECONDS.toMillis(lastEmitNs)
+            stallBreaker.evaluate(
+                nowMs = startMs,
+                cumulativeBytes = 0L,
+                hasNextChannel = hasNextChannel,
+                remainingBytes = if (totalBytes > 0L) totalBytes else -1L,
+            )
+
+            emitSafeProgress(
+                onProgress,
+                buildProgressJson(
+                    phase = "downloading",
+                    percent = 0,
+                    downloadedBytes = 0L,
+                    totalBytes = totalBytes,
+                    versionTag = versionTag,
+                    message = downloadingMessage,
+                    speedBytesPerSec = 0L,
+                    channelLabel = channelLabel,
+                    channelIndex = channelIndex,
+                    channelTotal = channelTotal,
+                ),
+            )
 
             body.byteStream().use { input ->
-                FileOutputStream(tmpFile, false).use { output ->
+                FileOutputStream(partFile, false).use { output ->
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
@@ -621,6 +1285,7 @@ object AppSelfUpdater {
 
                         downloadedBytes += read.toLong()
                         if (downloadedBytes > maxBytes) {
+                            call.cancel()
                             throw SecurityException(tooLargeError)
                         }
 
@@ -629,6 +1294,7 @@ object AppSelfUpdater {
                             System.arraycopy(buffer, 0, headerMagic, headerFilled, take)
                             headerFilled += take
                             if (headerFilled == 4 && !headerValidator(headerMagic)) {
+                                call.cancel()
                                 throw SecurityException(invalidHeaderError)
                             }
                         }
@@ -637,6 +1303,26 @@ object AppSelfUpdater {
                         digest.update(buffer, 0, read)
 
                         val nowNs = System.nanoTime()
+                        val nowMs = TimeUnit.NANOSECONDS.toMillis(nowNs)
+                        val remainingBytes = if (totalBytes > 0L) {
+                            (totalBytes - downloadedBytes).coerceAtLeast(0L)
+                        } else {
+                            -1L
+                        }
+                        val eval = stallBreaker.evaluate(
+                            nowMs = nowMs,
+                            cumulativeBytes = downloadedBytes,
+                            hasNextChannel = hasNextChannel,
+                            remainingBytes = remainingBytes,
+                        )
+                        if (eval.speedBytesPerSec > 0L) {
+                            lastSpeedBytesPerSec = eval.speedBytesPerSec
+                        }
+                        if (eval.shouldBreak) {
+                            call.cancel()
+                            throw LowSpeedChannelException(eval.speedBytesPerSec)
+                        }
+
                         if (nowNs - lastEmitNs >= PROGRESS_INTERVAL_NS) {
                             lastEmitNs = nowNs
                             val percent = computePercent(downloadedBytes, totalBytes)
@@ -649,6 +1335,10 @@ object AppSelfUpdater {
                                     totalBytes = totalBytes,
                                     versionTag = versionTag,
                                     message = downloadingMessage,
+                                    speedBytesPerSec = lastSpeedBytesPerSec,
+                                    channelLabel = channelLabel,
+                                    channelIndex = channelIndex,
+                                    channelTotal = channelTotal,
                                 ),
                             )
                         }
@@ -674,9 +1364,387 @@ object AppSelfUpdater {
         }
 
         val finalTotal = if (totalBytes > 0L) totalBytes else downloadedBytes
+        CatLinkDiagLogger.log(
+            "INFO",
+            "AppSelfUpdater",
+            "Verified download completed via $channelLabel ($channelIndex/$channelTotal), bytes=$downloadedBytes, speed=${formatSpeedText(lastSpeedBytesPerSec)}",
+        )
         return StreamDownloadOutcome(
             downloadedBytes = downloadedBytes,
             totalBytes = finalTotal,
+            finalSpeedBytesPerSec = lastSpeedBytesPerSec,
+            channelLabel = channelLabel,
+        )
+    }
+
+    fun verifyDownloadedFileIntegrity(
+        file: File,
+        expectedSha256: String,
+        minBytes: Long,
+        maxBytes: Long,
+        headerValidator: (ByteArray) -> Boolean,
+        invalidHeaderError: String,
+        tooSmallError: String,
+        tooLargeError: String,
+        shaMismatchError: String,
+    ): Long {
+        if (!file.isFile) {
+            throw IOException("已下载安装包文件缺失，请重试")
+        }
+        val fileLen = file.length()
+        if (fileLen < minBytes) {
+            throw SecurityException(tooSmallError)
+        }
+        if (fileLen > maxBytes) {
+            throw SecurityException(tooLargeError)
+        }
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+        val headerMagic = ByteArray(4)
+        var headerFilled = 0
+        var totalRead = 0L
+
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                totalRead += read.toLong()
+                if (totalRead > maxBytes) {
+                    throw SecurityException(tooLargeError)
+                }
+                if (headerFilled < 4) {
+                    val take = minOf(4 - headerFilled, read)
+                    System.arraycopy(buffer, 0, headerMagic, headerFilled, take)
+                    headerFilled += take
+                    if (headerFilled == 4 && !headerValidator(headerMagic)) {
+                        throw SecurityException(invalidHeaderError)
+                    }
+                }
+                digest.update(buffer, 0, read)
+            }
+        }
+
+        if (headerFilled < 4 || !headerValidator(headerMagic)) {
+            throw SecurityException(invalidHeaderError)
+        }
+        if (totalRead < minBytes) {
+            throw SecurityException(tooSmallError)
+        }
+
+        val actualSha256 = CatLinkRelayCrypto.toHex(digest.digest())
+        if (!CatLinkRelayCrypto.constantTimeHexEquals(actualSha256, expectedSha256)) {
+            throw SecurityException(shaMismatchError)
+        }
+        return totalRead
+    }
+
+    private fun downloadVerifiedPackageParallelRange(
+        url: String,
+        partFile: File,
+        totalBytes: Long,
+        expectedSha256: String,
+        minBytes: Long,
+        maxBytes: Long,
+        headerValidator: (ByteArray) -> Boolean,
+        acceptHeader: String,
+        invalidHeaderError: String,
+        tooSmallError: String,
+        tooLargeError: String,
+        incompleteError: String,
+        shaMismatchError: String,
+        downloadingMessage: String,
+        versionTag: String,
+        channelLabel: String,
+        channelIndex: Int,
+        channelTotal: Int,
+        hasNextChannel: Boolean,
+        onProgress: (JSONObject) -> Unit,
+    ): StreamDownloadOutcome {
+        val chunks = buildRangeChunks(totalBytes, PARALLEL_RANGE_THREADS)
+        if (chunks.isEmpty() || totalBytes < minBytes || totalBytes > maxBytes) {
+            throw RangeParallelUnavailableException("文件体积不符合多线程分片条件")
+        }
+
+        deleteQuietly(partFile)
+        RandomAccessFile(partFile, "rw").use { raf ->
+            raf.setLength(totalBytes)
+        }
+
+        val httpClient = if (hasNextChannel) fastSwitchHttpClient else fallbackHttpClient
+        val parallelChannelLabel = "$channelLabel · ${chunks.size}路并发"
+        val totalDownloaded = AtomicLong(0L)
+        val cancelFlag = AtomicBoolean(false)
+        val firstError = AtomicReference<Throwable?>(null)
+        val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+        val latch = CountDownLatch(chunks.size)
+        val futures = ArrayList<Future<*>>(chunks.size)
+        val stallBreaker = LowSpeedStallBreaker()
+
+        val startMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+        stallBreaker.evaluate(
+            nowMs = startMs,
+            cumulativeBytes = 0L,
+            hasNextChannel = hasNextChannel,
+            remainingBytes = totalBytes,
+        )
+
+        emitSafeProgress(
+            onProgress,
+            buildProgressJson(
+                phase = "downloading",
+                percent = 0,
+                downloadedBytes = 0L,
+                totalBytes = totalBytes,
+                versionTag = versionTag,
+                message = downloadingMessage,
+                speedBytesPerSec = 0L,
+                channelLabel = parallelChannelLabel,
+                channelIndex = channelIndex,
+                channelTotal = channelTotal,
+            ),
+        )
+
+        for (chunk in chunks) {
+            val future = rangeExecutor.submit(Runnable {
+                if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+                    latch.countDown()
+                    return@Runnable
+                }
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Accept", acceptHeader)
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
+                    .header("User-Agent", "CatLink-Android/${BuildConfig.VERSION_NAME}")
+                    .get()
+                    .build()
+                val call = httpClient.newCall(request)
+                activeCalls.add(call)
+                try {
+                    if (cancelFlag.get() || Thread.currentThread().isInterrupted) return@Runnable
+                    call.execute().use response@{ response ->
+                        if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+                            return@response
+                        }
+                        if (!response.request.url.isHttps) {
+                            throw SecurityException("更新下载被重定向到非 HTTPS 地址，已自动拦截")
+                        }
+                        if (response.code != 206) {
+                            if (shouldFallbackToSingleStreamOnRangeHttpStatus(response.code)) {
+                                throw RangeParallelUnavailableException(
+                                    "通道不支持并发分片（HTTP ${response.code}），回退单流下载",
+                                )
+                            }
+                            throw IOException("下载更新包失败（HTTP ${response.code}）")
+                        }
+                        val contentRangeHeader = response.header("Content-Range")
+                        if (!matchesExpectedContentRange(
+                                header = contentRangeHeader,
+                                expectedStart = chunk.start,
+                                expectedEndInclusive = chunk.endInclusive,
+                                expectedTotal = totalBytes,
+                            )
+                        ) {
+                            throw IOException(
+                                "分片 Content-Range 校验不匹配（预期 bytes ${chunk.start}-${chunk.endInclusive}/$totalBytes，实际 ${contentRangeHeader ?: "缺失"}）",
+                            )
+                        }
+                        val body = response.body
+                            ?: throw IOException("分片响应内容为空")
+                        if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+                            return@response
+                        }
+                        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                        val headerMagic = ByteArray(4)
+                        var headerFilled = 0
+                        var chunkWritten = 0L
+
+                        body.byteStream().use { input ->
+                            if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+                                return@response
+                            }
+                            RandomAccessFile(partFile, "rw").use { raf ->
+                                if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+                                    return@response
+                                }
+                                raf.seek(chunk.start)
+                                while (!cancelFlag.get() && !Thread.currentThread().isInterrupted) {
+                                    val remaining = chunk.expectedLength - chunkWritten
+                                    if (remaining <= 0L) break
+                                    val toRead = remaining.coerceAtMost(buffer.size.toLong()).toInt()
+                                    val read = input.read(buffer, 0, toRead)
+                                    if (read < 0) break
+                                    if (read == 0) continue
+                                    if (cancelFlag.get() || Thread.currentThread().isInterrupted) break
+
+                                    if (chunk.index == 0 && headerFilled < 4) {
+                                        val take = minOf(4 - headerFilled, read)
+                                        System.arraycopy(buffer, 0, headerMagic, headerFilled, take)
+                                        headerFilled += take
+                                        if (headerFilled == 4 && !headerValidator(headerMagic)) {
+                                            throw SecurityException(invalidHeaderError)
+                                        }
+                                    }
+
+                                    raf.write(buffer, 0, read)
+                                    chunkWritten += read.toLong()
+                                    totalDownloaded.addAndGet(read.toLong())
+                                }
+                            }
+                        }
+
+                        if (!cancelFlag.get() && !Thread.currentThread().isInterrupted && chunkWritten != chunk.expectedLength) {
+                            throw IOException("$incompleteError（分片 ${chunk.index + 1} 长度不足）")
+                        }
+                        if (chunk.index == 0 && !cancelFlag.get() && !Thread.currentThread().isInterrupted && (headerFilled < 4 || !headerValidator(headerMagic))) {
+                            throw SecurityException(invalidHeaderError)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (!cancelFlag.get() && firstError.compareAndSet(null, t)) {
+                        cancelFlag.set(true)
+                        for (c in activeCalls) {
+                            try {
+                                c.cancel()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                } finally {
+                    activeCalls.remove(call)
+                    if (cancelFlag.get()) {
+                        deleteQuietly(partFile)
+                    }
+                    latch.countDown()
+                }
+            })
+            futures.add(future)
+        }
+
+        var lastSpeedBytesPerSec = 0L
+        try {
+            while (!latch.await(200L, TimeUnit.MILLISECONDS)) {
+                val downloaded = totalDownloaded.get().coerceAtMost(totalBytes)
+                val nowMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+                val remainingBytes = (totalBytes - downloaded).coerceAtLeast(0L)
+                val eval = stallBreaker.evaluate(
+                    nowMs = nowMs,
+                    cumulativeBytes = downloaded,
+                    hasNextChannel = hasNextChannel,
+                    remainingBytes = remainingBytes,
+                )
+                if (eval.speedBytesPerSec > 0L) {
+                    lastSpeedBytesPerSec = eval.speedBytesPerSec
+                }
+                if (eval.shouldBreak) {
+                    firstError.compareAndSet(null, LowSpeedChannelException(eval.speedBytesPerSec))
+                    cancelFlag.set(true)
+                    for (c in activeCalls) {
+                        try {
+                            c.cancel()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    break
+                }
+                val percent = computePercent(downloaded, totalBytes)
+                emitSafeProgress(
+                    onProgress,
+                    buildProgressJson(
+                        phase = "downloading",
+                        percent = percent,
+                        downloadedBytes = downloaded,
+                        totalBytes = totalBytes,
+                        versionTag = versionTag,
+                        message = downloadingMessage,
+                        speedBytesPerSec = lastSpeedBytesPerSec,
+                        channelLabel = parallelChannelLabel,
+                        channelIndex = channelIndex,
+                        channelTotal = channelTotal,
+                    ),
+                )
+            }
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
+            cancelFlag.set(true)
+            for (c in activeCalls) {
+                try {
+                    c.cancel()
+                } catch (_: Exception) {
+                }
+            }
+            throw IOException("多线程下载被中断", ie)
+        } finally {
+            if (cancelFlag.get()) {
+                for (f in futures) {
+                    if (!f.isDone) f.cancel(true)
+                }
+                try {
+                    latch.await(1_500L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                deleteQuietly(partFile)
+            }
+        }
+
+        val err = firstError.get()
+        if (err != null) {
+            deleteQuietly(partFile)
+            when (err) {
+                is LowSpeedChannelException -> throw err
+                is SecurityException -> throw err
+                is RangeParallelUnavailableException -> throw err
+                is IOException -> throw err
+                else -> throw IOException(err.message ?: "多线程分片下载异常", err)
+            }
+        }
+
+        if (partFile.length() != totalBytes) {
+            deleteQuietly(partFile)
+            throw IOException(incompleteError)
+        }
+
+        emitSafeProgress(
+            onProgress,
+            buildProgressJson(
+                phase = "verifying",
+                percent = 100,
+                downloadedBytes = totalBytes,
+                totalBytes = totalBytes,
+                versionTag = versionTag,
+                message = "分片下载完成，正在执行全量 SHA-256 验签...",
+                speedBytesPerSec = lastSpeedBytesPerSec,
+                channelLabel = parallelChannelLabel,
+                channelIndex = channelIndex,
+                channelTotal = channelTotal,
+            ),
+        )
+
+        val verifiedBytes = verifyDownloadedFileIntegrity(
+            file = partFile,
+            expectedSha256 = expectedSha256,
+            minBytes = minBytes,
+            maxBytes = maxBytes,
+            headerValidator = headerValidator,
+            invalidHeaderError = invalidHeaderError,
+            tooSmallError = tooSmallError,
+            tooLargeError = tooLargeError,
+            shaMismatchError = shaMismatchError,
+        )
+
+        CatLinkDiagLogger.log(
+            "INFO",
+            "AppSelfUpdater",
+            "Verified 4-way range download completed via $parallelChannelLabel ($channelIndex/$channelTotal), bytes=$verifiedBytes, speed=${formatSpeedText(lastSpeedBytesPerSec)}",
+        )
+        return StreamDownloadOutcome(
+            downloadedBytes = verifiedBytes,
+            totalBytes = totalBytes,
+            finalSpeedBytesPerSec = lastSpeedBytesPerSec,
+            channelLabel = parallelChannelLabel,
         )
     }
 
@@ -688,8 +1756,8 @@ object AppSelfUpdater {
         onProgress: (JSONObject) -> Unit,
     ) {
         val updatesDir = File(appContext.cacheDir, UPDATES_DIR_NAME)
-        val tmpFile = File(updatesDir, APK_TEMP_FILE_NAME)
         val targetApkFile = File(updatesDir, APK_FILE_NAME)
+        var completedPartFile: File? = null
 
         try {
             if (!updatesDir.exists() && !updatesDir.mkdirs()) {
@@ -698,49 +1766,134 @@ object AppSelfUpdater {
             if (!updatesDir.isDirectory) {
                 throw IOException("更新缓存路径不可用")
             }
-            deleteQuietly(tmpFile)
+            cleanupTempUpdateFiles(updatesDir)
 
-            emitSafeProgress(
-                onProgress,
-                buildProgressJson(
-                    phase = "downloading",
-                    percent = 0,
-                    downloadedBytes = 0L,
-                    totalBytes = 0L,
-                    versionTag = versionTag,
-                    message = "正在下载更新包...",
-                ),
-            )
+            val orderedProbes = if (downloadUrls.size >= 2) {
+                emitSafeProgress(
+                    onProgress,
+                    buildProgressJson(
+                        phase = "downloading",
+                        percent = 0,
+                        downloadedBytes = 0L,
+                        totalBytes = 0L,
+                        versionTag = versionTag,
+                        message = "正在并发测速优选最快加速通道...",
+                        channelLabel = "通道并发测速中",
+                        channelIndex = 1,
+                        channelTotal = downloadUrls.size,
+                    ),
+                )
+                probeFastestCandidateResults(
+                    candidateUrls = downloadUrls,
+                    headerValidator = ::isValidApkHeader,
+                )
+            } else {
+                downloadUrls.mapIndexed { idx, u ->
+                    ChannelProbeResult(
+                        url = u,
+                        originalIndex = idx,
+                        reachable = false,
+                        bytesRead = 0L,
+                        ttfbMs = Long.MAX_VALUE,
+                        elapsedMs = 0L,
+                        throughputBytesPerSec = 0L,
+                    )
+                }
+            }
 
             var outcome: StreamDownloadOutcome? = null
             var lastErrorMessage = "下载更新失败，请稍后重试"
-            val totalChannels = downloadUrls.size
+            val totalChannels = orderedProbes.size
 
-            for (idx in downloadUrls.indices) {
-                val candidateUrl = downloadUrls[idx]
+            for (idx in orderedProbes.indices) {
+                val probe = orderedProbes[idx]
+                val candidateUrl = probe.url
+                val channelLabel = describeChannelLabel(candidateUrl)
+                val hasNext = idx + 1 < totalChannels
+                val canTryParallelRange = probe.supportsRange &&
+                    probe.totalContentLength >= PARALLEL_RANGE_MIN_BYTES &&
+                    probe.totalContentLength <= MAX_APK_BYTES
+
                 try {
-                    outcome = downloadVerifiedPackageFromChannel(
-                        url = candidateUrl,
-                        tmpFile = tmpFile,
-                        expectedSha256 = expectedSha256,
-                        minBytes = MIN_APK_BYTES,
-                        maxBytes = MAX_APK_BYTES,
-                        headerValidator = ::isValidApkHeader,
-                        acceptHeader = "application/vnd.android.package-archive, application/octet-stream, */*",
-                        invalidHeaderError = "下载文件不是有效的 APK 安装包，已自动拦截",
-                        tooSmallError = "安装包体积异常过小，已自动拦截",
-                        tooLargeError = "安装包体积超过 64 MiB 安全上限，已中止下载",
-                        incompleteError = "安装包下载不完整，请重试",
-                        shaMismatchError = "安装包 SHA-256 校验失败，已自动拦截",
-                        downloadingMessage = "正在下载更新包...",
-                        versionTag = versionTag,
-                        onProgress = onProgress,
+                    if (canTryParallelRange) {
+                        val rangePartFile = createAttemptPartFile(updatesDir, "catlink-update")
+                        try {
+                            outcome = downloadVerifiedPackageParallelRange(
+                                url = candidateUrl,
+                                partFile = rangePartFile,
+                                totalBytes = probe.totalContentLength,
+                                expectedSha256 = expectedSha256,
+                                minBytes = MIN_APK_BYTES,
+                                maxBytes = MAX_APK_BYTES,
+                                headerValidator = ::isValidApkHeader,
+                                acceptHeader = "application/vnd.android.package-archive, application/octet-stream, */*",
+                                invalidHeaderError = "下载文件不是有效的 APK 安装包，已自动拦截",
+                                tooSmallError = "安装包体积异常过小，已自动拦截",
+                                tooLargeError = "安装包体积超过 64 MiB 安全上限，已中止下载",
+                                incompleteError = "安装包下载不完整，请重试",
+                                shaMismatchError = "安装包 SHA-256 校验失败，已自动拦截",
+                                downloadingMessage = "正在通过${channelLabel}多线程加速下载更新包...",
+                                versionTag = versionTag,
+                                channelLabel = channelLabel,
+                                channelIndex = idx + 1,
+                                channelTotal = totalChannels,
+                                hasNextChannel = hasNext,
+                                onProgress = onProgress,
+                            )
+                            completedPartFile = rangePartFile
+                            break
+                        } catch (re: RangeParallelUnavailableException) {
+                            deleteQuietly(rangePartFile)
+                            CatLinkDiagLogger.log(
+                                "INFO",
+                                "AppSelfUpdater",
+                                "4-way range download unavailable on $channelLabel (${re.message}), falling back to single-stream download",
+                            )
+                        } catch (e: Exception) {
+                            deleteQuietly(rangePartFile)
+                            throw e
+                        }
+                    }
+
+                    val streamPartFile = createAttemptPartFile(updatesDir, "catlink-update")
+                    try {
+                        outcome = downloadVerifiedPackageFromChannel(
+                            url = candidateUrl,
+                            partFile = streamPartFile,
+                            expectedSha256 = expectedSha256,
+                            minBytes = MIN_APK_BYTES,
+                            maxBytes = MAX_APK_BYTES,
+                            headerValidator = ::isValidApkHeader,
+                            acceptHeader = "application/vnd.android.package-archive, application/octet-stream, */*",
+                            invalidHeaderError = "下载文件不是有效的 APK 安装包，已自动拦截",
+                            tooSmallError = "安装包体积异常过小，已自动拦截",
+                            tooLargeError = "安装包体积超过 64 MiB 安全上限，已中止下载",
+                            incompleteError = "安装包下载不完整，请重试",
+                            shaMismatchError = "安装包 SHA-256 校验失败，已自动拦截",
+                            downloadingMessage = "正在通过${channelLabel}下载更新包...",
+                            versionTag = versionTag,
+                            channelLabel = channelLabel,
+                            channelIndex = idx + 1,
+                            channelTotal = totalChannels,
+                            hasNextChannel = hasNext,
+                            onProgress = onProgress,
+                        )
+                        completedPartFile = streamPartFile
+                        break
+                    } catch (e: Exception) {
+                        deleteQuietly(streamPartFile)
+                        throw e
+                    }
+                } catch (e: LowSpeedChannelException) {
+                    val slowText = formatSpeedText(e.speedBytesPerSec)
+                    lastErrorMessage = e.message ?: "当前通道速度偏慢"
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "AppSelfUpdater",
+                        "Low-speed stall breaker tripped on $channelLabel (${idx + 1}/$totalChannels, $slowText); switching to next channel",
                     )
-                    break
-                } catch (e: Exception) {
-                    deleteQuietly(tmpFile)
-                    lastErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: "下载更新失败，请稍后重试"
-                    if (idx + 1 < totalChannels) {
+                    if (hasNext) {
+                        val nextLabel = describeChannelLabel(orderedProbes[idx + 1].url)
                         emitSafeProgress(
                             onProgress,
                             buildProgressJson(
@@ -749,14 +1902,43 @@ object AppSelfUpdater {
                                 downloadedBytes = 0L,
                                 totalBytes = 0L,
                                 versionTag = versionTag,
-                                message = "当前通道较慢，正在自动切换高速通道 (${idx + 2}/$totalChannels)...",
+                                message = "当前通道偏慢 ($slowText)，自动切换更优加速通道 (${idx + 2}/$totalChannels)...",
+                                speedBytesPerSec = e.speedBytesPerSec,
+                                channelLabel = nextLabel,
+                                channelIndex = idx + 2,
+                                channelTotal = totalChannels,
+                            ),
+                        )
+                    }
+                } catch (e: Exception) {
+                    lastErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: "下载更新失败，请稍后重试"
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "AppSelfUpdater",
+                        "Channel failed on $channelLabel (${idx + 1}/$totalChannels): $lastErrorMessage",
+                    )
+                    if (hasNext) {
+                        val nextLabel = describeChannelLabel(orderedProbes[idx + 1].url)
+                        emitSafeProgress(
+                            onProgress,
+                            buildProgressJson(
+                                phase = "downloading",
+                                percent = 0,
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                versionTag = versionTag,
+                                message = "当前通道连接异常，正在自动切换加速通道 (${idx + 2}/$totalChannels)...",
+                                channelLabel = nextLabel,
+                                channelIndex = idx + 2,
+                                channelTotal = totalChannels,
                             ),
                         )
                     }
                 }
             }
 
-            if (outcome == null) {
+            val finalPartFile = completedPartFile
+            if (outcome == null || finalPartFile == null) {
                 emitSafeProgress(
                     onProgress,
                     buildProgressJson(
@@ -774,16 +1956,19 @@ object AppSelfUpdater {
             emitSafeProgress(
                 onProgress,
                 buildProgressJson(
-                    phase = "downloading",
+                    phase = "verifying",
                     percent = 100,
                     downloadedBytes = outcome.downloadedBytes,
                     totalBytes = outcome.totalBytes,
                     versionTag = versionTag,
-                    message = "正在下载更新包...",
+                    message = "SHA-256 校验通过，正在准备覆盖安装...",
+                    speedBytesPerSec = outcome.finalSpeedBytesPerSec,
+                    channelLabel = outcome.channelLabel,
                 ),
             )
 
-            atomicMoveFile(tmpFile, targetApkFile)
+            atomicMoveFile(finalPartFile, targetApkFile)
+            completedPartFile = null
             pendingVersionTag = versionTag
 
             if (!canInstallPackages(appContext)) {
@@ -808,7 +1993,7 @@ object AppSelfUpdater {
                 }
             }
         } catch (e: Exception) {
-            deleteQuietly(tmpFile)
+            completedPartFile?.let(::deleteQuietly)
             emitSafeProgress(
                 onProgress,
                 buildProgressJson(
@@ -821,6 +2006,7 @@ object AppSelfUpdater {
                 ),
             )
         } finally {
+            completedPartFile?.let(::deleteQuietly)
             downloadInFlight.set(false)
         }
     }
@@ -835,7 +2021,7 @@ object AppSelfUpdater {
         onReloadRequired: () -> Unit,
     ) {
         val updatesDir = File(appContext.cacheDir, UPDATES_DIR_NAME)
-        val tmpZipFile = File(updatesDir, WEB_OTA_TEMP_FILE_NAME)
+        var completedPartFile: File? = null
 
         try {
             if (!updatesDir.exists() && !updatesDir.mkdirs()) {
@@ -844,30 +2030,44 @@ object AppSelfUpdater {
             if (!updatesDir.isDirectory) {
                 throw IOException("更新缓存路径不可用")
             }
-            deleteQuietly(tmpZipFile)
+            cleanupTempUpdateFiles(updatesDir)
 
-            emitSafeProgress(
-                onProgress,
-                buildProgressJson(
-                    phase = "downloading",
-                    percent = 0,
-                    downloadedBytes = 0L,
-                    totalBytes = 0L,
-                    versionTag = versionTag,
-                    message = "正在下载轻量流量更新包...",
-                ),
-            )
+            val orderedUrls = if (downloadUrls.size >= 2) {
+                emitSafeProgress(
+                    onProgress,
+                    buildProgressJson(
+                        phase = "downloading",
+                        percent = 0,
+                        downloadedBytes = 0L,
+                        totalBytes = 0L,
+                        versionTag = versionTag,
+                        message = "正在并发测速优选最快加速通道...",
+                        channelLabel = "通道并发测速中",
+                        channelIndex = 1,
+                        channelTotal = downloadUrls.size,
+                    ),
+                )
+                probeFastestCandidateOrder(
+                    candidateUrls = downloadUrls,
+                    headerValidator = WebOtaManager::isValidZipHeader,
+                )
+            } else {
+                downloadUrls
+            }
 
             var outcome: StreamDownloadOutcome? = null
             var lastErrorMessage = "下载流量更新包失败，请稍后重试"
-            val totalChannels = downloadUrls.size
+            val totalChannels = orderedUrls.size
 
-            for (idx in downloadUrls.indices) {
-                val candidateUrl = downloadUrls[idx]
+            for (idx in orderedUrls.indices) {
+                val candidateUrl = orderedUrls[idx]
+                val channelLabel = describeChannelLabel(candidateUrl)
+                val hasNext = idx + 1 < totalChannels
+                val attemptZipPartFile = createAttemptPartFile(updatesDir, "catlink-update-ota")
                 try {
                     outcome = downloadVerifiedPackageFromChannel(
                         url = candidateUrl,
-                        tmpFile = tmpZipFile,
+                        partFile = attemptZipPartFile,
                         expectedSha256 = expectedSha256,
                         minBytes = WebOtaManager.MIN_BUNDLE_ZIP_BYTES,
                         maxBytes = WebOtaManager.MAX_BUNDLE_ZIP_BYTES,
@@ -878,15 +2078,27 @@ object AppSelfUpdater {
                         tooLargeError = "流量更新包体积超过 16 MiB 安全上限，已中止下载",
                         incompleteError = "流量更新包下载不完整，请重试",
                         shaMismatchError = "流量更新包 SHA-256 校验失败，已自动拦截",
-                        downloadingMessage = "正在下载轻量流量更新包...",
+                        downloadingMessage = "正在通过${channelLabel}下载轻量流量更新包...",
                         versionTag = versionTag,
+                        channelLabel = channelLabel,
+                        channelIndex = idx + 1,
+                        channelTotal = totalChannels,
+                        hasNextChannel = hasNext,
                         onProgress = onProgress,
                     )
+                    completedPartFile = attemptZipPartFile
                     break
-                } catch (e: Exception) {
-                    deleteQuietly(tmpZipFile)
-                    lastErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: "下载流量更新包失败，请稍后重试"
-                    if (idx + 1 < totalChannels) {
+                } catch (e: LowSpeedChannelException) {
+                    deleteQuietly(attemptZipPartFile)
+                    val slowText = formatSpeedText(e.speedBytesPerSec)
+                    lastErrorMessage = e.message ?: "当前通道速度偏慢"
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "AppSelfUpdater",
+                        "Web OTA low-speed stall breaker tripped on $channelLabel (${idx + 1}/$totalChannels, $slowText); switching to next channel",
+                    )
+                    if (hasNext) {
+                        val nextLabel = describeChannelLabel(orderedUrls[idx + 1])
                         emitSafeProgress(
                             onProgress,
                             buildProgressJson(
@@ -895,14 +2107,44 @@ object AppSelfUpdater {
                                 downloadedBytes = 0L,
                                 totalBytes = 0L,
                                 versionTag = versionTag,
-                                message = "当前通道较慢，正在自动切换高速通道 (${idx + 2}/$totalChannels)...",
+                                message = "当前通道偏慢 ($slowText)，自动切换更优加速通道 (${idx + 2}/$totalChannels)...",
+                                speedBytesPerSec = e.speedBytesPerSec,
+                                channelLabel = nextLabel,
+                                channelIndex = idx + 2,
+                                channelTotal = totalChannels,
+                            ),
+                        )
+                    }
+                } catch (e: Exception) {
+                    deleteQuietly(attemptZipPartFile)
+                    lastErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: "下载流量更新包失败，请稍后重试"
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "AppSelfUpdater",
+                        "Web OTA channel failed on $channelLabel (${idx + 1}/$totalChannels): $lastErrorMessage",
+                    )
+                    if (hasNext) {
+                        val nextLabel = describeChannelLabel(orderedUrls[idx + 1])
+                        emitSafeProgress(
+                            onProgress,
+                            buildProgressJson(
+                                phase = "downloading",
+                                percent = 0,
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                versionTag = versionTag,
+                                message = "当前通道连接异常，正在自动切换加速通道 (${idx + 2}/$totalChannels)...",
+                                channelLabel = nextLabel,
+                                channelIndex = idx + 2,
+                                channelTotal = totalChannels,
                             ),
                         )
                     }
                 }
             }
 
-            if (outcome == null) {
+            val finalZipPartFile = completedPartFile
+            if (outcome == null || finalZipPartFile == null) {
                 emitSafeProgress(
                     onProgress,
                     buildProgressJson(
@@ -926,17 +2168,20 @@ object AppSelfUpdater {
                     totalBytes = outcome.totalBytes,
                     versionTag = versionTag,
                     message = "正在校验并应用轻量流量更新包...",
+                    speedBytesPerSec = outcome.finalSpeedBytesPerSec,
+                    channelLabel = outcome.channelLabel,
                 ),
             )
 
             val installResult = WebOtaManager.installBundleFromZipFile(
                 context = appContext,
-                zipFile = tmpZipFile,
+                zipFile = finalZipPartFile,
                 expectedSha256 = expectedSha256,
                 targetVersion = versionTag,
                 apkVersionCode = apkVersionCode,
             )
-            deleteQuietly(tmpZipFile)
+            deleteQuietly(finalZipPartFile)
+            completedPartFile = null
 
             if (installResult.isFailure) {
                 val errMsg = installResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
@@ -972,7 +2217,7 @@ object AppSelfUpdater {
             } catch (_: Exception) {
             }
         } catch (e: Exception) {
-            deleteQuietly(tmpZipFile)
+            completedPartFile?.let(::deleteQuietly)
             emitSafeProgress(
                 onProgress,
                 buildProgressJson(
@@ -985,7 +2230,7 @@ object AppSelfUpdater {
                 ),
             )
         } finally {
-            deleteQuietly(tmpZipFile)
+            completedPartFile?.let(::deleteQuietly)
             downloadInFlight.set(false)
         }
     }
@@ -1173,20 +2418,50 @@ object AppSelfUpdater {
         totalBytes: Long,
         versionTag: String,
         message: String,
+        speedBytesPerSec: Long = 0L,
+        channelLabel: String = "",
+        channelIndex: Int = 0,
+        channelTotal: Int = 0,
     ): JSONObject {
-        return JSONObject()
+        val obj = JSONObject()
             .put("phase", phase)
             .put("percent", percent.coerceIn(0, 100))
             .put("downloaded_bytes", downloadedBytes.coerceAtLeast(0L))
             .put("total_bytes", totalBytes.coerceAtLeast(0L))
             .put("version_tag", versionTag)
             .put("message", message)
+        if (speedBytesPerSec > 0L) {
+            obj.put("speed_bytes_per_sec", speedBytesPerSec)
+            obj.put("speedBytesPerSec", speedBytesPerSec)
+        }
+        if (channelLabel.isNotBlank()) {
+            obj.put("channel_label", channelLabel)
+        }
+        if (channelIndex > 0) {
+            obj.put("channel_index", channelIndex)
+        }
+        if (channelTotal > 0) {
+            obj.put("channel_total", channelTotal)
+        }
+        return obj
     }
 
     private fun emitSafeProgress(onProgress: (JSONObject) -> Unit, payload: JSONObject) {
         try {
             onProgress(payload)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun cleanupTempUpdateFiles(updatesDir: File) {
+        if (!updatesDir.isDirectory) return
+        val children = updatesDir.listFiles() ?: return
+        for (child in children) {
+            if (!child.isFile) continue
+            val lowerName = child.name.lowercase(Locale.ROOT)
+            if (lowerName.endsWith(".tmp") || lowerName.endsWith(".part")) {
+                deleteQuietly(child)
+            }
         }
     }
 

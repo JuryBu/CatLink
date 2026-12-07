@@ -35,8 +35,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Manages streaming local attachment caching (LAN & 5G CBIN-V1 via LocalHttpProxyBridge),
  * bounded LRU disk hygiene (<= 256 MiB), cooperative cancellation, and native Android actions:
- * - In-app rich full-screen viewer (WebGL2 HTML / Markdown / native PDF / OOXML Office)
- * - Open with external apps (Chrome / WPS / HTML Viewer via FileProvider ACTION_VIEW chooser)
+ * - In-app rich full-screen viewer (WebGL2 HTML / Markdown / native PDF / OOXML Office /
+ *   native Video & Audio / LaTeX / CSV / SVG / ZIP manifest / formatted JSON & code)
+ * - Open with external apps (format-matched MIME via FileProvider ACTION_VIEW chooser)
  * - Save to public Downloads/CatLink (MediaStore on Android 10+ zero permission)
  * - Share / forward to WeChat / QQ friends (ACTION_SEND with ClipData URI grant)
  */

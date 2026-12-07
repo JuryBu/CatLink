@@ -1,5 +1,7 @@
 export type RemoteDisplayMode = "primary" | "virtual_20_9" | "virtual_custom";
 export type RemoteTouchMode = "direct" | "trackpad";
+export type RemoteSingleFingerDragMode = "pan_screen" | "move_cursor" | "left_drag";
+export type RemoteDoubleTapDragMode = "left_hold_drag" | "off";
 export type RemoteQualityPreset = "auto" | "hd_8m" | "uhd_14m" | "raw_30m" | "custom";
 export type RemoteTransportKind = "auto" | "lan" | "p2p" | "relay_443";
 export type RemoteRailDockPref = "auto_opposite" | "left" | "right" | "top" | "floating";
@@ -112,6 +114,10 @@ export interface RemoteSessionPrefs {
   custom_width: number;
   custom_height: number;
   touch_mode: RemoteTouchMode;
+  single_finger_drag_mode: RemoteSingleFingerDragMode;
+  double_tap_drag_mode: RemoteDoubleTapDragMode;
+  auto_keyboard_on_input: boolean;
+  long_press_drag_enabled: boolean;
   virtual_mouse_enabled: boolean;
   view_only: boolean;
   audio_enabled: boolean;
@@ -119,4 +125,38 @@ export interface RemoteSessionPrefs {
   clipboard_auto_sync: boolean;
   rail_dock: RemoteRailDockPref;
   transport_pref: RemoteTransportKind;
+}
+
+export interface RemoteLaunchPayload {
+  device_id: string;
+  device_name: string;
+  host_address: string;
+  https_port: number;
+  http_port: number;
+  session_id: string;
+  ticket: string;
+  transport: RemoteTransportKind;
+  display_mode: RemoteDisplayMode;
+  width: number;
+  height: number;
+  primary_width: number;
+  primary_height: number;
+  fps: number;
+  bitrate_kbps: number;
+  prefer_hevc: boolean;
+  audio_enabled: boolean;
+  view_only: boolean;
+  touch_mode: RemoteTouchMode;
+  single_finger_drag_mode: RemoteSingleFingerDragMode;
+  double_tap_drag_mode: RemoteDoubleTapDragMode;
+  auto_keyboard_on_input: boolean;
+  long_press_drag_enabled: boolean;
+  virtual_mouse_enabled: boolean;
+  clipboard_auto_sync: boolean;
+  rail_dock: RemoteRailDockPref;
+  relay_host: string;
+  relay_port: number;
+  relay_sni: string;
+  relay_cert_sha256: string;
+  relay_node_id: string;
 }

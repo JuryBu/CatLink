@@ -9,9 +9,14 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { AppRuntimeInfo } from "../api/platform";
+import { useEffect, useRef } from "react";
+import { registerCatLinkBackHandler, type AppRuntimeInfo } from "../api/platform";
 import { formatBytes } from "../utils/themeSchedule";
-import type { UpdateCheckResult, UpdateProgressEvent } from "../utils/updater";
+import {
+  formatTransferSpeed,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+} from "../utils/updater";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface UpdateModalProps {
@@ -37,7 +42,29 @@ export function UpdateModal({
   onSkipVersion,
   onDismissError,
 }: UpdateModalProps) {
-  if (!open || !updateCheckResult || updateCheckResult.status !== "available") {
+  const isVisible = Boolean(open && updateCheckResult && updateCheckResult.status === "available");
+  const isBusy =
+    updateProgress !== null &&
+    (updateProgress.phase === "downloading" ||
+      updateProgress.phase === "verifying" ||
+      updateProgress.phase === "installing" ||
+      updateProgress.phase === "reloading");
+  const isBusyRef = useRef(isBusy);
+  isBusyRef.current = isBusy;
+  const onRemindLaterRef = useRef(onRemindLater);
+  onRemindLaterRef.current = onRemindLater;
+
+  useEffect(() => {
+    if (!isVisible) return;
+    return registerCatLinkBackHandler(() => {
+      if (!isBusyRef.current) {
+        onRemindLaterRef.current();
+      }
+      return true;
+    }, 80);
+  }, [isVisible]);
+
+  if (!isVisible || !updateCheckResult) {
     return null;
   }
 
@@ -47,12 +74,28 @@ export function UpdateModal({
     Boolean(asset) &&
     Boolean(updateCheckResult.sha256VerifiedAvailable);
   const isWebOta = updateCheckResult.updateKind === "web_ota";
-  const isBusy =
-    updateProgress !== null &&
-    (updateProgress.phase === "downloading" ||
-      updateProgress.phase === "verifying" ||
-      updateProgress.phase === "installing" ||
-      updateProgress.phase === "reloading");
+  const formattedDownloadSpeed =
+    updateProgress?.phase === "downloading"
+      ? formatTransferSpeed(updateProgress.speed_bytes_per_sec)
+      : "";
+  const activeChannelLabel =
+    updateProgress?.phase === "downloading" ? updateProgress.channel_label?.trim() || "" : "";
+  const isSlowDownloadSpeed =
+    typeof updateProgress?.speed_bytes_per_sec === "number" &&
+    updateProgress.speed_bytes_per_sec > 0 &&
+    updateProgress.speed_bytes_per_sec < 180 * 1024;
+  const isFastDownloadSpeed =
+    typeof updateProgress?.speed_bytes_per_sec === "number" &&
+    updateProgress.speed_bytes_per_sec >= 512 * 1024;
+  const channelSpeedBadgeText =
+    activeChannelLabel && formattedDownloadSpeed
+      ? `${activeChannelLabel} · ${formattedDownloadSpeed}`
+      : activeChannelLabel || formattedDownloadSpeed;
+  const hasChannelIndexBadge =
+    updateProgress?.phase === "downloading" &&
+    Boolean(updateProgress.channel_index) &&
+    Boolean(updateProgress.channel_total) &&
+    (updateProgress.channel_total ?? 0) > 1;
 
   return (
     <div
@@ -214,6 +257,49 @@ export function UpdateModal({
                 </span>
               )}
             </div>
+
+            {updateProgress.phase === "downloading" &&
+              (channelSpeedBadgeText || hasChannelIndexBadge) && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  {channelSpeedBadgeText && (
+                    <span
+                      className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums"
+                      style={{
+                        background: isFastDownloadSpeed
+                          ? "rgba(16, 185, 129, 0.14)"
+                          : isSlowDownloadSpeed
+                            ? "rgba(229, 153, 24, 0.15)"
+                            : "var(--accent-soft)",
+                        color: isFastDownloadSpeed
+                          ? "var(--ok)"
+                          : isSlowDownloadSpeed
+                            ? "var(--warn)"
+                            : "var(--accent-strong)",
+                        border: isFastDownloadSpeed
+                          ? "1px solid rgba(16, 185, 129, 0.28)"
+                          : isSlowDownloadSpeed
+                            ? "1px solid rgba(229, 153, 24, 0.30)"
+                            : "1px solid transparent",
+                      }}
+                    >
+                      <Zap className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{channelSpeedBadgeText}</span>
+                    </span>
+                  )}
+                  {hasChannelIndexBadge && (
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.52)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      通道 {updateProgress.channel_index}/{updateProgress.channel_total}
+                    </span>
+                  )}
+                </div>
+              )}
 
             {updateProgress.phase !== "error" && (
               <div className="h-2 rounded-full bg-black/10 overflow-hidden">

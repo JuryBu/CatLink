@@ -7,6 +7,10 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipInputStream
@@ -24,6 +28,10 @@ object AttachmentFileHelpers {
     const val MAX_HTML_CACHE_BYTES = 128L * 1024L * 1024L
     const val VIEWER_HOST = "viewer.catlink.local"
     const val VIEWER_PATH_PREFIX = "/file/"
+    const val READER_ENTRY_PATH = "/reader/index.html"
+    const val READER_SVG_ASSET_PATH = "/reader/asset.svg"
+    const val READER_ENTRY_URL = "https://$VIEWER_HOST$READER_ENTRY_PATH"
+    const val READER_SVG_ASSET_URL = "https://$VIEWER_HOST$READER_SVG_ASSET_PATH"
 
     enum class ViewerMode {
         HTML_WEBGL,
@@ -32,9 +40,28 @@ object AttachmentFileHelpers {
         DOCX,
         XLSX,
         PPTX,
+        VIDEO,
+        AUDIO,
+        LATEX,
+        CSV,
+        SVG,
+        ARCHIVE_ZIP,
         TEXT_CODE,
         UNSUPPORTED,
     }
+
+    enum class ReaderRequestAction {
+        SERVE_HTML,
+        SERVE_EXTRA_ASSET,
+        ALLOW_INLINE_IMAGE,
+        FORBID,
+    }
+
+    data class DecodedTextResult(
+        val text: String,
+        val truncated: Boolean,
+        val charsetName: String,
+    )
 
     data class OfficeSheet(
         val name: String,
@@ -68,6 +95,12 @@ object AttachmentFileHelpers {
         "ppt" to "application/vnd.ms-powerpoint",
         "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "csv" to "text/csv",
+        "tsv" to "text/tab-separated-values",
+        "tex" to "text/x-tex",
+        "ltx" to "text/x-tex",
+        "bib" to "text/x-bibtex",
+        "sty" to "text/plain",
+        "cls" to "text/plain",
         "txt" to "text/plain",
         "log" to "text/plain",
         "json" to "application/json",
@@ -94,6 +127,9 @@ object AttachmentFileHelpers {
         "sh" to "text/plain",
         "ps1" to "text/plain",
         "zip" to "application/zip",
+        "jar" to "application/java-archive",
+        "whl" to "application/zip",
+        "epub" to "application/epub+zip",
         "7z" to "application/x-7z-compressed",
         "rar" to "application/vnd.rar",
         "tar" to "application/x-tar",
@@ -106,10 +142,17 @@ object AttachmentFileHelpers {
         "svg" to "image/svg+xml",
         "mp4" to "video/mp4",
         "webm" to "video/webm",
+        "mov" to "video/quicktime",
+        "mkv" to "video/x-matroska",
+        "m4v" to "video/x-m4v",
+        "3gp" to "video/3gpp",
         "mp3" to "audio/mpeg",
         "wav" to "audio/wav",
         "ogg" to "audio/ogg",
         "m4a" to "audio/mp4",
+        "flac" to "audio/flac",
+        "aac" to "audio/aac",
+        "opus" to "audio/opus",
         "glb" to "model/gltf-binary",
         "gltf" to "model/gltf+json",
         "wasm" to "application/wasm",
@@ -125,9 +168,26 @@ object AttachmentFileHelpers {
     private val NUMERIC_IPV4_LIKE_RE = Regex("^(?:\\d+|0x[0-9a-f]+)(?:\\.(?:\\d+|0x[0-9a-f]+)){0,3}$")
     private val XLSX_CELL_COL_RE = Regex("^([A-Za-z]+)\\d+$")
 
+    private val VIDEO_EXTS: Set<String> = setOf("mp4", "webm", "mov", "mkv", "m4v", "3gp")
+    private val AUDIO_EXTS: Set<String> = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus")
+    private val LATEX_EXTS: Set<String> = setOf("tex", "bib", "sty", "cls", "ltx")
+    private val CSV_EXTS: Set<String> = setOf("csv", "tsv")
+    private val ARCHIVE_ZIP_EXTS: Set<String> = setOf("zip", "jar", "whl", "epub")
+
+    private val HINT_VIDEO_EXTS: Set<String> = setOf("mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi", "flv", "wmv", "ts")
+    private val HINT_AUDIO_EXTS: Set<String> = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus", "wma", "amr", "mid")
+    private val HINT_ARCHIVE_EXTS: Set<String> = setOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "jar", "whl", "epub", "cab", "iso")
+    private val HINT_DOC_EXTS: Set<String> = setOf(
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "wps", "et", "dps",
+        "odt", "ods", "odp", "rtf", "md", "markdown", "html", "htm", "xhtml",
+        "txt", "csv", "tsv", "tex", "bib", "sty", "cls", "ltx", "svg",
+    )
+    private val HINT_IMAGE_EXTS: Set<String> = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tiff", "tif", "ico")
+    private val HINT_APK_EXTS: Set<String> = setOf("apk", "aab", "xapk")
+
     private val TEXT_CODE_EXTS: Set<String> = setOf(
         "txt", "log", "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
-        "csv", "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "less",
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "less",
         "py", "kt", "kts", "java", "rs", "go", "c", "cc", "cpp", "h", "hpp",
         "cs", "glsl", "hlsl", "wgsl", "shader", "sh", "bash", "ps1", "bat", "sql",
         "gradle", "properties", "gitignore", "env",
@@ -169,6 +229,12 @@ object AttachmentFileHelpers {
                 "docx" -> ViewerMode.DOCX
                 "xlsx" -> ViewerMode.XLSX
                 "pptx" -> ViewerMode.PPTX
+                in VIDEO_EXTS -> ViewerMode.VIDEO
+                in AUDIO_EXTS -> ViewerMode.AUDIO
+                in LATEX_EXTS -> ViewerMode.LATEX
+                in CSV_EXTS -> ViewerMode.CSV
+                "svg" -> ViewerMode.SVG
+                in ARCHIVE_ZIP_EXTS -> ViewerMode.ARCHIVE_ZIP
                 in TEXT_CODE_EXTS -> ViewerMode.TEXT_CODE
                 else -> ViewerMode.UNSUPPORTED
             }
@@ -181,8 +247,66 @@ object AttachmentFileHelpers {
             cleanMime.contains("wordprocessingml") -> ViewerMode.DOCX
             cleanMime.contains("spreadsheetml") -> ViewerMode.XLSX
             cleanMime.contains("presentationml") -> ViewerMode.PPTX
+            cleanMime.startsWith("video/") -> ViewerMode.VIDEO
+            cleanMime.startsWith("audio/") -> ViewerMode.AUDIO
+            cleanMime == "text/x-tex" || cleanMime == "text/x-bibtex" || cleanMime == "application/x-tex" -> ViewerMode.LATEX
+            cleanMime == "text/csv" || cleanMime == "text/tab-separated-values" -> ViewerMode.CSV
+            cleanMime == "image/svg+xml" -> ViewerMode.SVG
+            cleanMime == "application/zip" ||
+                cleanMime == "application/x-zip-compressed" ||
+                cleanMime == "application/java-archive" ||
+                cleanMime == "application/epub+zip" -> ViewerMode.ARCHIVE_ZIP
             cleanMime.startsWith("text/") || cleanMime == "application/json" -> ViewerMode.TEXT_CODE
             else -> ViewerMode.UNSUPPORTED
+        }
+    }
+
+    /**
+     * Resolve user-facing external-app hint label for fallback cards and buttons.
+     */
+    fun resolveExternalAppHint(fileName: String?, mimeHint: String? = null): String {
+        val ext = extractExtension(fileName)
+        val cleanMime = mimeHint?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            ext in HINT_VIDEO_EXTS || (ext.isEmpty() && cleanMime.startsWith("video/")) -> "系统播放器 / 相册等"
+            ext in HINT_AUDIO_EXTS || (ext.isEmpty() && cleanMime.startsWith("audio/")) -> "音乐 / 系统播放器等"
+            ext in HINT_ARCHIVE_EXTS || (ext.isEmpty() && (cleanMime == "application/zip" || cleanMime.contains("compressed") || cleanMime.contains("archive"))) -> "解压 / 文件管理等"
+            ext in HINT_DOC_EXTS || (ext.isEmpty() && (cleanMime == "application/pdf" || cleanMime.contains("officedocument") || cleanMime == "text/html")) -> "WPS / 浏览器等"
+            ext in HINT_IMAGE_EXTS || (ext.isEmpty() && cleanMime.startsWith("image/")) -> "相册 / 看图应用等"
+            ext in HINT_APK_EXTS || cleanMime == "application/vnd.android.package-archive" -> "系统安装器 / 文件管理"
+            else -> "系统默认应用"
+        }
+    }
+
+    /**
+     * Compact subtitle variant for the bottom 6-tile action sheet ("其他应用").
+     */
+    fun resolveExternalAppShortHint(fileName: String?, mimeHint: String? = null): String {
+        val ext = extractExtension(fileName)
+        val cleanMime = mimeHint?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            ext in HINT_VIDEO_EXTS || (ext.isEmpty() && cleanMime.startsWith("video/")) -> "播放器 / 相册"
+            ext in HINT_AUDIO_EXTS || (ext.isEmpty() && cleanMime.startsWith("audio/")) -> "音乐 / 播放器"
+            ext in HINT_ARCHIVE_EXTS || (ext.isEmpty() && (cleanMime == "application/zip" || cleanMime.contains("compressed") || cleanMime.contains("archive"))) -> "解压 / 文件管理"
+            ext in HINT_DOC_EXTS || (ext.isEmpty() && (cleanMime == "application/pdf" || cleanMime.contains("officedocument") || cleanMime == "text/html")) -> "WPS / 浏览器"
+            ext in HINT_IMAGE_EXTS || (ext.isEmpty() && cleanMime.startsWith("image/")) -> "相册 / 看图"
+            ext in HINT_APK_EXTS || cleanMime == "application/vnd.android.package-archive" -> "系统安装器"
+            else -> "系统默认应用"
+        }
+    }
+
+    /**
+     * Format media playback timestamps cleanly as MM:SS or H:MM:SS.
+     */
+    fun formatMediaDurationMs(durationMs: Long): String {
+        val safeSec = (durationMs.coerceAtLeast(0L)) / 1000L
+        val hours = safeSec / 3600L
+        val minutes = (safeSec % 3600L) / 60L
+        val seconds = safeSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.ROOT, "%02d:%02d", minutes, seconds)
         }
     }
 
@@ -232,6 +356,47 @@ object AttachmentFileHelpers {
         val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
         val p = path.orEmpty()
         return s == "https" && h == VIEWER_HOST && p.startsWith(VIEWER_PATH_PREFIX) && !p.contains("..")
+    }
+
+    /**
+     * Offline reader WebView request gate:
+     * - Serves the generated HTML document exclusively at https://viewer.catlink.local/reader/index.html
+     * - Optionally serves a single in-memory local asset (e.g. /reader/asset.svg) when explicitly registered
+     * - Permits pure inline data:image/ URIs for embedded images
+     * - Rejects all external URLs, file://, content://, data:text/html, and unknown paths with 403 Forbidden
+     */
+    fun classifyReaderRequest(
+        rawUrl: String?,
+        scheme: String?,
+        host: String?,
+        path: String?,
+        allowedExtraAssetPath: String? = null,
+    ): ReaderRequestAction {
+        val s = scheme?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
+        val p = path.orEmpty()
+        if (s == "https" && h == VIEWER_HOST) {
+            if (p == READER_ENTRY_PATH) {
+                return ReaderRequestAction.SERVE_HTML
+            }
+            if (!allowedExtraAssetPath.isNullOrEmpty() && p == allowedExtraAssetPath) {
+                return ReaderRequestAction.SERVE_EXTRA_ASSET
+            }
+            return ReaderRequestAction.FORBID
+        }
+        if (s == "data") {
+            val clean = rawUrl?.trimStart()?.lowercase(Locale.ROOT).orEmpty()
+            if (clean.startsWith("data:image/")) {
+                return ReaderRequestAction.ALLOW_INLINE_IMAGE
+            }
+        }
+        return ReaderRequestAction.FORBID
+    }
+
+    fun isReaderEntryUrl(scheme: String?, host: String?, path: String?): Boolean {
+        val s = scheme?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
+        return s == "https" && h == VIEWER_HOST && path == READER_ENTRY_PATH
     }
 
     /**
@@ -390,6 +555,8 @@ object AttachmentFileHelpers {
         content: String,
         darkTheme: Boolean,
         truncated: Boolean = false,
+        subtitleOverride: String? = null,
+        encodingLabel: String? = null,
     ): String {
         val lines = content.split('\n')
         val sb = StringBuilder(content.length + lines.size * 32)
@@ -401,9 +568,11 @@ object AttachmentFileHelpers {
         }
         sb.append("</pre>")
         val banner = if (truncated) "文件较大，当前展示前 ${formatBytesReadable(MAX_TEXT_PREVIEW_BYTES.toLong())} 内容；可点击右上角使用外部应用查看全文。" else null
+        val encSuffix = if (!encodingLabel.isNullOrBlank() && encodingLabel != "UTF-8") " · $encodingLabel" else ""
+        val subtitle = subtitleOverride ?: "文本 / 代码$encSuffix · 共 ${lines.size} 行"
         return wrapReaderHtml(
             title = title,
-            subtitle = "文本 / 代码 · 共 ${lines.size} 行",
+            subtitle = subtitle,
             bodyHtml = sb.toString(),
             darkTheme = darkTheme,
             bannerText = banner,
@@ -998,12 +1167,14 @@ object AttachmentFileHelpers {
         return s
     }
 
-    private fun wrapReaderHtml(
+    internal fun wrapReaderHtml(
         title: String,
         subtitle: String,
         bodyHtml: String,
         darkTheme: Boolean,
         bannerText: String?,
+        extraCss: String = "",
+        maxScale: Int = 5,
     ): String {
         val bg = if (darkTheme) "#14171f" else "#f7f9fc"
         val fg = if (darkTheme) "#e6ecf5" else "#1b2430"
@@ -1018,13 +1189,14 @@ object AttachmentFileHelpers {
         } else {
             ""
         }
+        val safeMaxScale = maxScale.coerceIn(2, 10)
 
         return """
             <!doctype html>
             <html lang="zh-CN">
             <head>
             <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=$safeMaxScale.0" />
             <title>${escapeHtml(title)}</title>
             <style>
               * { box-sizing: border-box; }
@@ -1054,6 +1226,7 @@ object AttachmentFileHelpers {
               h1 { font-size: 20px; margin: 18px 0 8px; }
               h2 { font-size: 17px; margin: 16px 0 8px; }
               h3 { font-size: 15.5px; margin: 14px 0 6px; }
+              h4 { font-size: 14.5px; margin: 12px 0 6px; }
               p { margin: 8px 0; }
               ul { padding-left: 20px; margin: 8px 0; }
               li { margin: 4px 0; }
@@ -1125,6 +1298,7 @@ object AttachmentFileHelpers {
               }
               .muted { color: $muted; font-size: 13.5px; }
               hr { border: none; border-top: 1px solid $border; margin: 16px 0; }
+              $extraCss
             </style>
             </head>
             <body>
@@ -1139,7 +1313,10 @@ object AttachmentFileHelpers {
         """.trimIndent()
     }
 
-    fun readBoundedUtf8Text(input: InputStream, maxBytes: Int = MAX_TEXT_PREVIEW_BYTES): Pair<String, Boolean> {
+    /**
+     * Read bounded raw bytes from an InputStream (returns bytes and whether stream had more data).
+     */
+    fun readBoundedBytes(input: InputStream, maxBytes: Int = MAX_TEXT_PREVIEW_BYTES): Pair<ByteArray, Boolean> {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(16_384)
         var total = 0
@@ -1157,30 +1334,123 @@ object AttachmentFileHelpers {
                 total += n
             }
         }
-        val bytes = out.toByteArray()
-        var validLen = bytes.size
-        if (truncated && validLen > 0) {
-            // Trim incomplete trailing multi-byte UTF-8 sequence so CJK boundaries never render U+FFFD
-            var back = 0
-            while (back < 3 && validLen - 1 - back >= 0 && (bytes[validLen - 1 - back].toInt() and 0xC0) == 0x80) {
-                back++
+        return Pair(out.toByteArray(), truncated)
+    }
+
+    /**
+     * Decode bounded text with strict UTF-8 validation and automatic GB18030 (GBK superset) fallback
+     * so legacy Windows Chinese txt/tex/csv files render cleanly without mojibake.
+     */
+    fun readBoundedTextWithFallback(
+        input: InputStream,
+        maxBytes: Int = MAX_TEXT_PREVIEW_BYTES,
+    ): DecodedTextResult {
+        val (bytes, truncated) = readBoundedBytes(input, maxBytes)
+        if (bytes.isEmpty()) {
+            return DecodedTextResult("", truncated, "UTF-8")
+        }
+
+        // UTF-16 BOM detection
+        if (bytes.size >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFF && b1 == 0xFE) {
+                val len = ((bytes.size - 2) / 2) * 2
+                return DecodedTextResult(String(bytes, 2, len, Charsets.UTF_16LE), truncated, "UTF-16LE")
             }
-            val leadIdx = validLen - 1 - back
-            if (leadIdx >= 0) {
-                val lead = bytes[leadIdx].toInt() and 0xFF
-                val expectedSeqLen = when {
-                    lead < 0x80 -> 1
-                    (lead and 0xE0) == 0xC0 -> 2
-                    (lead and 0xF0) == 0xE0 -> 3
-                    (lead and 0xF8) == 0xF0 -> 4
-                    else -> 1
-                }
-                val actualSeqLen = validLen - leadIdx
-                if (actualSeqLen < expectedSeqLen) {
-                    validLen = leadIdx
-                }
+            if (b0 == 0xFE && b1 == 0xFF) {
+                val len = ((bytes.size - 2) / 2) * 2
+                return DecodedTextResult(String(bytes, 2, len, Charsets.UTF_16BE), truncated, "UTF-16BE")
             }
         }
-        return Pair(String(bytes, 0, validLen, Charsets.UTF_8), truncated)
+
+        // Strip UTF-8 BOM if present
+        val hasUtf8Bom = bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xEF &&
+            (bytes[1].toInt() and 0xFF) == 0xBB &&
+            (bytes[2].toInt() and 0xFF) == 0xBF
+        val utf8Start = if (hasUtf8Bom) 3 else 0
+        val utf8End = if (truncated) trimTrailingIncompleteUtf8(bytes, utf8Start, bytes.size) else bytes.size
+
+        // Strict UTF-8 validation pass
+        val strictUtf8 = tryDecodeStrict(bytes, utf8Start, utf8End - utf8Start, Charsets.UTF_8)
+        if (strictUtf8 != null) {
+            return DecodedTextResult(strictUtf8, truncated, "UTF-8")
+        }
+
+        // Fallback to GB18030 (superset of GBK/GB2312) when non-UTF-8 byte sequences are encountered
+        val gbCharset = resolveGbCharset()
+        if (!hasUtf8Bom && gbCharset != null) {
+            val gbDecoded = decodeGbWithTruncateGuard(bytes, truncated, gbCharset)
+            return DecodedTextResult(gbDecoded, truncated, gbCharset.name())
+        }
+
+        // Final safe fallback: lossy UTF-8
+        return DecodedTextResult(String(bytes, utf8Start, (utf8End - utf8Start).coerceAtLeast(0), Charsets.UTF_8), truncated, "UTF-8")
+    }
+
+    fun readBoundedUtf8Text(input: InputStream, maxBytes: Int = MAX_TEXT_PREVIEW_BYTES): Pair<String, Boolean> {
+        val res = readBoundedTextWithFallback(input, maxBytes)
+        return Pair(res.text, res.truncated)
+    }
+
+    private fun trimTrailingIncompleteUtf8(bytes: ByteArray, start: Int, end: Int): Int {
+        if (end <= start) return start
+        var back = 0
+        while (back < 3 && end - 1 - back >= start && (bytes[end - 1 - back].toInt() and 0xC0) == 0x80) {
+            back++
+        }
+        val leadIdx = end - 1 - back
+        if (leadIdx >= start) {
+            val lead = bytes[leadIdx].toInt() and 0xFF
+            val expectedSeqLen = when {
+                lead < 0x80 -> 1
+                (lead and 0xE0) == 0xC0 -> 2
+                (lead and 0xF0) == 0xE0 -> 3
+                (lead and 0xF8) == 0xF0 -> 4
+                else -> 1
+            }
+            val actualSeqLen = end - leadIdx
+            if (actualSeqLen < expectedSeqLen) {
+                return leadIdx
+            }
+        }
+        return end
+    }
+
+    private fun tryDecodeStrict(bytes: ByteArray, offset: Int, length: Int, charset: Charset): String? {
+        if (length <= 0) return ""
+        return try {
+            val decoder = charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
+    }
+
+    private fun resolveGbCharset(): Charset? {
+        for (name in listOf("GB18030", "GBK", "GB2312")) {
+            try {
+                if (Charset.isSupported(name)) {
+                    return Charset.forName(name)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun decodeGbWithTruncateGuard(bytes: ByteArray, truncated: Boolean, charset: Charset): String {
+        val maxTrim = if (truncated) minOf(3, bytes.size) else 0
+        for (trim in 0..maxTrim) {
+            val strict = tryDecodeStrict(bytes, 0, bytes.size - trim, charset)
+            if (strict != null) return strict
+        }
+        val decoder = charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        return decoder.decode(ByteBuffer.wrap(bytes)).toString()
     }
 }

@@ -6,6 +6,7 @@ import {
   Eye,
   FolderSync,
   Gauge,
+  Hand,
   Monitor,
   Play,
   Sliders,
@@ -18,9 +19,13 @@ import {
 import type {
   RemoteDeviceCard,
   RemoteDisplayMode,
+  RemoteDoubleTapDragMode,
   RemoteQualityPreset,
   RemoteRailDockPref,
   RemoteSessionPrefs,
+  RemoteSingleFingerDragMode,
+  RemoteTouchMode,
+  RemoteTransportKind,
 } from "../api/remoteTypes";
 import {
   QUALITY_PRESET_META,
@@ -54,6 +59,44 @@ const DISPLAY_MODE_OPTIONS: Array<{ id: RemoteDisplayMode; title: string; desc: 
   { id: "primary", title: "跟随电脑主屏", desc: "与电脑所见一致，支持双指放大" },
   { id: "virtual_20_9", title: "20:9 无黑边虚拟屏", desc: "贴合手机宽屏比例，退出自动回收" },
   { id: "virtual_custom", title: "自定义分辨率", desc: "按设定宽高创建独立画面" },
+];
+
+const TOUCH_MODE_OPTIONS: Array<{ id: RemoteTouchMode; label: string; desc: string }> = [
+  { id: "direct", label: "屏幕直触", desc: "指哪点哪，零偏移对齐" },
+  { id: "trackpad", label: "触控板指针", desc: "相对滑动，适合精细操作" },
+];
+
+const SINGLE_FINGER_DRAG_OPTIONS: Array<{
+  id: RemoteSingleFingerDragMode;
+  label: string;
+  hint: string;
+}> = [
+  {
+    id: "pan_screen",
+    label: "平移屏幕",
+    hint: "单指滑动平滑移动电脑画面（双指捏合放大或快捷倍档后可全向查看细节）",
+  },
+  {
+    id: "move_cursor",
+    label: "移动光标",
+    hint: "单指滑动直接移动电脑鼠标指针（不按住左键）",
+  },
+  {
+    id: "left_drag",
+    label: "左键拖动",
+    hint: "单指滑动直接按住鼠标左键拖动窗口、滑块或框选文字",
+  },
+];
+
+const DOUBLE_TAP_DRAG_OPTIONS: Array<{ id: RemoteDoubleTapDragMode; label: string }> = [
+  { id: "left_hold_drag", label: "左键选中/拖动" },
+  { id: "off", label: "关闭" },
+];
+
+const TRANSPORT_PREF_OPTIONS: Array<{ id: RemoteTransportKind; label: string }> = [
+  { id: "auto", label: "自动" },
+  { id: "lan", label: "优先局域网" },
+  { id: "relay_443", label: "强制双云 443" },
 ];
 
 export function DeviceDetailPanel({
@@ -452,6 +495,198 @@ export function DeviceDetailPanel({
                   </div>
                 </div>
               ) : null}
+            </div>
+
+            {/* Gesture & control habits */}
+            <div
+              className="p-3 rounded-2xl space-y-3"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.32)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[12px] font-semibold flex items-center gap-1.5">
+                  <Hand className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  <span>操控与手势习惯</span>
+                </div>
+                <span className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                  自动记忆，远控内也可随时调整
+                </span>
+              </div>
+
+              {/* Touch mode */}
+              <div className="space-y-1.5">
+                <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  触控模式
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {TOUCH_MODE_OPTIONS.map((opt) => {
+                    const active = prefs.touch_mode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangePrefs({ touch_mode: opt.id })}
+                        className="spring-btn p-2 rounded-xl text-left cursor-pointer"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "rgba(var(--surface-rgb), 0.48)",
+                          border: active ? "1px solid var(--accent)" : "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="text-[11.5px] font-semibold flex items-center justify-between">
+                          <span>{opt.label}</span>
+                          {active ? <Check className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} /> : null}
+                        </div>
+                        <div className="text-[10px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                          {opt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Single-finger drag mode */}
+              <div className="space-y-1.5">
+                <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  单指拖动行为
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {SINGLE_FINGER_DRAG_OPTIONS.map((opt) => {
+                    const active = prefs.single_finger_drag_mode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangePrefs({ single_finger_drag_mode: opt.id })}
+                        className="spring-btn py-1.5 px-2 rounded-xl text-[11.5px] font-semibold cursor-pointer text-center"
+                        style={{
+                          background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.48)",
+                          color: active ? "#ffffff" : "var(--text-primary)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                  {
+                    (
+                      SINGLE_FINGER_DRAG_OPTIONS.find((o) => o.id === prefs.single_finger_drag_mode) ||
+                      SINGLE_FINGER_DRAG_OPTIONS[0]
+                    ).hint
+                  }
+                </div>
+              </div>
+
+              {/* Double-tap hold drag */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    双击按住拖动
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {DOUBLE_TAP_DRAG_OPTIONS.map((opt) => {
+                      const active = prefs.double_tap_drag_mode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onChangePrefs({ double_tap_drag_mode: opt.id })}
+                          className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                          style={{
+                            background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.48)",
+                            color: active ? "#ffffff" : "var(--text-primary)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                  双击第二下不松手拖动即鼠标左键按住选中/拖动，轻点两下仍是标准双击
+                </div>
+              </div>
+
+              {/* Auto keyboard & long-press drag switches */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label
+                  className="p-2.5 rounded-2xl flex items-center justify-between gap-2 cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.45)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div>
+                    <div className="text-[12px] font-semibold">点击输入区自动弹键盘</div>
+                    <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                      点击可编辑区域自动唤起手机输入法，点空白可收起
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={prefs.auto_keyboard_on_input}
+                    onChange={(e) => onChangePrefs({ auto_keyboard_on_input: e.target.checked })}
+                    className="accent-[var(--accent)] w-4 h-4 shrink-0"
+                  />
+                </label>
+
+                <label
+                  className="p-2.5 rounded-2xl flex items-center justify-between gap-2 cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.45)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div>
+                    <div className="text-[12px] font-semibold">长按划选文字</div>
+                    <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                      长按 0.4 秒触发左键框选，习惯双击拖动时可关闭防误触
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={prefs.long_press_drag_enabled}
+                    onChange={(e) => onChangePrefs({ long_press_drag_enabled: e.target.checked })}
+                    className="accent-[var(--accent)] w-4 h-4 shrink-0"
+                  />
+                </label>
+              </div>
+
+              {/* Transport preference */}
+              <div className="space-y-1.5">
+                <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  传输通道优先
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {TRANSPORT_PREF_OPTIONS.map((opt) => {
+                    const active =
+                      prefs.transport_pref === opt.id ||
+                      (opt.id === "relay_443" && prefs.transport_pref === "p2p");
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangePrefs({ transport_pref: opt.id })}
+                        className="spring-btn py-1.5 px-2 rounded-xl text-[11.5px] font-medium cursor-pointer text-center"
+                        style={{
+                          background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.48)",
+                          color: active ? "#ffffff" : "var(--text-primary)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             {/* Anti-misclick rail dock */}

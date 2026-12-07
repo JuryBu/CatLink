@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 import type {
   BackendStorageStats,
   CleanMessageView,
@@ -154,6 +155,15 @@ export function RightDrawer({
 
   const entityWallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    return registerCatLinkBackHandler(() => {
+      onCloseRef.current();
+      return true;
+    }, 15);
+  }, []);
 
   const entityId = entity?.entity_id || null;
   const savedAlias = entityId ? personalization.entity_aliases?.[entityId] || "" : "";

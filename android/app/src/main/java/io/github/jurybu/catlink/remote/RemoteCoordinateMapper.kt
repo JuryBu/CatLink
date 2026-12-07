@@ -1,5 +1,6 @@
 package io.github.jurybu.catlink.remote
 
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -30,6 +31,12 @@ object RemoteCoordinateMapper {
         val scale: Float = 1.0f,
         val panX: Float = 0.0f,
         val panY: Float = 0.0f,
+    )
+
+    data class PanViewportResult(
+        val transform: ViewportTransform,
+        val moved: Boolean,
+        val hasAnyPanRoom: Boolean,
     )
 
     data class StreamPoint(
@@ -76,7 +83,30 @@ object RemoteCoordinateMapper {
     }
 
     /**
-     * Clamps scale and pan so the scaled video content can never be dragged completely out of view.
+     * Computes maximum allowable pan magnitude along X and Y axes.
+     * - When scaled content exceeds the viewport, allows panning all the way to content edges with no black bars.
+     * - When scaled content is narrower/shorter than the viewport (e.g. 16:10 laptop on 20:9 phone at 1.0x~1.35x),
+     *   allows panning within the available letterbox/pillarbox slack without clipping content off-screen.
+     */
+    fun maxPanBounds(
+        scale: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): Pair<Float, Float> {
+        val safeScale = scale.coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
+        val base = computeBaseFitRect(viewWidth, viewHeight, streamWidth, streamHeight)
+        val scaledW = base.width * safeScale
+        val scaledH = base.height * safeScale
+        val maxPanX = abs(scaledW - viewWidth) * 0.5f
+        val maxPanY = abs(scaledH - viewHeight) * 0.5f
+        return maxPanX to maxPanY
+    }
+
+    /**
+     * Clamps scale and pan so the video content never clips out of bounds while allowing full
+     * edge-to-edge panning (including letterbox/pillarbox slack at 1.0x when aspect ratios differ).
      */
     fun clampTransform(
         scale: Float,
@@ -88,18 +118,83 @@ object RemoteCoordinateMapper {
         streamHeight: Int,
     ): ViewportTransform {
         val safeScale = scale.coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
-        if (safeScale <= 1.0001f) {
+        val normalizedScale = if (safeScale <= 1.0001f) 1.0f else safeScale
+        val (maxPanX, maxPanY) = maxPanBounds(normalizedScale, viewWidth, viewHeight, streamWidth, streamHeight)
+        val safePanX = if (panX.isFinite()) panX.coerceIn(-maxPanX, maxPanX) else 0f
+        val safePanY = if (panY.isFinite()) panY.coerceIn(-maxPanY, maxPanY) else 0f
+        return ViewportTransform(
+            scale = normalizedScale,
+            panX = if (abs(safePanX) < 0.001f) 0f else safePanX,
+            panY = if (abs(safePanY) < 0.001f) 0f else safePanY,
+        )
+    }
+
+    /**
+     * Pans the viewport smoothly by (dx, dy) in view pixels and clamps strictly within valid bounds.
+     * Works seamlessly both when zoomed in (scale > 1.02f) and at 1.0x when aspect-ratio slack exists.
+     */
+    fun panViewportBy(
+        transform: ViewportTransform,
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+        dx: Float,
+        dy: Float,
+    ): PanViewportResult {
+        val prevClamped = clampTransform(
+            scale = transform.scale,
+            panX = transform.panX,
+            panY = transform.panY,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val (maxPanX, maxPanY) = maxPanBounds(prevClamped.scale, viewWidth, viewHeight, streamWidth, streamHeight)
+        val hasRoom = maxPanX > 1f || maxPanY > 1f
+        if (!hasRoom || !dx.isFinite() || !dy.isFinite()) {
+            return PanViewportResult(transform = prevClamped, moved = false, hasAnyPanRoom = hasRoom)
+        }
+        val next = clampTransform(
+            scale = prevClamped.scale,
+            panX = prevClamped.panX + dx,
+            panY = prevClamped.panY + dy,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+        )
+        val moved = abs(next.panX - prevClamped.panX) > 0.05f || abs(next.panY - prevClamped.panY) > 0.05f
+        return PanViewportResult(transform = next, moved = moved, hasAnyPanRoom = true)
+    }
+
+    /**
+     * Applies a quick zoom preset (e.g. 1.0x / 1.5x / 2.0x) centered on the viewport.
+     * Returning to 1.0x cleanly re-centers the content.
+     */
+    fun applyQuickZoomPreset(
+        prev: ViewportTransform,
+        targetScale: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+    ): ViewportTransform {
+        val clampedScale = targetScale.coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
+        if (clampedScale <= 1.0001f) {
             return ViewportTransform(scale = 1.0f, panX = 0f, panY = 0f)
         }
-        val base = computeBaseFitRect(viewWidth, viewHeight, streamWidth, streamHeight)
-        val scaledW = base.width * safeScale
-        val scaledH = base.height * safeScale
-        val maxPanX = max(0f, (scaledW - viewWidth) * 0.5f)
-        val maxPanY = max(0f, (scaledH - viewHeight) * 0.5f)
-        return ViewportTransform(
-            scale = safeScale,
-            panX = panX.coerceIn(-maxPanX, maxPanX),
-            panY = panY.coerceIn(-maxPanY, maxPanY),
+        val prevScale = prev.scale.coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
+        val ratio = clampedScale / prevScale
+        return clampTransform(
+            scale = clampedScale,
+            panX = prev.panX * ratio,
+            panY = prev.panY * ratio,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
         )
     }
 

@@ -2,19 +2,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   APP_FALLBACK_VERSION,
+  DEFAULT_FALLBACK_MIRRORS,
   GITHUB_OWNER_REPO,
   applyDownloadMirror,
   buildCandidateDownloadUrls,
   checkLatestRelease,
   compareSemver,
+  describeDownloadChannel,
+  formatTransferSpeed,
   isValidMirrorPrefix,
   normalizeUpdateProgress,
   parseGithubAssetDigest,
   parseSha256Sums,
 } from "./updater.ts";
 
-test("constants align with CatLink v0.4.1 release repo", () => {
-  assert.equal(APP_FALLBACK_VERSION, "0.4.1");
+test("constants align with CatLink v0.4.2 release repo", () => {
+  assert.equal(APP_FALLBACK_VERSION, "0.4.2");
   assert.equal(GITHUB_OWNER_REPO, "JuryBu/CatLink");
 });
 
@@ -290,15 +293,93 @@ test("checkLatestRelease resolves SHA-256 directly from GitHub API asset.digest 
   assert.ok((res.asset?.candidateUrls.length ?? 0) >= 2);
 });
 
-test("buildCandidateDownloadUrls builds prioritized deduplicated direct + mirror chain", () => {
+test("buildCandidateDownloadUrls prioritizes accelerated mirrors ahead of direct GitHub fallback and puts custom mirror first", () => {
   const orig = "https://github.com/JuryBu/CatLink/releases/download/v0.3.2/catlink-desktop.exe";
-  const defaultChain = buildCandidateDownloadUrls(orig, "");
-  assert.equal(defaultChain[0], orig);
-  assert.ok(defaultChain.includes(`https://gh-proxy.com/${orig}`));
 
+  // Built-in mirror pool should include only verified live HTTP-206-capable HTTPS accelerators
+  assert.equal(DEFAULT_FALLBACK_MIRRORS.length, 5);
+  assert.deepEqual([...DEFAULT_FALLBACK_MIRRORS], [
+    "https://cdn.gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://edgeone.gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+  ]);
+  assert.ok(!DEFAULT_FALLBACK_MIRRORS.some((m) => m.includes("ghfast.top") || m.includes("ghproxy.net") || m.includes("gh.llkk.cc")));
+
+  // Default chain (no custom mirror): accelerated mirrors first, official GitHub direct last as fallback
+  const defaultChain = buildCandidateDownloadUrls(orig, "");
+  assert.equal(defaultChain.length, DEFAULT_FALLBACK_MIRRORS.length + 1);
+  assert.equal(defaultChain[0], `https://cdn.gh-proxy.org/${orig}`);
+  assert.equal(defaultChain[1], `https://gh-proxy.com/${orig}`);
+  assert.equal(defaultChain[defaultChain.length - 1], orig);
+
+  // User custom mirror always goes first, followed by built-in mirrors, with direct GitHub last
   const customChain = buildCandidateDownloadUrls(orig, "https://my-mirror.example/");
+  assert.equal(customChain.length, DEFAULT_FALLBACK_MIRRORS.length + 2);
   assert.equal(customChain[0], `https://my-mirror.example/${orig}`);
-  assert.equal(customChain[1], orig);
+  assert.equal(customChain[1], `https://cdn.gh-proxy.org/${orig}`);
+  assert.equal(customChain[customChain.length - 1], orig);
+
+  // Deduplication when user picks one of the built-in mirrors (case-insensitive)
+  const dedupChain = buildCandidateDownloadUrls(orig, "https://GH-PROXY.ORG");
+  assert.equal(dedupChain.length, DEFAULT_FALLBACK_MIRRORS.length + 1);
+  assert.equal(dedupChain[0], `https://GH-PROXY.ORG/${orig}`);
+  assert.equal(
+    dedupChain.filter((u) => u.toLowerCase().startsWith("https://gh-proxy.org/")).length,
+    1
+  );
+  assert.equal(dedupChain[dedupChain.length - 1], orig);
+});
+
+test("isValidMirrorPrefix and buildCandidateDownloadUrls enforce SSRF and injection defenses", () => {
+  const orig = "https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink-android-arm64-v8a-release.apk";
+  const lanClassA = [10, 0, 0, 8].join(".");
+  const lanClassB = [172, 16, 1, 2].join(".");
+  const lanClassC = [192, 168, 1, 20].join(".");
+  const linkLocalMeta = [169, 254, 169, 254].join(".");
+  const cgnatIp = [100, 64, 0, 1].join(".");
+
+  const blockedPrefixes = [
+    "http://gh-proxy.com/",
+    "https://localhost/",
+    "https://sub.localhost/",
+    "https://router.local/",
+    "https://service.internal/",
+    "https://intranet/",
+    "https://127.0.0.1/",
+    "https://0.0.0.0/",
+    `https://${lanClassA}/`,
+    `https://${lanClassB}/`,
+    `https://${lanClassC}/`,
+    `https://${linkLocalMeta}/latest/meta-data/`,
+    `https://${cgnatIp}/`,
+    "https://[::1]/",
+    "https://[fc00::1]/",
+    "https://[fd12:3456::1]/",
+    "https://[fe80::1]/",
+    "https://[::ffff:127.0.0.1]/",
+    "https://user:pass@gh-proxy.com/",
+    "https://gh-proxy.com/#fragment",
+    "https://gh-proxy.com/\\evil",
+    "https://gh-proxy.com/\r\nX-Inject: 1",
+    "https://2130706433/",
+  ];
+
+  for (const bad of blockedPrefixes) {
+    assert.equal(isValidMirrorPrefix(bad), false, `expected SSRF/unsafe mirror to be rejected: ${bad}`);
+    assert.equal(applyDownloadMirror(orig, bad), orig);
+  }
+
+  // Unsafe custom mirror should be ignored cleanly without breaking fallback chain
+  const safeChain = buildCandidateDownloadUrls(orig, `https://${linkLocalMeta}/`);
+  assert.equal(safeChain[0], `https://cdn.gh-proxy.org/${orig}`);
+  assert.equal(safeChain[safeChain.length - 1], orig);
+  assert.ok(!safeChain.some((u) => u.includes(linkLocalMeta)));
+
+  // Unsafe original URL should produce empty candidate list
+  assert.deepEqual(buildCandidateDownloadUrls("https://127.0.0.1/payload.apk", "https://gh-proxy.com/"), []);
+  assert.deepEqual(buildCandidateDownloadUrls(`https://${lanClassC}/payload.apk`, ""), []);
 });
 
 test("checkLatestRelease selects lightweight web_ota on compatible Android and falls back to full_package when min_android_version_code increases", async () => {
@@ -428,7 +509,7 @@ test("checkLatestRelease flags missing SHA256SUMS safely and handles rate-limit/
   assert.equal(errRes.status, "error");
 });
 
-test("normalizeUpdateProgress validates phases and clamps bounds", () => {
+test("normalizeUpdateProgress validates phases, clamps bounds, and preserves speed/channel metadata", () => {
   assert.equal(normalizeUpdateProgress(null), null);
   assert.equal(normalizeUpdateProgress({ phase: "unknown_phase" }), null);
 
@@ -446,4 +527,61 @@ test("normalizeUpdateProgress validates phases and clamps bounds", () => {
     total_bytes: 2048,
     message: "正在下载...",
   });
+
+  const withMetrics = normalizeUpdateProgress({
+    phase: "downloading",
+    percent: 42.34,
+    downloaded_bytes: 3_000_000,
+    total_bytes: 7_000_000,
+    message: "正在高速下载更新包...",
+    speedBytesPerSec: 3_355_443.2,
+    channelLabel: " 优选加速通道 · EdgeOne ",
+    channelIndex: 1,
+    channelTotal: 6,
+  });
+  assert.deepEqual(withMetrics, {
+    phase: "downloading",
+    percent: 42.3,
+    downloaded_bytes: 3_000_000,
+    total_bytes: 7_000_000,
+    message: "正在高速下载更新包...",
+    speed_bytes_per_sec: 3_355_443,
+    channel_label: "优选加速通道 · EdgeOne",
+    channel_index: 1,
+    channel_total: 6,
+  });
+});
+
+test("formatTransferSpeed and describeDownloadChannel format speed and channel labels cleanly", () => {
+  assert.equal(formatTransferSpeed(0), "");
+  assert.equal(formatTransferSpeed(-50), "");
+  assert.equal(formatTransferSpeed(512), "512 B/s");
+  assert.equal(formatTransferSpeed(63 * 1024), "63.0 KB/s");
+  assert.equal(formatTransferSpeed(480 * 1024), "480 KB/s");
+  assert.equal(formatTransferSpeed(Math.round(3.2 * 1024 * 1024)), "3.2 MB/s");
+
+  assert.equal(
+    describeDownloadChannel("https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink.apk"),
+    "GitHub 官方直连"
+  );
+  assert.equal(
+    describeDownloadChannel("https://cdn.gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink.apk"),
+    "优选加速通道 · CDN"
+  );
+  assert.equal(
+    describeDownloadChannel("https://edgeone.gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink.apk"),
+    "优选加速通道 · EdgeOne"
+  );
+  assert.equal(
+    describeDownloadChannel("https://hk.gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink.apk"),
+    "优选加速通道 · 香港"
+  );
+  assert.equal(
+    describeDownloadChannel("https://gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink.apk"),
+    "优选加速通道"
+  );
+  assert.equal(
+    describeDownloadChannel("https://my-mirror.example/https://github.com/JuryBu/CatLink/releases/download/v0.4.1/catlink.apk"),
+    "自定义加速通道"
+  );
 });

@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -143,8 +144,32 @@ class MainActivity : ComponentActivity() {
 
         val initialEntryUrl = rebuildAssetLoader()
 
-        webView = WebView(this).apply {
+        webView = object : WebView(this) {
+            override fun overScrollBy(
+                deltaX: Int,
+                deltaY: Int,
+                scrollX: Int,
+                scrollY: Int,
+                scrollRangeX: Int,
+                scrollRangeY: Int,
+                maxOverScrollX: Int,
+                maxOverScrollY: Int,
+                isTouchEvent: Boolean,
+            ): Boolean {
+                // Root SPA manages scrolling strictly inside inner containers; lock WebView root viewport at (0,0)
+                // so upward swipes on the fixed bottom navigation bar never pull the page up and expose dark backdrop.
+                return false
+            }
+
+            override fun scrollTo(x: Int, y: Int) {
+                super.scrollTo(0, 0)
+            }
+        }.apply {
             setBackgroundColor(Color.parseColor("#16181D"))
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            isNestedScrollingEnabled = false
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -155,6 +180,9 @@ class MainActivity : ComponentActivity() {
                 mediaPlaybackRequiresUserGesture = false
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
             addJavascriptInterface(CatLinkJsBridge(), "CatLinkAndroid")
@@ -322,6 +350,7 @@ class MainActivity : ComponentActivity() {
 
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#16181D"))
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -466,6 +495,19 @@ class MainActivity : ComponentActivity() {
         }
         RelayPushService.replayStatusToUi()
         emitToJs("""{"type":"app_resumed","data":{"ts_ms":${System.currentTimeMillis()}}}""")
+        try {
+            val nativeGesturePrefs = io.github.jurybu.catlink.remote.RemoteGesturePrefs
+                .load(applicationContext)
+                .toJson()
+            if (nativeGesturePrefs.optLong("updated_at_ms", 0L) > 0L) {
+                val prefsEvent = JSONObject()
+                    .put("type", "remote_gesture_prefs_changed")
+                    .put("data", nativeGesturePrefs)
+                    .toString()
+                emitToJs(prefsEvent)
+            }
+        } catch (_: Throwable) {
+        }
         if (AppSelfUpdater.hasPendingInstall() && AppSelfUpdater.canInstallPackages(this)) {
             AppSelfUpdater.resumePendingInstall(this) { progress ->
                 emitUpdateProgress(progress)
@@ -1035,7 +1077,7 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun launchRemoteSession(specJson: String): String {
-            val parsed = io.github.jurybu.catlink.remote.RemoteSessionConfig.parseLaunchSpec(specJson)
+            io.github.jurybu.catlink.remote.RemoteSessionConfig.parseLaunchSpec(specJson)
                 ?: return JSONObject()
                     .put("ok", false)
                     .put("error", "远控会话参数不完整（缺少主机地址）")
@@ -1044,7 +1086,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     val intent = io.github.jurybu.catlink.remote.RemoteSessionActivity.createLaunchIntent(
                         this@MainActivity,
-                        parsed.toJson().toString(),
+                        specJson,
                     )
                     startActivity(intent)
                 }
@@ -1055,6 +1097,27 @@ class MainActivity : ComponentActivity() {
                     .put("ok", false)
                     .put("error", t.message ?: "启动远程桌面失败")
                     .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getNativeRemoteGesturePrefs(): String {
+            return try {
+                io.github.jurybu.catlink.remote.RemoteGesturePrefs
+                    .load(applicationContext)
+                    .toJson()
+                    .toString()
+            } catch (_: Throwable) {
+                "{}"
+            }
+        }
+
+        @JavascriptInterface
+        fun saveNativeRemoteGesturePrefs(json: String): Boolean {
+            return try {
+                io.github.jurybu.catlink.remote.RemoteGesturePrefs.saveFromJson(applicationContext, json)
+            } catch (_: Throwable) {
+                false
             }
         }
 

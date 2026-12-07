@@ -7,6 +7,7 @@ import {
   type MarkdownBlock,
   type TableAlign,
 } from "../utils/markdownParser";
+import { HorizontalScrollShell } from "./HorizontalScrollShell";
 
 export interface MarkdownMessageProps {
   content: string;
@@ -233,21 +234,21 @@ export function MarkdownMessage({
                 </button>
               </div>
             </div>
-            <pre
-              className={`p-2.5 m-0 max-w-full font-mono leading-relaxed ${
-                isWrapped
-                  ? "whitespace-pre-wrap break-all overflow-x-hidden"
-                  : "catlink-scroll-x overflow-x-auto whitespace-pre"
-              }`}
-              onTouchStart={(e) => {
-                if (!isWrapped) e.stopPropagation();
-              }}
-              onTouchMove={(e) => {
-                if (!isWrapped) e.stopPropagation();
-              }}
+            <HorizontalScrollShell
+              enabled={!isWrapped}
+              tone="dark"
+              ariaLabel="代码块横向滚动条"
             >
-              <code>{block.content}</code>
-            </pre>
+              <pre
+                className={`p-2.5 m-0 font-mono leading-relaxed ${
+                  isWrapped
+                    ? "max-w-full whitespace-pre-wrap break-all overflow-x-hidden"
+                    : "whitespace-pre w-max min-w-full"
+                }`}
+              >
+                <code>{block.content}</code>
+              </pre>
+            </HorizontalScrollShell>
           </div>
         );
       }
@@ -294,52 +295,52 @@ export function MarkdownMessage({
         return (
           <div
             key={idx}
-            className="catlink-scroll-x w-full max-w-full overflow-x-auto rounded-lg my-1"
+            className="w-full max-w-full overflow-hidden rounded-lg my-1"
             style={{
               border: "1px solid var(--border-subtle)",
               background: "rgba(var(--surface-rgb), 0.32)",
             }}
-            onTouchStart={(e) => e.stopPropagation()}
-            onTouchMove={(e) => e.stopPropagation()}
           >
-            <table className="w-full border-collapse text-[0.9em]">
-              <thead>
-                <tr style={{ background: "rgba(128, 148, 178, 0.16)" }}>
-                  {block.headers.map((cell, cIdx) => (
-                    <th
-                      key={cIdx}
-                      className={`px-2 py-1 font-semibold whitespace-nowrap ${alignClass(
-                        block.alignments[cIdx] ?? null
-                      )}`}
-                      style={{ borderBottom: "1px solid var(--border-subtle)" }}
-                    >
-                      {renderInlineNodes(cell, `th-${idx}-${cIdx}`)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {block.rows.map((row, rIdx) => (
-                  <tr
-                    key={rIdx}
-                    style={{
-                      borderTop: rIdx > 0 ? "1px solid var(--border-subtle)" : undefined,
-                    }}
-                  >
-                    {row.map((cell, cIdx) => (
-                      <td
+            <HorizontalScrollShell enabled tone="surface" ariaLabel="表格横向滚动条">
+              <table className="w-full border-collapse text-[0.9em]">
+                <thead>
+                  <tr style={{ background: "rgba(128, 148, 178, 0.16)" }}>
+                    {block.headers.map((cell, cIdx) => (
+                      <th
                         key={cIdx}
-                        className={`px-2 py-1 align-top ${alignClass(
+                        className={`px-2 py-1 font-semibold whitespace-nowrap ${alignClass(
                           block.alignments[cIdx] ?? null
                         )}`}
+                        style={{ borderBottom: "1px solid var(--border-subtle)" }}
                       >
-                        {renderInlineNodes(cell, `td-${idx}-${rIdx}-${cIdx}`)}
-                      </td>
+                        {renderInlineNodes(cell, `th-${idx}-${cIdx}`)}
+                      </th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, rIdx) => (
+                    <tr
+                      key={rIdx}
+                      style={{
+                        borderTop: rIdx > 0 ? "1px solid var(--border-subtle)" : undefined,
+                      }}
+                    >
+                      {row.map((cell, cIdx) => (
+                        <td
+                          key={cIdx}
+                          className={`px-2 py-1 align-top ${alignClass(
+                            block.alignments[cIdx] ?? null
+                          )}`}
+                        >
+                          {renderInlineNodes(cell, `td-${idx}-${rIdx}-${cIdx}`)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </HorizontalScrollShell>
           </div>
         );
     }

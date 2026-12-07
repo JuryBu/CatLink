@@ -11,6 +11,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +23,7 @@ import android.os.ParcelFileDescriptor
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
@@ -32,10 +37,13 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.MediaController
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
@@ -52,15 +60,18 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
  * Dedicated full-screen native attachment viewer supporting:
  * - Standalone offline 3D WebGL2 HTML showcases (isolated hardware-accelerated WebView, zero JS bridge,
  *   touch zoom unlocked for Three.js OrbitControls, strict zero-http / zero-internal-host sandbox)
- * - Markdown, plain text / source code, and OOXML (.docx / .xlsx / .pptx) offline reader
+ * - Offline virtual-host reader for Markdown, plain text / formatted JSON, OOXML (.docx / .xlsx / .pptx),
+ *   LaTeX / BibTeX, RFC4180 CSV / TSV, sandboxed SVG, and zero-extraction ZIP archive manifests
+ * - Native Android VideoView + MediaController video playback and MediaPlayer audio playback
  * - Native Android PdfRenderer multi-page viewer with debounced viewport scheduling & bounded RAM (<= 48 MiB)
- * - QQ-style bottom action sheet: Open with external apps, Save to Downloads/CatLink, Forward / Share
+ * - Bottom action sheet: Open with external apps, Save to Downloads/CatLink, Forward / Share
  */
 class AttachmentViewerActivity : ComponentActivity() {
 
@@ -88,6 +99,111 @@ class AttachmentViewerActivity : ComponentActivity() {
     private var fullscreenTileTitleView: TextView? = null
 
     private var viewerWebView: WebView? = null
+    private var videoContainer: FrameLayout? = null
+    private var videoView: VideoView? = null
+    private var videoMediaController: MediaController? = null
+    private var videoResumePositionMs: Int = 0
+    private var videoPrepared: Boolean = false
+    private var videoShouldAutoPlay: Boolean = true
+    private var videoPendingShowControllerAfterLayout: Boolean = false
+
+    private var audioPlayer: MediaPlayer? = null
+    private var audioPrepared: Boolean = false
+    private var audioUserSeeking: Boolean = false
+    private var audioSeekBar: SeekBar? = null
+    private var audioCurrentTimeView: TextView? = null
+    private var audioTotalTimeView: TextView? = null
+    private var audioPlayPauseBtn: TextView? = null
+    private var audioStatusView: TextView? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    @Volatile
+    private var isActivityResumed: Boolean = false
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (destroyed.get()) return@OnAudioFocusChangeListener
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            runOnUiThread {
+                if (destroyed.get()) return@runOnUiThread
+                val mp = audioPlayer
+                if (mp != null && audioPrepared) {
+                    try {
+                        if (mp.isPlaying) {
+                            mp.pause()
+                            mainHandler.removeCallbacks(audioProgressTickRunnable)
+                            audioPlayPauseBtn?.text = "▶ 播放"
+                            audioStatusView?.text = "已暂停"
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                val vv = videoView
+                if (vv != null) {
+                    try {
+                        if (vv.isPlaying) {
+                            videoResumePositionMs = vv.currentPosition.coerceAtLeast(0)
+                            videoShouldAutoPlay = false
+                            vv.pause()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requestMediaAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val existing = audioFocusRequest
+            if (existing != null) {
+                am.requestAudioFocus(existing)
+                return
+            }
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+                .build()
+            audioFocusRequest = req
+            am.requestAudioFocus(req)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun abandonMediaAudioFocus() {
+        val req = audioFocusRequest ?: return
+        audioFocusRequest = null
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.abandonAudioFocusRequest(req)
+        } catch (_: Exception) {
+        }
+    }
+
+    private val audioProgressTickRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed.get()) return
+            val mp = audioPlayer ?: return
+            if (!audioPrepared) return
+            try {
+                val pos = mp.currentPosition.coerceAtLeast(0)
+                if (!audioUserSeeking) {
+                    audioSeekBar?.progress = pos
+                    audioCurrentTimeView?.text = AttachmentFileHelpers.formatMediaDurationMs(pos.toLong())
+                }
+                if (mp.isPlaying) {
+                    mainHandler.postDelayed(this, 250L)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private var pdfScrollView: ScrollView? = null
     private var pdfContainer: LinearLayout? = null
     private var pdfControlsRow: LinearLayout? = null
@@ -126,7 +242,9 @@ class AttachmentViewerActivity : ComponentActivity() {
     private var cachedFile: File? = null
     private var isFullscreen: Boolean = false
     private var isDarkMode: Boolean = true
+    private var safeLeftPx: Int = 0
     private var safeTopPx: Int = 0
+    private var safeRightPx: Int = 0
     private var safeBottomPx: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -180,16 +298,60 @@ class AttachmentViewerActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         try {
             viewerWebView?.onResume()
         } catch (_: Exception) {
         }
+        val vv = videoView
+        if (vv != null && videoPrepared && videoShouldAutoPlay) {
+            try {
+                if (!vv.isPlaying) {
+                    if (videoResumePositionMs > 0) {
+                        vv.seekTo(videoResumePositionMs)
+                    }
+                    requestMediaAudioFocus()
+                    vv.start()
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         try {
             viewerWebView?.onPause()
         } catch (_: Exception) {
+        }
+        val vv = videoView
+        if (vv != null) {
+            try {
+                videoResumePositionMs = vv.currentPosition.coerceAtLeast(0)
+                videoShouldAutoPlay = vv.isPlaying
+                if (vv.isPlaying) {
+                    vv.pause()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                videoMediaController?.hide()
+            } catch (_: Exception) {
+            }
+            abandonMediaAudioFocus()
+        }
+        val mp = audioPlayer
+        if (mp != null && audioPrepared) {
+            mainHandler.removeCallbacks(audioProgressTickRunnable)
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    audioPlayPauseBtn?.text = "▶ 播放"
+                    audioStatusView?.text = "已暂停"
+                }
+            } catch (_: Exception) {
+            }
+            abandonMediaAudioFocus()
         }
         super.onPause()
     }
@@ -198,7 +360,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         super.onConfigurationChanged(newConfig)
         ViewCompat.requestApplyInsets(rootFrame)
         if (pdfPageCount > 0 && pdfPageViews.isNotEmpty()) {
-            val dispW = (resources.displayMetrics.widthPixels - dp(20)).coerceAtLeast(300)
+            val dispW = (resources.displayMetrics.widthPixels - safeLeftPx - safeRightPx - dp(20)).coerceAtLeast(300)
             for (i in pdfPageViews.indices) {
                 val aspect = pdfPageAspects[i] ?: 1.414f
                 val pf = pdfPageViews[i].parent as? ViewGroup
@@ -222,6 +384,8 @@ class AttachmentViewerActivity : ComponentActivity() {
         mainHandler.removeCallbacksAndMessages(null)
         CatLinkAttachmentManager.unmarkBucketActive(bucketId)
         closePdfRendererAsync()
+        releaseVideoPlayer()
+        releaseAudioPlayer()
         destroyViewerWebView()
         workerExecutor.shutdownNow()
         super.onDestroy()
@@ -295,7 +459,9 @@ class AttachmentViewerActivity : ComponentActivity() {
         topBar.addView(titleCol)
 
         val viewerMode = AttachmentFileHelpers.resolveViewerMode(fileName, mimeType)
-        if (viewerMode == AttachmentFileHelpers.ViewerMode.HTML_WEBGL) {
+        if (viewerMode == AttachmentFileHelpers.ViewerMode.HTML_WEBGL ||
+            viewerMode == AttachmentFileHelpers.ViewerMode.VIDEO
+        ) {
             val fsIconBtn = makeTopBarPill("⛶", fgColor, isDarkMode) {
                 setImmersiveFullscreen(!isFullscreen)
             }.apply {
@@ -518,7 +684,8 @@ class AttachmentViewerActivity : ComponentActivity() {
                 bottomMargin = dp(10)
             }
         }
-        row1.addView(makeSheetActionTile("↗", "其他应用", "Chrome / WPS", cardBg, fgColor, mutedColor) {
+        val externalShortHint = AttachmentFileHelpers.resolveExternalAppShortHint(fileName, mimeType)
+        row1.addView(makeSheetActionTile("↗", "其他应用", externalShortHint, cardBg, fgColor, mutedColor) {
             hideActionSheet()
             val f = cachedFile
             if (f != null && f.isFile) {
@@ -554,10 +721,15 @@ class AttachmentViewerActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
+        val fsSubLabel = when (AttachmentFileHelpers.resolveViewerMode(fileName, mimeType)) {
+            AttachmentFileHelpers.ViewerMode.HTML_WEBGL -> "纯净看展台"
+            AttachmentFileHelpers.ViewerMode.VIDEO -> "沉浸看视频"
+            else -> "隐藏顶部栏"
+        }
         val fsTile = makeSheetActionTile(
             "⛶",
             if (isFullscreen) "退出全屏" else "沉浸全屏",
-            "纯净看展台",
+            fsSubLabel,
             cardBg,
             fgColor,
             mutedColor,
@@ -667,23 +839,74 @@ class AttachmentViewerActivity : ComponentActivity() {
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
+        try {
+            videoMediaController?.hide()
+        } catch (_: Exception) {
+        }
+        updateContentHostInsets()
+        ViewCompat.requestApplyInsets(rootFrame)
+        if (videoView != null) {
+            videoPendingShowControllerAfterLayout = !enable
+            reanchorVideoControllerAfterLayout(showAfter = !enable)
+        }
+    }
+
+    private fun reanchorVideoControllerAfterLayout(showAfter: Boolean) {
+        val container = videoContainer ?: return
+        val controller = videoMediaController ?: return
+        val vv = videoView ?: return
+        container.postDelayed({
+            if (destroyed.get() || isFinishing || isDestroyed || videoView !== vv || videoContainer !== container) {
+                return@postDelayed
+            }
+            try {
+                controller.setAnchorView(container)
+                if (showAfter) {
+                    controller.show(3200)
+                }
+            } catch (_: Exception) {
+            }
+        }, 90L)
+    }
+
+    private fun updateContentHostInsets() {
+        if (isFullscreen) {
+            contentHost.setPadding(0, 0, 0, 0)
+        } else {
+            contentHost.setPadding(safeLeftPx, 0, safeRightPx, safeBottomPx)
+        }
+        if (videoView != null && videoContainer != null) {
+            val shouldShow = videoPendingShowControllerAfterLayout
+            videoPendingShowControllerAfterLayout = false
+            reanchorVideoControllerAfterLayout(showAfter = shouldShow)
+        }
     }
 
     private fun applyWindowInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            safeTopPx = sys.top
-            safeBottomPx = sys.bottom
-            topBar.setPadding(dp(6) + sys.left, dp(8) + sys.top, dp(6) + sys.right, dp(8))
-            sheetPanel.setPadding(dp(16) + sys.left, dp(14), dp(16) + sys.right, dp(20) + sys.bottom)
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val sysLeft = maxOf(navBars.left, cutout.left)
+            val sysTop = maxOf(navBars.top, cutout.top)
+            val sysRight = maxOf(navBars.right, cutout.right)
+            val sysBottom = maxOf(navBars.bottom, cutout.bottom)
+            safeLeftPx = sysLeft
+            safeTopPx = sysTop
+            safeRightPx = sysRight
+            safeBottomPx = sysBottom
+            topBar.setPadding(dp(6) + sysLeft, dp(8) + sysTop, dp(6) + sysRight, dp(8))
+            sheetPanel.setPadding(dp(16) + sysLeft, dp(14), dp(16) + sysRight, dp(20) + sysBottom)
             (fullscreenExitPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                lp.topMargin = dp(12) + sys.top
-                lp.marginEnd = dp(12) + sys.right
+                lp.topMargin = dp(12) + sysTop
+                lp.marginEnd = dp(12) + sysRight
                 fullscreenExitPill.layoutParams = lp
             }
-            pdfContainer?.setPadding(dp(10) + sys.left, dp(12), dp(10) + sys.right, dp(64) + sys.bottom)
+            updateContentHostInsets()
+            // contentHost already absorbs safeLeft/safeRight/safeBottom in non-fullscreen mode;
+            // keep PDF container/controls margins fixed so bottom padding is never doubled.
+            pdfContainer?.setPadding(dp(10), dp(12), dp(10), dp(64))
             (pdfControlsRow?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                lp.bottomMargin = dp(16) + sys.bottom
+                lp.bottomMargin = dp(16)
                 pdfControlsRow?.layoutParams = lp
             }
             insets
@@ -710,6 +933,8 @@ class AttachmentViewerActivity : ComponentActivity() {
 
         runOnUiThread {
             closePdfRendererAsync()
+            releaseVideoPlayer()
+            releaseAudioPlayer()
             destroyViewerWebView()
             contentHost.removeAllViews()
             loadingProgressBar.progress = 4
@@ -765,9 +990,21 @@ class AttachmentViewerActivity : ComponentActivity() {
                             act.renderPdfDocument(file)
                         }
                     }
+                    AttachmentFileHelpers.ViewerMode.VIDEO -> {
+                        act.runOnUiThread {
+                            if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                            act.renderVideoPlayer(file)
+                        }
+                    }
+                    AttachmentFileHelpers.ViewerMode.AUDIO -> {
+                        act.runOnUiThread {
+                            if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                            act.renderAudioPlayer(file)
+                        }
+                    }
                     AttachmentFileHelpers.ViewerMode.MARKDOWN -> {
-                        val (rawText, _) = FileInputStream(file).use { AttachmentFileHelpers.readBoundedUtf8Text(it) }
-                        val htmlDoc = AttachmentFileHelpers.renderMarkdownToHtmlDocument(file.name, rawText, darkCopy)
+                        val decoded = FileInputStream(file).use { AttachmentFileHelpers.readBoundedTextWithFallback(it) }
+                        val htmlDoc = AttachmentFileHelpers.renderMarkdownToHtmlDocument(file.name, decoded.text, darkCopy)
                         act.runOnUiThread {
                             if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
                             act.renderReaderHtml(file, htmlDoc, "Markdown 预览")
@@ -782,12 +1019,103 @@ class AttachmentViewerActivity : ComponentActivity() {
                             act.renderReaderHtml(file, office.htmlDocument, office.summary)
                         }
                     }
-                    AttachmentFileHelpers.ViewerMode.TEXT_CODE -> {
-                        val (rawText, truncated) = FileInputStream(file).use { AttachmentFileHelpers.readBoundedUtf8Text(it) }
-                        val htmlDoc = AttachmentFileHelpers.renderPlainTextToHtmlDocument(file.name, rawText, darkCopy, truncated)
+                    AttachmentFileHelpers.ViewerMode.LATEX -> {
+                        val decoded = FileInputStream(file).use { AttachmentFileHelpers.readBoundedTextWithFallback(it) }
+                        val htmlDoc = AttachmentExtraRenderers.renderLatexToHtmlDocument(
+                            title = file.name,
+                            content = decoded.text,
+                            darkTheme = darkCopy,
+                            truncated = decoded.truncated,
+                            encodingLabel = decoded.charsetName,
+                        )
+                        val label = if (AttachmentFileHelpers.extractExtension(file.name) == "bib") "BibTeX 文献" else "LaTeX 源码"
                         act.runOnUiThread {
                             if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
-                            act.renderReaderHtml(file, htmlDoc, "代码 / 文本")
+                            act.renderReaderHtml(file, htmlDoc, label)
+                        }
+                    }
+                    AttachmentFileHelpers.ViewerMode.CSV -> {
+                        val decoded = FileInputStream(file).use { AttachmentFileHelpers.readBoundedTextWithFallback(it) }
+                        val isTsv = AttachmentFileHelpers.extractExtension(file.name) == "tsv"
+                        val htmlDoc = AttachmentExtraRenderers.renderCsvToHtmlDocument(
+                            title = file.name,
+                            content = decoded.text,
+                            isTsv = isTsv,
+                            darkTheme = darkCopy,
+                            sourceTruncated = decoded.truncated,
+                            encodingLabel = decoded.charsetName,
+                        )
+                        act.runOnUiThread {
+                            if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                            act.renderReaderHtml(file, htmlDoc, if (isTsv) "TSV 表格" else "CSV 表格")
+                        }
+                    }
+                    AttachmentFileHelpers.ViewerMode.SVG -> {
+                        val (rawBytes, svgTruncated) = FileInputStream(file).use {
+                            AttachmentFileHelpers.readBoundedBytes(it, AttachmentFileHelpers.MAX_TEXT_PREVIEW_BYTES)
+                        }
+                        if (svgTruncated) {
+                            act.runOnUiThread {
+                                if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                                act.renderUnsupportedCard(file, "该 SVG 文件超过应用内安全预览上限，建议使用浏览器或其他矢量图应用打开。")
+                            }
+                        } else {
+                            val svgRes = AttachmentExtraRenderers.prepareSvgPreview(
+                                title = file.name,
+                                rawBytes = rawBytes,
+                                darkTheme = darkCopy,
+                                assetUrl = AttachmentFileHelpers.READER_SVG_ASSET_URL,
+                            )
+                            act.runOnUiThread {
+                                if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                                if (svgRes.ok) {
+                                    act.renderReaderHtml(
+                                        file = file,
+                                        htmlDocument = svgRes.htmlDocument,
+                                        label = svgRes.summary,
+                                        extraAssetPath = AttachmentFileHelpers.READER_SVG_ASSET_PATH,
+                                        extraAssetMime = "image/svg+xml",
+                                        extraAssetBytes = svgRes.normalizedSvgBytes,
+                                    )
+                                } else {
+                                    act.renderUnsupportedCard(file, "${svgRes.summary}，请使用外部应用打开查看。")
+                                }
+                            }
+                        }
+                    }
+                    AttachmentFileHelpers.ViewerMode.ARCHIVE_ZIP -> {
+                        val zipRes = AttachmentExtraRenderers.renderZipArchiveToHtml(file, darkCopy)
+                        act.runOnUiThread {
+                            if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                            if (zipRes.ok) {
+                                act.renderReaderHtml(file, zipRes.htmlDocument, zipRes.summary)
+                            } else {
+                                act.renderUnsupportedCard(file, "压缩包可能已加密或结构受限，建议使用外部解压应用打开查看。")
+                            }
+                        }
+                    }
+                    AttachmentFileHelpers.ViewerMode.TEXT_CODE -> {
+                        val decoded = FileInputStream(file).use { AttachmentFileHelpers.readBoundedTextWithFallback(it) }
+                        val ext = AttachmentFileHelpers.extractExtension(file.name)
+                        val (displayText, jsonFormatted) = if (ext == "json" && !decoded.truncated) {
+                            AttachmentExtraRenderers.formatJsonBounded(decoded.text)
+                        } else {
+                            Pair(decoded.text, false)
+                        }
+                        val lineCount = displayText.split('\n').size
+                        val subtitleOverride = if (jsonFormatted) "JSON（已格式化）· 共 $lineCount 行" else null
+                        val htmlDoc = AttachmentFileHelpers.renderPlainTextToHtmlDocument(
+                            title = file.name,
+                            content = displayText,
+                            darkTheme = darkCopy,
+                            truncated = decoded.truncated,
+                            subtitleOverride = subtitleOverride,
+                            encodingLabel = decoded.charsetName,
+                        )
+                        val label = if (jsonFormatted) "JSON 预览" else "代码 / 文本"
+                        act.runOnUiThread {
+                            if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                            act.renderReaderHtml(file, htmlDoc, label)
                         }
                     }
                     AttachmentFileHelpers.ViewerMode.UNSUPPORTED -> {
@@ -838,6 +1166,9 @@ class AttachmentViewerActivity : ComponentActivity() {
         val entryVirtualPath = "${AttachmentFileHelpers.VIEWER_PATH_PREFIX}index.html"
         val entryUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}$entryVirtualPath"
 
+        closePdfRendererAsync()
+        releaseVideoPlayer()
+        releaseAudioPlayer()
         destroyViewerWebView()
         contentHost.removeAllViews()
 
@@ -968,18 +1299,32 @@ class AttachmentViewerActivity : ComponentActivity() {
         wv.loadUrl(entryUrl)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun renderReaderHtml(file: File, htmlDocument: String, label: String) {
+    private fun renderReaderHtml(
+        file: File,
+        htmlDocument: String,
+        label: String,
+        extraAssetPath: String? = null,
+        extraAssetMime: String? = null,
+        extraAssetBytes: ByteArray? = null,
+    ) {
+        releaseVideoPlayer()
+        releaseAudioPlayer()
         destroyViewerWebView()
         contentHost.removeAllViews()
+
+        val htmlBytes = htmlDocument.toByteArray(Charsets.UTF_8)
 
         val wv = WebView(this).apply {
             setBackgroundColor(if (isDarkMode) Color.parseColor("#14171f") else Color.parseColor("#f7f9fc"))
             settings.apply {
                 javaScriptEnabled = false
                 domStorageEnabled = false
+                databaseEnabled = false
                 allowFileAccess = false
                 allowContentAccess = false
+                javaScriptCanOpenWindowsAutomatically = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -992,19 +1337,54 @@ class AttachmentViewerActivity : ComponentActivity() {
                     request: WebResourceRequest,
                 ): WebResourceResponse? {
                     val u = request.url ?: return forbiddenResponse()
-                    val scheme = u.scheme?.lowercase(Locale.ROOT).orEmpty()
-                    val host = u.host?.lowercase(Locale.ROOT).orEmpty()
-                    if (scheme == "https" && host == AttachmentFileHelpers.VIEWER_HOST) {
-                        return null
+                    return when (
+                        AttachmentFileHelpers.classifyReaderRequest(
+                            rawUrl = u.toString(),
+                            scheme = u.scheme,
+                            host = u.host,
+                            path = u.path,
+                            allowedExtraAssetPath = extraAssetPath,
+                        )
+                    ) {
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_HTML -> WebResourceResponse(
+                            "text/html",
+                            "utf-8",
+                            200,
+                            "OK",
+                            mapOf("Cache-Control" to "no-store"),
+                            ByteArrayInputStream(htmlBytes),
+                        )
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_EXTRA_ASSET -> {
+                            val bytes = extraAssetBytes
+                            val mime = extraAssetMime
+                            if (bytes != null && !mime.isNullOrBlank()) {
+                                WebResourceResponse(
+                                    mime,
+                                    "utf-8",
+                                    200,
+                                    "OK",
+                                    mapOf(
+                                        "Cache-Control" to "no-store",
+                                        "Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:",
+                                    ),
+                                    ByteArrayInputStream(bytes),
+                                )
+                            } else {
+                                forbiddenResponse()
+                            }
+                        }
+                        AttachmentFileHelpers.ReaderRequestAction.ALLOW_INLINE_IMAGE -> null
+                        AttachmentFileHelpers.ReaderRequestAction.FORBID -> forbiddenResponse()
                     }
-                    // Strictly offline reader: zero external tracking pixels / network probes
-                    return forbiddenResponse()
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val req = request ?: return true
                     val u = req.url ?: return true
                     val scheme = u.scheme?.lowercase(Locale.ROOT).orEmpty()
+                    if (AttachmentFileHelpers.isReaderEntryUrl(scheme, u.host, u.path)) {
+                        return false
+                    }
                     if (req.hasGesture() && scheme == "https" && !AttachmentFileHelpers.isBlockedInternalHost(u.host)) {
                         try {
                             startActivity(Intent(Intent.ACTION_VIEW, u))
@@ -1022,11 +1402,578 @@ class AttachmentViewerActivity : ComponentActivity() {
         viewerWebView = wv
         contentHost.addView(wv)
         subtitleView.text = buildSubtitle(file.length(), label)
-        wv.loadDataWithBaseURL("https://${AttachmentFileHelpers.VIEWER_HOST}/reader/", htmlDocument, "text/html", "UTF-8", null)
+        wv.loadUrl(AttachmentFileHelpers.READER_ENTRY_URL)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun renderVideoPlayer(file: File) {
+        closePdfRendererAsync()
+        releaseVideoPlayer()
+        releaseAudioPlayer()
+        destroyViewerWebView()
+        contentHost.removeAllViews()
+
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+        }
+
+        val vv = VideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            )
+        }
+
+        val controller = MediaController(this)
+        vv.setMediaController(controller)
+
+        // Single tap toggles playback controls; double tap toggles immersive fullscreen
+        var downX = 0f
+        var downY = 0f
+        var downTime = 0L
+        var lastTapUpTime = 0L
+        var lastTapUpX = 0f
+        var lastTapUpY = 0f
+        val tapSlop = dp(12).toFloat()
+        val doubleTapDist = dp(40).toFloat()
+        val tapListener = View.OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    downTime = System.currentTimeMillis()
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val now = System.currentTimeMillis()
+                    val dt = now - downTime
+                    val dx = abs(event.x - downX)
+                    val dy = abs(event.y - downY)
+                    if (dt < 380L && dx <= tapSlop && dy <= tapSlop) {
+                        val isDoubleTap = (now - lastTapUpTime) <= 320L &&
+                            abs(event.x - lastTapUpX) <= doubleTapDist &&
+                            abs(event.y - lastTapUpY) <= doubleTapDist
+                        if (isDoubleTap) {
+                            lastTapUpTime = 0L
+                            setImmersiveFullscreen(!isFullscreen)
+                        } else {
+                            lastTapUpTime = now
+                            lastTapUpX = event.x
+                            lastTapUpY = event.y
+                            try {
+                                if (controller.isShowing) {
+                                    controller.hide()
+                                } else if (!destroyed.get() && !isFinishing && !isDestroyed && videoView === vv) {
+                                    controller.setAnchorView(container)
+                                    controller.show(3500)
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        container.setOnTouchListener(tapListener)
+        vv.setOnTouchListener(tapListener)
+
+        vv.setOnPreparedListener { mp ->
+            if (destroyed.get() || videoView !== vv) return@setOnPreparedListener
+            videoPrepared = true
+            spinner.visibility = View.GONE
+            val durationMs = mp.duration.toLong().coerceAtLeast(0L)
+            val vw = mp.videoWidth
+            val vh = mp.videoHeight
+            val info = buildList {
+                if (vw > 0 && vh > 0) add("${vw}×${vh}")
+                if (durationMs > 0L) add(AttachmentFileHelpers.formatMediaDurationMs(durationMs))
+            }.joinToString(" · ").ifBlank { "视频播放" }
+            subtitleView.text = buildSubtitle(file.length(), info)
+            try {
+                controller.setAnchorView(container)
+                if (videoResumePositionMs > 0) {
+                    vv.seekTo(videoResumePositionMs)
+                }
+                if (isActivityResumed && videoShouldAutoPlay) {
+                    requestMediaAudioFocus()
+                    vv.start()
+                }
+                if (isActivityResumed && !isFinishing && !isDestroyed) {
+                    reanchorVideoControllerAfterLayout(showAfter = true)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        vv.setOnCompletionListener {
+            if (destroyed.get() || videoView !== vv) return@setOnCompletionListener
+            videoResumePositionMs = 0
+            videoShouldAutoPlay = false
+            abandonMediaAudioFocus()
+            subtitleView.text = buildSubtitle(file.length(), "播放完成")
+            try {
+                if (isActivityResumed && !isFinishing && !isDestroyed) {
+                    controller.show(3000)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        vv.setOnErrorListener { _, what, extra ->
+            if (destroyed.get() || videoView !== vv) return@setOnErrorListener true
+            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "VideoView error what=$what extra=$extra file=${file.name}")
+            releaseVideoPlayer()
+            renderUnsupportedCard(file, "当前视频编码格式暂不支持应用内播放，可点击下方一键切换系统播放器打开。")
+            true
+        }
+
+        container.addView(vv)
+        container.addView(spinner)
+
+        videoContainer = container
+        videoView = vv
+        videoMediaController = controller
+        videoResumePositionMs = 0
+        videoPrepared = false
+        videoShouldAutoPlay = true
+        videoPendingShowControllerAfterLayout = false
+
+        contentHost.addView(container)
+        subtitleView.text = buildSubtitle(file.length(), "正在加载视频...")
+        try {
+            vv.setVideoPath(file.absolutePath)
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "setVideoPath failed: ${t.message}")
+            releaseVideoPlayer()
+            renderUnsupportedCard(file, "无法初始化视频播放器，建议使用外部播放器打开。")
+        }
+    }
+
+    private fun releaseVideoPlayer() {
+        val controller = videoMediaController
+        val vv = videoView
+        val container = videoContainer
+        videoMediaController = null
+        videoView = null
+        videoContainer = null
+        videoResumePositionMs = 0
+        videoPrepared = false
+        videoShouldAutoPlay = false
+        videoPendingShowControllerAfterLayout = false
+        abandonMediaAudioFocus()
+        try {
+            controller?.hide()
+        } catch (_: Exception) {
+        }
+        if (vv != null) {
+            try {
+                vv.setOnPreparedListener(null)
+                vv.setOnCompletionListener(null)
+                vv.setOnErrorListener(null)
+                vv.setOnTouchListener(null)
+                vv.setMediaController(null)
+                vv.stopPlayback()
+            } catch (_: Exception) {
+            }
+        }
+        if (container != null) {
+            try {
+                container.setOnTouchListener(null)
+                (container.parent as? ViewGroup)?.removeView(container)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun renderAudioPlayer(file: File) {
+        closePdfRendererAsync()
+        releaseVideoPlayer()
+        releaseAudioPlayer()
+        destroyViewerWebView()
+        contentHost.removeAllViews()
+
+        val cardBg = if (isDarkMode) Color.parseColor("#1b2230") else Color.parseColor("#ffffff")
+        val secondaryBtnBg = if (isDarkMode) Color.parseColor("#263042") else Color.parseColor("#e2e8f0")
+        val fgColor = if (isDarkMode) Color.parseColor("#f1f5f9") else Color.parseColor("#0f172a")
+        val mutedColor = if (isDarkMode) Color.parseColor("#94a3b8") else Color.parseColor("#64748b")
+        val accentColor = Color.parseColor("#0ea5e9")
+        val ext = AttachmentFileHelpers.extractExtension(file.name).uppercase(Locale.ROOT).ifBlank { "AUDIO" }
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(22), dp(24), dp(22), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(22), dp(28), dp(22), dp(24))
+            background = GradientDrawable().apply {
+                setColor(cardBg)
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), if (isDarkMode) Color.parseColor("#1fffffff") else Color.parseColor("#140f172a"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        val badgeCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0284c7"))
+                cornerRadius = dp(24).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(88), dp(88))
+        }
+        badgeCol.addView(TextView(this).apply {
+            text = "♪"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        })
+        badgeCol.addView(TextView(this).apply {
+            text = ext.take(6)
+            setTextColor(Color.parseColor("#e0f2fe"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        })
+
+        val nameTv = TextView(this).apply {
+            text = file.name
+            setTextColor(fgColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(18) }
+        }
+
+        val statusTv = TextView(this).apply {
+            text = "正在加载音频..."
+            setTextColor(mutedColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+
+        val seekBar = SeekBar(this).apply {
+            max = 0
+            progress = 0
+            isEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(24) }
+        }
+
+        val timeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) }
+        }
+        val curTimeTv = TextView(this).apply {
+            text = "00:00"
+            setTextColor(mutedColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val totalTimeTv = TextView(this).apply {
+            text = "00:00"
+            setTextColor(mutedColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        timeRow.addView(curTimeTv)
+        timeRow.addView(totalTimeTv)
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(22) }
+        }
+
+        fun makeAudioCtrlPill(label: String, bg: Int, fg: Int, minW: Int, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                setTextColor(fg)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = dp(minW)
+                setPadding(dp(16), dp(11), dp(16), dp(11))
+                background = GradientDrawable().apply {
+                    setColor(bg)
+                    cornerRadius = dp(22).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = dp(6)
+                    marginEnd = dp(6)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val rewindBtn = makeAudioCtrlPill("-15s", secondaryBtnBg, fgColor, 68) {
+            val mp = audioPlayer ?: return@makeAudioCtrlPill
+            if (!audioPrepared) return@makeAudioCtrlPill
+            try {
+                val target = (mp.currentPosition - 15_000).coerceAtLeast(0)
+                mp.seekTo(target)
+                seekBar.progress = target
+                curTimeTv.text = AttachmentFileHelpers.formatMediaDurationMs(target.toLong())
+            } catch (_: Exception) {
+            }
+        }
+
+        val playPauseBtn = makeAudioCtrlPill("▶ 播放", accentColor, Color.WHITE, 118) {
+            val mp = audioPlayer ?: return@makeAudioCtrlPill
+            if (!audioPrepared) return@makeAudioCtrlPill
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    abandonMediaAudioFocus()
+                    mainHandler.removeCallbacks(audioProgressTickRunnable)
+                    audioPlayPauseBtn?.text = "▶ 播放"
+                    audioStatusView?.text = "已暂停"
+                } else {
+                    if (mp.duration > 0 && mp.currentPosition >= mp.duration - 250) {
+                        mp.seekTo(0)
+                    }
+                    requestMediaAudioFocus()
+                    mp.start()
+                    audioPlayPauseBtn?.text = "❚❚ 暂停"
+                    audioStatusView?.text = "正在播放 · ${AttachmentFileHelpers.formatBytesReadable(file.length())}"
+                    mainHandler.removeCallbacks(audioProgressTickRunnable)
+                    mainHandler.post(audioProgressTickRunnable)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val forwardBtn = makeAudioCtrlPill("+15s", secondaryBtnBg, fgColor, 68) {
+            val mp = audioPlayer ?: return@makeAudioCtrlPill
+            if (!audioPrepared) return@makeAudioCtrlPill
+            try {
+                val dur = mp.duration.coerceAtLeast(0)
+                val target = (mp.currentPosition + 15_000).coerceAtMost(dur)
+                mp.seekTo(target)
+                seekBar.progress = target
+                curTimeTv.text = AttachmentFileHelpers.formatMediaDurationMs(target.toLong())
+            } catch (_: Exception) {
+            }
+        }
+
+        controlsRow.addView(rewindBtn)
+        controlsRow.addView(playPauseBtn)
+        controlsRow.addView(forwardBtn)
+
+        val extraHint = AttachmentFileHelpers.resolveExternalAppHint(file.name, mimeType)
+        val openExtBtn = makeActionButton("使用其他应用打开（$extraHint）", secondaryBtnBg, fgColor) {
+            CatLinkAttachmentManager.openLocalFileWithExternalApp(this, file, mimeType)
+        }
+
+        card.addView(badgeCol)
+        card.addView(nameTv)
+        card.addView(statusTv)
+        card.addView(seekBar)
+        card.addView(timeRow)
+        card.addView(controlsRow)
+        outer.addView(card)
+        outer.addView(openExtBtn)
+        scroll.addView(outer)
+
+        audioSeekBar = seekBar
+        audioCurrentTimeView = curTimeTv
+        audioTotalTimeView = totalTimeTv
+        audioPlayPauseBtn = playPauseBtn
+        audioStatusView = statusTv
+
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    curTimeTv.text = AttachmentFileHelpers.formatMediaDurationMs(progress.toLong())
+                }
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar?) {
+                audioUserSeeking = true
+            }
+
+            override fun onStopTrackingTouch(bar: SeekBar?) {
+                val mp = audioPlayer
+                val pos = bar?.progress ?: 0
+                audioUserSeeking = false
+                if (mp != null && audioPrepared) {
+                    try {
+                        mp.seekTo(pos)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        })
+
+        contentHost.addView(scroll)
+        subtitleView.text = buildSubtitle(file.length(), "音频准备中...")
+
+        val mp = MediaPlayer()
+        audioPlayer = mp
+        audioPrepared = false
+        try {
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            mp.setOnPreparedListener { player ->
+                if (destroyed.get() || audioPlayer !== player) return@setOnPreparedListener
+                audioPrepared = true
+                val dur = player.duration.coerceAtLeast(0)
+                seekBar.max = dur
+                seekBar.isEnabled = dur > 0
+                totalTimeTv.text = AttachmentFileHelpers.formatMediaDurationMs(dur.toLong())
+                subtitleView.text = buildSubtitle(
+                    file.length(),
+                    if (dur > 0) "音频 · ${AttachmentFileHelpers.formatMediaDurationMs(dur.toLong())}" else "音频播放",
+                )
+                if (isActivityResumed && !destroyed.get()) {
+                    try {
+                        requestMediaAudioFocus()
+                        player.start()
+                        playPauseBtn.text = "❚❚ 暂停"
+                        statusTv.text = "正在播放 · ${AttachmentFileHelpers.formatBytesReadable(file.length())}"
+                        mainHandler.removeCallbacks(audioProgressTickRunnable)
+                        mainHandler.post(audioProgressTickRunnable)
+                    } catch (_: Exception) {
+                        abandonMediaAudioFocus()
+                        playPauseBtn.text = "▶ 播放"
+                        statusTv.text = "已就绪 · 点击播放"
+                    }
+                } else {
+                    playPauseBtn.text = "▶ 播放"
+                    statusTv.text = "已就绪 · 点击播放"
+                }
+            }
+            mp.setOnCompletionListener { player ->
+                if (destroyed.get() || audioPlayer !== player) return@setOnCompletionListener
+                mainHandler.removeCallbacks(audioProgressTickRunnable)
+                abandonMediaAudioFocus()
+                val dur = try {
+                    player.duration.coerceAtLeast(0)
+                } catch (_: Exception) {
+                    0
+                }
+                seekBar.progress = dur
+                curTimeTv.text = AttachmentFileHelpers.formatMediaDurationMs(dur.toLong())
+                playPauseBtn.text = "▶ 重播"
+                statusTv.text = "播放完成"
+            }
+            mp.setOnErrorListener { player, what, extra ->
+                if (destroyed.get() || audioPlayer !== player) return@setOnErrorListener true
+                CatLinkDiagLogger.log("WARN", "AttachmentViewer", "MediaPlayer error what=$what extra=$extra file=${file.name}")
+                releaseAudioPlayer()
+                renderUnsupportedCard(file, "当前音频编码格式暂不支持应用内解码，可点击下方使用系统音乐或第三方播放器打开。")
+                true
+            }
+            mp.setDataSource(file.absolutePath)
+            mp.prepareAsync()
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Audio MediaPlayer init failed: ${t.message}")
+            releaseAudioPlayer()
+            renderUnsupportedCard(file, "无法初始化音频播放器，建议使用外部应用打开。")
+        }
+    }
+
+    private fun releaseAudioPlayer() {
+        mainHandler.removeCallbacks(audioProgressTickRunnable)
+        abandonMediaAudioFocus()
+        val mp = audioPlayer
+        audioPlayer = null
+        audioPrepared = false
+        audioUserSeeking = false
+        audioSeekBar = null
+        audioCurrentTimeView = null
+        audioTotalTimeView = null
+        audioPlayPauseBtn = null
+        audioStatusView = null
+        if (mp != null) {
+            try {
+                mp.setOnPreparedListener(null)
+                mp.setOnCompletionListener(null)
+                mp.setOnErrorListener(null)
+            } catch (_: Exception) {
+            }
+            try {
+                if (mp.isPlaying) {
+                    mp.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                mp.reset()
+            } catch (_: Exception) {
+            }
+            try {
+                mp.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun renderPdfDocument(file: File) {
         closePdfRendererAsync()
+        releaseVideoPlayer()
+        releaseAudioPlayer()
         destroyViewerWebView()
         contentHost.removeAllViews()
 
@@ -1059,14 +2006,14 @@ class AttachmentViewerActivity : ComponentActivity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(10), dp(12), dp(10), dp(64) + safeBottomPx)
+            setPadding(dp(10), dp(12), dp(10), dp(64))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
 
-        val screenW = (resources.displayMetrics.widthPixels - dp(20)).coerceAtLeast(300)
+        val screenW = (resources.displayMetrics.widthPixels - safeLeftPx - safeRightPx - dp(20)).coerceAtLeast(300)
         val placeholderHeight = (screenW * 1.414f).toInt().coerceAtLeast(dp(360))
         for (i in 0 until pdfPageCount) {
             val pageFrame = FrameLayout(this).apply {
@@ -1114,7 +2061,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
             ).apply {
-                bottomMargin = dp(16) + safeBottomPx
+                bottomMargin = dp(16)
             }
         }
         val pageLabel = TextView(this).apply {
@@ -1198,7 +2145,7 @@ class AttachmentViewerActivity : ComponentActivity() {
             if (pdfRenderer == null || pageIndex !in 0 until pdfPageCount) return
             pdfLoadingPages.add(pageIndex)
         }
-        val targetWidth = ((resources.displayMetrics.widthPixels - dp(20)) * pdfZoomScale)
+        val targetWidth = ((resources.displayMetrics.widthPixels - safeLeftPx - safeRightPx - dp(20)) * pdfZoomScale)
             .toInt()
             .coerceIn(600, 1600)
         val gen = loadGeneration.get()
@@ -1271,7 +2218,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                 pdfPageAspects[pageIndex] = pageAspect
                 val iv = pdfPageViews[pageIndex]
                 val pf = iv.parent as? ViewGroup
-                val dispW = (resources.displayMetrics.widthPixels - dp(20)).coerceAtLeast(300)
+                val dispW = (resources.displayMetrics.widthPixels - safeLeftPx - safeRightPx - dp(20)).coerceAtLeast(300)
                 val targetH = (dispW * pageAspect).toInt().coerceAtLeast(dp(180))
                 val lp = pf?.layoutParams as? LinearLayout.LayoutParams
                 if (pf != null && lp != null && lp.height != targetH) {
@@ -1396,6 +2343,15 @@ class AttachmentViewerActivity : ComponentActivity() {
             )
         }
 
+        val extLower = AttachmentFileHelpers.extractExtension(file.name)
+        val badgeColor = when {
+            extLower in setOf("mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi", "flv", "wmv") -> Color.parseColor("#6366f1")
+            extLower in setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus") -> Color.parseColor("#0d9488")
+            extLower in setOf("zip", "7z", "rar", "tar", "gz", "jar", "whl", "epub", "iso") -> Color.parseColor("#d97706")
+            extLower in setOf("apk", "aab", "xapk") -> Color.parseColor("#16a34a")
+            else -> Color.parseColor("#0284c7")
+        }
+
         val badge = TextView(this).apply {
             text = ext.take(6)
             setTextColor(Color.WHITE)
@@ -1403,7 +2359,7 @@ class AttachmentViewerActivity : ComponentActivity() {
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0284c7"))
+                setColor(badgeColor)
                 cornerRadius = dp(20).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(dp(76), dp(76))
@@ -1430,7 +2386,8 @@ class AttachmentViewerActivity : ComponentActivity() {
             ).apply { topMargin = dp(8) }
         }
 
-        val primaryBtn = makeActionButton("使用其他应用打开（Chrome / WPS 等）", Color.parseColor("#0284c7"), Color.WHITE) {
+        val externalAppHint = AttachmentFileHelpers.resolveExternalAppHint(file.name, mimeType)
+        val primaryBtn = makeActionButton("使用其他应用打开（$externalAppHint）", Color.parseColor("#0284c7"), Color.WHITE) {
             CatLinkAttachmentManager.openLocalFileWithExternalApp(this, file, mimeType)
         }
         val saveBtn = makeActionButton("保存到手机（Downloads/CatLink）", if (isDarkMode) Color.parseColor("#263042") else Color.parseColor("#e2e8f0"), fgColor) {
