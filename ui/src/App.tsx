@@ -16,6 +16,7 @@ import {
   playSoftNotificationChime,
   pushDesktopNotification,
   readLocalGatewayBootstrap,
+  registerCatLinkBackHandler,
   resumePendingAndroidInstall,
   saveStoredState,
   startNativeSelfUpdate,
@@ -227,6 +228,7 @@ export function App() {
   const [queuedBurstDeadlineByEntity, setQueuedBurstDeadlineByEntity] = useState<Record<string, number>>({});
   const [queuedBurstPreviewByEntity, setQueuedBurstPreviewByEntity] = useState<Record<string, string>>({});
   const [imeNonce, setImeNonce] = useState(0);
+  const [appResumeNonce, setAppResumeNonce] = useState(0);
   const [imageCacheBytes, setImageCacheBytes] = useState(0);
   const [backendStorage, setBackendStorage] = useState<BackendStorageStats | null>(null);
   const [profileSyncStatus, setProfileSyncStatus] = useState<"synced" | "syncing" | "local_only" | "error">(
@@ -1765,6 +1767,7 @@ export function App() {
           setImeNonce((n) => n + 1);
         }
       } else if (ev.type === "app_resumed") {
+        setAppResumeNonce((n) => n + 1);
         triggerSilentUpdateCheckIfDue(120_000);
         if (connectedRef.current) {
           const curEid = selectedEntityRef.current;
@@ -2134,9 +2137,9 @@ export function App() {
       .catch(() => null);
   }, [activeTab]);
 
-  // Android hardware/gesture back button handling
+  // Android hardware/gesture back button handling (ordered stack: base priority 0 < modals/sheets)
   useEffect(() => {
-    window.__catlinkHandleBack = () => {
+    return registerCatLinkBackHandler(() => {
       if (activeTab === "devices" && selectedRemoteDeviceId) {
         setSelectedRemoteDeviceId(null);
         setRemoteError(null);
@@ -2155,10 +2158,7 @@ export function App() {
         return true;
       }
       return false;
-    };
-    return () => {
-      delete window.__catlinkHandleBack;
-    };
+    }, 0);
   }, [mobileInChat, inAssistantView, activeTab, selectedRemoteDeviceId]);
 
   const mutedSet = useMemo(() => new Set(connection.muted_entities), [connection.muted_entities]);
@@ -2986,6 +2986,7 @@ export function App() {
                   }}
                   mobileVisibleKey={`${activeTab}:${mobileInChat ? 1 : 0}:${selectedEntityId || ""}`}
                   imeNonce={imeNonce}
+                  appResumeNonce={appResumeNonce}
                   presence={selectedEntityId ? presenceByEntity[selectedEntityId] || null : null}
                   customStickers={personalization.custom_stickers || []}
                   loadingMore={loadingMore}

@@ -1,17 +1,20 @@
 import {
   AlertCircle,
+  Archive,
   ArrowUpRight,
   AtSign,
+  Box,
   Check,
   CheckCheck,
   ChevronDown,
   ChevronUp,
-  Download,
+  FileCode2,
   FileText,
   FolderSync,
   Image as ImageIcon,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
   Pause,
   Play,
   Reply,
@@ -32,6 +35,11 @@ import {
   formatMachineName,
   parseEntityCoordinates,
 } from "../utils/entityHelpers";
+import {
+  classifyFileAttachment,
+  type FileAttachmentClassification,
+  type FileAttachmentDescriptor,
+} from "../utils/fileAttachment";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import {
   STAGE_LABELS,
@@ -66,6 +74,10 @@ export interface MessageBubbleProps {
   onCopyCode: (key: string, text: string) => void;
   onOpenLightbox: (images: LightboxImageItem[], initialIndex: number) => void;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
+  onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
+  cachedFileKeys?: Record<string, boolean>;
+  fileProgressByKey?: Record<string, { phase: string; percent: number; message?: string }>;
 }
 
 interface UnifiedAttachment {
@@ -260,6 +272,10 @@ export function MessageBubble({
   onCopyCode,
   onOpenLightbox,
   onJumpToEntity,
+  onOpenFile,
+  onOpenFileMenu,
+  cachedFileKeys,
+  fileProgressByKey,
 }: MessageBubbleProps): JSX.Element {
   const stageSummary = useMemo(() => summarizeMessageStage(message), [message]);
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
@@ -449,6 +465,17 @@ export function MessageBubble({
     mentions.length === 0 &&
     contextRefs.length === 0;
 
+  // Pure file card mode: minimal outer padding so 360px narrow screens give file titles generous room (QQ-style)
+  const isPureFileCard =
+    !sticker &&
+    !repliedMessage &&
+    !effectiveBody &&
+    images.length === 0 &&
+    voices.length === 0 &&
+    files.length > 0 &&
+    mentions.length === 0 &&
+    contextRefs.length === 0;
+
   // Map latest StateTrackEntry per delivery stage for rich hover notes
   const stateByStage = useMemo(() => {
     const map = new Map<DeliveryStage, StateTrackEntry>();
@@ -555,7 +582,13 @@ export function MessageBubble({
           className={`group relative max-w-full min-w-0 ${
             isPureSticker
               ? "px-1 py-0.5"
-              : `rounded-[20px] ${compactBubbles ? "px-3 py-2" : "px-3.5 py-2.5"} ${
+              : `rounded-[20px] ${
+                  isPureFileCard
+                    ? "p-1.5"
+                    : compactBubbles
+                      ? "px-3 py-2"
+                      : "px-3.5 py-2.5"
+                } ${
                   isOut
                     ? "glass-bubble-out rounded-tr-[6px]"
                     : "glass-bubble-in rounded-tl-[6px]"
@@ -817,35 +850,35 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Generic File Attachments */}
+          {/* Rich File Attachment Cards (QQ-style layout blended with CatLink frosted glass) */}
           {files.length > 0 && (
             <div
               className={`${
                 hasEffectiveBody || images.length > 0 || voices.length > 0 ? "mt-2" : ""
-              } space-y-1.5`}
+              } space-y-2 max-w-full min-w-0`}
             >
-              {files.map((item) => (
-                <a
-                  key={item.key}
-                  href={item.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  download={item.name}
-                  className="flex items-center gap-2.5 px-3 py-2 rounded-xl no-underline max-w-full"
-                  style={{
-                    background: "rgba(var(--surface-rgb), 0.55)",
-                    border: "1px solid var(--border-subtle)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  <FileText className="w-5 h-5 shrink-0" style={{ color: "var(--accent)" }} />
-                  <div className="min-w-0 flex-1 catlink-scaled-preview">
-                    <div className="font-medium truncate">{item.name}</div>
-                    <div className="text-[0.88em] opacity-65">{formatBytes(item.bytes)}</div>
-                  </div>
-                  <Download className="w-4 h-4 opacity-70 shrink-0" />
-                </a>
-              ))}
+              {files.map((item) => {
+                const descriptor: FileAttachmentDescriptor = {
+                  key: item.key,
+                  fileId: item.fileId,
+                  name: item.name,
+                  bytes: item.bytes,
+                  mime: item.mime,
+                  url: item.rawUrl || item.url,
+                  rawUrl: item.rawUrl || item.url,
+                };
+                return (
+                  <FileAttachmentCard
+                    key={item.key}
+                    file={descriptor}
+                    isOut={isOut}
+                    isCached={Boolean(cachedFileKeys?.[item.key])}
+                    progress={fileProgressByKey?.[item.key]}
+                    onOpenFile={onOpenFile}
+                    onOpenFileMenu={onOpenFileMenu}
+                  />
+                );
+              })}
             </div>
           )}
 
@@ -1659,6 +1692,272 @@ function VoiceMessageBar({
               {transcript}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function renderFileTypeEmblem(cls: FileAttachmentClassification): JSX.Element {
+  switch (cls.kind) {
+    case "html":
+      return <span className="font-mono font-extrabold text-[13.5px] tracking-tight">&lt;/&gt;</span>;
+    case "markdown":
+      return <span className="font-mono font-extrabold text-[13px] tracking-tight">MD</span>;
+    case "pdf":
+      return <span className="font-mono font-extrabold text-[12px] tracking-tight">PDF</span>;
+    case "word":
+      return <span className="font-sans font-extrabold text-[18px] leading-none">W</span>;
+    case "excel":
+      return (
+        <span className="font-sans font-extrabold text-[14px] leading-none">
+          {cls.shortBadge === "CSV" ? "CSV" : "X"}
+        </span>
+      );
+    case "ppt":
+      return <span className="font-sans font-extrabold text-[18px] leading-none">P</span>;
+    case "code":
+      return (
+        <div className="flex flex-col items-center justify-center leading-none gap-0.5">
+          <FileCode2 className="w-4 h-4" />
+          <span className="font-mono font-bold text-[8.5px] tracking-tight max-w-[38px] truncate">
+            {cls.shortBadge}
+          </span>
+        </div>
+      );
+    case "archive":
+      return (
+        <div className="flex flex-col items-center justify-center leading-none gap-0.5">
+          <Archive className="w-4 h-4" />
+          <span className="font-mono font-bold text-[8.5px] tracking-tight">{cls.shortBadge}</span>
+        </div>
+      );
+    case "model3d":
+      return (
+        <div className="flex flex-col items-center justify-center leading-none gap-0.5">
+          <Box className="w-4 h-4" />
+          <span className="font-mono font-bold text-[8.5px] tracking-tight">3D</span>
+        </div>
+      );
+    default:
+      return (
+        <div className="flex flex-col items-center justify-center leading-none gap-0.5">
+          <FileText className="w-4 h-4" />
+          <span className="font-mono font-bold text-[8.5px] tracking-tight max-w-[38px] truncate">
+            {cls.shortBadge}
+          </span>
+        </div>
+      );
+  }
+}
+
+function getFileIconBackground(cls: FileAttachmentClassification): string {
+  switch (cls.kind) {
+    case "html":
+      return "linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%)";
+    case "markdown":
+      return "linear-gradient(135deg, #6d28d9 0%, #8b5cf6 100%)";
+    case "pdf":
+      return "linear-gradient(135deg, #dc2626 0%, #ef4444 100%)";
+    case "word":
+      return "linear-gradient(135deg, #1d4ed8 0%, #3b82f6 100%)";
+    case "excel":
+      return "linear-gradient(135deg, #047857 0%, #10b981 100%)";
+    case "ppt":
+      return "linear-gradient(135deg, #c2410c 0%, #f97316 100%)";
+    case "code":
+      return "linear-gradient(135deg, #4338ca 0%, #6366f1 100%)";
+    case "archive":
+      return "linear-gradient(135deg, #b45309 0%, #f59e0b 100%)";
+    case "model3d":
+      return "linear-gradient(135deg, #0e7490 0%, #06b6d4 100%)";
+    default:
+      return "linear-gradient(135deg, #475569 0%, #64748b 100%)";
+  }
+}
+
+function FileAttachmentCard({
+  file,
+  isOut,
+  isCached,
+  progress,
+  onOpenFile,
+  onOpenFileMenu,
+}: {
+  file: FileAttachmentDescriptor;
+  isOut: boolean;
+  isCached: boolean;
+  progress?: { phase: string; percent: number; message?: string };
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
+  onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
+}): JSX.Element {
+  const cls = useMemo(() => classifyFileAttachment(file.name, file.mime), [file.name, file.mime]);
+  const isDownloading = progress?.phase === "downloading";
+  const isError = progress?.phase === "error";
+  const isReady = isCached || progress?.phase === "ready" || progress?.phase === "saved";
+  const clampedPct = isDownloading
+    ? Math.min(100, Math.max(2, Math.round(progress?.percent ?? 0)))
+    : 0;
+
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearLongPress(), []);
+
+  const handlePrimaryClick = () => {
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false;
+      return;
+    }
+    if (onOpenFile) {
+      onOpenFile(file);
+      return;
+    }
+    if (file.url) {
+      window.open(file.url, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  return (
+    <div
+      className="relative rounded-2xl overflow-hidden w-full max-w-full min-w-0 sm:min-w-[242px] sm:max-w-[308px] transition-shadow"
+      style={{
+        background: isOut
+          ? "rgba(var(--surface-rgb), 0.80)"
+          : "rgba(var(--surface-elevated-rgb), 0.90)",
+        border: "1px solid var(--border-color)",
+        boxShadow: "0 3px 12px rgba(10, 20, 38, 0.08)",
+        color: "var(--text-primary)",
+      }}
+      onContextMenu={(e) => {
+        if (!onOpenFileMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenFileMenu(file);
+      }}
+    >
+      <div className="flex items-stretch min-w-0 max-w-full">
+        {/* Main clickable area -> open in app (long-press opens QQ-style menu) */}
+        <button
+          type="button"
+          onClick={handlePrimaryClick}
+          onTouchStart={() => {
+            if (!onOpenFileMenu) return;
+            longPressTriggeredRef.current = false;
+            clearLongPress();
+            longPressTimerRef.current = window.setTimeout(() => {
+              longPressTriggeredRef.current = true;
+              onOpenFileMenu(file);
+            }, 460);
+          }}
+          onTouchMove={clearLongPress}
+          onTouchEnd={clearLongPress}
+          onTouchCancel={clearLongPress}
+          title={`点击在应用内打开：${file.name}`}
+          className="spring-btn flex-1 min-w-0 flex items-center gap-2 sm:gap-2.5 pl-2.5 pr-1.5 sm:pl-3 sm:pr-2 py-2.5 text-left cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+        >
+          {/* Left: 2-line full filename (with extension) + size + type pill + status */}
+          <div className="min-w-0 flex-1">
+            <div
+              className="text-[13px] font-semibold leading-snug line-clamp-2 break-all"
+              style={{ color: "var(--text-primary)" }}
+            >
+              {file.name}
+            </div>
+            <div className="mt-1.5 flex items-center gap-1.5 flex-wrap text-[10.5px] leading-tight">
+              {file.bytes > 0 && (
+                <span
+                  className="tabular-nums font-medium shrink-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {formatBytes(file.bytes)}
+                </span>
+              )}
+              <span
+                className="px-1.5 py-[1px] rounded-md font-semibold shrink-0"
+                style={{
+                  background: cls.bg,
+                  color: cls.color,
+                }}
+              >
+                {cls.label}
+              </span>
+              {isDownloading ? (
+                <span
+                  className="inline-flex items-center gap-0.5 font-semibold tabular-nums shrink-0"
+                  style={{ color: "var(--accent-strong)" }}
+                >
+                  <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                  <span>下载中 {clampedPct}%</span>
+                </span>
+              ) : isError ? (
+                <span
+                  className="inline-flex items-center gap-0.5 font-medium shrink-0"
+                  style={{ color: "var(--danger)" }}
+                >
+                  <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                  <span>加载失败</span>
+                </span>
+              ) : isReady ? (
+                <span
+                  className="inline-flex items-center gap-0.5 font-semibold shrink-0"
+                  style={{ color: "var(--ok)" }}
+                >
+                  <Check className="w-2.5 h-2.5 shrink-0" />
+                  <span>已下载</span>
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Right: distinctive colored file type badge icon */}
+          <div
+            className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl shrink-0 flex items-center justify-center text-white shadow-sm select-none"
+            style={{ background: getFileIconBackground(cls) }}
+            aria-hidden="true"
+          >
+            {renderFileTypeEmblem(cls)}
+          </div>
+        </button>
+
+        {/* Independent "..." more actions menu button */}
+        {onOpenFileMenu && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenFileMenu(file);
+            }}
+            aria-label={`更多文件操作：${file.name}`}
+            title="更多操作（打开 / 保存 / 转发）"
+            className="spring-btn w-8 shrink-0 flex items-center justify-center cursor-pointer hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+            style={{
+              borderLeft: "1px solid var(--border-subtle)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Live bottom progress bar while downloading */}
+      {isDownloading && (
+        <div className="h-[3px] w-full bg-black/10 overflow-hidden">
+          <div
+            className="h-full transition-all duration-200"
+            style={{
+              width: `${clampedPct}%`,
+              background: "linear-gradient(90deg, var(--accent) 0%, #38bdf8 100%)",
+            }}
+          />
         </div>
       )}
     </div>

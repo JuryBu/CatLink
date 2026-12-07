@@ -19,7 +19,11 @@ const SINGLE_INSTANCE_PORT: u16 = 47831;
 const SINGLE_INSTANCE_TOKEN: &str = "CATLINK_WAKE_V1";
 const MIN_DESKTOP_UPDATE_BYTES: u64 = 512 * 1024;
 const MAX_DESKTOP_UPDATE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PREVIEW_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ATTACHMENT_URL_LEN: usize = 4096;
+const MAX_ATTACHMENT_FILENAME_CHARS: usize = 140;
 static CONFIG_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ATTACHMENT_DL_SEQ: AtomicU64 = AtomicU64::new(1);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +80,13 @@ pub struct LocalGatewayBootstrap {
     pub auth_token: Option<String>,
     pub source_label: Option<String>,
     pub machine_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DesktopAttachmentResult {
+    pub ok: bool,
+    pub local_path: String,
+    pub bytes: u64,
 }
 
 fn app_data_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
@@ -578,6 +589,736 @@ fn open_external_url(url: String) -> Result<(), String> {
             .map_err(|e| format!("无法打开外部浏览器：{e}"))?;
         return Ok(());
     }
+}
+
+fn is_private_or_loopback_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_private() {
+        return true;
+    }
+    let octets = ip.octets();
+    // RFC 6598 CGNAT / private mesh range (100.64.0.0/10)
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+fn is_private_or_loopback_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_valid_domain_host(host: &str) -> bool {
+    if !host.contains('.') || host.len() > 253 {
+        return false;
+    }
+    if host
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn url_path_has_parent_traversal(url: &str) -> bool {
+    let without_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let path_part = match without_scheme.find('/') {
+        Some(idx) => {
+            let tail = &without_scheme[idx..];
+            tail.split(['?', '#']).next().unwrap_or(tail)
+        }
+        None => return false,
+    };
+    let lower = path_part.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    for raw_seg in lower.split('/') {
+        let decoded = raw_seg.replace("%2e", ".");
+        if decoded == ".." {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dangerous_executable_extension(file_name: &str) -> bool {
+    let lower = file_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some(dot) = lower.rfind('.') else {
+        return false;
+    };
+    let ext = &lower[dot + 1..];
+    matches!(
+        ext,
+        "exe"
+            | "msi"
+            | "msp"
+            | "mst"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "pif"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "ps1"
+            | "psm1"
+            | "hta"
+            | "reg"
+            | "lnk"
+            | "jar"
+            | "cpl"
+            | "msc"
+            | "inf"
+            | "url"
+            | "scf"
+    )
+}
+
+fn strip_token_and_fragment_for_cache_key(url: &str) -> String {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let Some((base, query)) = no_frag.split_once('?') else {
+        return no_frag.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").trim();
+            !key.is_empty() && !key.eq_ignore_ascii_case("token")
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+fn is_catlink_api_attachment_path(url: &str) -> bool {
+    let without_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let Some(idx) = without_scheme.find('/') else {
+        return false;
+    };
+    let path = without_scheme[idx..].split(['?', '#']).next().unwrap_or("");
+    path.starts_with("/api/v1/files/") || path.starts_with("/api/v1/bundles/")
+}
+
+fn validate_attachment_download_url(raw_url: &str) -> Result<String, String> {
+    let url = raw_url.trim();
+    if url.is_empty() || url.len() > MAX_ATTACHMENT_URL_LEN {
+        return Err("附件下载地址为空或超出长度限制".to_string());
+    }
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("附件下载地址包含非法字符".to_string());
+    }
+    if url_path_has_parent_traversal(url) {
+        return Err("附件下载地址包含非法路径片段".to_string());
+    }
+
+    let (is_https, after_scheme) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("仅支持 http://（本机/局域网）或 https:// 附件下载地址".to_string());
+    };
+
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("附件下载地址主机格式无效".to_string());
+    }
+
+    let (host, is_bracketed_ipv6) = if authority.starts_with('[') {
+        let Some(close_idx) = authority.find(']') else {
+            return Err("附件下载地址 IPv6 主机格式无效".to_string());
+        };
+        let inner = &authority[1..close_idx];
+        let rest = &authority[close_idx + 1..];
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return Err("附件下载地址端口格式无效".to_string());
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                return Err("附件下载地址端口超出范围".to_string());
+            };
+            if port == 0 {
+                return Err("附件下载地址端口不能为 0".to_string());
+            }
+        }
+        (inner, true)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("附件下载地址主机格式无效".to_string());
+        }
+        match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if h.contains(':') {
+                    return Err("附件下载地址 IPv6 主机需使用方括号包裹".to_string());
+                }
+                let Ok(port) = port_str.parse::<u16>() else {
+                    return Err("附件下载地址端口格式无效".to_string());
+                };
+                if port == 0 {
+                    return Err("附件下载地址端口不能为 0".to_string());
+                }
+                (h, false)
+            }
+            None => (authority, false),
+        }
+    };
+
+    if host.is_empty() {
+        return Err("附件下载地址缺少主机名".to_string());
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    if is_https {
+        let host_ok = if is_bracketed_ipv6 {
+            host_lower.parse::<std::net::Ipv6Addr>().is_ok()
+        } else if let Ok(v4) = host_lower.parse::<std::net::Ipv4Addr>() {
+            !v4.is_unspecified()
+        } else {
+            host_lower == "localhost" || is_valid_domain_host(&host_lower)
+        };
+        if !host_ok {
+            return Err("附件 HTTPS 下载域名格式无效".to_string());
+        }
+    } else {
+        let local_or_lan = if is_bracketed_ipv6 {
+            host_lower
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(is_private_or_loopback_ipv6)
+        } else if let Ok(v4) = host_lower.parse::<std::net::Ipv4Addr>() {
+            is_private_or_loopback_ipv4(v4)
+        } else {
+            host_lower == "localhost"
+        };
+        if !local_or_lan {
+            return Err("明文 HTTP 附件下载仅允许本机或局域网私网地址".to_string());
+        }
+    }
+
+    Ok(url.to_string())
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_attachment_filename(raw_name: &str) -> String {
+    const FALLBACK: &str = "catlink_file.bin";
+    let last_segment = raw_name
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.trim().is_empty())
+        .unwrap_or("");
+
+    let mut cleaned: String = last_segment
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
+        .collect();
+
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let cleaned = cleaned
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string();
+
+    if cleaned.is_empty() {
+        return FALLBACK.to_string();
+    }
+
+    let (mut stem, ext_opt) = match cleaned.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < cleaned.len() => {
+            let candidate_ext = &cleaned[dot + 1..];
+            let candidate_stem =
+                cleaned[..dot].trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+            if !candidate_stem.is_empty()
+                && !candidate_ext.is_empty()
+                && candidate_ext.chars().count() <= 20
+                && !candidate_ext.chars().any(|c| c.is_whitespace())
+            {
+                (candidate_stem.to_string(), Some(candidate_ext.to_string()))
+            } else {
+                (cleaned, None)
+            }
+        }
+        _ => (cleaned, None),
+    };
+
+    if is_windows_reserved_device_name(&stem) {
+        stem = format!("_{stem}");
+    }
+
+    let result = match ext_opt {
+        Some(ext) => {
+            let ext_len = ext.chars().count();
+            let max_stem_chars = MAX_ATTACHMENT_FILENAME_CHARS.saturating_sub(ext_len + 1);
+            let truncated_stem: String = stem.chars().take(max_stem_chars).collect();
+            let trimmed_stem =
+                truncated_stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+            let final_stem = if trimmed_stem.is_empty() {
+                "catlink_file"
+            } else {
+                trimmed_stem
+            };
+            format!("{final_stem}.{ext}")
+        }
+        None => {
+            let truncated: String = stem.chars().take(MAX_ATTACHMENT_FILENAME_CHARS).collect();
+            let trimmed = truncated.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+            if trimmed.is_empty() {
+                FALLBACK.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    };
+
+    if result.is_empty() {
+        FALLBACK.to_string()
+    } else {
+        result
+    }
+}
+
+fn path_exists_any(path: &Path) -> bool {
+    path.exists() || path.symlink_metadata().is_ok()
+}
+
+fn resolve_unique_save_path(dir: &Path, safe_name: &str) -> PathBuf {
+    let initial = dir.join(safe_name);
+    if !path_exists_any(&initial) {
+        return initial;
+    }
+
+    let (stem, ext_with_dot) = match safe_name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < safe_name.len() => {
+            (&safe_name[..dot], Some(&safe_name[dot..]))
+        }
+        _ => (safe_name, None),
+    };
+
+    for idx in 1..=999u32 {
+        let candidate_name = match ext_with_dot {
+            Some(ext) => format!("{stem} ({idx}){ext}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !path_exists_any(&candidate) {
+            return candidate;
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = ATTACHMENT_DL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fallback_name = match ext_with_dot {
+        Some(ext) => format!("{stem} ({ts}-{seq}){ext}"),
+        None => format!("{stem} ({ts}-{seq})"),
+    };
+    dir.join(fallback_name)
+}
+
+fn prune_preview_cache_dir(
+    cache_root: &Path,
+    max_total_bytes: u64,
+    protect_path: Option<&Path>,
+) {
+    if !cache_root.is_dir() {
+        return;
+    }
+
+    let mut stack = vec![cache_root.to_path_buf()];
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                subdirs.push(path.clone());
+                stack.push(path);
+            } else if ft.is_file() {
+                if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with(".cltmp.") && fname.ends_with(".tmp") {
+                        continue;
+                    }
+                }
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    total_bytes = total_bytes.saturating_add(len);
+                    files.push((path, len, mtime));
+                }
+            }
+        }
+    }
+
+    if total_bytes > max_total_bytes {
+        files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        for (path, len, _) in files {
+            if total_bytes <= max_total_bytes {
+                break;
+            }
+            if protect_path.is_some_and(|p| p == path.as_path()) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+    }
+
+    subdirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    for dir in subdirs {
+        let _ = fs::remove_dir(&dir);
+    }
+}
+
+fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let clean = path.to_string_lossy().replace('"', "");
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+            .map_err(|e| format!("无法在资源管理器中定位文件：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("无法在访达中定位文件：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("无法打开文件所在目录：{e}"))?;
+        }
+        return Ok(());
+    }
+}
+
+fn download_attachment_via_curl(
+    url: &str,
+    auth_token: Option<&str>,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (url, auth_token, dest_path);
+        return Err("当前仅支持 Windows 桌面端原生附件下载".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("无法创建附件目标目录：{e}"))?;
+        }
+
+        let seq = ATTACHMENT_DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dest_path.with_file_name(format!(
+            ".cltmp.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+
+        let mut cmd = std::process::Command::new("curl.exe");
+        cmd.args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "180",
+            "--max-filesize",
+            "134217728",
+            "--proto",
+            "=http,https",
+            "--noproxy",
+            "127.0.0.1,localhost,::1",
+        ]);
+
+        // Pass Bearer auth strictly via stdin --config - (never visible in Win32 process command line),
+        // and only when requesting CatLink gateway attachment endpoints.
+        let safe_bearer: Option<&str> = if is_catlink_api_attachment_path(url) {
+            auth_token.map(str::trim).filter(|tok| {
+                !tok.is_empty()
+                    && tok.len() <= 512
+                    && tok.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
+                    })
+            })
+        } else {
+            None
+        };
+
+        if safe_bearer.is_some() {
+            cmd.arg("--config").arg("-");
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = cmd
+            .arg("-o")
+            .arg(&tmp_path)
+            .arg("--")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("启动系统下载组件失败：{e}")
+            })?;
+
+        if let Some(tok) = safe_bearer {
+            if let Some(mut stdin) = child.stdin.take() {
+                let cfg = format!("header = \"Authorization: Bearer {tok}\"\n");
+                let _ = stdin.write_all(cfg.as_bytes());
+                let _ = stdin.flush();
+            }
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("等待附件下载组件异常：{e}")
+        })?;
+
+        if !output.status.success() {
+            let _ = fs::remove_file(&tmp_path);
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err_msg.is_empty() {
+                format!("附件下载失败（退出码 {:?}）", output.status.code())
+            } else {
+                format!("附件下载失败：{err_msg}")
+            });
+        }
+
+        let bytes = match fs::metadata(&tmp_path) {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("无法读取已下载附件：{e}"));
+            }
+        };
+
+        if bytes == 0 {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("下载到的附件内容为空（0 字节）".to_string());
+        }
+        if bytes > MAX_ATTACHMENT_DOWNLOAD_BYTES {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("附件大小超过 128 MiB 上限，已取消保存".to_string());
+        }
+
+        if dest_path.exists() {
+            let _ = fs::remove_file(dest_path);
+        }
+        if let Err(e) = fs::rename(&tmp_path, dest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("附件落盘失败：{e}"));
+        }
+
+        Ok(bytes)
+    }
+}
+
+#[tauri::command]
+async fn open_attachment_with_system<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+    file_name: String,
+    auth_token: Option<String>,
+) -> Result<DesktopAttachmentResult, String> {
+    let clean_url = validate_attachment_download_url(&url)?;
+    let safe_name = sanitize_attachment_filename(&file_name);
+
+    let cache_url_key = strip_token_and_fragment_for_cache_key(&clean_url);
+    let mut hasher = Sha256::new();
+    hasher.update(cache_url_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(safe_name.as_bytes());
+    let cache_hash = hex::encode(hasher.finalize());
+    let cache_key = &cache_hash[..16];
+
+    let cache_root = app_data_dir(&app)?.join("preview-cache");
+    let cached_path = cache_root.join(cache_key).join(&safe_name);
+
+    let bytes = match fs::metadata(&cached_path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {
+            if let Ok(f) = fs::File::options().write(true).open(&cached_path) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            meta.len()
+        }
+        _ => {
+            let dl_dest = cached_path.clone();
+            let downloaded = tokio::task::spawn_blocking(move || {
+                download_attachment_via_curl(&clean_url, auth_token.as_deref(), &dl_dest)
+            })
+            .await
+            .map_err(|e| format!("附件下载线程异常：{e}"))??;
+
+            let prune_root = cache_root.clone();
+            let protect = cached_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                prune_preview_cache_dir(&prune_root, MAX_PREVIEW_CACHE_BYTES, Some(&protect));
+            });
+            downloaded
+        }
+    };
+
+    // Never directly ShellExecute executable/script files via explorer.exe; reveal in folder safely instead
+    if is_dangerous_executable_extension(&safe_name) {
+        reveal_path_in_file_manager(&cached_path)?;
+        return Ok(DesktopAttachmentResult {
+            ok: true,
+            local_path: cached_path.to_string_lossy().into_owned(),
+            bytes,
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&cached_path)
+            .spawn()
+            .map_err(|e| format!("无法调用系统默认程序打开附件：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&cached_path)
+            .spawn()
+            .map_err(|e| format!("无法调用系统默认程序打开附件：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&cached_path)
+            .spawn()
+            .map_err(|e| format!("无法调用系统默认程序打开附件：{e}"))?;
+    }
+
+    Ok(DesktopAttachmentResult {
+        ok: true,
+        local_path: cached_path.to_string_lossy().into_owned(),
+        bytes,
+    })
+}
+
+#[tauri::command]
+async fn save_attachment_to_downloads<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+    file_name: String,
+    auth_token: Option<String>,
+    reveal_in_folder: Option<bool>,
+) -> Result<DesktopAttachmentResult, String> {
+    let clean_url = validate_attachment_download_url(&url)?;
+    let safe_name = sanitize_attachment_filename(&file_name);
+
+    let downloads_dir = match std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        Some(profile) => PathBuf::from(profile).join("Downloads").join("CatLink"),
+        None => app_data_dir(&app)?.join("downloads"),
+    };
+    fs::create_dir_all(&downloads_dir).map_err(|e| format!("无法创建下载目录：{e}"))?;
+
+    let saved_path = resolve_unique_save_path(&downloads_dir, &safe_name);
+    let dl_dest = saved_path.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        download_attachment_via_curl(&clean_url, auth_token.as_deref(), &dl_dest)
+    })
+    .await
+    .map_err(|e| format!("附件下载线程异常：{e}"))??;
+
+    if reveal_in_folder == Some(true) {
+        let _ = reveal_path_in_file_manager(&saved_path);
+    }
+
+    Ok(DesktopAttachmentResult {
+        ok: true,
+        local_path: saved_path.to_string_lossy().into_owned(),
+        bytes,
+    })
 }
 
 fn validate_https_url(raw_url: &str) -> Result<String, String> {
@@ -1192,6 +1933,8 @@ pub fn run() {
             read_local_gateway_bootstrap,
             send_desktop_notification,
             open_external_url,
+            open_attachment_with_system,
+            save_attachment_to_downloads,
             fetch_https_text,
             install_desktop_update
         ])
@@ -1283,6 +2026,151 @@ mod tests {
         fs::write(&good_path, &bytes).unwrap();
         let bad_hdr_digest = hex::encode(Sha256::digest(&bytes));
         assert!(verify_pe_and_sha256(&good_path, &bad_hdr_digest).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_url_validation_allows_https_and_lan_http_only() {
+        let lan_c = std::net::Ipv4Addr::new(192, 168, 1, 25);
+        let lan_a = std::net::Ipv4Addr::new(10, 0, 0, 8);
+        let lan_b = std::net::Ipv4Addr::new(172, 16, 5, 2);
+        let link_local = std::net::Ipv4Addr::new(169, 254, 169, 254);
+
+        assert!(validate_attachment_download_url("https://example.com/files/report.pdf").is_ok());
+        assert!(validate_attachment_download_url("https://127.0.0.1:8443/preview.html").is_ok());
+        assert!(validate_attachment_download_url("http://127.0.0.1:19800/api/files/123").is_ok());
+        assert!(validate_attachment_download_url("http://localhost:8080/demo.docx").is_ok());
+        assert!(validate_attachment_download_url("http://[::1]:19800/deck.pptx").is_ok());
+        assert!(validate_attachment_download_url(&format!("http://{lan_c}:19800/sheet.xlsx")).is_ok());
+        assert!(validate_attachment_download_url(&format!("http://{lan_a}/archive.zip")).is_ok());
+        assert!(validate_attachment_download_url(&format!("http://{lan_b}:9000/model.html")).is_ok());
+
+        assert!(validate_attachment_download_url("http://example.com/public.pdf").is_err());
+        assert!(validate_attachment_download_url(&format!("http://{link_local}/latest/meta")).is_err());
+        assert!(validate_attachment_download_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_attachment_download_url("javascript:alert(1)").is_err());
+        assert!(validate_attachment_download_url("https://example.com/files/../secret").is_err());
+        assert!(validate_attachment_download_url("https://example.com/files/%2e%2e/secret").is_err());
+        assert!(validate_attachment_download_url("https://example.com/files/.%2e/secret").is_err());
+        assert!(validate_attachment_download_url("https://example.com/files/report..v2.xlsx").is_ok());
+        assert!(validate_attachment_download_url("https://example.com/a b.pdf").is_err());
+        assert!(validate_attachment_download_url("https://example.com/a\nb.pdf").is_err());
+        assert!(validate_attachment_download_url("http://127.0.0.1@evil.com/a.pdf").is_err());
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_ATTACHMENT_URL_LEN));
+        assert!(validate_attachment_download_url(&too_long).is_err());
+
+        assert!(is_dangerous_executable_extension("setup.exe"));
+        assert!(is_dangerous_executable_extension("script.PS1"));
+        assert!(is_dangerous_executable_extension("app.js"));
+        assert!(is_dangerous_executable_extension("evil.bat."));
+        assert!(!is_dangerous_executable_extension("showcase_3d.html"));
+        assert!(!is_dangerous_executable_extension("report.pdf"));
+
+        assert_eq!(
+            strip_token_and_fragment_for_cache_key("http://127.0.0.1:19800/api/v1/files/f1?variant=original&token=abc#top"),
+            "http://127.0.0.1:19800/api/v1/files/f1?variant=original"
+        );
+        assert_eq!(
+            strip_token_and_fragment_for_cache_key("http://127.0.0.1:19800/api/v1/files/f1?token=abc"),
+            "http://127.0.0.1:19800/api/v1/files/f1"
+        );
+    }
+
+    #[test]
+    fn attachment_filename_sanitization_and_unique_save_path() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_attachment_filename(r"C:\Users\demo\报告.docx"),
+            "报告.docx"
+        );
+        assert_eq!(sanitize_attachment_filename("../.."), "catlink_file.bin");
+        assert_eq!(sanitize_attachment_filename("   "), "catlink_file.bin");
+        assert_eq!(
+            sanitize_attachment_filename("a<b>c:d\"e|f?g*h\r\n.pdf"),
+            "abcdefgh.pdf"
+        );
+        assert_eq!(sanitize_attachment_filename("report..v2.xlsx"), "report.v2.xlsx");
+        assert_eq!(sanitize_attachment_filename("CON"), "_CON");
+        assert_eq!(sanitize_attachment_filename("con.txt"), "_con.txt");
+        assert_eq!(sanitize_attachment_filename("NUL.pdf"), "_NUL.pdf");
+        assert_eq!(sanitize_attachment_filename("COM1.tar.gz"), "_COM1.tar.gz");
+        assert_eq!(sanitize_attachment_filename("LPT9"), "_LPT9");
+
+        let long_cn = format!("{}.html", "测".repeat(200));
+        let sanitized_long = sanitize_attachment_filename(&long_cn);
+        assert!(sanitized_long.ends_with(".html"));
+        assert!(sanitized_long.chars().count() <= MAX_ATTACHMENT_FILENAME_CHARS);
+
+        let dir = std::env::temp_dir().join(format!(
+            "catlink-unique-save-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p0 = resolve_unique_save_path(&dir, "report.pdf");
+        assert_eq!(p0, dir.join("report.pdf"));
+        fs::write(&p0, b"v0").unwrap();
+
+        let p1 = resolve_unique_save_path(&dir, "report.pdf");
+        assert_eq!(p1, dir.join("report (1).pdf"));
+        fs::write(&p1, b"v1").unwrap();
+
+        let p2 = resolve_unique_save_path(&dir, "report.pdf");
+        assert_eq!(p2, dir.join("report (2).pdf"));
+
+        let no_ext0 = resolve_unique_save_path(&dir, "README");
+        fs::write(&no_ext0, b"r0").unwrap();
+        let no_ext1 = resolve_unique_save_path(&dir, "README");
+        assert_eq!(no_ext1, dir.join("README (1)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cache_pruning_evicts_oldest_files_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "catlink-preview-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let old_dir = dir.join("aaaa1111bbbb2222");
+        let mid_dir = dir.join("cccc3333dddd4444");
+        let new_dir = dir.join("eeee5555ffff6666");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&mid_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let write_with_age = |path: &Path, secs_ago: u64| {
+            let mut f = fs::File::create(path).unwrap();
+            f.write_all(&[7u8; 1024]).unwrap();
+            f.flush().unwrap();
+            let target_time = now
+                .checked_sub(Duration::from_secs(secs_ago))
+                .unwrap_or(std::time::UNIX_EPOCH);
+            f.set_modified(target_time).unwrap();
+        };
+
+        let old_file = old_dir.join("old.pdf");
+        let mid_file = mid_dir.join("mid.docx");
+        let new_file = new_dir.join("new.html");
+        write_with_age(&old_file, 300);
+        write_with_age(&mid_file, 200);
+        write_with_age(&new_file, 100);
+
+        let inflight_tmp = new_dir.join(".cltmp.999.1.tmp");
+        write_with_age(&inflight_tmp, 999);
+
+        prune_preview_cache_dir(&dir, 1500, Some(&new_file));
+
+        assert!(!old_file.exists());
+        assert!(!mid_file.exists());
+        assert!(!old_dir.exists());
+        assert!(!mid_dir.exists());
+        assert!(new_file.exists());
+        assert!(inflight_tmp.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,6 @@
 import {
   detectPlatform,
+  emitAndroidAttachmentProgressFromNative,
   forceReconnectAndroidNative,
   getAndroidConnectionState,
   getAndroidLocalBridgeUrl,
@@ -314,6 +315,9 @@ export class CatLinkGatewayClient {
             );
             this.emitConn(Boolean(d.connected), label);
           }
+          if (parsed.type === "attachment_progress") {
+            emitAndroidAttachmentProgressFromNative(parsed.data);
+          }
           this.emitEvent(parsed);
         } catch {
           // ignore malformed native payload
@@ -393,6 +397,9 @@ export class CatLinkGatewayClient {
         }
         try {
           const parsed = JSON.parse(msg.data) as GatewayRealtimeEvent;
+          if (parsed.type === "attachment_progress") {
+            emitAndroidAttachmentProgressFromNative(parsed.data);
+          }
           this.emitEvent(parsed);
         } catch {
           // ignore

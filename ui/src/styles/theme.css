@@ -354,6 +354,28 @@ body,
   user-select: text;
 }
 
+/* Smooth touch-friendly horizontal scroll containers for mobile code blocks & wide tables */
+.catlink-scroll-x {
+  touch-action: pan-x pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.catlink-scroll-x::-webkit-scrollbar {
+  height: 5px;
+}
+
+.catlink-scroll-x::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.55);
+  border-radius: 999px;
+}
+
+.catlink-scroll-x::-webkit-scrollbar-track {
+  background: rgba(148, 163, 184, 0.12);
+  border-radius: 999px;
+}
+
 /* Soft frosted-glass range sliders matching Theme D */
 input[type="range"] {
   -webkit-appearance: none;

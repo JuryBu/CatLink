@@ -73,6 +73,7 @@ class RemoteSessionActivity : ComponentActivity() {
     private val sessionGeneration = AtomicLong(0L)
     private var surfaceReady = false
     private val released = AtomicBoolean(false)
+    private val lanAutoFallbackAttempted = AtomicBoolean(false)
 
     // Viewport & exact coordinate state
     private var stageWidthPx = 0f
@@ -162,6 +163,7 @@ class RemoteSessionActivity : ComponentActivity() {
             return
         }
         spec = parsed
+        lanAutoFallbackAttempted.set(false)
         streamWidth = spec.width
         streamHeight = spec.height
         effectiveDeadZonePx = dp(RemoteAntiMisclickLayout.NAV_DEAD_ZONE_DP.toFloat())
@@ -209,6 +211,7 @@ class RemoteSessionActivity : ComponentActivity() {
         virtualMouseView.resetInteractionState()
 
         spec = parsed
+        lanAutoFallbackAttempted.set(false)
         streamWidth = spec.width
         streamHeight = spec.height
         viewportTransform = RemoteCoordinateMapper.ViewportTransform()
@@ -1170,6 +1173,47 @@ class RemoteSessionActivity : ComponentActivity() {
                     }
 
                     override fun onError(message: String, fatal: Boolean) {
+                        if (fatal &&
+                            resolved.effectiveTransport == RemoteSessionConfig.TransportKind.LAN &&
+                            !newEngine.isConnected() &&
+                            isLanReachabilityError(message) &&
+                            lanAutoFallbackAttempted.compareAndSet(false, true)
+                        ) {
+                            CatLinkDiagLogger.log(
+                                "WARN",
+                                "RemoteActivity",
+                                "LAN direct connect blocked ($message), auto-falling back to TCP 443 relay"
+                            )
+                            mainHandler.post {
+                                if (gen != sessionGeneration.get() || released.get()) return@post
+                                statusPill.text = "局域网直连受阻，正在自动切换 443 加密通道..."
+                                statusPill.alpha = 1.0f
+                                showShortToast("局域网端口受阻，正在自动切换双云 443 通道...")
+                            }
+                            submitBgSafe {
+                                val fallbackReq = resolved.effectiveSpec.copy(
+                                    transport = RemoteSessionConfig.TransportKind.RELAY_443,
+                                    bitrateKbps = RemoteSessionConfig.clampBitrateForTransport(
+                                        resolved.effectiveSpec.bitrateKbps,
+                                        RemoteSessionConfig.TransportKind.RELAY_443,
+                                    ),
+                                )
+                                val relaySpec = clipboardBridge.prepareFreshRelaySession(fallbackReq)
+                                mainHandler.post {
+                                    if (gen != sessionGeneration.get() || released.get()) return@post
+                                    if (relaySpec != null) {
+                                        spec = relaySpec
+                                        startOrRestartEngine()
+                                    } else {
+                                        val hint = "$message（请放行电脑 47989 局域网防火墙，或确认双云 443 中继在线）"
+                                        statusPill.text = hint
+                                        statusPill.alpha = 1.0f
+                                        showShortToast(hint)
+                                    }
+                                }
+                            }
+                            return
+                        }
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             statusPill.text = message
@@ -1320,6 +1364,22 @@ class RemoteSessionActivity : ComponentActivity() {
     override fun onDestroy() {
         releaseAllResources(releaseGpuImmediately = false)
         super.onDestroy()
+    }
+
+    private fun isLanReachabilityError(message: String): Boolean {
+        val lower = message.lowercase()
+        return lower.contains("failed to connect") ||
+            lower.contains("timed out") ||
+            lower.contains("timeout") ||
+            lower.contains("econnrefused") ||
+            lower.contains("ehostunreach") ||
+            lower.contains("enetunreach") ||
+            lower.contains("connectexception") ||
+            lower.contains("sockettimeoutexception") ||
+            lower.contains("port 47989") ||
+            lower.contains("port 47984") ||
+            message.contains("建立通路") ||
+            message.contains("失败（错误码")
     }
 
     private fun showShortToast(msg: String) {

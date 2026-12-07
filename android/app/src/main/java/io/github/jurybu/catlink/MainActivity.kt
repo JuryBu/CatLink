@@ -855,6 +855,7 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun setStatusBarLight(isLight: Boolean) {
+            io.github.jurybu.catlink.files.CatLinkAttachmentManager.lastUiDarkTheme = !isLight
             runOnUiThread {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = isLight
@@ -897,6 +898,7 @@ class MainActivity : ComponentActivity() {
             obj.put("supports_web_ota", true)
             obj.put("supports_multi_url_update", true)
             obj.put("supports_remote_desktop", true)
+            obj.put("supports_native_attachment_viewer", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -1067,6 +1069,78 @@ class MainActivity : ComponentActivity() {
                 .put("full_pc_keyboard", true)
                 .put("virtual_mouse_zero_drift", true)
                 .toString()
+        }
+
+        @JavascriptInterface
+        fun openAttachmentInApp(
+            rawUrl: String,
+            fileName: String,
+            mimeHint: String?,
+            expectedBytes: Long,
+        ): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.launchInAppViewer(
+                context = this@MainActivity,
+                rawUrl = rawUrl,
+                fileName = fileName,
+                mimeHint = mimeHint,
+                expectedBytes = expectedBytes,
+            ).toString()
+        }
+
+        @JavascriptInterface
+        fun openAttachmentExternal(
+            rawUrl: String,
+            fileName: String,
+            mimeHint: String?,
+        ): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.openExternalAsync(
+                context = this@MainActivity,
+                rawUrl = rawUrl,
+                fileName = fileName,
+                mimeHint = mimeHint,
+            ) { progress ->
+                emitToJs(progress.toEventJson())
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun saveAttachmentToDownloads(
+            rawUrl: String,
+            fileName: String,
+            mimeHint: String?,
+        ): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.saveToDownloadsAsync(
+                context = this@MainActivity,
+                rawUrl = rawUrl,
+                fileName = fileName,
+                mimeHint = mimeHint,
+            ) { progress ->
+                emitToJs(progress.toEventJson())
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun shareAttachment(
+            rawUrl: String,
+            fileName: String,
+            mimeHint: String?,
+        ): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.shareAsync(
+                context = this@MainActivity,
+                rawUrl = rawUrl,
+                fileName = fileName,
+                mimeHint = mimeHint,
+            ) { progress ->
+                emitToJs(progress.toEventJson())
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun getAttachmentCacheStatusJson(itemsJson: String): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.queryCacheStatusMapJson(
+                context = this@MainActivity,
+                itemsJson = itemsJson,
+            )
         }
 
         @JavascriptInterface

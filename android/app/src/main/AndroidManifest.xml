@@ -14,6 +14,17 @@
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher_catlink"
@@ -50,6 +61,13 @@
             android:screenOrientation="sensorLandscape"
             android:theme="@style/Theme.CatLink"
             android:windowSoftInputMode="adjustNothing" />
+
+        <activity
+            android:name=".files.AttachmentViewerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:theme="@style/Theme.CatLink" />
 
         <service
             android:name=".RelayPushService"

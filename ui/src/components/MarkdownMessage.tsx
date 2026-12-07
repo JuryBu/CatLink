@@ -1,4 +1,4 @@
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, WrapText } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { detectPlatform, openExternalUrl } from "../api/platform";
 import {
@@ -121,7 +121,33 @@ export function MarkdownMessage({
 }: MarkdownMessageProps): JSX.Element {
   const blocks = useMemo(() => parseMarkdown(content), [content]);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [wrappedMap, setWrappedMap] = useState<Record<number, boolean>>({});
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return detectPlatform() === "android" || window.innerWidth < 640;
+  });
   const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 639px)");
+    const sync = () => {
+      setIsNarrowViewport(detectPlatform() === "android" || mq.matches || window.innerWidth < 640);
+    };
+    sync();
+    mq.addEventListener?.("change", sync);
+    window.addEventListener("resize", sync);
+    return () => {
+      mq.removeEventListener?.("change", sync);
+      window.removeEventListener("resize", sync);
+    };
+  }, []);
+
+  const defaultWrapOnNarrow = isNarrowViewport;
+
+  const toggleBlockWrap = useCallback((idx: number, currentWrapped: boolean) => {
+    setWrappedMap((prev) => ({ ...prev, [idx]: !currentWrapped }));
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -168,6 +194,7 @@ export function MarkdownMessage({
 
       case "code": {
         const isCopied = copiedIdx === idx;
+        const isWrapped = wrappedMap[idx] ?? defaultWrapOnNarrow;
         return (
           <div
             key={idx}
@@ -180,21 +207,45 @@ export function MarkdownMessage({
           >
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 bg-white/5 text-[0.86em]">
               <span className="opacity-70 font-mono truncate">{block.lang || "code"}</span>
-              <button
-                type="button"
-                onClick={() => void handleCopy(block.content, idx)}
-                className="flex items-center gap-1 opacity-80 hover:opacity-100 cursor-pointer shrink-0 select-none"
-                aria-label="复制代码"
-              >
-                {isCopied ? (
-                  <Check className="w-3 h-3 text-emerald-400" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>{isCopied ? "已复制" : "复制"}</span>
-              </button>
+              <div className="flex items-center gap-2.5 shrink-0 select-none">
+                <button
+                  type="button"
+                  onClick={() => toggleBlockWrap(idx, isWrapped)}
+                  className="flex items-center gap-1 opacity-75 hover:opacity-100 cursor-pointer"
+                  aria-label={isWrapped ? "切换为横向滚动" : "切换为自动换行"}
+                  title={isWrapped ? "当前已自动换行，点击切换横向滚动" : "点击自动换行查看完整代码"}
+                >
+                  <WrapText className="w-3 h-3" />
+                  <span>{isWrapped ? "横滑" : "换行"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(block.content, idx)}
+                  className="flex items-center gap-1 opacity-85 hover:opacity-100 cursor-pointer"
+                  aria-label="复制代码"
+                >
+                  {isCopied ? (
+                    <Check className="w-3 h-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{isCopied ? "已复制" : "复制"}</span>
+                </button>
+              </div>
             </div>
-            <pre className="p-2.5 m-0 overflow-x-auto max-w-full font-mono whitespace-pre leading-relaxed">
+            <pre
+              className={`p-2.5 m-0 max-w-full font-mono leading-relaxed ${
+                isWrapped
+                  ? "whitespace-pre-wrap break-all overflow-x-hidden"
+                  : "catlink-scroll-x overflow-x-auto whitespace-pre"
+              }`}
+              onTouchStart={(e) => {
+                if (!isWrapped) e.stopPropagation();
+              }}
+              onTouchMove={(e) => {
+                if (!isWrapped) e.stopPropagation();
+              }}
+            >
               <code>{block.content}</code>
             </pre>
           </div>
@@ -243,11 +294,13 @@ export function MarkdownMessage({
         return (
           <div
             key={idx}
-            className="w-full max-w-full overflow-x-auto rounded-lg my-1"
+            className="catlink-scroll-x w-full max-w-full overflow-x-auto rounded-lg my-1"
             style={{
               border: "1px solid var(--border-subtle)",
               background: "rgba(var(--surface-rgb), 0.32)",
             }}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
           >
             <table className="w-full border-collapse text-[0.9em]">
               <thead>

@@ -18,6 +18,13 @@ import {
   normalizeVersionTag,
   type UpdateProgressEvent,
 } from "../utils/updater";
+import {
+  extractAuthTokenFromUrl,
+  inferMimeTypeFromName,
+  normalizeAttachmentProgress,
+  stripAuthTokenFromUrl,
+  type AttachmentProgressEvent,
+} from "../utils/fileAttachment";
 
 interface AndroidBridge {
   getLocalBridgeBaseUrl(): string;
@@ -51,6 +58,11 @@ interface AndroidBridge {
   setBackgroundKeepAlive?(enabled: boolean): boolean;
   launchRemoteSession?(specJson: string): string;
   getRemoteCapabilities?(): string;
+  openAttachmentInApp?(rawUrl: string, fileName: string, mimeHint: string, expectedBytes: number): string;
+  openAttachmentExternal?(rawUrl: string, fileName: string, mimeHint: string): string;
+  saveAttachmentToDownloads?(rawUrl: string, fileName: string, mimeHint: string): string;
+  shareAttachment?(rawUrl: string, fileName: string, mimeHint: string): string;
+  getAttachmentCacheStatusJson?(itemsJson: string): string;
 }
 
 declare global {
@@ -897,4 +909,521 @@ export function playSoftNotificationChime(
   options?: { bypassThrottle?: boolean }
 ): void {
   playNotificationSound(preset || "classic", customDataUrl || undefined, options);
+}
+
+export interface AttachmentActionResult {
+  ok: boolean;
+  started?: boolean;
+  fallbackToWebModal?: boolean;
+  localPath?: string;
+  bytes?: number;
+  message?: string;
+  error?: string;
+}
+
+interface TauriAttachmentResult {
+  ok: boolean;
+  local_path: string;
+  bytes: number;
+}
+
+function triggerAnchorDownload(href: string, fileName: string): void {
+  if (typeof document === "undefined") return;
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = fileName || "download";
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function fetchAndTriggerBlobDownload(rawUrl: string, fileName: string): Promise<boolean> {
+  if (typeof document === "undefined" || typeof fetch !== "function") return false;
+  try {
+    const resp = await fetch(rawUrl);
+    if (!resp.ok) return false;
+    const blob = await resp.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = fileName || "download";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseAndroidActionJson(
+  raw: string | null | undefined,
+  defaultSuccessMsg?: string
+): AttachmentActionResult {
+  if (!raw) {
+    return { ok: true, started: true, message: defaultSuccessMsg };
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
+      ok?: boolean;
+      started?: boolean;
+      message?: string;
+      error?: string;
+      local_path?: string;
+      bytes?: number;
+    };
+    const ok = parsed.ok !== false;
+    return {
+      ok,
+      started: parsed.started ?? ok,
+      localPath: typeof parsed.local_path === "string" ? parsed.local_path : undefined,
+      bytes: typeof parsed.bytes === "number" ? parsed.bytes : undefined,
+      message: parsed.message || (ok ? defaultSuccessMsg : undefined),
+      error: !ok ? parsed.error || parsed.message || "操作未能完成" : undefined,
+    };
+  } catch {
+    return { ok: true, started: true, message: defaultSuccessMsg };
+  }
+}
+
+export function supportsNativeAndroidAttachmentViewer(): boolean {
+  return (
+    detectPlatform() === "android" &&
+    typeof window.CatLinkAndroid?.openAttachmentInApp === "function"
+  );
+}
+
+export function supportsNativeAndroidAttachmentShare(): boolean {
+  return (
+    detectPlatform() === "android" &&
+    typeof window.CatLinkAndroid?.shareAttachment === "function"
+  );
+}
+
+export async function openAttachmentInApp(params: {
+  url: string;
+  fileName: string;
+  mimeHint?: string;
+  expectedBytes?: number;
+}): Promise<AttachmentActionResult> {
+  const rawUrl = String(params.url || "").trim();
+  const fileName = String(params.fileName || "未命名文件").trim() || "未命名文件";
+  if (!rawUrl) {
+    return { ok: false, error: "附件链接为空，请先确认网关连接状态" };
+  }
+  const resolvedMime = inferMimeTypeFromName(fileName, params.mimeHint);
+  const expectedBytes =
+    typeof params.expectedBytes === "number" && Number.isFinite(params.expectedBytes) && params.expectedBytes > 0
+      ? Math.round(params.expectedBytes)
+      : 0;
+
+  const platform = detectPlatform();
+  if (platform === "android" && window.CatLinkAndroid) {
+    if (typeof window.CatLinkAndroid.openAttachmentInApp === "function") {
+      try {
+        const raw = window.CatLinkAndroid.openAttachmentInApp(
+          rawUrl,
+          fileName,
+          resolvedMime,
+          expectedBytes
+        );
+        const parsed = parseAndroidActionJson(raw);
+        if (!parsed.ok) {
+          return { ...parsed, fallbackToWebModal: true };
+        }
+        return parsed;
+      } catch (err) {
+        return {
+          ok: false,
+          fallbackToWebModal: true,
+          error: err instanceof Error ? err.message : "调用原生文件预览失败，已切换内置预览",
+        };
+      }
+    }
+    // Older Android native wrapper gracefully falls back to the built-in Web modal
+    return { ok: true, fallbackToWebModal: true };
+  }
+
+  return { ok: true, fallbackToWebModal: true };
+}
+
+export async function openAttachmentWithExternalApp(params: {
+  url: string;
+  fileName: string;
+  mimeHint?: string;
+}): Promise<AttachmentActionResult> {
+  const rawUrl = String(params.url || "").trim();
+  const fileName = String(params.fileName || "未命名文件").trim() || "未命名文件";
+  if (!rawUrl) {
+    return { ok: false, error: "附件链接为空，无法打开" };
+  }
+  const resolvedMime = inferMimeTypeFromName(fileName, params.mimeHint);
+  const platform = detectPlatform();
+
+  if (platform === "android" && window.CatLinkAndroid) {
+    if (typeof window.CatLinkAndroid.openAttachmentExternal === "function") {
+      try {
+        const raw = window.CatLinkAndroid.openAttachmentExternal(rawUrl, fileName, resolvedMime);
+        return parseAndroidActionJson(raw, "正在调用其他应用打开...");
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "调用外部应用失败",
+        };
+      }
+    }
+    triggerAnchorDownload(rawUrl, fileName);
+    return {
+      ok: true,
+      started: true,
+      message: "当前客户端版本暂不支持直接选择外部应用，已改为安全下载",
+    };
+  }
+
+  if (platform === "tauri") {
+    const cleanUrl = stripAuthTokenFromUrl(rawUrl);
+    const authToken = extractAuthTokenFromUrl(rawUrl);
+    try {
+      const res = await tauriInvoke<TauriAttachmentResult>("open_attachment_with_system", {
+        url: cleanUrl,
+        fileName,
+        authToken,
+      });
+      return {
+        ok: Boolean(res?.ok),
+        localPath: res?.local_path,
+        bytes: res?.bytes,
+        message: res?.ok ? "已使用系统默认程序打开" : "系统默认程序打开失败",
+        error: res?.ok ? undefined : "系统未能打开该文件",
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "打开文件失败");
+      if (/not found|unknown command/i.test(msg)) {
+        const downloaded = await fetchAndTriggerBlobDownload(rawUrl, fileName);
+        if (!downloaded) triggerAnchorDownload(rawUrl, fileName);
+        return {
+          ok: true,
+          message: "当前桌面壳尚未启用系统直开，已触发文件下载",
+        };
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  // Web fallback: safely fetch to isolated blob URL for browser-renderable formats or download
+  try {
+    const isBrowserViewable =
+      resolvedMime === "text/html" ||
+      resolvedMime === "application/pdf" ||
+      resolvedMime === "text/plain" ||
+      resolvedMime === "text/markdown";
+    if (isBrowserViewable && typeof fetch === "function") {
+      const resp = await fetch(rawUrl);
+      if (resp.ok) {
+        const rawBlob = await resp.blob();
+        const typedBlob = new Blob([rawBlob], { type: resolvedMime });
+        const blobUrl = URL.createObjectURL(typedBlob);
+        const win = window.open(blobUrl, "_blank", "noopener,noreferrer");
+        if (win) {
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+          return { ok: true, message: "已在新标签页中打开" };
+        }
+        URL.revokeObjectURL(blobUrl);
+      }
+    }
+  } catch {
+    // Fall through to safe download
+  }
+
+  const saved = await fetchAndTriggerBlobDownload(rawUrl, fileName);
+  if (!saved) {
+    triggerAnchorDownload(rawUrl, fileName);
+  }
+  return { ok: true, message: "已开始下载文件" };
+}
+
+export async function saveAttachmentToDevice(params: {
+  url: string;
+  fileName: string;
+  mimeHint?: string;
+  revealInFolder?: boolean;
+}): Promise<AttachmentActionResult> {
+  const rawUrl = String(params.url || "").trim();
+  const fileName = String(params.fileName || "未命名文件").trim() || "未命名文件";
+  if (!rawUrl) {
+    return { ok: false, error: "附件链接为空，无法保存" };
+  }
+  const resolvedMime = inferMimeTypeFromName(fileName, params.mimeHint);
+  const platform = detectPlatform();
+
+  if (platform === "android" && window.CatLinkAndroid) {
+    if (typeof window.CatLinkAndroid.saveAttachmentToDownloads === "function") {
+      try {
+        const raw = window.CatLinkAndroid.saveAttachmentToDownloads(rawUrl, fileName, resolvedMime);
+        return parseAndroidActionJson(raw, "正在保存到 Downloads/CatLink...");
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "保存附件失败",
+        };
+      }
+    }
+    triggerAnchorDownload(rawUrl, fileName);
+    return { ok: true, started: true, message: "已开始下载到手机" };
+  }
+
+  if (platform === "tauri") {
+    const cleanUrl = stripAuthTokenFromUrl(rawUrl);
+    const authToken = extractAuthTokenFromUrl(rawUrl);
+    try {
+      const res = await tauriInvoke<TauriAttachmentResult>("save_attachment_to_downloads", {
+        url: cleanUrl,
+        fileName,
+        authToken,
+        revealInFolder: Boolean(params.revealInFolder),
+      });
+      return {
+        ok: Boolean(res?.ok),
+        localPath: res?.local_path,
+        bytes: res?.bytes,
+        message: res?.ok
+          ? params.revealInFolder
+            ? "已保存并定位到下载目录"
+            : "已保存到下载目录 Downloads/CatLink"
+          : "保存文件失败",
+        error: res?.ok ? undefined : "保存文件失败",
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "保存文件失败");
+      if (/not found|unknown command/i.test(msg)) {
+        const downloaded = await fetchAndTriggerBlobDownload(rawUrl, fileName);
+        if (!downloaded) triggerAnchorDownload(rawUrl, fileName);
+        return { ok: true, message: "已触发浏览器下载保存" };
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  const downloaded = await fetchAndTriggerBlobDownload(rawUrl, fileName);
+  if (!downloaded) {
+    triggerAnchorDownload(rawUrl, fileName);
+  }
+  return { ok: true, message: `已开始下载 ${fileName}` };
+}
+
+export async function shareAttachmentToApps(params: {
+  url: string;
+  fileName: string;
+  mimeHint?: string;
+}): Promise<AttachmentActionResult> {
+  const rawUrl = String(params.url || "").trim();
+  const fileName = String(params.fileName || "未命名文件").trim() || "未命名文件";
+  if (!rawUrl) {
+    return { ok: false, error: "附件链接为空，无法分享" };
+  }
+  const resolvedMime = inferMimeTypeFromName(fileName, params.mimeHint);
+  const platform = detectPlatform();
+
+  if (platform === "android" && window.CatLinkAndroid) {
+    if (typeof window.CatLinkAndroid.shareAttachment === "function") {
+      try {
+        const raw = window.CatLinkAndroid.shareAttachment(rawUrl, fileName, resolvedMime);
+        return parseAndroidActionJson(raw, "正在准备转发分享...");
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "调起系统分享失败",
+        };
+      }
+    }
+    return {
+      ok: false,
+      error: "当前安卓客户端版本暂不支持直接转发，请先保存到手机后再分享",
+    };
+  }
+
+  if (platform === "tauri") {
+    return saveAttachmentToDevice({
+      url: rawUrl,
+      fileName,
+      mimeHint: resolvedMime,
+      revealInFolder: true,
+    });
+  }
+
+  // Web fallback: attempt Web Share API with File if supported, else download
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    try {
+      const resp = await fetch(rawUrl);
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const fileObj = new File([blob], fileName, { type: resolvedMime });
+        if (
+          typeof navigator.canShare === "function" &&
+          navigator.canShare({ files: [fileObj] })
+        ) {
+          await navigator.share({ title: fileName, files: [fileObj] });
+          return { ok: true, message: "已调起系统分享" };
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return { ok: true };
+      }
+    }
+  }
+
+  return saveAttachmentToDevice({
+    url: rawUrl,
+    fileName,
+    mimeHint: resolvedMime,
+  });
+}
+
+export function queryAndroidCachedAttachments(
+  items: Array<{ key: string; url: string; name: string }>
+): Record<string, boolean> {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.getAttachmentCacheStatusJson !== "function" ||
+    !Array.isArray(items) ||
+    items.length === 0
+  ) {
+    return {};
+  }
+  try {
+    const payload = items
+      .filter((it) => it && it.key && it.url && it.name)
+      .slice(0, 100)
+      .map((it) => ({
+        key: it.key,
+        url: stripAuthTokenFromUrl(it.url),
+        name: it.name,
+      }));
+    if (payload.length === 0) return {};
+    const raw = window.CatLinkAndroid.getAttachmentCacheStatusJson(JSON.stringify(payload));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "boolean") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+const attachmentProgressListeners = new Set<(ev: AttachmentProgressEvent) => void>();
+
+export function emitAndroidAttachmentProgressFromNative(rawData: unknown): void {
+  if (attachmentProgressListeners.size === 0) return;
+  const normalized = normalizeAttachmentProgress(rawData);
+  if (!normalized) return;
+  for (const listener of attachmentProgressListeners) {
+    try {
+      listener(normalized);
+    } catch {
+      // isolate subscriber error
+    }
+  }
+}
+
+export function subscribeAndroidAttachmentProgress(
+  listener: (ev: AttachmentProgressEvent) => void
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  attachmentProgressListeners.add(listener);
+  return () => {
+    attachmentProgressListeners.delete(listener);
+  };
+}
+
+interface BackStackEntry {
+  id: number;
+  priority: number;
+  handler: () => boolean;
+}
+
+let backHandlerSeq = 0;
+const backHandlerStack: BackStackEntry[] = [];
+
+function dispatchCatLinkBackStack(): boolean {
+  if (backHandlerStack.length === 0) return false;
+  // Sort by descending priority; within same priority, latest registered runs first (LIFO)
+  const ordered = [...backHandlerStack].sort((a, b) =>
+    b.priority !== a.priority ? b.priority - a.priority : b.id - a.id
+  );
+  for (const entry of ordered) {
+    try {
+      if (entry.handler()) {
+        return true;
+      }
+    } catch {
+      // isolate individual back handler error
+    }
+  }
+  return false;
+}
+
+export function registerCatLinkBackHandler(
+  handler: () => boolean,
+  priority = 0
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const entry: BackStackEntry = {
+    id: ++backHandlerSeq,
+    priority,
+    handler,
+  };
+  backHandlerStack.push(entry);
+  window.__catlinkHandleBack = dispatchCatLinkBackStack;
+
+  return () => {
+    const idx = backHandlerStack.findIndex((it) => it.id === entry.id);
+    if (idx >= 0) {
+      backHandlerStack.splice(idx, 1);
+    }
+    if (backHandlerStack.length === 0) {
+      if (window.__catlinkHandleBack === dispatchCatLinkBackStack) {
+        delete window.__catlinkHandleBack;
+      }
+    } else {
+      window.__catlinkHandleBack = dispatchCatLinkBackStack;
+    }
+  };
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    if (typeof document === "undefined") return false;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "true");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }

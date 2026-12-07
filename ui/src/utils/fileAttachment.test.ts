@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  canPreviewInWebModal,
+  classifyFileAttachment,
+  extractAuthTokenFromUrl,
+  extractFileExtension,
+  inferMimeTypeFromName,
+  normalizeAttachmentProgress,
+  stripAuthTokenFromUrl,
+} from "./fileAttachment.ts";
+
+test("classifyFileAttachment maps HTML and 3D web files accurately", () => {
+  for (const name of ["scene.html", "INDEX.HTML", "互动展示_三维模型.htm", "dir/sub/demo.HTM"]) {
+    const cls = classifyFileAttachment(name, "text/plain");
+    assert.equal(cls.kind, "html");
+    assert.equal(cls.label, "3D/网页");
+    assert.equal(cls.icon, "code");
+    assert.equal(cls.mime, "text/html");
+    assert.equal(cls.canPreviewInWebModal, true);
+  }
+});
+
+test("classifyFileAttachment maps Markdown and PDF files accurately", () => {
+  for (const name of ["README.md", "开发说明_终版.MARKDOWN"]) {
+    const cls = classifyFileAttachment(name);
+    assert.equal(cls.kind, "markdown");
+    assert.equal(cls.label, "Markdown");
+    assert.equal(cls.mime, "text/markdown");
+    assert.equal(cls.canPreviewInWebModal, true);
+  }
+
+  const pdf = classifyFileAttachment("季度架构方案_v2.PDF", "application/octet-stream");
+  assert.equal(pdf.kind, "pdf");
+  assert.equal(pdf.label, "PDF");
+  assert.equal(pdf.mime, "application/pdf");
+  assert.equal(pdf.canPreviewInWebModal, true);
+});
+
+test("classifyFileAttachment maps Office documents (Word / Excel / PPT)", () => {
+  const doc = classifyFileAttachment("需求说明书.doc");
+  assert.equal(doc.kind, "word");
+  assert.equal(doc.label, "Word");
+  assert.equal(doc.mime, "application/msword");
+  assert.equal(doc.canPreviewInWebModal, false);
+
+  const docx = classifyFileAttachment("项目评审报告.DOCX");
+  assert.equal(docx.kind, "word");
+  assert.equal(docx.label, "Word");
+  assert.equal(
+    docx.mime,
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  );
+
+  const xls = classifyFileAttachment("预算明细.xls");
+  assert.equal(xls.kind, "excel");
+  assert.equal(xls.label, "表格");
+  assert.equal(xls.mime, "application/vnd.ms-excel");
+
+  const xlsx = classifyFileAttachment("测试数据汇总.XLSX");
+  assert.equal(xlsx.kind, "excel");
+  assert.equal(xlsx.label, "表格");
+  assert.equal(
+    xlsx.mime,
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  );
+
+  const csv = classifyFileAttachment("metrics_export.csv");
+  assert.equal(csv.kind, "excel");
+  assert.equal(csv.label, "表格");
+  assert.equal(csv.mime, "text/csv");
+
+  const ppt = classifyFileAttachment("方案汇报.ppt");
+  assert.equal(ppt.kind, "ppt");
+  assert.equal(ppt.label, "演示");
+  assert.equal(ppt.mime, "application/vnd.ms-powerpoint");
+
+  const pptx = classifyFileAttachment("产品路线图.PPTX");
+  assert.equal(pptx.kind, "ppt");
+  assert.equal(pptx.label, "演示");
+  assert.equal(
+    pptx.mime,
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  );
+});
+
+test("classifyFileAttachment maps all code/text extensions to text/plain", () => {
+  const codeExts = [
+    "txt",
+    "json",
+    "xml",
+    "yaml",
+    "yml",
+    "py",
+    "js",
+    "ts",
+    "tsx",
+    "jsx",
+    "kt",
+    "rs",
+    "c",
+    "cpp",
+    "h",
+    "css",
+    "shader",
+    "glsl",
+    "log",
+  ];
+  for (const ext of codeExts) {
+    const lower = classifyFileAttachment(`sample.${ext}`);
+    const upper = classifyFileAttachment(`中文脚本_样例.${ext.toUpperCase()}`);
+    for (const cls of [lower, upper]) {
+      assert.equal(cls.kind, "code", `failed for .${ext}`);
+      assert.equal(cls.label, "文本/代码", `failed label for .${ext}`);
+      assert.equal(cls.mime, "text/plain", `failed mime for .${ext}`);
+      assert.equal(cls.canPreviewInWebModal, true, `failed preview flag for .${ext}`);
+    }
+  }
+});
+
+test("classifyFileAttachment maps archives, 3D models, and unknown files", () => {
+  const archiveCases: Array<[string, string]> = [
+    ["backup.zip", "application/zip"],
+    ["assets.7z", "application/x-7z-compressed"],
+    ["资料包.RAR", "application/vnd.rar"],
+    ["bundle.tar", "application/x-tar"],
+    ["dump.tar.gz", "application/gzip"],
+  ];
+  for (const [name, expectedMime] of archiveCases) {
+    const cls = classifyFileAttachment(name);
+    assert.equal(cls.kind, "archive");
+    assert.equal(cls.label, "压缩包");
+    assert.equal(cls.mime, expectedMime);
+    assert.equal(cls.canPreviewInWebModal, false);
+  }
+
+  const modelCases: Array<[string, string]> = [
+    ["character.glb", "model/gltf-binary"],
+    ["scene.GLTF", "model/gltf+json"],
+    ["mesh_中文.obj", "model/obj"],
+    ["rigged.fbx", "application/octet-stream"],
+    ["print_part.STL", "model/stl"],
+  ];
+  for (const [name, expectedMime] of modelCases) {
+    const cls = classifyFileAttachment(name);
+    assert.equal(cls.kind, "model3d");
+    assert.equal(cls.label, "3D模型");
+    assert.equal(cls.mime, expectedMime);
+    assert.equal(cls.canPreviewInWebModal, false);
+  }
+
+  const unknown = classifyFileAttachment("firmware.bin");
+  assert.equal(unknown.kind, "other");
+  assert.equal(unknown.mime, "application/octet-stream");
+  assert.equal(unknown.shortBadge, "BIN");
+  assert.equal(unknown.canPreviewInWebModal, false);
+
+  const noExt = classifyFileAttachment("Makefile");
+  assert.equal(noExt.kind, "other");
+  assert.equal(noExt.mime, "application/octet-stream");
+  assert.equal(noExt.shortBadge, "FILE");
+});
+
+test("inferMimeTypeFromName and MIME fallback work when extension is absent or unknown", () => {
+  assert.equal(inferMimeTypeFromName("page.html", "text/plain"), "text/html");
+  assert.equal(inferMimeTypeFromName("no_extension", "application/pdf; charset=utf-8"), "application/pdf");
+  assert.equal(inferMimeTypeFromName("no_extension", "invalid mime!!"), "application/octet-stream");
+  assert.equal(inferMimeTypeFromName("", ""), "application/octet-stream");
+
+  const byMimeHtml = classifyFileAttachment("attachment_without_ext", "text/html; charset=utf-8");
+  assert.equal(byMimeHtml.kind, "html");
+  assert.equal(byMimeHtml.mime, "text/html");
+
+  const byMimeDocx = classifyFileAttachment(
+    "remote_doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  );
+  assert.equal(byMimeDocx.kind, "word");
+
+  const byMimeJson = classifyFileAttachment("payload", "application/json; charset=utf-8");
+  assert.equal(byMimeJson.kind, "code");
+});
+
+test("extractFileExtension handles hidden files, paths, query strings, and Chinese names", () => {
+  assert.equal(extractFileExtension(".env"), "");
+  assert.equal(extractFileExtension("archive.tar.gz"), "gz");
+  assert.equal(extractFileExtension("C:\\folder\\演示_3D.HTML"), "html");
+  assert.equal(extractFileExtension("/api/files/报告.pdf?token=abc#page=1"), "pdf");
+  assert.equal(extractFileExtension("trailingdot."), "");
+});
+
+test("canPreviewInWebModal matches supported previewable kinds", () => {
+  assert.equal(canPreviewInWebModal("html"), true);
+  assert.equal(canPreviewInWebModal("markdown"), true);
+  assert.equal(canPreviewInWebModal("pdf"), true);
+  assert.equal(canPreviewInWebModal("code"), true);
+  assert.equal(canPreviewInWebModal("word"), false);
+  assert.equal(canPreviewInWebModal("excel"), false);
+  assert.equal(canPreviewInWebModal("ppt"), false);
+  assert.equal(canPreviewInWebModal("archive"), false);
+  assert.equal(canPreviewInWebModal("model3d"), false);
+  assert.equal(canPreviewInWebModal("other"), false);
+});
+
+test("extractAuthTokenFromUrl and stripAuthTokenFromUrl handle full, relative, and multi-param URLs", () => {
+  const fullWithOnlyToken = "http://127.0.0.1:19800/api/v1/files/f_123?token=tok_demo_999";
+  assert.equal(extractAuthTokenFromUrl(fullWithOnlyToken), "tok_demo_999");
+  assert.equal(
+    stripAuthTokenFromUrl(fullWithOnlyToken),
+    "http://127.0.0.1:19800/api/v1/files/f_123"
+  );
+
+  const multiParam =
+    "http://127.0.0.1:19800/api/v1/files/f_123?variant=original&token=abc%2Fdef%2B1&dl=1#top";
+  assert.equal(extractAuthTokenFromUrl(multiParam), "abc/def+1");
+  assert.equal(
+    stripAuthTokenFromUrl(multiParam),
+    "http://127.0.0.1:19800/api/v1/files/f_123?variant=original&dl=1#top"
+  );
+
+  const relUrl = "/api/v1/bundles/b1/entries/demo.html?token=rel_tok&raw=1";
+  assert.equal(extractAuthTokenFromUrl(relUrl), "rel_tok");
+  assert.equal(stripAuthTokenFromUrl(relUrl), "/api/v1/bundles/b1/entries/demo.html?raw=1");
+
+  const noToken = "https://example.com/files/report.pdf?download=1";
+  assert.equal(extractAuthTokenFromUrl(noToken), "");
+  assert.equal(stripAuthTokenFromUrl(noToken), noToken);
+
+  assert.equal(extractAuthTokenFromUrl(""), "");
+  assert.equal(stripAuthTokenFromUrl(""), "");
+});
+
+test("normalizeAttachmentProgress validates phases and clamps percentages", () => {
+  assert.equal(normalizeAttachmentProgress(null), null);
+  assert.equal(normalizeAttachmentProgress({ phase: "invalid", percent: 50 }), null);
+
+  const ok = normalizeAttachmentProgress({
+    url: "http://127.0.0.1:19800/api/v1/files/f1",
+    name: "scene.html",
+    phase: "downloading",
+    percent: 120.7,
+    downloaded_bytes: 5242880,
+    total_bytes: 10485760,
+    message: "正在下载...",
+  });
+  assert.deepEqual(ok, {
+    url: "http://127.0.0.1:19800/api/v1/files/f1",
+    name: "scene.html",
+    phase: "downloading",
+    percent: 100,
+    downloaded_bytes: 5242880,
+    total_bytes: 10485760,
+    message: "正在下载...",
+  });
+});

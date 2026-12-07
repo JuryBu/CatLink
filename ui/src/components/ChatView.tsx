@@ -36,15 +36,31 @@ import type {
   DirectoryEntity,
   EntityPresenceState,
   NotifyMode,
+  SafeAttachmentMeta,
   TransferItem,
   UiPersonalization,
 } from "../api/types";
+import {
+  copyTextToClipboard,
+  detectPlatform,
+  openAttachmentInApp,
+  openAttachmentWithExternalApp,
+  queryAndroidCachedAttachments,
+  saveAttachmentToDevice,
+  shareAttachmentToApps,
+  subscribeAndroidAttachmentProgress,
+  supportsNativeAndroidAttachmentViewer,
+} from "../api/platform";
 import {
   NOTIFY_MODE_META,
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
 } from "../utils/entityHelpers";
+import {
+  stripAuthTokenFromUrl,
+  type FileAttachmentDescriptor,
+} from "../utils/fileAttachment";
 import {
   compressStickerFileToDataUrl,
   sanitizeRasterImageDataUrl,
@@ -53,6 +69,8 @@ import { updateDraftMapEntry } from "../utils/drafts";
 import { deriveTrailingDoneBanner } from "../utils/presence";
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { FileActionSheet } from "./FileActionSheet";
+import { FileAttachmentModal } from "./FileAttachmentModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
 import { MentionContextPicker } from "./MentionContextPicker";
 import { MessageBubble } from "./MessageBubble";
@@ -84,6 +102,7 @@ export interface ChatViewProps {
   onDisableBurstAndFlush?: () => void;
   mobileVisibleKey?: string;
   imeNonce?: number;
+  appResumeNonce?: number;
   presence: EntityPresenceState | null;
   customStickers: CustomSticker[];
   loadingMore: boolean;
@@ -183,6 +202,94 @@ const KAOMOJI_LIST = [
 const RECORDER_WAVE_BARS = [40, 75, 100, 62, 88, 52, 70];
 const MAX_RECORD_DURATION_MS = 120_000;
 const MAX_UPLOAD_FILE_BYTES = 64 * 1024 * 1024;
+const CHAT_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+const CHAT_AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|opus|aac)$/i;
+
+interface TrackedMessageFileItem {
+  key: string;
+  url: string;
+  cleanUrl: string;
+  name: string;
+}
+
+function collectMessageFileItems(
+  messages: CleanMessageView[],
+  buildFileUrl: (fileId: string, variant?: "original" | "thumb") => string,
+  buildEntryUrl: (bundleId: string, entryName: string) => string
+): TrackedMessageFileItem[] {
+  const out: TrackedMessageFileItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const msg of messages) {
+    const rawMeta = msg.meta as {
+      attachments?: SafeAttachmentMeta[];
+      voice?: { file_id?: string };
+    } | null;
+    const voiceFileId =
+      rawMeta?.voice && typeof rawMeta.voice === "object" && typeof rawMeta.voice.file_id === "string"
+        ? rawMeta.voice.file_id
+        : undefined;
+    const seenNameSizes = new Set<string>();
+
+    const atts = Array.isArray(rawMeta?.attachments) ? rawMeta.attachments : [];
+    for (const att of atts) {
+      if (!att || !att.file_id) continue;
+      const key = `f_${att.file_id}`;
+      const attBytes = typeof att.bytes === "number" && att.bytes > 0 ? att.bytes : 0;
+      if (att.name && attBytes > 0) {
+        seenNameSizes.add(`${att.name}|${attBytes}`);
+      }
+      if (seenKeys.has(key)) continue;
+      const mime = (att.mime_type || "").toLowerCase();
+      const name = att.name || "附件";
+      const isVoice =
+        att.kind === "voice" ||
+        (Boolean(voiceFileId) && att.file_id === voiceFileId) ||
+        mime.includes("audio/") ||
+        CHAT_AUDIO_EXT_RE.test(name);
+      const isImage =
+        att.kind === "image" ||
+        (att.kind !== "file" &&
+          ((mime.startsWith("image/") && !mime.includes("svg")) || CHAT_IMAGE_EXT_RE.test(name)));
+      if (isVoice || isImage) continue;
+      const rawUrl = buildFileUrl(att.file_id, "original");
+      if (!rawUrl) continue;
+      seenKeys.add(key);
+      out.push({
+        key,
+        url: rawUrl,
+        cleanUrl: stripAuthTokenFromUrl(rawUrl),
+        name,
+      });
+    }
+
+    if (msg.bundle_ref && Array.isArray(msg.bundle_ref.entries)) {
+      for (const entry of msg.bundle_ref.entries) {
+        if (!entry || !entry.name) continue;
+        const entryBytes = typeof entry.raw_bytes === "number" && entry.raw_bytes > 0 ? entry.raw_bytes : 0;
+        if (entryBytes > 0 && seenNameSizes.has(`${entry.name}|${entryBytes}`)) continue;
+        const key = `b_${msg.bundle_ref.bundle_id}_${entry.name}`;
+        if (seenKeys.has(key)) continue;
+        const mime = (entry.mime || "").toLowerCase();
+        const isVoice = mime.includes("audio/") || CHAT_AUDIO_EXT_RE.test(entry.name);
+        const isImage =
+          (mime.startsWith("image/") && !mime.includes("svg")) || CHAT_IMAGE_EXT_RE.test(entry.name);
+        if (isVoice || isImage) continue;
+        const rawUrl = buildEntryUrl(msg.bundle_ref.bundle_id, entry.name);
+        if (!rawUrl) continue;
+        seenKeys.add(key);
+        out.push({
+          key,
+          url: rawUrl,
+          cleanUrl: stripAuthTokenFromUrl(rawUrl),
+          name: entry.name,
+        });
+      }
+    }
+  }
+
+  return out;
+}
 
 function getNotifyStyle(mode: NotifyMode): {
   color: string;
@@ -337,6 +444,7 @@ export function ChatView({
   onDisableBurstAndFlush,
   mobileVisibleKey = "",
   imeNonce = 0,
+  appResumeNonce = 0,
   presence,
   customStickers,
   loadingMore,
@@ -410,6 +518,18 @@ export function ChatView({
     images: LightboxImageItem[];
     initialIndex: number;
   } | null>(null);
+  const [activeFileMenu, setActiveFileMenu] = useState<FileAttachmentDescriptor | null>(null);
+  const [previewFile, setPreviewFile] = useState<FileAttachmentDescriptor | null>(null);
+  const [cachedFileKeys, setCachedFileKeys] = useState<Record<string, boolean>>({});
+  const [fileProgressByKey, setFileProgressByKey] = useState<
+    Record<string, { phase: string; percent: number; message?: string }>
+  >({});
+  const [fileActionBusy, setFileActionBusy] = useState<string | null>(null);
+  const [fileToast, setFileToast] = useState<{
+    id: number;
+    text: string;
+    tone: "info" | "success" | "error";
+  } | null>(null);
   const [notifyMenuOpen, setNotifyMenuOpen] = useState(false);
   const [stickerPanelOpen, setStickerPanelOpen] = useState(false);
   const [composerMoreOpen, setComposerMoreOpen] = useState(false);
@@ -457,6 +577,9 @@ export function ChatView({
   const recordSessionSeqRef = useRef<number>(0);
   const requestingMicRef = useRef<boolean>(false);
   const lastRecoveredSeqRef = useRef<number>(0);
+  const fileToastTimerRef = useRef<number | null>(null);
+  const fileProgressTimersRef = useRef<Map<string, number>>(new Map());
+  const messageFileItemsRef = useRef<TrackedMessageFileItem[]>([]);
   const uploadsByEntityRef = useRef<Record<string, PendingUpload[]>>(uploadsByEntity);
   uploadsByEntityRef.current = uploadsByEntity;
   const mentionsByEntityRef = useRef<Record<string, SelectedMention[]>>(mentionsByEntity);
@@ -686,6 +809,14 @@ export function ChatView({
         }
       }
       stopRecordingResources();
+      if (fileToastTimerRef.current !== null) {
+        window.clearTimeout(fileToastTimerRef.current);
+        fileToastTimerRef.current = null;
+      }
+      for (const timer of fileProgressTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      fileProgressTimersRef.current.clear();
     };
   }, [stopRecordingResources]);
 
@@ -826,6 +957,8 @@ export function ChatView({
     setNotifyMenuOpen(false);
     setStickerPanelOpen(false);
     setComposerMoreOpen(false);
+    setActiveFileMenu(null);
+    setPreviewFile(null);
     setDraftSticker(null);
     setMentionTrigger(null);
     dismissedTriggerKeyRef.current = null;
@@ -1551,6 +1684,289 @@ export function ChatView({
     }
   };
 
+  const showFileToast = useCallback(
+    (text: string, tone: "info" | "success" | "error" = "info") => {
+      const clean = text.trim();
+      if (!clean || !mountedRef.current) return;
+      setFileToast({ id: Date.now(), text: clean, tone });
+      if (fileToastTimerRef.current !== null) {
+        window.clearTimeout(fileToastTimerRef.current);
+      }
+      fileToastTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) {
+          setFileToast(null);
+        }
+        fileToastTimerRef.current = null;
+      }, 3000);
+    },
+    []
+  );
+
+  const messageFileItems = useMemo(
+    () => collectMessageFileItems(messages, buildFileUrl, buildEntryUrl),
+    [messages, buildFileUrl, buildEntryUrl]
+  );
+  messageFileItemsRef.current = messageFileItems;
+
+  const messageFilesSig = useMemo(
+    () => messageFileItems.map((it) => `${it.key}:${it.cleanUrl}`).join("|"),
+    [messageFileItems]
+  );
+
+  const refreshAndroidFileCacheStatus = useCallback(() => {
+    if (detectPlatform() !== "android") return;
+    const items = messageFileItemsRef.current;
+    if (items.length === 0) return;
+    const queried = queryAndroidCachedAttachments(
+      items.map((it) => ({ key: it.key, url: it.url, name: it.name }))
+    );
+    const entries = Object.entries(queried);
+    if (entries.length === 0) return;
+    setCachedFileKeys((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [k, v] of entries) {
+        if (next[k] !== v) {
+          next[k] = v;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  // Batch-query Android local cache status when message list changes or Activity resumes from native viewer
+  useEffect(() => {
+    refreshAndroidFileCacheStatus();
+  }, [messageFilesSig, appResumeNonce, refreshAndroidFileCacheStatus]);
+
+  useEffect(() => {
+    if (detectPlatform() !== "android") return;
+    const onVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        refreshAndroidFileCacheStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, [refreshAndroidFileCacheStatus]);
+
+  // Subscribe to Android native attachment_progress realtime events
+  useEffect(() => {
+    const unsubscribe = subscribeAndroidAttachmentProgress((ev) => {
+      if (!mountedRef.current) return;
+      const items = messageFileItemsRef.current;
+      const evCleanUrl = ev.url ? stripAuthTokenFromUrl(ev.url) : "";
+      let matchedKeys: string[] = [];
+      if (evCleanUrl) {
+        matchedKeys = items
+          .filter((it) => it.cleanUrl === evCleanUrl)
+          .map((it) => it.key);
+      }
+      if (matchedKeys.length === 0 && ev.name) {
+        matchedKeys = items
+          .filter((it) => it.name === ev.name)
+          .map((it) => it.key);
+      }
+
+      if (matchedKeys.length > 0) {
+        setFileProgressByKey((prev) => {
+          const next = { ...prev };
+          for (const k of matchedKeys) {
+            next[k] = {
+              phase: ev.phase,
+              percent: ev.percent,
+              message: ev.message,
+            };
+          }
+          return next;
+        });
+
+        if (ev.phase === "ready" || ev.phase === "saved") {
+          setCachedFileKeys((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const k of matchedKeys) {
+              if (!next[k]) {
+                next[k] = true;
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+
+        if (ev.phase === "ready" || ev.phase === "saved" || ev.phase === "error") {
+          const clearDelay = ev.phase === "error" ? 3500 : 1200;
+          for (const k of matchedKeys) {
+            const oldTimer = fileProgressTimersRef.current.get(k);
+            if (oldTimer !== undefined) {
+              window.clearTimeout(oldTimer);
+            }
+            const t = window.setTimeout(() => {
+              fileProgressTimersRef.current.delete(k);
+              if (!mountedRef.current) return;
+              setFileProgressByKey((prev) => {
+                if (!(k in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[k];
+                return copy;
+              });
+            }, clearDelay);
+            fileProgressTimersRef.current.set(k, t);
+          }
+        }
+      }
+
+      if (ev.phase === "saved") {
+        showFileToast(ev.message || "已保存到手机下载目录", "success");
+      } else if (ev.phase === "error") {
+        showFileToast(ev.message || "文件处理失败，请稍后重试", "error");
+      }
+    });
+    return unsubscribe;
+  }, [showFileToast]);
+
+  const handleOpenFileInApp = useCallback(
+    async (file: FileAttachmentDescriptor) => {
+      setActiveFileMenu(null);
+      if (supportsNativeAndroidAttachmentViewer()) {
+        const res = await openAttachmentInApp({
+          url: file.rawUrl || file.url,
+          fileName: file.name,
+          mimeHint: file.mime,
+          expectedBytes: file.bytes,
+        });
+        if (res.fallbackToWebModal) {
+          if (res.error) {
+            showFileToast(res.error, "info");
+          }
+          setPreviewFile(file);
+          return;
+        }
+        if (!res.ok) {
+          showFileToast(res.error || "无法打开文件预览", "error");
+          return;
+        }
+        window.setTimeout(() => {
+          if (mountedRef.current) refreshAndroidFileCacheStatus();
+        }, 1200);
+        return;
+      }
+      setPreviewFile(file);
+    },
+    [refreshAndroidFileCacheStatus, showFileToast]
+  );
+
+  const handleOpenFileExternal = useCallback(
+    async (file: FileAttachmentDescriptor) => {
+      setFileActionBusy("external");
+      try {
+        const res = await openAttachmentWithExternalApp({
+          url: file.rawUrl || file.url,
+          fileName: file.name,
+          mimeHint: file.mime,
+        });
+        setActiveFileMenu(null);
+        if (res.ok) {
+          if (detectPlatform() === "tauri") {
+            setCachedFileKeys((prev) => (prev[file.key] ? prev : { ...prev, [file.key]: true }));
+          }
+          if (res.message) showFileToast(res.message, "success");
+        } else {
+          showFileToast(res.error || "外部应用打开失败", "error");
+        }
+      } finally {
+        if (mountedRef.current) setFileActionBusy(null);
+      }
+    },
+    [showFileToast]
+  );
+
+  const handleSaveFileToDevice = useCallback(
+    async (file: FileAttachmentDescriptor) => {
+      setFileActionBusy("save");
+      try {
+        const res = await saveAttachmentToDevice({
+          url: file.rawUrl || file.url,
+          fileName: file.name,
+          mimeHint: file.mime,
+          revealInFolder: false,
+        });
+        setActiveFileMenu(null);
+        if (res.ok) {
+          if (detectPlatform() !== "android") {
+            setCachedFileKeys((prev) => (prev[file.key] ? prev : { ...prev, [file.key]: true }));
+          }
+          if (res.message) {
+            showFileToast(res.message, detectPlatform() === "android" ? "info" : "success");
+          }
+        } else {
+          showFileToast(res.error || "保存文件失败", "error");
+        }
+      } finally {
+        if (mountedRef.current) setFileActionBusy(null);
+      }
+    },
+    [showFileToast]
+  );
+
+  const handleShareOrRevealFile = useCallback(
+    async (file: FileAttachmentDescriptor) => {
+      setFileActionBusy("share");
+      try {
+        const res = await shareAttachmentToApps({
+          url: file.rawUrl || file.url,
+          fileName: file.name,
+          mimeHint: file.mime,
+        });
+        setActiveFileMenu(null);
+        if (res.ok) {
+          if (detectPlatform() === "tauri") {
+            setCachedFileKeys((prev) => (prev[file.key] ? prev : { ...prev, [file.key]: true }));
+          }
+          if (res.message) {
+            showFileToast(res.message, detectPlatform() === "android" ? "info" : "success");
+          }
+        } else {
+          showFileToast(res.error || "分享操作失败", "error");
+        }
+      } finally {
+        if (mountedRef.current) setFileActionBusy(null);
+      }
+    },
+    [showFileToast]
+  );
+
+  const handleClosePreviewFile = useCallback(() => {
+    setPreviewFile(null);
+  }, []);
+
+  const handleCloseFileMenu = useCallback(() => {
+    setActiveFileMenu(null);
+  }, []);
+
+  const handleOpenFileMenuFromPreview = useCallback((file: FileAttachmentDescriptor) => {
+    setActiveFileMenu(file);
+  }, []);
+
+  const handleCopyFileName = useCallback(
+    async (file: FileAttachmentDescriptor) => {
+      const ok = await copyTextToClipboard(file.name);
+      setActiveFileMenu(null);
+      if (ok) {
+        showFileToast(`已复制文件名：${file.name}`, "success");
+      } else {
+        showFileToast("复制文件名失败", "error");
+      }
+    },
+    [showFileToast]
+  );
+
   const safeEntityWallpaperUrl = useMemo(
     () => sanitizeRasterImageDataUrl(entityWallpaperDataUrl),
     [entityWallpaperDataUrl]
@@ -2048,6 +2464,10 @@ export function ChatView({
                   setLightboxState({ images: imgs, initialIndex: idx })
                 }
                 onJumpToEntity={onJumpToEntity}
+                onOpenFile={(file) => void handleOpenFileInApp(file)}
+                onOpenFileMenu={(file) => setActiveFileMenu(file)}
+                cachedFileKeys={cachedFileKeys}
+                fileProgressByKey={fileProgressByKey}
               />
             );
           })
@@ -3043,6 +3463,60 @@ export function ChatView({
           )}
         </div>
       </div>
+
+      {/* Subtle auto-dismissing file action toast */}
+      {fileToast && (
+        <div
+          key={fileToast.id}
+          role="status"
+          aria-live="polite"
+          className="anim-pop pointer-events-none fixed left-1/2 -translate-x-1/2 z-[85] max-w-[min(90vw,380px)] px-3.5 py-2 rounded-full glass-header-pill shadow-lg text-[12px] font-medium flex items-center gap-2"
+          style={{
+            bottom: previewFile
+              ? "calc(24px + var(--safe-bottom))"
+              : "calc(var(--composer-h, 104px) + 16px)",
+            color:
+              fileToast.tone === "error"
+                ? "var(--danger)"
+                : fileToast.tone === "success"
+                  ? "var(--ok)"
+                  : "var(--text-primary)",
+          }}
+        >
+          {fileToast.tone === "success" && <Check className="w-3.5 h-3.5 shrink-0" />}
+          <span className="truncate">{fileToast.text}</span>
+        </div>
+      )}
+
+      {/* Full-Screen In-App File Preview Modal (Desktop / Web / legacy Android fallback) */}
+      {previewFile && (
+        <FileAttachmentModal
+          file={previewFile}
+          hasOverlayAbove={Boolean(activeFileMenu)}
+          busyAction={fileActionBusy}
+          onClose={handleClosePreviewFile}
+          onOpenExternal={(file) => void handleOpenFileExternal(file)}
+          onSaveToDevice={(file) => void handleSaveFileToDevice(file)}
+          onOpenMenu={handleOpenFileMenuFromPreview}
+          onNotify={showFileToast}
+        />
+      )}
+
+      {/* QQ-Style File Attachment Action Sheet */}
+      {activeFileMenu && (
+        <FileActionSheet
+          file={activeFileMenu}
+          isCached={Boolean(cachedFileKeys[activeFileMenu.key])}
+          inPreviewModal={Boolean(previewFile)}
+          busyAction={fileActionBusy}
+          onClose={handleCloseFileMenu}
+          onOpenInApp={(file) => void handleOpenFileInApp(file)}
+          onOpenExternal={(file) => void handleOpenFileExternal(file)}
+          onSaveToDevice={(file) => void handleSaveFileToDevice(file)}
+          onShareOrReveal={(file) => void handleShareOrRevealFile(file)}
+          onCopyFileName={(file) => void handleCopyFileName(file)}
+        />
+      )}
 
       {/* Interactive Circular Avatar Cropper Modal (locked to targetEntityId at open time) */}
       {pendingAvatarCrop && (

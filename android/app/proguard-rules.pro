@@ -7,6 +7,7 @@
 -keep class com.limelight.LimeLog { *; }
 -keep class com.limelight.BuildConfig { *; }
 -keep class io.github.jurybu.catlink.remote.** { *; }
+-keep class io.github.jurybu.catlink.files.** { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -dontwarn okhttp3.**
 -dontwarn okio.**

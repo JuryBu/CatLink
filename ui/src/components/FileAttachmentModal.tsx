@@ -1,0 +1,1015 @@
+import {
+  AlertCircle,
+  Archive,
+  ArrowLeft,
+  Box,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  Loader2,
+  MoreHorizontal,
+  RefreshCw,
+  WrapText,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { copyTextToClipboard, detectPlatform, registerCatLinkBackHandler } from "../api/platform";
+import {
+  classifyFileAttachment,
+  type FileAttachmentClassification,
+  type FileAttachmentDescriptor,
+} from "../utils/fileAttachment";
+import { formatBytes } from "../utils/themeSchedule";
+import { MarkdownMessage } from "./MarkdownMessage";
+
+export interface FileAttachmentModalProps {
+  file: FileAttachmentDescriptor | null;
+  hasOverlayAbove?: boolean;
+  busyAction?: string | null;
+  onClose: () => void;
+  onOpenExternal: (file: FileAttachmentDescriptor) => void;
+  onSaveToDevice: (file: FileAttachmentDescriptor) => void;
+  onOpenMenu: (file: FileAttachmentDescriptor) => void;
+  onNotify?: (message: string, tone?: "info" | "success" | "error") => void;
+}
+
+const MAX_HTML_MODAL_BYTES = 25 * 1024 * 1024;
+const MAX_TEXT_PREVIEW_BYTES = 4 * 1024 * 1024;
+const MAX_PDF_MODAL_BYTES = 64 * 1024 * 1024;
+const MAX_LINE_NUMBER_LINES = 4000;
+const MAX_LINE_NUMBER_CHARS = 512 * 1024;
+
+type PreviewState =
+  | { status: "idle" }
+  | { status: "loading"; percent: number; loadedBytes: number; totalBytes: number }
+  | { status: "html"; blobUrl: string; loadedBytes: number }
+  | { status: "html_too_large"; bytes: number }
+  | { status: "markdown"; text: string; truncated: boolean }
+  | { status: "code"; text: string; truncated: boolean }
+  | { status: "pdf"; blobUrl: string; loadedBytes: number }
+  | { status: "android_pdf_fallback" }
+  | { status: "unsupported" }
+  | { status: "error"; message: string };
+
+async function readResponseWithProgress(
+  resp: Response,
+  maxBytes: number,
+  allowTruncate: boolean,
+  onProgress: (loadedBytes: number, totalBytes: number, percent: number) => void
+): Promise<{ chunks: Uint8Array[]; totalBytes: number; exceeded: boolean }> {
+  const headerLen = Number(resp.headers.get("content-length") || 0);
+  const expectedTotal = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : 0;
+
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      if (allowTruncate) {
+        return {
+          chunks: [new Uint8Array(buf.slice(0, maxBytes))],
+          totalBytes: buf.byteLength,
+          exceeded: true,
+        };
+      }
+      return { chunks: [], totalBytes: buf.byteLength, exceeded: true };
+    }
+    onProgress(buf.byteLength, buf.byteLength, 100);
+    return { chunks: [new Uint8Array(buf)], totalBytes: buf.byteLength, exceeded: false };
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  let lastEmitMs = 0;
+  let exceeded = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      if (loaded + value.byteLength > maxBytes) {
+        exceeded = true;
+        if (allowTruncate) {
+          const remain = maxBytes - loaded;
+          if (remain > 0) {
+            chunks.push(value.slice(0, remain));
+            loaded += remain;
+          }
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel error
+          }
+          break;
+        }
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancel error
+        }
+        return {
+          chunks: [],
+          totalBytes: Math.max(expectedTotal, loaded + value.byteLength),
+          exceeded: true,
+        };
+      }
+
+      chunks.push(value);
+      loaded += value.byteLength;
+      const now = Date.now();
+      if (now - lastEmitMs >= 100) {
+        lastEmitMs = now;
+        const pct =
+          expectedTotal > 0
+            ? Math.min(99, Math.max(2, Math.round((loaded * 100) / expectedTotal)))
+            : Math.min(92, Math.max(6, Math.round(loaded / (128 * 1024))));
+        onProgress(loaded, expectedTotal, pct);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore lock release error
+    }
+  }
+
+  onProgress(loaded, expectedTotal || loaded, 100);
+  return { chunks, totalBytes: loaded, exceeded };
+}
+
+function renderLargeIcon(cls: FileAttachmentClassification): JSX.Element {
+  switch (cls.kind) {
+    case "html":
+      return <span className="font-mono font-extrabold text-[22px]">&lt;/&gt;</span>;
+    case "markdown":
+      return <span className="font-mono font-extrabold text-[20px]">MD</span>;
+    case "pdf":
+      return <span className="font-mono font-extrabold text-[19px]">PDF</span>;
+    case "word":
+      return <span className="font-sans font-extrabold text-[28px] leading-none">W</span>;
+    case "excel":
+      return <span className="font-sans font-extrabold text-[28px] leading-none">X</span>;
+    case "ppt":
+      return <span className="font-sans font-extrabold text-[28px] leading-none">P</span>;
+    case "code":
+      return <FileCode2 className="w-8 h-8" />;
+    case "archive":
+      return <Archive className="w-8 h-8" />;
+    case "model3d":
+      return <Box className="w-8 h-8" />;
+    default:
+      return <FileText className="w-8 h-8" />;
+  }
+}
+
+export function FileAttachmentModal({
+  file,
+  hasOverlayAbove = false,
+  busyAction = null,
+  onClose,
+  onOpenExternal,
+  onSaveToDevice,
+  onOpenMenu,
+  onNotify,
+}: FileAttachmentModalProps): JSX.Element | null {
+  const [preview, setPreview] = useState<PreviewState>({ status: "idle" });
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [wordWrap, setWordWrap] = useState(false);
+  const [copiedFullText, setCopiedFullText] = useState(false);
+
+  const activeBlobUrlRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const revokeActiveBlobUrl = useCallback(() => {
+    if (activeBlobUrlRef.current) {
+      URL.revokeObjectURL(activeBlobUrlRef.current);
+      activeBlobUrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      revokeActiveBlobUrl();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, [revokeActiveBlobUrl]);
+
+  // Escape & Android back button handling via ordered back stack (priority 10 < ActionSheet 20)
+  useEffect(() => {
+    if (!file || hasOverlayAbove) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      onCloseRef.current();
+      return true;
+    }, 10);
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+    };
+  }, [file, hasOverlayAbove]);
+
+  const cls = useMemo(
+    () => (file ? classifyFileAttachment(file.name, file.mime) : null),
+    [file]
+  );
+
+  // Fetch and prepare preview content for html / markdown / pdf / code
+  useEffect(() => {
+    revokeActiveBlobUrl();
+    setCopiedFullText(false);
+
+    if (!file || !cls) {
+      setPreview({ status: "idle" });
+      return;
+    }
+
+    const targetUrl = (file.rawUrl || file.url || "").trim();
+    if (!cls.canPreviewInWebModal) {
+      setPreview({ status: "unsupported" });
+      return;
+    }
+
+    if (!targetUrl) {
+      setPreview({ status: "error", message: "当前未获取到有效的文件下载地址，请先检查网关连接" });
+      return;
+    }
+
+    if (cls.kind === "html" && file.bytes > MAX_HTML_MODAL_BYTES) {
+      setPreview({ status: "html_too_large", bytes: file.bytes });
+      return;
+    }
+
+    if (cls.kind === "pdf" && detectPlatform() === "android") {
+      // Android System WebView lacks built-in PDF plugin; avoid blank black iframe on legacy APK fallback
+      setPreview({ status: "android_pdf_fallback" });
+      return;
+    }
+
+    if (cls.kind === "pdf" && file.bytes > MAX_PDF_MODAL_BYTES) {
+      setPreview({
+        status: "error",
+        message: `该 PDF 文件较大（${formatBytes(file.bytes)}），建议使用系统默认 PDF 阅读器直接打开`,
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    setPreview({
+      status: "loading",
+      percent: 4,
+      loadedBytes: 0,
+      totalBytes: file.bytes > 0 ? file.bytes : 0,
+    });
+
+    void (async () => {
+      try {
+        const resp = await fetch(targetUrl, { signal: controller.signal });
+        if (cancelled) return;
+        if (!resp.ok) {
+          const hint =
+            resp.status === 410
+              ? "该文件已超过缓存保留周期或已被清理"
+              : resp.status === 401
+                ? "访问认证已过期，请刷新会话后重试"
+                : `文件拉取失败 (HTTP ${resp.status})`;
+          setPreview({ status: "error", message: hint });
+          return;
+        }
+
+        const updateProgress = (loadedBytes: number, totalBytes: number, percent: number) => {
+          if (!cancelled) {
+            setPreview({ status: "loading", percent, loadedBytes, totalBytes });
+          }
+        };
+
+        if (cls.kind === "html") {
+          const { chunks, totalBytes, exceeded } = await readResponseWithProgress(
+            resp,
+            MAX_HTML_MODAL_BYTES,
+            false,
+            updateProgress
+          );
+          if (cancelled) return;
+          if (exceeded) {
+            setPreview({ status: "html_too_large", bytes: totalBytes || file.bytes });
+            return;
+          }
+          // Use isolated blob: URL instead of srcDoc string to avoid 100-200MB UTF-16 DOM inflation
+          const htmlBlob = new Blob(chunks as BlobPart[], { type: "text/html;charset=utf-8" });
+          const blobUrl = URL.createObjectURL(htmlBlob);
+          if (cancelled) {
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
+          activeBlobUrlRef.current = blobUrl;
+          setPreview({ status: "html", blobUrl, loadedBytes: htmlBlob.size });
+          return;
+        }
+
+        if (cls.kind === "pdf") {
+          const { chunks, totalBytes, exceeded } = await readResponseWithProgress(
+            resp,
+            MAX_PDF_MODAL_BYTES,
+            false,
+            updateProgress
+          );
+          if (cancelled) return;
+          if (exceeded) {
+            setPreview({
+              status: "error",
+              message: `该 PDF 文件超过应用内预览上限（${formatBytes(totalBytes)}），请点击右上角用系统默认应用打开`,
+            });
+            return;
+          }
+          const pdfBlob = new Blob(chunks as BlobPart[], { type: "application/pdf" });
+          const blobUrl = URL.createObjectURL(pdfBlob);
+          if (cancelled) {
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
+          activeBlobUrlRef.current = blobUrl;
+          setPreview({ status: "pdf", blobUrl, loadedBytes: pdfBlob.size });
+          return;
+        }
+
+        // markdown or code
+        const { chunks, exceeded } = await readResponseWithProgress(
+          resp,
+          MAX_TEXT_PREVIEW_BYTES,
+          true,
+          updateProgress
+        );
+        if (cancelled) return;
+        const textBlob = new Blob(chunks as BlobPart[], { type: "text/plain;charset=utf-8" });
+        const text = await textBlob.text();
+        if (cancelled) return;
+        if (cls.kind === "markdown") {
+          setPreview({ status: "markdown", text, truncated: exceeded });
+        } else {
+          setPreview({ status: "code", text, truncated: exceeded });
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setPreview({
+          status: "error",
+          message: err instanceof Error ? err.message : "加载文件内容时发生网络异常",
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      revokeActiveBlobUrl();
+    };
+  }, [cls, file, reloadNonce, revokeActiveBlobUrl]);
+
+  const handleCopyText = useCallback(
+    async (text: string, label = "已复制全文") => {
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        setCopiedFullText(true);
+        onNotify?.(label, "success");
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedFullText(false);
+          copyTimerRef.current = null;
+        }, 1800);
+      } else {
+        onNotify?.("复制失败，请手动选中复制", "error");
+      }
+    },
+    [onNotify]
+  );
+
+  const codeLines = useMemo(() => {
+    if (preview.status !== "code") return null;
+    const normalized = preview.text.replace(/\r\n/g, "\n");
+    const split = normalized.split("\n");
+    return split;
+  }, [preview]);
+
+  if (!file || !cls) return null;
+
+  const platform = detectPlatform();
+  const externalBtnLabel =
+    cls.kind === "html"
+      ? platform === "web"
+        ? "新标签打开"
+        : "浏览器打开"
+      : cls.kind === "word" || cls.kind === "excel" || cls.kind === "ppt"
+        ? "默认应用打开"
+        : platform === "web"
+          ? "新标签打开"
+          : "默认应用打开";
+
+  const cardPrimaryOpenLabel =
+    cls.kind === "word" || cls.kind === "excel" || cls.kind === "ppt"
+      ? "用系统默认应用（WPS / Office）打开"
+      : cls.kind === "html"
+        ? "用系统浏览器全速打开"
+        : "用系统默认应用打开";
+
+  const unsupportedHint =
+    cls.kind === "word" || cls.kind === "excel" || cls.kind === "ppt"
+      ? "桌面与网页端暂不直接编辑 Office 排版，建议使用本机 WPS / Microsoft Office 打开以获得完整表格、图表与批注体验。"
+      : cls.kind === "model3d"
+        ? "三维模型文件建议使用系统 3D 查看器、Blender 或专业建模工具打开查看细节。"
+        : cls.kind === "archive"
+          ? "压缩包文件建议保存到下载目录后使用系统解压工具查看内部内容。"
+          : "该格式暂不支持应用内直接预览，可使用系统默认应用打开或保存到本地。";
+
+  return (
+    <div
+      className="fixed inset-0 z-[65] flex flex-col overflow-hidden"
+      style={{
+        background: "rgb(var(--dim-color))",
+        color: "var(--text-primary)",
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`文件预览：${file.name}`}
+    >
+      {/* Top Bar */}
+      <header
+        className="shrink-0 w-full px-2.5 sm:px-4 pb-2.5 flex items-center justify-between gap-2 z-20 box-border"
+        style={{
+          paddingTop: "calc(10px + var(--safe-top))",
+          background: "rgba(var(--surface-elevated-rgb), 0.94)",
+          backdropFilter: "blur(20px) saturate(1.4)",
+          WebkitBackdropFilter: "blur(20px) saturate(1.4)",
+          borderBottom: "1px solid var(--border-subtle)",
+        }}
+      >
+        {/* Left: Back / Close */}
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭文件预览"
+            title="关闭 (Esc)"
+            className="spring-btn w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-black/8"
+            style={{
+              background: "rgba(var(--surface-muted-rgb), 0.72)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <ArrowLeft className="w-4 h-4 sm:hidden" />
+            <X className="w-4 h-4 hidden sm:block" />
+          </button>
+
+          <span
+            className="hidden sm:inline-flex items-center justify-center px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold shrink-0"
+            style={{
+              background: cls.bg,
+              color: cls.color,
+              border: `1px solid ${cls.border}`,
+            }}
+          >
+            {cls.shortBadge}
+          </span>
+
+          <div className="min-w-0 flex-1">
+            <div className="text-[13.5px] font-semibold truncate" title={file.name}>
+              {file.name}
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] opacity-75 truncate">
+              <span>{cls.label}</span>
+              {file.bytes > 0 && (
+                <>
+                  <span>·</span>
+                  <span className="tabular-nums">{formatBytes(file.bytes)}</span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: External open, Save, More */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={Boolean(busyAction)}
+            onClick={() => onOpenExternal(file)}
+            title={cardPrimaryOpenLabel}
+            className="spring-btn h-8 px-2.5 sm:px-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            style={{
+              background: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {busyAction === "external" ? (
+              <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+            ) : (
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="hidden sm:inline">
+              {busyAction === "external" ? "准备中..." : externalBtnLabel}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(busyAction)}
+            onClick={() => onSaveToDevice(file)}
+            title="保存到下载目录"
+            className="spring-btn h-8 px-2.5 sm:px-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            style={{
+              background: "rgba(var(--surface-muted-rgb), 0.85)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {busyAction === "save" ? (
+              <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="hidden sm:inline">
+              {busyAction === "save" ? "保存中..." : "保存"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenMenu(file)}
+            aria-label="更多文件操作"
+            title="更多操作"
+            className="spring-btn w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
+            style={{
+              background: "rgba(var(--surface-muted-rgb), 0.85)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Preview Stage */}
+      <div
+        className="relative flex-1 min-h-0 w-full overflow-hidden flex flex-col"
+        style={{ paddingBottom: "var(--safe-bottom)" }}
+      >
+        {preview.status === "loading" && (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
+            <div
+              className="w-16 h-16 rounded-3xl flex items-center justify-center shadow-sm"
+              style={{
+                background: cls.bg,
+                color: cls.color,
+                border: `1px solid ${cls.border}`,
+              }}
+            >
+              <Loader2 className="w-7 h-7 animate-spin" />
+            </div>
+            <div className="space-y-1.5 w-full max-w-[300px]">
+              <div className="text-[13.5px] font-semibold">
+                正在加载 {cls.label} 预览...
+              </div>
+              <div className="h-2 rounded-full bg-black/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-200"
+                  style={{
+                    width: `${Math.min(100, Math.max(4, preview.percent))}%`,
+                    background: "linear-gradient(90deg, var(--accent) 0%, #38bdf8 100%)",
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] opacity-75 tabular-nums">
+                <span>{preview.percent}%</span>
+                <span>
+                  {preview.loadedBytes > 0
+                    ? preview.totalBytes > 0
+                      ? `${formatBytes(preview.loadedBytes)} / ${formatBytes(preview.totalBytes)}`
+                      : formatBytes(preview.loadedBytes)
+                    : "连接通道中..."}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "html" && (
+          <iframe
+            title={file.name}
+            src={preview.blobUrl}
+            sandbox="allow-scripts allow-pointer-lock allow-downloads"
+            className="w-full h-full flex-1 border-0 bg-white"
+          />
+        )}
+
+        {preview.status === "html_too_large" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[26px] p-6 sm:p-8 max-w-[460px] w-full text-center space-y-4">
+              <div
+                className="w-16 h-16 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                style={{
+                  background: cls.bg,
+                  color: cls.color,
+                  border: `1px solid ${cls.border}`,
+                }}
+              >
+                {renderLargeIcon(cls)}
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-[15.5px] font-bold break-all">{file.name}</h2>
+                <div className="text-[12px] opacity-75 tabular-nums">
+                  {cls.label} · {formatBytes(preview.bytes)}
+                </div>
+                <p
+                  className="text-[12.5px] leading-relaxed pt-1 m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  该交互网页体积超过 25 MB，为避免内置视图内存占用过高或卡顿，推荐一键使用系统浏览器全速打开。
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onOpenExternal(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  {busyAction === "external" ? (
+                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  ) : (
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{busyAction === "external" ? "正在拉取文件..." : "立即用系统浏览器打开"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onSaveToDevice(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[12.5px] font-medium flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.8)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {busyAction === "save" ? (
+                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{busyAction === "save" ? "正在保存..." : "保存到下载目录"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "markdown" && (
+          <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5">
+            <div className="max-w-3xl mx-auto space-y-3">
+              <div
+                className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl text-[11.5px] flex-wrap"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.82)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Markdown 排版预览
+                  {preview.truncated ? "（文件超过 4 MB，已展示前段内容）" : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(preview.text, "已复制 Markdown 全文")}
+                  className="spring-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer"
+                  style={{
+                    background: "var(--accent-soft)",
+                    color: "var(--accent-strong)",
+                  }}
+                >
+                  {copiedFullText ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedFullText ? "已复制" : "复制全文"}</span>
+                </button>
+              </div>
+
+              <div
+                className="glass-panel rounded-[22px] p-5 sm:p-7 text-[14px] leading-relaxed"
+                style={{ background: "rgba(var(--surface-elevated-rgb), 0.90)" }}
+              >
+                <MarkdownMessage content={preview.text} />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "android_pdf_fallback" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[26px] p-6 sm:p-8 max-w-[440px] w-full text-center space-y-4">
+              <div
+                className="w-16 h-16 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                style={{
+                  background: cls.bg,
+                  color: cls.color,
+                  border: `1px solid ${cls.border}`,
+                }}
+              >
+                {renderLargeIcon(cls)}
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-[15.5px] font-bold break-all">{file.name}</h2>
+                <p
+                  className="text-[12.5px] leading-relaxed m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  当前客户端内核不支持网页视图内嵌 PDF，请使用本机阅读器（WPS / PDF 阅读器）打开，或升级到最新完整安装包以体验原生内置 PDF 翻页预览。
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onOpenExternal(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <ExternalLink className="w-4 h-4 shrink-0" />
+                  <span>使用其他应用打开</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onSaveToDevice(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[12.5px] font-medium flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.8)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>保存到手机下载目录</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "pdf" && (
+          <iframe
+            title={file.name}
+            src={preview.blobUrl}
+            className="w-full h-full flex-1 border-0 bg-neutral-900"
+          />
+        )}
+
+        {preview.status === "code" && (
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div
+              className="shrink-0 px-3 sm:px-5 py-2 flex items-center justify-between gap-2 flex-wrap text-[11.5px]"
+              style={{
+                background: "rgba(var(--surface-elevated-rgb), 0.84)",
+                borderBottom: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className="px-2 py-0.5 rounded-md font-mono font-semibold"
+                  style={{ background: cls.bg, color: cls.color }}
+                >
+                  {cls.ext ? `.${cls.ext}` : "TEXT"}
+                </span>
+                <span className="opacity-75 tabular-nums">
+                  {codeLines ? `${codeLines.length} 行` : ""}
+                </span>
+                {preview.truncated && (
+                  <span style={{ color: "var(--warn)" }}>
+                    已截取前 4 MB，完整查看请用外部应用打开
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setWordWrap((v) => !v)}
+                  className="spring-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full cursor-pointer font-medium"
+                  style={{
+                    background: wordWrap
+                      ? "var(--accent-soft)"
+                      : "rgba(var(--surface-muted-rgb), 0.72)",
+                    color: wordWrap ? "var(--accent-strong)" : "var(--text-secondary)",
+                  }}
+                >
+                  <WrapText className="w-3.5 h-3.5" />
+                  <span>{wordWrap ? "自动换行：开" : "自动换行：关"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(preview.text, "已复制文件全部内容")}
+                  className="spring-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full cursor-pointer font-medium"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--accent-text)",
+                  }}
+                >
+                  {copiedFullText ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedFullText ? "已复制全文" : "复制全文"}</span>
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="flex-1 min-h-0 overflow-auto p-3 sm:p-5 selectable-text"
+              style={{
+                background: "rgba(12, 18, 30, 0.94)",
+                color: "#e6f1ff",
+              }}
+            >
+              {codeLines &&
+              codeLines.length <= MAX_LINE_NUMBER_LINES &&
+              preview.text.length <= MAX_LINE_NUMBER_CHARS ? (
+                <pre
+                  className={`m-0 font-mono text-[12.5px] leading-relaxed ${
+                    wordWrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                  }`}
+                >
+                  {codeLines.map((line, i) => (
+                    <div key={i} className="flex items-start gap-3">
+                      <span
+                        className="select-none shrink-0 text-right opacity-40 tabular-nums"
+                        style={{ minWidth: `${Math.max(2, String(codeLines.length).length)}ch` }}
+                      >
+                        {i + 1}
+                      </span>
+                      <span className="flex-1 min-w-0">{line || " "}</span>
+                    </div>
+                  ))}
+                </pre>
+              ) : (
+                <pre
+                  className={`m-0 font-mono text-[12.5px] leading-relaxed ${
+                    wordWrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                  }`}
+                >
+                  <code>{preview.text}</code>
+                </pre>
+              )}
+            </div>
+          </div>
+        )}
+
+        {preview.status === "unsupported" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[28px] p-6 sm:p-8 max-w-[460px] w-full text-center space-y-5 shadow-2xl">
+              <div
+                className="w-20 h-20 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                style={{
+                  background: cls.bg,
+                  color: cls.color,
+                  border: `1px solid ${cls.border}`,
+                }}
+              >
+                {renderLargeIcon(cls)}
+              </div>
+
+              <div className="space-y-1.5">
+                <h2 className="text-[16px] font-bold leading-snug break-all">{file.name}</h2>
+                <div className="flex items-center justify-center gap-2 text-[12px]">
+                  <span
+                    className="px-2 py-0.5 rounded-full font-semibold"
+                    style={{ background: cls.bg, color: cls.color }}
+                  >
+                    {cls.label}
+                  </span>
+                  {file.bytes > 0 && (
+                    <span className="opacity-75 tabular-nums">{formatBytes(file.bytes)}</span>
+                  )}
+                </div>
+                <p
+                  className="text-[12.5px] leading-relaxed pt-1.5 m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {unsupportedHint}
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onOpenExternal(file)}
+                  className="spring-btn w-full py-3 px-4 rounded-2xl text-[13.5px] font-semibold flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <ExternalLink className="w-4 h-4 shrink-0" />
+                  <span>{cardPrimaryOpenLabel}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onSaveToDevice(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-medium flex items-center justify-center gap-2 cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.85)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>保存到下载目录</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(file.name, "已复制文件名")}
+                  className="spring-btn w-full py-2 px-4 rounded-2xl text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer opacity-80 hover:opacity-100"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                  <span>复制文件名</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "error" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[26px] p-6 max-w-[420px] w-full text-center space-y-4">
+              <div
+                className="w-14 h-14 mx-auto rounded-2xl flex items-center justify-center"
+                style={{
+                  background: "rgba(229, 72, 77, 0.14)",
+                  color: "var(--danger)",
+                }}
+              >
+                <AlertCircle className="w-7 h-7" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-[14.5px] font-semibold">预览加载未完成</div>
+                <div
+                  className="text-[12.5px] leading-relaxed break-words"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {preview.message}
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                  className="spring-btn w-full sm:w-auto px-4 py-2 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>重新加载</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenExternal(file)}
+                  className="spring-btn w-full sm:w-auto px-4 py-2 rounded-full text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.85)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>用外部应用打开</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
