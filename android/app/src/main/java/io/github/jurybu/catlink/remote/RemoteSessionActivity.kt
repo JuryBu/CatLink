@@ -1175,7 +1175,7 @@ class RemoteSessionActivity : ComponentActivity() {
                     override fun onError(message: String, fatal: Boolean) {
                         if (fatal &&
                             resolved.effectiveTransport == RemoteSessionConfig.TransportKind.LAN &&
-                            !newEngine.isConnected() &&
+                            engine?.isConnected() != true &&
                             isLanReachabilityError(message) &&
                             lanAutoFallbackAttempted.compareAndSet(false, true)
                         ) {
