@@ -1,5 +1,5 @@
 {
   "min_android_version_code": 21,
-  "min_desktop_version": "0.5.0",
+  "min_desktop_version": "0.5.1",
   "note": "Bump min_android_version_code only when Android Kotlin/manifest native code changes require a full APK install; keep unchanged for pure UI/frontend releases so mobile clients can hot-update via the ~280KB web bundle."
 }

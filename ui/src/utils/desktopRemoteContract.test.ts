@@ -77,6 +77,7 @@ test("all frontend desktop_remote_* commands are registered in lib.rs generate_h
     "desktop_remote_focus_main",
     "desktop_remote_set_toolbar_pinned",
     "desktop_remote_set_toolbar_expanded",
+    "desktop_remote_notify_clipboard",
   ];
   for (const cmd of requiredCommands) {
     assert.ok(allFrontendCmds.has(cmd), `frontend must invoke ${cmd}`);
@@ -137,6 +138,23 @@ test("RemoteToolbarOverlay uses atomic desktop_remote_toolbar_disconnect and phy
   assert.ok(overlayTsx.includes("HOVER_EXPAND_DEBOUNCE_MS"));
 });
 
+function extractRustFnBody(source: string, fnSignaturePrefix: string): string {
+  const startIdx = source.indexOf(fnSignaturePrefix);
+  assert.ok(startIdx >= 0, `expected function "${fnSignaturePrefix}"`);
+  const braceStart = source.indexOf("{", startIdx);
+  assert.ok(braceStart >= 0, `expected opening brace for "${fnSignaturePrefix}"`);
+  let depth = 0;
+  for (let i = braceStart; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(startIdx, i + 1);
+    }
+  }
+  assert.fail(`unclosed brace for "${fnSignaturePrefix}"`);
+}
+
 test("window_chrome.rs enforces anti-white-flash builder config, non-focus-stealing drag, and borderless fullscreen normalization", () => {
   const chromeRs = readRepoFile("src-tauri/src/desktop_remote/window_chrome.rs");
   const launcherRs = readRepoFile("src-tauri/src/desktop_remote/launcher.rs");
@@ -167,25 +185,79 @@ test("window_chrome.rs enforces anti-white-flash builder config, non-focus-steal
   );
 
   // Neither move_window nor drag_tick may call return_focus_to_moonlight_if_toolbar_focused mid-drag
-  const moveWindowMatch = chromeRs.match(/pub fn move_window[\s\S]*?\n    \}\n\n    \/\/\/ Starts/);
-  assert.ok(moveWindowMatch, "window_chrome.rs must define move_window");
+  const moveWindowBody = extractRustFnBody(chromeRs, "pub fn move_window");
   assert.ok(
-    !moveWindowMatch[0].includes("return_focus_to_moonlight_if_toolbar_focused"),
+    !moveWindowBody.includes("return_focus_to_moonlight_if_toolbar_focused"),
     "move_window must not steal/bounce foreground focus mid-drag"
   );
 
-  const dragTickMatch = chromeRs.match(/pub fn drag_tick[\s\S]*?\n    \}\n\n    \/\/\/ Finishes/);
-  assert.ok(dragTickMatch, "window_chrome.rs must define drag_tick");
+  const dragTickBody = extractRustFnBody(chromeRs, "pub fn drag_tick");
   assert.ok(
-    !dragTickMatch[0].includes("return_focus_to_moonlight_if_toolbar_focused"),
+    !dragTickBody.includes("return_focus_to_moonlight_if_toolbar_focused"),
     "drag_tick must not call SetForegroundWindow / focus return mid-drag"
   );
 
-  // Exclusive fullscreen must normalize to borderless
-  const normModeMatch = launcherRs.match(/pub fn normalize_window_mode[\s\S]*?\n\}/);
-  assert.ok(normModeMatch, "launcher.rs must define normalize_window_mode");
+  // Cross-thread deadlock guard (R1 B-P0-1): toolbar hide & position must be async
+  const hideToolbarBody = extractRustFnBody(chromeRs, "pub fn hide_toolbar");
   assert.ok(
-    normModeMatch[0].includes('"fullscreen" | "borderless" => "borderless"'),
+    hideToolbarBody.includes("ShowWindowAsync"),
+    "hide_toolbar must use ShowWindowAsync to avoid cross-thread UI deadlock"
+  );
+  const posToolbarBody = extractRustFnBody(chromeRs, "pub fn position_toolbar_noactivate");
+  assert.ok(
+    posToolbarBody.includes("SWP_ASYNCWINDOWPOS"),
+    "position_toolbar_noactivate must pass SWP_ASYNCWINDOWPOS"
+  );
+
+  // Exclusive fullscreen must normalize to borderless
+  const normModeBody = extractRustFnBody(launcherRs, "pub fn normalize_window_mode");
+  assert.ok(
+    normModeBody.includes('"fullscreen" | "borderless" => "borderless"'),
     "normalize_window_mode must map fullscreen to borderless"
   );
+});
+
+test("v0.5.1 desktop remote wires 8-edge transparent resize handles, bidirectional image/text clipboard sync, and native 30s heartbeat", () => {
+  const modRs = readRepoFile("src-tauri/src/desktop_remote/mod.rs");
+  const chromeRs = readRepoFile("src-tauri/src/desktop_remote/window_chrome.rs");
+  const resizeRs = readRepoFile("src-tauri/src/desktop_remote/resize_handles.rs");
+  const clipRs = readRepoFile("src-tauri/src/desktop_remote/clipboard_sync.rs");
+  const launcherRs = readRepoFile("src-tauri/src/desktop_remote/launcher.rs");
+  const appTsx = readRepoFile("ui/src/App.tsx");
+
+  // Module declarations
+  assert.ok(modRs.includes("mod resize_handles;"), "mod.rs must declare resize_handles");
+  assert.ok(modRs.includes("mod clipboard_sync;"), "mod.rs must declare clipboard_sync");
+
+  // 8-edge transparent Win32 resize handles wired into window_chrome lifecycle with deadlock-free shutdown
+  assert.ok(resizeRs.includes("LWA_ALPHA"), "resize_handles.rs must set alpha=1 layered window hit zone");
+  assert.ok(resizeRs.includes("WS_EX_NOACTIVATE"), "resize_handles.rs must be non-activating");
+  assert.ok(resizeRs.includes("compute_top_handle_pill_exclusion"), "resize_handles.rs must carve top capsule exclusion");
+  assert.ok(resizeRs.includes("compute_scaled_min_size"), "resize_handles.rs must scale min width by DPI");
+  const shutdownBody = extractRustFnBody(resizeRs, "fn perform_shutdown_on_thread");
+  assert.ok(
+    !shutdownBody.includes("finish_active_drag("),
+    "perform_shutdown_on_thread must not invoke full finish_active_drag (prevents cross-thread join deadlock)"
+  );
+  assert.ok(chromeRs.includes("ResizeHandlesController::spawn"), "window_chrome.rs must spawn ResizeHandlesController");
+  assert.ok(chromeRs.includes("ctrl.shutdown()"), "window_chrome.rs must deterministically shutdown resize handles");
+  assert.ok(chromeRs.includes("resolve_tracked_fullscreen_and_maximized"), "window_chrome.rs must distinguish free resize to work area from explicit maximize");
+
+  // Bidirectional text + PNG/DIB clipboard sync contract with Bridge v1.7.7 (6s fallback + 16MP cap + terminal 404/413 guard)
+  assert.ok(clipRs.includes("/api/v1/remote/clipboard/image"), "clipboard_sync.rs must use binary PNG image endpoint");
+  assert.ok(clipRs.includes("catlink_desktop"), "clipboard_sync.rs must tag origin_device_id=catlink_desktop");
+  assert.ok(clipRs.includes("Duration::from_millis(6_000)"), "clipboard_sync.rs fallback poll interval must be widened to 6000ms");
+  assert.ok(clipRs.includes("is_terminal_remote_image_http_status"), "clipboard_sync.rs must guard 404/413 terminal errors from infinite retry");
+  assert.ok(clipRs.includes("is_meaningful_clipboard_text"), "clipboard_sync.rs must filter U+FFFC placeholder text");
+  assert.ok(clipRs.includes("dib_bytes_to_png") && clipRs.includes("png_bytes_to_dib32"), "clipboard_sync.rs must handle pure-Rust DIB/PNG conversion");
+  assert.ok(clipRs.includes("ClipboardLoopGuard"), "clipboard_sync.rs must enforce hash/seq anti-loop guard");
+
+  // Native Rust 30s remote heartbeat + bounded stderr tail capture tied to Moonlight lifecycle & frontend anti-cancel guard
+  assert.ok(launcherRs.includes("spawn_remote_heartbeat_task"), "launcher.rs must spawn native Tokio 30s heartbeat");
+  assert.ok(launcherRs.includes("spawn_clipboard_sync_task"), "launcher.rs must spawn native clipboard sync task");
+  assert.ok(launcherRs.includes("drain_reader_tail_bounded"), "launcher.rs must capture bounded Moonlight stderr tail");
+  assert.ok(launcherRs.includes("/api/v1/remote/signal"), "launcher.rs heartbeat must target /api/v1/remote/signal");
+  assert.ok(appTsx.includes("remote_clipboard"), "App.tsx must forward WS remote_clipboard to desktop_remote_notify_clipboard");
+  assert.ok(appTsx.includes("desktopRemoteRunningRef"), "App.tsx must guard warmup cancel against active desktop remote sessions");
+  assert.ok(appTsx.includes("remoteLaunchingDeviceIdRef"), "App.tsx must scope active remote launch guard to target deviceId");
 });

@@ -58,6 +58,7 @@ import {
   formatHostName,
   formatMachineName,
   getFriendlyDisplayTitle,
+  looksLikeRawConversationId,
 } from "../utils/entityHelpers";
 import {
   estimateLocalStorageFootprintBytes,
@@ -588,9 +589,16 @@ export function RightDrawer({
                       )}
                     </div>
 
-                    <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="font-semibold text-[13.5px] truncate">{resolvedDisplayTitle}</div>
-                      <div className="flex items-center gap-1.5 flex-wrap">
+                      {entity.title?.trim() &&
+                        entity.title.trim() !== resolvedDisplayTitle &&
+                        !looksLikeRawConversationId(entity.title.trim(), entity.conversation_id) && (
+                          <div className="text-[10.5px] opacity-65 truncate" title={entity.title.trim()}>
+                            原对话：{entity.title.trim()}
+                          </div>
+                        )}
+                      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
                         <button
                           type="button"
                           onClick={() => avatarFileInputRef.current?.click()}
@@ -622,7 +630,16 @@ export function RightDrawer({
 
                   {/* Remark Name Input + Save Button */}
                   <div className="space-y-1 min-w-0">
-                    <label className="text-[11px] font-medium opacity-75 block">会话备注名</label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-medium opacity-75">会话备注名</label>
+                      {savedAlias ? (
+                        <span className="text-[10px] opacity-70">已设个人备注</span>
+                      ) : entity.alias?.trim() ? (
+                        <span className="text-[10px] opacity-70 truncate">
+                          当前用共有名「{entity.alias.trim()}」
+                        </span>
+                      ) : null}
+                    </div>
                     <div className="flex items-center gap-1.5 min-w-0 w-full">
                       <input
                         type="text"
@@ -634,7 +651,11 @@ export function RightDrawer({
                             handleSaveAlias();
                           }
                         }}
-                        placeholder="给会话起个顺手的名字..."
+                        placeholder={
+                          entity.alias?.trim()
+                            ? `留空沿用共有名「${entity.alias.trim()}」`
+                            : "给会话起个顺手的名字..."
+                        }
                         className="flex-1 min-w-0 w-0 px-2.5 py-1.5 rounded-xl text-[12px] outline-none selectable-text"
                         style={{
                           background: "rgba(var(--surface-elevated-rgb), 0.72)",
@@ -651,14 +672,6 @@ export function RightDrawer({
                         保存
                       </button>
                     </div>
-                    {entity.title && entity.title !== resolvedDisplayTitle && (
-                      <div
-                        className="text-[10.5px] opacity-60 truncate selectable-text"
-                        title={entity.title}
-                      >
-                        原始名：{entity.title}
-                      </div>
-                    )}
                   </div>
 
                   {/* Metadata Tags */}

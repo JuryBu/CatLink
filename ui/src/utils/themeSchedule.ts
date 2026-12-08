@@ -128,7 +128,9 @@ export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
   for (const st of msg.states) {
     if (
       st.stage > best.stage ||
-      (st.stage === best.stage && (st.ack_seq > best.ack_seq || st.updated_at_ms > best.updated_at_ms))
+      (st.stage === best.stage &&
+        (st.ack_seq > best.ack_seq ||
+          (st.ack_seq === best.ack_seq && st.updated_at_ms > best.updated_at_ms)))
     ) {
       best = st;
     }

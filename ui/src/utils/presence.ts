@@ -52,6 +52,62 @@ function isActivePhase(phase?: EntityPresenceState["phase"]): boolean {
   return phase === "thinking" || phase === "typing" || phase === "queued";
 }
 
+export function isReplyClearedDoneState(st?: Pick<StateTrackEntry, "stage" | "result" | "note"> | null): boolean {
+  return Boolean(st && st.stage === 5 && st.result === "done" && (st.note || "").trim() === "对方已回复");
+}
+
+/**
+ * Returns true when the latest message in the conversation is already a non-owner (agent) reply.
+ */
+export function isLatestMessageFromAgent(
+  messages: CleanMessageView[] | undefined,
+  ownerPeerId: string
+): boolean {
+  if (!messages || messages.length === 0) return false;
+  const last = messages[messages.length - 1];
+  const isOwner = last.origin_kind === "human_owner" || (Boolean(ownerPeerId) && last.from_peer === ownerPeerId);
+  return !isOwner;
+}
+
+function messageMatchesStateId(m: CleanMessageView, msgId: string): boolean {
+  if (m.msg_id === msgId) return true;
+  const meta = m.meta as Record<string, unknown> | undefined;
+  if (!meta) return false;
+  if (typeof meta.core_message_id === "string" && meta.core_message_id === msgId) return true;
+  if (typeof meta.client_msg_id === "string" && meta.client_msg_id === msgId) return true;
+  return false;
+}
+
+/**
+ * Returns true if any non-owner reply message already exists after `msgId` in the conversation
+ * (or if `msgId` is older than the current page and the trailing message is already an agent reply).
+ * Prevents delayed or historical `ack_processing(done)` updates from resurrecting a stale
+ * "对方已阅并处理完成" green banner after the agent has already replied.
+ */
+export function hasAgentReplyAfterMessage(
+  messages: CleanMessageView[] | undefined,
+  msgId: string | undefined,
+  ownerPeerId: string
+): boolean {
+  if (!messages || messages.length === 0 || !msgId) return false;
+  let foundIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messageMatchesStateId(messages[i], msgId)) {
+      foundIdx = i;
+      break;
+    }
+  }
+  if (foundIdx < 0) {
+    return isLatestMessageFromAgent(messages, ownerPeerId);
+  }
+  for (let i = foundIdx + 1; i < messages.length; i += 1) {
+    const m = messages[i];
+    const isOwner = m.origin_kind === "human_owner" || (Boolean(ownerPeerId) && m.from_peer === ownerPeerId);
+    if (!isOwner) return true;
+  }
+  return false;
+}
+
 export function reducePresenceFromStateUpdate(
   cur: EntityPresenceState | undefined,
   st: StateTrackEntry,
@@ -209,46 +265,77 @@ export function reducePresenceFromPresenceUpdate(
 export function mergeMessageWithCachedNote(
   existing: CleanMessageView | undefined,
   incoming: CleanMessageView,
-  cachedCustomNote?: string | null
+  cachedCustomNote?: string | null,
+  cachedDoneNote?: string | null
 ): CleanMessageView {
   const states = Array.isArray(incoming.states) ? [...incoming.states] : [];
-  let bestExistingNote: string | null = isMeaningfulStateNote(cachedCustomNote)
-    ? cachedCustomNote!.trim()
-    : null;
-
-  if (!bestExistingNote && existing?.states) {
-    for (let i = existing.states.length - 1; i >= 0; i -= 1) {
-      const candidate = existing.states[i]?.note;
-      if (isMeaningfulStateNote(candidate)) {
-        bestExistingNote = candidate!.trim();
-        break;
-      }
-    }
-  }
-
   const incomingHasMeaningfulNote = states.some((s) => isMeaningfulStateNote(s.note));
-  if (incomingHasMeaningfulNote || !bestExistingNote || states.length === 0) {
+  if (incomingHasMeaningfulNote || states.length === 0) {
     return incoming;
   }
 
-  // Attach preserved custom note to the highest-stage state entry when it has no meaningful note of its own
+  // Pick the highest-stage state entry
   let bestIdx = 0;
   for (let i = 1; i < states.length; i += 1) {
     const a = states[i];
     const b = states[bestIdx];
     if (
       a.stage > b.stage ||
-      (a.stage === b.stage && (a.ack_seq > b.ack_seq || a.updated_at_ms > b.updated_at_ms))
+      (a.stage === b.stage &&
+        (a.ack_seq > b.ack_seq || (a.ack_seq === b.ack_seq && a.updated_at_ms > b.updated_at_ms)))
     ) {
       bestIdx = i;
     }
   }
   const target = states[bestIdx];
-  if (target && !isMeaningfulStateNote(target.note)) {
-    states[bestIdx] = { ...target, note: bestExistingNote };
-    return { ...incoming, states };
+  if (!target || isMeaningfulStateNote(target.note)) {
+    return incoming;
   }
-  return incoming;
+  // Never overwrite bridge's explicit auto-close marker "对方已回复" with an older note
+  if (target.stage === 5 && target.result === "done" && (target.note || "").trim() === "对方已回复") {
+    return incoming;
+  }
+
+  const isTargetDone = target.stage === 5 && target.result === "done";
+  let bestExistingNote: string | null = null;
+
+  if (isTargetDone) {
+    // Only reuse an explicit terminal `done` note; never leak an in-progress `processing` note onto `done`.
+    if (isMeaningfulStateNote(cachedDoneNote)) {
+      bestExistingNote = cachedDoneNote!.trim();
+    } else if (cachedDoneNote === undefined && isMeaningfulStateNote(cachedCustomNote)) {
+      // Backwards-compatible 3-arg call when caller explicitly supplies a done note
+      bestExistingNote = cachedCustomNote!.trim();
+    }
+    if (!bestExistingNote && existing?.states) {
+      for (let i = existing.states.length - 1; i >= 0; i -= 1) {
+        const s = existing.states[i];
+        if (s?.stage === 5 && s?.result === "done" && isMeaningfulStateNote(s.note)) {
+          bestExistingNote = s.note!.trim();
+          break;
+        }
+      }
+    }
+  } else {
+    if (isMeaningfulStateNote(cachedCustomNote)) {
+      bestExistingNote = cachedCustomNote!.trim();
+    }
+    if (!bestExistingNote && existing?.states) {
+      for (let i = existing.states.length - 1; i >= 0; i -= 1) {
+        const candidate = existing.states[i]?.note;
+        if (isMeaningfulStateNote(candidate)) {
+          bestExistingNote = candidate!.trim();
+          break;
+        }
+      }
+    }
+  }
+
+  if (!bestExistingNote) {
+    return incoming;
+  }
+  states[bestIdx] = { ...target, note: bestExistingNote };
+  return { ...incoming, states };
 }
 
 export interface PersistedDoneBanner {

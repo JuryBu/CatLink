@@ -6,8 +6,10 @@ import {
   DONE_BANNER_IDLE_GUARD_MS,
   deriveTrailingDoneBanner,
   deriveTrailingProcessingNote,
+  hasAgentReplyAfterMessage,
   isConversationActivelyViewed,
   isGenericPresenceText,
+  isReplyClearedDoneState,
   mergeMessageWithCachedNote,
   reducePresenceFromPresenceUpdate,
   reducePresenceFromStateUpdate,
@@ -133,9 +135,9 @@ test("done_no_reply banner survives subsequent idle heartbeat until timeout expi
   assert.equal(autoReplied.phase, "idle");
 });
 
-test("mergeMessageWithCachedNote keeps meaningful custom note when history reloads with 对方已回复", () => {
+test("mergeMessageWithCachedNote keeps meaningful custom note for generic done/processing reloads without clobbering 对方已回复", () => {
   const base = 1_700_000_300_000;
-  const incoming: CleanMessageView = {
+  const incomingGenericDone: CleanMessageView = {
     msg_id: "m-50",
     target_entity: "conv:1",
     from_peer: "P_owner",
@@ -155,13 +157,32 @@ test("mergeMessageWithCachedNote keeps meaningful custom note when history reloa
         stage_name: "PROCESSED",
         ack_seq: 101,
         result: "done",
-        note: "对方已回复",
+        note: "已阅并处理完成",
         updated_at_ms: base + 5000,
       },
     ],
   };
-  const merged = mergeMessageWithCachedNote(undefined, incoming, "已定位草稿丢失根因并修复");
-  assert.equal(merged.states[0].note, "已定位草稿丢失根因并修复");
+  const mergedDone = mergeMessageWithCachedNote(undefined, incomingGenericDone, "已定位草稿丢失根因并修复");
+  assert.equal(mergedDone.states[0].note, "已定位草稿丢失根因并修复");
+
+  const incomingGenericProcessing: CleanMessageView = {
+    ...incomingGenericDone,
+    msg_id: "m-51",
+    states: [
+      {
+        ...incomingGenericDone.states[0],
+        msg_id: "m-51",
+        result: "processing",
+        note: "对方正在处理中...",
+      },
+    ],
+  };
+  const mergedProcessing = mergeMessageWithCachedNote(
+    undefined,
+    incomingGenericProcessing,
+    "正在拉取远端日志核查"
+  );
+  assert.equal(mergedProcessing.states[0].note, "正在拉取远端日志核查");
 });
 
 test("deriveTrailingDoneBanner hydrates persistent done banner only when latest message is owner done without reply", () => {
@@ -417,4 +438,119 @@ test("cross-machine transit text '投递结果确认中...' never locks subseque
   );
   assert.equal(customAck?.text, "收到截图啦，正在检查训练机日志喵");
   assert.equal(customAck?.custom_note, true);
+});
+
+test("auto-reply done ('对方已回复') never gets replaced by cached processing note or resurrects done_no_reply", () => {
+  const base = 1_796_760_000_000;
+  const cachedProcessingNote = "已收到 4 项真机反馈与 3 张截图，正在查根因";
+
+  const incomingAutoClosed: CleanMessageView = {
+    msg_id: "m-reply-1",
+    target_entity: "conv:1",
+    from_peer: "P_owner",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: base,
+    op: "chat",
+    recipients: ["conv:1"],
+    body: "帮我看看这 4 个问题",
+    states: [
+      {
+        msg_id: "m-reply-1",
+        target_entity: "conv:1",
+        from_peer: "bridge",
+        reporter_peer: "bridge",
+        stage: 5,
+        stage_name: "PROCESSED",
+        ack_seq: 12,
+        result: "done",
+        note: "对方已回复",
+        updated_at_ms: base + 10_000,
+      },
+    ],
+  };
+
+  assert.equal(isReplyClearedDoneState(incomingAutoClosed.states![0]), true);
+
+  // mergeMessageWithCachedNote MUST keep "对方已回复" intact so deriveTrailingDoneBanner stays null
+  const merged = mergeMessageWithCachedNote(undefined, incomingAutoClosed, cachedProcessingNote);
+  assert.equal(merged.states?.[0]?.note, "对方已回复");
+  assert.equal(deriveTrailingDoneBanner([merged], "P_owner"), null);
+
+  // Presence reducer MUST clear active typing to idle upon "对方已回复"
+  const cleared = reducePresenceFromStateUpdate(
+    {
+      phase: "typing",
+      text: cachedProcessingNote,
+      updated_at_ms: base + 5_000,
+      last_msg_id: "m-reply-1",
+      custom_note: true,
+    },
+    incomingAutoClosed.states![0],
+    base + 10_000
+  );
+  assert.equal(cleared?.phase, "idle");
+  assert.equal(cleared?.custom_note, false);
+
+  // hasAgentReplyAfterMessage detects an agent reply after an older owner message
+  const agentReply: CleanMessageView = {
+    ...incomingAutoClosed,
+    msg_id: "m-reply-2",
+    from_peer: "agent-1",
+    origin_kind: "agent_peer",
+    created_at_ms: base + 11_000,
+    body: "收到啦，正在查！",
+    states: [],
+  };
+  assert.equal(hasAgentReplyAfterMessage([merged, agentReply], "m-reply-1", "P_owner"), true);
+  assert.equal(hasAgentReplyAfterMessage([merged], "m-reply-1", "P_owner"), false);
+
+  // Also matches core_message_id / client_msg_id and trailing agent reply when old msg is off-page
+  const withCoreId: CleanMessageView = {
+    ...merged,
+    msg_id: "m-local-1",
+    meta: { core_message_id: "core-uuid-99", client_msg_id: "client-99" },
+  };
+  assert.equal(hasAgentReplyAfterMessage([withCoreId, agentReply], "core-uuid-99", "P_owner"), true);
+  assert.equal(hasAgentReplyAfterMessage([withCoreId, agentReply], "client-99", "P_owner"), true);
+  assert.equal(hasAgentReplyAfterMessage([agentReply], "off-page-old-msg", "P_owner"), true);
+
+  // Generic done reload MUST NOT leak an earlier processing note when cachedDoneNote is null
+  const genericDone: CleanMessageView = {
+    ...incomingAutoClosed,
+    states: [{ ...incomingAutoClosed.states![0], note: "已阅并处理完成" }],
+  };
+  const noLeak = mergeMessageWithCachedNote(
+    {
+      ...incomingAutoClosed,
+      states: [{ ...incomingAutoClosed.states![0], result: "processing", note: cachedProcessingNote }],
+    },
+    genericDone,
+    cachedProcessingNote,
+    null
+  );
+  assert.equal(noLeak.states?.[0]?.note, "已阅并处理完成");
+
+  // Higher ack_seq done must strictly beat an earlier processing state even if cross-machine clock skew makes updated_at_ms 1ms earlier
+  const skewedMsg: CleanMessageView = {
+    ...incomingAutoClosed,
+    states: [
+      {
+        ...incomingAutoClosed.states![0],
+        ack_seq: 10,
+        result: "processing",
+        note: cachedProcessingNote,
+        updated_at_ms: base + 10_005,
+      },
+      {
+        ...incomingAutoClosed.states![0],
+        ack_seq: 11,
+        result: "done",
+        note: "对方已回复",
+        updated_at_ms: base + 10_004,
+      },
+    ],
+  };
+  assert.equal(deriveTrailingDoneBanner([skewedMsg], "P_owner"), null);
+  assert.equal(deriveTrailingProcessingNote([skewedMsg], "P_owner"), null);
 });

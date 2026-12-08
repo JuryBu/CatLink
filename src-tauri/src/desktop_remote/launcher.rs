@@ -1,3 +1,4 @@
+use super::clipboard_sync::{self, ClipboardSyncConfig};
 use super::runtime::{self, MOONLIGHT_VERSION, MOONLIGHT_ZIP_SHA256};
 use super::tunnel::{RelayTunnelConfig, RelayTunnelHandle};
 use super::window_chrome::{self, RemoteChromeManager, ToolbarSessionSeed};
@@ -17,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 const DEFAULT_APOLLO_HTTP_PORT: u16 = 47989;
 const DEFAULT_APOLLO_HTTPS_PORT: u16 = 47984;
@@ -32,6 +33,11 @@ const PAIR_CONFIRM_MAX_ATTEMPTS: usize = 6;
 const RELAY_443_MAX_BITRATE_KBPS: u32 = 20_000;
 const RELAY_443_DEFAULT_CAP_KBPS: u32 = 18_000;
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const REMOTE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const REMOTE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
+const STREAM_STDERR_TAIL_BYTES: usize = 2048;
+const STREAM_STDERR_SUMMARY_MAX_CHARS: usize = 240;
+const STREAM_STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -47,6 +53,8 @@ struct ActiveRemoteSession {
     child_pid: Option<u32>,
     kill_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
+    session_stop_tx: watch::Sender<bool>,
+    clipboard_notify: Arc<Notify>,
     tunnel: Option<Arc<RelayTunnelHandle>>,
 }
 
@@ -138,6 +146,7 @@ impl DesktopRemoteState {
             guard.take()
         };
         if let Some(mut sess) = taken {
+            let _ = sess.session_stop_tx.send(true);
             if let Some(kill_tx) = sess.kill_tx.take() {
                 let _ = kill_tx.send(());
             }
@@ -159,6 +168,25 @@ impl DesktopRemoteState {
         self.chrome.sync_theme_mode(app, theme_mode);
     }
 
+    /// Wakes the active desktop remote clipboard sync loop immediately upon receiving a
+    /// WebSocket `remote_clipboard` event from the gateway.
+    pub fn notify_clipboard(&self, device_id: Option<&str>) -> bool {
+        let guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(sess) = guard.as_ref() else {
+            return false;
+        };
+        if let Some(target_dev) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !sess.device_id.eq_ignore_ascii_case(target_dev) {
+                return false;
+            }
+        }
+        sess.clipboard_notify.notify_one();
+        true
+    }
+
     async fn stop_active_session_only(&self) {
         self.chrome.stop_and_destroy_sync();
         let taken = {
@@ -169,6 +197,7 @@ impl DesktopRemoteState {
             guard.take()
         };
         if let Some(mut sess) = taken {
+            let _ = sess.session_stop_tx.send(true);
             if let Some(kill_tx) = sess.kill_tx.take() {
                 let _ = kill_tx.send(());
             }
@@ -281,6 +310,72 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
             std::future::pending::<()>().await;
         }
     }
+}
+
+async fn wait_session_stop(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub fn build_remote_heartbeat_payload(device_id: &str, session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": "heartbeat",
+        "device_id": device_id,
+        "session_id": session_id,
+    })
+}
+
+/// Spawns a Rust-native Tokio 30s keepalive heartbeat task tied to the Moonlight process lifetime.
+/// Runs completely outside WebView2 so background/minimized timer throttling never expires sessions.
+fn spawn_remote_heartbeat_task(
+    gateway_base_url: String,
+    gateway_token: String,
+    device_id: String,
+    session_id: String,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    if gateway_base_url.trim().is_empty() || device_id.trim().is_empty() {
+        return;
+    }
+    if validate_gateway_base_url(&gateway_base_url).is_err() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(REMOTE_HEARTBEAT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let payload = build_remote_heartbeat_payload(&device_id, &session_id);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_session_stop(&mut stop_rx) => break,
+                _ = ticker.tick() => {}
+            }
+
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                _ = wait_session_stop(&mut stop_rx) => break,
+                _ = clipboard_sync::gateway_post_json(
+                    &gateway_base_url,
+                    "/api/v1/remote/signal",
+                    &gateway_token,
+                    &payload,
+                    REMOTE_HEARTBEAT_TIMEOUT,
+                ) => {}
+            }
+        }
+    });
 }
 
 async fn kill_and_reap_child(child: &mut tokio::process::Child) {
@@ -710,6 +805,271 @@ async fn read_pipe_bounded(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> S
     })
     .await;
     String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+fn push_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
+    if max_bytes == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - max_bytes..]);
+        return;
+    }
+    let overflow = buf
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(max_bytes);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend_from_slice(chunk);
+}
+
+async fn drain_reader_tail_bounded<R>(mut reader: R, max_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut tail = Vec::with_capacity(max_bytes.min(4096));
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => push_bounded_tail(&mut tail, &chunk[..n], max_bytes),
+        }
+    }
+    tail
+}
+
+fn strip_ansi_and_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut prev_space = true;
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for csi_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&csi_ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\t' || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+        prev_space = false;
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn redact_user_home_segment(token: &str) -> String {
+    let mut result = token.to_string();
+    for marker in ["\\Users\\", "/Users/", "/home/", "\\users\\", "/users/"] {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = result[search_from..].find(marker) {
+            let seg_start = search_from + rel_idx + marker.len();
+            if seg_start >= result.len() {
+                break;
+            }
+            let rest = &result[seg_start..];
+            let seg_len = rest
+                .find(['\\', '/', '"', '\'', ')', ']', ',', ';'])
+                .unwrap_or(rest.len());
+            if seg_len > 0 && &rest[..seg_len] != "<user>" {
+                result.replace_range(seg_start..seg_start + seg_len, "<user>");
+                search_from = seg_start + "<user>".len();
+            } else {
+                search_from = seg_start + seg_len;
+            }
+        }
+    }
+    result
+}
+
+fn is_sensitive_key(raw_key: &str) -> bool {
+    let key = raw_key
+        .trim_matches(|c: char| matches!(c, '-' | '"' | '\'' | '(' | '[' | '{' | ','))
+        .to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "token"
+            | "auth_token"
+            | "gateway_token"
+            | "access_token"
+            | "ticket"
+            | "pin"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "authorization"
+    )
+}
+
+fn redact_diagnostic_line(cleaned: &str) -> String {
+    let mut out_tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+
+    for raw_tok in cleaned.split_whitespace() {
+        let tok = redact_user_home_segment(raw_tok);
+        let lower = tok.to_ascii_lowercase();
+
+        if redact_next {
+            if matches!(lower.as_str(), "bearer" | "basic") {
+                out_tokens.push(tok);
+                continue;
+            }
+            let trailing_punct: String = tok
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, ',' | ';' | ')' | ']' | '}'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            out_tokens.push(format!("[REDACTED]{trailing_punct}"));
+            redact_next = false;
+            continue;
+        }
+
+        if matches!(
+            lower.as_str(),
+            "bearer"
+                | "basic"
+                | "--pin"
+                | "-pin"
+                | "--token"
+                | "--ticket"
+                | "--password"
+                | "authorization:"
+        ) {
+            out_tokens.push(tok);
+            redact_next = true;
+            continue;
+        }
+
+        if let Some((k, v)) = tok.split_once('=') {
+            let param_key = k.rsplit(['?', '&']).next().unwrap_or(k);
+            if is_sensitive_key(param_key) && !v.is_empty() {
+                let trailing_punct: String = v
+                    .chars()
+                    .rev()
+                    .take_while(|c| matches!(c, ',' | ';' | ')' | ']' | '}'))
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                out_tokens.push(format!("{k}=[REDACTED]{trailing_punct}"));
+                continue;
+            }
+        }
+
+        if let Some((k, v)) = tok.split_once(':') {
+            if is_sensitive_key(k) {
+                if v.is_empty() {
+                    out_tokens.push(tok);
+                    redact_next = true;
+                } else {
+                    let trailing_punct: String = v
+                        .chars()
+                        .rev()
+                        .take_while(|c| matches!(c, ',' | ';' | ')' | ']' | '}'))
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    out_tokens.push(format!("{k}:[REDACTED]{trailing_punct}"));
+                }
+                continue;
+            }
+        }
+
+        out_tokens.push(tok);
+    }
+
+    out_tokens.join(" ")
+}
+
+fn truncate_chars_ellipsis(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn format_stderr_diagnostic_tail(raw_tail: &[u8], max_chars: usize) -> Option<String> {
+    if raw_tail.is_empty() || max_chars == 0 {
+        return None;
+    }
+    // Skip up to 3 leading UTF-8 continuation bytes left over when the bounded tail cut mid-codepoint.
+    let mut start = 0usize;
+    while start < raw_tail.len() && start < 3 && (raw_tail[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    let decoded = String::from_utf8_lossy(&raw_tail[start..]);
+
+    let mut non_empty_lines: Vec<String> = Vec::new();
+    for raw_line in decoded.lines() {
+        let cleaned = strip_ansi_and_control_chars(raw_line);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let sanitized = redact_diagnostic_line(&cleaned);
+        if !sanitized.is_empty() {
+            non_empty_lines.push(sanitized);
+        }
+    }
+
+    let last = non_empty_lines.pop()?;
+    if last.chars().count() >= max_chars {
+        return Some(truncate_chars_ellipsis(&last, max_chars));
+    }
+
+    if let Some(prev) = non_empty_lines.pop() {
+        let combined = format!("{prev} | {last}");
+        if combined.chars().count() <= max_chars {
+            return Some(combined);
+        }
+    }
+
+    Some(last)
+}
+
+fn build_stream_exited_message(exit_code: Option<i32>, stderr_tail: &[u8]) -> String {
+    let base = "远控桌面会话已结束";
+    if exit_code == Some(0) {
+        return base.to_string();
+    }
+    match format_stderr_diagnostic_tail(stderr_tail, STREAM_STDERR_SUMMARY_MAX_CHARS) {
+        Some(diag) => format!("{base}（{diag}）"),
+        None => base.to_string(),
+    }
 }
 
 fn is_rfc1918_or_cgnat_or_loopback_ipv4(ip: Ipv4Addr) -> bool {
@@ -1742,7 +2102,7 @@ pub async fn launch_desktop_remote<R: Runtime>(
         .current_dir(&runtime_paths.install_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = match stream_cmd.spawn() {
         Ok(c) => c,
@@ -1772,9 +2132,15 @@ pub async fn launch_desktop_remote<R: Runtime>(
     }
 
     let child_pid = child.id();
+    let mut stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(drain_reader_tail_bounded(stderr, STREAM_STDERR_TAIL_BYTES)));
     let active_tunnel = tunnel_guard.take();
     let (kill_tx, kill_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
+    let (session_stop_tx, session_stop_rx) = watch::channel(false);
+    let clipboard_notify = Arc::new(Notify::new());
 
     {
         let mut guard = state
@@ -1790,9 +2156,28 @@ pub async fn launch_desktop_remote<R: Runtime>(
             child_pid,
             kill_tx: Some(kill_tx),
             done_rx: Some(done_rx),
+            session_stop_tx: session_stop_tx.clone(),
+            clipboard_notify: Arc::clone(&clipboard_notify),
             tunnel: active_tunnel.clone(),
         });
     }
+
+    spawn_remote_heartbeat_task(
+        spec.gateway_base_url.clone(),
+        spec.gateway_token.clone(),
+        spec.device_id.clone(),
+        spec.session_id.clone(),
+        session_stop_rx.clone(),
+    );
+    clipboard_sync::spawn_clipboard_sync_task(
+        ClipboardSyncConfig {
+            gateway_base_url: spec.gateway_base_url.clone(),
+            gateway_token: spec.gateway_token.clone(),
+            device_id: spec.device_id.clone(),
+        },
+        clipboard_notify,
+        session_stop_rx,
+    );
 
     let initial_fullscreen = matches!(
         normalize_window_mode(&spec.window_mode),
@@ -1845,6 +2230,7 @@ pub async fn launch_desktop_remote<R: Runtime>(
             }
         };
 
+        let _ = session_stop_tx.send(true);
         watch_chrome.stop_session_for_generation(my_gen, &watch_app);
 
         if let Some(tunnel) = active_tunnel {
@@ -1867,18 +2253,41 @@ pub async fn launch_desktop_remote<R: Runtime>(
         let _ = done_tx.send(());
 
         if was_current_active && watch_current_gen.load(Ordering::SeqCst) == my_gen {
+            let stderr_tail = if exit_code != Some(0) {
+                if let Some(mut handle) = stderr_task.take() {
+                    match tokio::time::timeout(STREAM_STDERR_JOIN_TIMEOUT, &mut handle).await {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(_)) => Vec::new(),
+                        Err(_) => {
+                            handle.abort();
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                if let Some(handle) = stderr_task.take() {
+                    handle.abort();
+                }
+                Vec::new()
+            };
+
+            let exit_message = build_stream_exited_message(exit_code, &stderr_tail);
             emit_desktop_remote_event(
                 &watch_app,
                 DesktopRemoteEvent {
                     phase: "exited".to_string(),
                     percent: None,
-                    message: Some("远控桌面会话已结束".to_string()),
+                    message: Some(exit_message),
                     device_id: Some(watch_device_id),
                     session_id: Some(watch_session_id),
                     transport: Some(watch_transport),
                     exit_code,
                 },
             );
+        } else if let Some(handle) = stderr_task.take() {
+            handle.abort();
         }
     });
 
@@ -2152,5 +2561,141 @@ mod tests {
             "127.0.0.2:48989"
         );
         assert_eq!(format_moonlight_target("::1", 48989), "[::1]:48989");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_payload_and_clipboard_notify_routing() {
+        let payload = build_remote_heartbeat_payload("dev-win-01", "sess-42");
+        assert_eq!(payload["action"], "heartbeat");
+        assert_eq!(payload["device_id"], "dev-win-01");
+        assert_eq!(payload["session_id"], "sess-42");
+
+        let state = DesktopRemoteState::default();
+        assert!(!state.notify_clipboard(None));
+        assert!(!state.notify_clipboard(Some("dev-win-01")));
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let notify = Arc::new(Notify::new());
+        {
+            let mut guard = state.active.lock().unwrap();
+            *guard = Some(ActiveRemoteSession {
+                generation: 1,
+                session_id: "sess-42".to_string(),
+                device_id: "dev-win-01".to_string(),
+                device_name: "Studio PC".to_string(),
+                transport: "lan".to_string(),
+                child_pid: None,
+                kill_tx: None,
+                done_rx: None,
+                session_stop_tx: stop_tx.clone(),
+                clipboard_notify: Arc::clone(&notify),
+                tunnel: None,
+            });
+        }
+
+        // Non-matching device_id does not wake the session
+        assert!(!state.notify_clipboard(Some("other-device")));
+        // Matching device_id and None both wake the active session
+        assert!(state.notify_clipboard(Some("DEV-WIN-01")));
+        notify.notified().await;
+        assert!(state.notify_clipboard(None));
+        notify.notified().await;
+
+        // cleanup_sync deterministically signals session_stop_tx
+        state.cleanup_sync();
+        wait_session_stop(&mut stop_rx).await;
+        assert!(*stop_rx.borrow());
+        assert!(!state.notify_clipboard(None));
+    }
+
+    #[tokio::test]
+    async fn stderr_bounded_tail_keeps_last_2kib_and_never_grows_unbounded() {
+        // Stream 12 KiB in irregular chunks across a duplex pipe to verify continuous drain
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let drain_task =
+            tokio::spawn(drain_reader_tail_bounded(reader, STREAM_STDERR_TAIL_BYTES));
+
+        let mut expected_all = Vec::new();
+        for i in 0..120u32 {
+            let line = format!("stderr-line-{i:04}-payload-0123456789abcdef0123456789abcdef\n");
+            expected_all.extend_from_slice(line.as_bytes());
+            writer
+                .write_all(line.as_bytes())
+                .await
+                .expect("write stderr chunk");
+        }
+        drop(writer);
+
+        let captured = drain_task.await.expect("drain task finishes");
+        assert_eq!(captured.len(), STREAM_STDERR_TAIL_BYTES);
+        assert_eq!(
+            captured.as_slice(),
+            &expected_all[expected_all.len() - STREAM_STDERR_TAIL_BYTES..]
+        );
+
+        // Single oversized chunk (> 2 KiB) also keeps exact trailing 2048 bytes
+        let mut single_buf = Vec::new();
+        let big_chunk: Vec<u8> = (0..5000).map(|i| b'a' + (i % 26) as u8).collect();
+        push_bounded_tail(&mut single_buf, &big_chunk, STREAM_STDERR_TAIL_BYTES);
+        assert_eq!(single_buf.len(), STREAM_STDERR_TAIL_BYTES);
+        assert_eq!(
+            single_buf.as_slice(),
+            &big_chunk[big_chunk.len() - STREAM_STDERR_TAIL_BYTES..]
+        );
+    }
+
+    #[test]
+    fn stderr_diagnostic_tail_strips_controls_redacts_secrets_and_caps_240_chars() {
+        // ANSI escapes, control bytes, secrets, and local user paths are sanitized
+        let raw = concat!(
+            "Info: normal startup\n",
+            "\x1b[31mERROR\x1b[0m\x07: Authorization: Bearer super_secret_999 ",
+            "token=tok_leak_1 --pin 4829 path=C:\\Users\\Alice\\AppData\\Moonlight.ini\t\x00\n",
+            "Video stream terminated: code=-1\r\n"
+        );
+        let diag = format_stderr_diagnostic_tail(raw.as_bytes(), STREAM_STDERR_SUMMARY_MAX_CHARS)
+            .expect("must extract diagnostic tail");
+        assert!(!diag.contains('\x1b'));
+        assert!(!diag.contains('\x07'));
+        assert!(!diag.contains('\x00'));
+        assert!(!diag.contains("super_secret_999"));
+        assert!(!diag.contains("tok_leak_1"));
+        assert!(!diag.contains("4829"));
+        assert!(!diag.contains("Alice"));
+        assert!(diag.contains("Authorization: Bearer [REDACTED]"));
+        assert!(diag.contains("token=[REDACTED]"));
+        assert!(diag.contains("--pin [REDACTED]"));
+        assert!(diag.contains("C:\\Users\\<user>\\AppData\\Moonlight.ini"));
+        assert!(diag.contains("Video stream terminated: code=-1"));
+
+        // Leading sliced UTF-8 continuation bytes from 2 KiB tail truncation do not yield U+FFFD
+        let mut mid_utf8 = vec![0x80u8, 0xBFu8];
+        mid_utf8.extend_from_slice("解码器初始化失败".as_bytes());
+        let utf8_diag =
+            format_stderr_diagnostic_tail(&mid_utf8, STREAM_STDERR_SUMMARY_MAX_CHARS)
+                .expect("valid utf8 after continuation skip");
+        assert_eq!(utf8_diag, "解码器初始化失败");
+
+        // Lines longer than 240 chars are strictly bounded to <= 240 chars
+        let long_line = format!("Fatal: {}", "中".repeat(320));
+        let capped =
+            format_stderr_diagnostic_tail(long_line.as_bytes(), STREAM_STDERR_SUMMARY_MAX_CHARS)
+                .expect("capped diagnostic");
+        assert_eq!(capped.chars().count(), STREAM_STDERR_SUMMARY_MAX_CHARS);
+        assert!(capped.ends_with("..."));
+
+        // Exit message: exit_code == Some(0) suppresses stderr; non-zero appends sanitized tail
+        assert_eq!(
+            build_stream_exited_message(Some(0), b"non-fatal Qt warning\n"),
+            "远控桌面会话已结束"
+        );
+        assert_eq!(
+            build_stream_exited_message(Some(1), b"Connection refused\n"),
+            "远控桌面会话已结束（Connection refused）"
+        );
+        assert_eq!(
+            build_stream_exited_message(None, b"   \x00\x1b[0m  \n"),
+            "远控桌面会话已结束"
+        );
     }
 }

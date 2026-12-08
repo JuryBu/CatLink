@@ -2359,7 +2359,8 @@ pub fn run() {
             desktop_remote::desktop_remote_minimize,
             desktop_remote::desktop_remote_focus_main,
             desktop_remote::desktop_remote_set_toolbar_pinned,
-            desktop_remote::desktop_remote_set_toolbar_expanded
+            desktop_remote::desktop_remote_set_toolbar_expanded,
+            desktop_remote::desktop_remote_notify_clipboard
         ])
         .build(tauri::generate_context!())
         .expect("error while building CatLink desktop application")

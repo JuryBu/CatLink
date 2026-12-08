@@ -76,6 +76,7 @@ import {
   deriveTrailingDoneBanner,
   deriveTrailingProcessingNote,
   isGenericPresenceText,
+  isLatestMessageFromAgent,
 } from "../utils/presence";
 import { isOwnerSubscribedToBoard, resolveBoardMemberDisplay, type ResolvedBoardActor } from "../utils/boardHelpers";
 import {
@@ -243,7 +244,7 @@ const NOTIFY_MODES_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"
 const QUICK_EMOJIS = [
   "😺", "😸", "😻", "😽", "🐱", "🐾", "✨", "🎉",
   "❤️", "👍", "👏", "🙌", "🔥", "⚡", "💡", "🚀",
-  "😊", "😄", "🥹", "😌", "🤔", "🫡", "😎", "🥳",
+  "😊", "😄", "🥰", "😌", "🤔", "😉", "😎", "🥳",
   "😅", "🥺", "😭", "😴", "☕", "🍵", "🌸", "🌙",
 ];
 
@@ -2685,6 +2686,14 @@ export function ChatView({
           pulse: true,
         };
       case "done_no_reply":
+        if (isLatestMessageFromAgent(messages, ownerPeerId)) {
+          return {
+            text: defaultSubtitleParts.length > 0 ? `目标当前空闲 · ${defaultSubtitle}` : "目标当前空闲",
+            color: "var(--text-secondary)",
+            dotColor: entity.online ? "var(--ok)" : null,
+            pulse: false,
+          };
+        }
         return {
           text: rawPresenceText ? `✓ ${rawPresenceText}` : "✓ 已阅处理完成",
           color: "var(--ok)",
@@ -2721,6 +2730,7 @@ export function ChatView({
       (presence === null && trailingProcessingNote !== null));
   const activeDoneBanner = (() => {
     if (isTransferEntity || isPresenceWorking) return null;
+    if (isLatestMessageFromAgent(messages, ownerPeerId)) return null;
     if (presence !== null && presence.phase === "done_no_reply") {
       const txt = presence.text?.trim() || "";
       if (txt === "对方已回复") return null;

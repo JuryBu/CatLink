@@ -1,4 +1,6 @@
+pub mod clipboard_sync;
 pub mod launcher;
+pub mod resize_handles;
 pub mod runtime;
 pub mod tunnel;
 pub mod window_chrome;
@@ -268,6 +270,14 @@ pub fn desktop_remote_set_toolbar_expanded(
     expanded: bool,
 ) -> Result<bool, String> {
     state.chrome.set_toolbar_expanded(expanded)
+}
+
+#[tauri::command]
+pub fn desktop_remote_notify_clipboard(
+    state: State<'_, DesktopRemoteState>,
+    device_id: Option<String>,
+) -> bool {
+    state.notify_clipboard(device_id.as_deref())
 }
 
 #[cfg(test)]

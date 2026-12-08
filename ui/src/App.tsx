@@ -30,6 +30,7 @@ import {
   subscribeDesktopRemoteToolbarDisconnect,
   syncAndroidNotificationSound,
   syncDesktopRemoteToolbarTheme,
+  notifyDesktopRemoteClipboard,
   syncSystemStatusBar,
   syncTrayStatus,
   writeNativeRemoteGesturePrefs,
@@ -125,8 +126,11 @@ import {
   CUSTOM_NOTE_GUARD_MS,
   DONE_BANNER_IDLE_GUARD_MS,
   deriveTrailingProcessingNote,
+  hasAgentReplyAfterMessage,
   isConversationActivelyViewed,
+  isLatestMessageFromAgent,
   isMeaningfulStateNote,
+  isReplyClearedDoneState,
   mergeMessageWithCachedNote,
   reducePresenceFromPresenceUpdate,
   reducePresenceFromStateUpdate,
@@ -434,8 +438,12 @@ export function App() {
   remotePrefsRef.current = remotePrefs;
   const remoteGestureUpdatedAtRef = useRef<number>(loadLocalRemoteGestureUpdatedAt());
   const remoteLaunchingRef = useRef(false);
+  const remoteLaunchingDeviceIdRef = useRef<string | null>(null);
   const remoteLaunchTimerRef = useRef<number | null>(null);
   const remoteLaunchSeqRef = useRef(0);
+  const msgDoneNotesRef = useRef<Record<string, string>>({});
+  const desktopRemoteRunningRef = useRef<boolean>(false);
+  desktopRemoteRunningRef.current = desktopRemoteRunning;
   const desktopRemoteActiveSessionRef = useRef<{ deviceId: string; sessionId: string } | null>(null);
   desktopRemoteActiveSessionRef.current = desktopRemoteActiveSession;
   const remoteWarmupUnsupportedRef = useRef(false);
@@ -1946,7 +1954,14 @@ export function App() {
           if (Array.isArray(m.states)) {
             for (const s of m.states) {
               if (isMeaningfulStateNote(s.note)) {
-                msgNotesRef.current = persistMsgNote(msgNotesRef.current, m.msg_id, s.note!);
+                if (s.stage === 5 && s.result === "done") {
+                  msgDoneNotesRef.current = {
+                    ...msgDoneNotesRef.current,
+                    [m.msg_id]: s.note!.trim(),
+                  };
+                } else {
+                  msgNotesRef.current = persistMsgNote(msgNotesRef.current, m.msg_id, s.note!);
+                }
               }
             }
           }
@@ -1966,7 +1981,8 @@ export function App() {
             const enriched = mergeMessageWithCachedNote(
               existingById.get(m.msg_id),
               m,
-              msgNotesRef.current[m.msg_id]
+              msgNotesRef.current[m.msg_id],
+              msgDoneNotesRef.current[m.msg_id] ?? null
             );
             mergedMap.set(m.msg_id, enriched);
           }
@@ -2009,12 +2025,21 @@ export function App() {
           for (const m of [...existingList, ...fetched]) {
             mergedForHydrate.set(
               m.msg_id,
-              mergeMessageWithCachedNote(existingById.get(m.msg_id), m, msgNotesRef.current[m.msg_id])
+              mergeMessageWithCachedNote(
+                existingById.get(m.msg_id),
+                m,
+                msgNotesRef.current[m.msg_id],
+                msgDoneNotesRef.current[m.msg_id] ?? null
+              )
             );
           }
           const sortedForHydrate = Array.from(mergedForHydrate.values()).sort(
             (a, b) => a.created_at_ms - b.created_at_ms
           );
+          messagesByEntityRef.current = {
+            ...messagesByEntityRef.current,
+            [entityId]: sortedForHydrate,
+          };
           const hydrated = deriveTrailingProcessingNote(
             sortedForHydrate,
             connectionRef.current.owner_peer_id
@@ -2043,6 +2068,14 @@ export function App() {
                   custom_note: true,
                 },
               };
+            });
+          } else if (isLatestMessageFromAgent(sortedForHydrate, connectionRef.current.owner_peer_id)) {
+            setPresenceByEntity((pPrev) => {
+              const cur = pPrev[entityId];
+              if (!cur || cur.phase === "idle") return pPrev;
+              const copy = { ...pPrev };
+              delete copy[entityId];
+              return copy;
             });
           }
         }
@@ -2258,6 +2291,16 @@ export function App() {
         cacheResolvedTitleFromMessage(eid, msg);
 
         let duplicateMsg = false;
+        const curListSnap = messagesByEntityRef.current[eid] || [];
+        if (curListSnap.some((m) => m.msg_id === msg.msg_id)) {
+          duplicateMsg = true;
+        } else {
+          const nextListSnap = [...curListSnap, msg].sort((a, b) => a.created_at_ms - b.created_at_ms);
+          messagesByEntityRef.current = {
+            ...messagesByEntityRef.current,
+            [eid]: nextListSnap,
+          };
+        }
         setMessagesByEntity((prev) => {
           const list = prev[eid] || [];
           if (list.some((m) => m.msg_id === msg.msg_id)) {
@@ -2420,13 +2463,36 @@ export function App() {
       } else if (ev.type === "state_update" && ev.data) {
         const st = ev.data as StateTrackEntry;
         const targetEid = st.target_entity === "P_owner" ? "owner:inbox" : st.target_entity;
+        const isAutoReplyCleared = isReplyClearedDoneState(st);
+        const isDoneState = st.stage === 5 && st.result === "done";
         if (st.msg_id && isMeaningfulStateNote(st.note)) {
-          msgNotesRef.current = persistMsgNote(msgNotesRef.current, st.msg_id, st.note!);
+          if (isDoneState) {
+            msgDoneNotesRef.current = {
+              ...msgDoneNotesRef.current,
+              [st.msg_id]: st.note!.trim(),
+            };
+          } else {
+            msgNotesRef.current = persistMsgNote(msgNotesRef.current, st.msg_id, st.note!);
+          }
         }
+        const alreadyReplied =
+          Boolean(targetEid && targetEid !== TRANSFER_ENTITY_ID) &&
+          st.stage === 5 &&
+          st.result === "done" &&
+          hasAgentReplyAfterMessage(
+            messagesByEntityRef.current[targetEid],
+            st.msg_id,
+            connectionRef.current.owner_peer_id
+          );
+        const fallbackCachedNote = isDoneState
+          ? msgDoneNotesRef.current[st.msg_id]
+          : msgNotesRef.current[st.msg_id];
         const effectiveState: StateTrackEntry =
-          st.msg_id && !isMeaningfulStateNote(st.note) && msgNotesRef.current[st.msg_id]
-            ? { ...st, note: msgNotesRef.current[st.msg_id] }
-            : st;
+          isAutoReplyCleared || alreadyReplied
+            ? { ...st, note: "对方已回复" }
+            : st.msg_id && !isMeaningfulStateNote(st.note) && fallbackCachedNote
+              ? { ...st, note: fallbackCachedNote }
+              : st;
         setMessagesByEntity((prev) => {
           const list = prev[targetEid];
           if (!list) return prev;
@@ -2454,11 +2520,16 @@ export function App() {
         };
         if (d.entity_id && d.entity_id !== TRANSFER_ENTITY_ID && d.phase) {
           const eid = d.entity_id;
+          const effectivePhase =
+            d.phase === "done_no_reply" &&
+            isLatestMessageFromAgent(messagesByEntityRef.current[eid], connectionRef.current.owner_peer_id)
+              ? "idle"
+              : d.phase;
           setPresenceByEntity((prev) => {
             let cur = prev[eid];
             if (
               (!cur || cur.phase === "idle" || !cur.custom_note) &&
-              (d.phase === "thinking" || d.phase === "typing" || d.phase === "queued")
+              (effectivePhase === "thinking" || effectivePhase === "typing" || effectivePhase === "queued")
             ) {
               const hydrated = deriveTrailingProcessingNote(
                 messagesByEntityRef.current[eid],
@@ -2477,8 +2548,8 @@ export function App() {
             const nextState = reducePresenceFromPresenceUpdate(
               cur,
               {
-                phase: d.phase!,
-                text: d.text,
+                phase: effectivePhase,
+                text: effectivePhase === "idle" && d.phase === "done_no_reply" ? "对方已回复" : d.text,
                 updated_at_ms: d.updated_at_ms,
               },
               Date.now()
@@ -2623,6 +2694,22 @@ export function App() {
         void client.fetchRemoteDevices(true).then((res) => {
           if (res.supported && res.ok) setRemoteDevices(res.devices);
         });
+      } else if (ev.type === "remote_clipboard" && ev.data) {
+        const clip = ev.data as { device_id?: string; origin_device_id?: string };
+        if (
+          detectPlatform() === "tauri" &&
+          desktopRemoteRunningRef.current &&
+          clip.origin_device_id?.toLowerCase() !== "catlink_desktop"
+        ) {
+          const activeDev = desktopRemoteActiveSessionRef.current?.deviceId;
+          if (
+            !activeDev ||
+            !clip.device_id ||
+            clip.device_id.toLowerCase() === activeDev.toLowerCase()
+          ) {
+            void notifyDesktopRemoteClipboard(clip.device_id || activeDev);
+          }
+        }
       } else if (
         ev.type === "directory_updated" ||
         ev.type === "topology_updated" ||
@@ -2932,10 +3019,15 @@ export function App() {
     setRemoteLaunchElapsedSec(0);
     setRemoteError(null);
     if (wasLaunching && detectPlatform() === "tauri") {
+      remoteLaunchingDeviceIdRef.current = null;
+      desktopRemoteRunningRef.current = false;
+      desktopRemoteActiveSessionRef.current = null;
       setDesktopRemoteRunning(false);
       setDesktopRemoteActiveSession(null);
       setDesktopRemoteEvent(null);
       void stopDesktopRemoteSession();
+    } else {
+      remoteLaunchingDeviceIdRef.current = null;
     }
   }, []);
 
@@ -3105,15 +3197,20 @@ export function App() {
         setDesktopRemoteEvent(ev);
       }
       if (ev.phase === "connected") {
+        desktopRemoteRunningRef.current = true;
         setDesktopRemoteRunning(true);
         if (ev.device_id && ev.session_id) {
-          setDesktopRemoteActiveSession({
+          const nextSess = {
             deviceId: ev.device_id,
             sessionId: ev.session_id,
-          });
+          };
+          desktopRemoteActiveSessionRef.current = nextSess;
+          setDesktopRemoteActiveSession(nextSess);
         }
       } else if (ev.phase === "exited") {
         if (!isStaleSessionEvent) {
+          desktopRemoteRunningRef.current = false;
+          desktopRemoteActiveSessionRef.current = null;
           setDesktopRemoteRunning(false);
           setDesktopRemoteActiveSession(null);
         }
@@ -3126,6 +3223,8 @@ export function App() {
         }
       } else if (ev.phase === "error") {
         if (!isStaleSessionEvent) {
+          desktopRemoteRunningRef.current = false;
+          desktopRemoteActiveSessionRef.current = null;
           setDesktopRemoteRunning(false);
           setDesktopRemoteActiveSession(null);
           if (ev.message) {
@@ -3143,6 +3242,8 @@ export function App() {
     void subscribeDesktopRemoteToolbarDisconnect((payload) => {
       if (disposed) return;
       const activeSnap = desktopRemoteActiveSessionRef.current;
+      desktopRemoteRunningRef.current = false;
+      desktopRemoteActiveSessionRef.current = null;
       setDesktopRemoteRunning(false);
       setDesktopRemoteActiveSession(null);
       setDesktopRemoteEvent(null);
@@ -3169,18 +3270,23 @@ export function App() {
     };
   }, [triggerBackgroundRemoteRelease]);
 
-  // Keep active desktop remote sessions alive with 45s heartbeats so Bridge never prunes them after 4 min idle
+  // Fallback frontend heartbeat only if Rust native 30s heartbeat could not receive a gateway URL
   useEffect(() => {
     if (detectPlatform() !== "tauri") return;
     if (!desktopRemoteRunning || !desktopRemoteActiveSession) return;
     const { deviceId, sessionId } = desktopRemoteActiveSession;
     if (!deviceId || !sessionId) return;
+    const client = clientRef.current;
+    if (client && client.getEffectiveBaseUrl()) {
+      // Rust native Tokio 30s heartbeat owns keepalive for this session without WebView timer throttling
+      return;
+    }
     let disposed = false;
     const sendBeat = () => {
       if (disposed) return;
-      const client = clientRef.current;
-      if (!client || !client.hasCredentials()) return;
-      void client.sendRemoteHeartbeat({ device_id: deviceId, session_id: sessionId });
+      const c = clientRef.current;
+      if (!c || !c.hasCredentials()) return;
+      void c.sendRemoteHeartbeat({ device_id: deviceId, session_id: sessionId });
     };
     sendBeat();
     const timer = window.setInterval(sendBeat, 45_000);
@@ -3304,6 +3410,11 @@ export function App() {
       }, REMOTE_WARMUP_POLL_INTERVAL_MS);
     };
 
+    const isTargetRemoteActive = () =>
+      (desktopRemoteRunningRef.current &&
+        desktopRemoteActiveSessionRef.current?.deviceId === targetDeviceId) ||
+      (remoteLaunchingRef.current && remoteLaunchingDeviceIdRef.current === targetDeviceId);
+
     const onVisibilityChange = () => {
       if (disposed || document.visibilityState !== "hidden") return;
       const curSession = remoteWarmupSessionRef.current;
@@ -3312,7 +3423,7 @@ export function App() {
         curSession.deviceId !== targetDeviceId ||
         !curSession.initiated ||
         curSession.launched ||
-        remoteLaunchingRef.current
+        isTargetRemoteActive()
       ) {
         return;
       }
@@ -3363,11 +3474,11 @@ export function App() {
           if (!curSession || curSession !== session) {
             return;
           }
-          if (curSession.launched) {
+          if (curSession.launched || isTargetRemoteActive()) {
             setRemoteWarmupState("ready");
             return;
           }
-          if (document.visibilityState === "hidden" && !remoteLaunchingRef.current) {
+          if (document.visibilityState === "hidden" && !isTargetRemoteActive()) {
             setRemoteWarmupState("idle");
             void clientRef.current?.warmupRemoteHost(targetDeviceId, { cancel: true });
             return;
@@ -3408,6 +3519,7 @@ export function App() {
         curSession.deviceId === targetDeviceId &&
         curSession.initiated &&
         !curSession.launched &&
+        !isTargetRemoteActive() &&
         !remoteWarmupUnsupportedRef.current
       ) {
         remoteWarmupSessionRef.current = null;
@@ -3476,6 +3588,7 @@ export function App() {
 
       const launchSeq = ++remoteLaunchSeqRef.current;
       remoteLaunchingRef.current = true;
+      remoteLaunchingDeviceIdRef.current = device.device_id;
       const launchStartMs = Date.now();
       let preparedSessionId = "";
       let launchedSuccessfully = false;
@@ -3709,16 +3822,31 @@ export function App() {
           }
           if (desktopStatus?.running) {
             launchedSuccessfully = true;
-            setDesktopRemoteRunning(true);
-            setDesktopRemoteActiveSession({
+            // Clear launching flag synchronously BEFORE awaiting fetchRemoteDevices so switching tabs
+            // right after the remote window appears never triggers handleCancelRemoteLaunch().
+            remoteLaunchingRef.current = false;
+            remoteLaunchingDeviceIdRef.current = null;
+            if (remoteLaunchTimerRef.current !== null) {
+              window.clearInterval(remoteLaunchTimerRef.current);
+              remoteLaunchTimerRef.current = null;
+            }
+            setRemoteBusy(false);
+            setRemoteLaunchElapsedSec(0);
+            const nextSess = {
               deviceId: device.device_id,
               sessionId: prepared.session_id,
-            });
+            };
+            desktopRemoteRunningRef.current = true;
+            desktopRemoteActiveSessionRef.current = nextSess;
+            setDesktopRemoteRunning(true);
+            setDesktopRemoteActiveSession(nextSess);
             if (remoteWarmupSessionRef.current?.deviceId === device.device_id) {
               remoteWarmupSessionRef.current.launched = true;
             }
             setRemoteWarmupState((prev) => (prev === "unsupported" ? prev : "ready"));
           } else {
+            desktopRemoteRunningRef.current = false;
+            desktopRemoteActiveSessionRef.current = null;
             setDesktopRemoteRunning(false);
             setDesktopRemoteActiveSession(null);
             cleanupOrphanSession(preparedSessionId);
@@ -3793,6 +3921,7 @@ export function App() {
       } finally {
         if (remoteLaunchSeqRef.current === launchSeq) {
           remoteLaunchingRef.current = false;
+          remoteLaunchingDeviceIdRef.current = null;
           if (remoteLaunchTimerRef.current !== null) {
             window.clearInterval(remoteLaunchTimerRef.current);
             remoteLaunchTimerRef.current = null;

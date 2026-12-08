@@ -1018,6 +1018,17 @@ export async function syncDesktopRemoteToolbarTheme(
   }
 }
 
+export async function notifyDesktopRemoteClipboard(deviceId?: string): Promise<void> {
+  if (detectPlatform() !== "tauri") return;
+  try {
+    await tauriInvoke("desktop_remote_notify_clipboard", {
+      deviceId: deviceId?.trim() || null,
+    });
+  } catch {
+    // gracefully ignore on older desktop shells
+  }
+}
+
 export function launchAndroidRemoteSession(
   spec: AndroidRemoteLaunchSpec | Record<string, unknown>
 ): {

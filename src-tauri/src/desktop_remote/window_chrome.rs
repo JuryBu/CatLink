@@ -224,6 +224,29 @@ pub fn detect_window_fullscreen_and_maximized(
     }
 }
 
+/// Resolves `(is_fullscreen, is_maximized)` for the tracking loop without locking a freely-resized
+/// window into maximized state merely because its edges approach `work_rect`.
+///
+/// A window is treated as maximized only when it covers `work_rect` and either CatLink explicitly
+/// maximized it (`cur_max`) or Win32 reports native maximized state (`is_zoomed`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_tracked_fullscreen_and_maximized(
+    win_rect: ScreenRect,
+    mon_rect: ScreenRect,
+    work_rect: ScreenRect,
+    cur_fs: bool,
+    cur_max: bool,
+    is_zoomed: bool,
+) -> (bool, bool) {
+    let (is_fs, raw_max) =
+        detect_window_fullscreen_and_maximized(win_rect, mon_rect, work_rect, cur_fs, cur_max);
+    if is_fs {
+        (true, false)
+    } else {
+        (false, raw_max && (cur_max || is_zoomed))
+    }
+}
+
 /// Computes a centered windowed rectangle occupying `ratio_num / ratio_den` (e.g. 82%) of `work_area`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn compute_centered_window_rect(
@@ -424,6 +447,12 @@ struct ChromeInner {
     #[cfg(windows)]
     last_drag_instant: Option<std::time::Instant>,
     #[cfg(windows)]
+    resizing: bool,
+    #[cfg(windows)]
+    last_resize_instant: Option<std::time::Instant>,
+    #[cfg(windows)]
+    resize_handles: Option<super::resize_handles::ResizeHandlesController>,
+    #[cfg(windows)]
     win11_dwm_supported: Option<bool>,
     #[cfg(windows)]
     last_rgn_size: Option<(i32, i32, i32)>,
@@ -505,6 +534,9 @@ impl RemoteChromeManager {
                 guard.drag_start_cursor = None;
                 guard.drag_start_win_rect = None;
                 guard.last_drag_instant = None;
+                guard.resizing = false;
+                guard.last_resize_instant = None;
+                guard.resize_handles = None;
                 guard.win11_dwm_supported = None;
                 guard.last_rgn_size = None;
             }
@@ -531,7 +563,7 @@ impl RemoteChromeManager {
 
     /// Stops tracking and destroys the toolbar only if `generation` is still the active session.
     pub fn stop_session_for_generation<R: Runtime>(&self, generation: u64, app: &AppHandle<R>) {
-        let (stop_tx, destroy_cb) = {
+        let (stop_tx, destroy_cb, resize_handles) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -545,7 +577,7 @@ impl RemoteChromeManager {
             guard.toolbar_ready = false;
             guard.toolbar_state = DesktopRemoteToolbarState::default();
             #[cfg(windows)]
-            {
+            let resize_handles = {
                 if guard.toolbar_hwnd != 0 {
                     win32::hide_toolbar(guard.toolbar_hwnd);
                 }
@@ -558,14 +590,25 @@ impl RemoteChromeManager {
                 guard.drag_start_cursor = None;
                 guard.drag_start_win_rect = None;
                 guard.last_drag_instant = None;
+                guard.resizing = false;
+                guard.last_resize_instant = None;
                 guard.last_rgn_size = None;
-            }
-            (stop_tx, destroy_cb)
+                guard.resize_handles.take()
+            };
+            #[cfg(not(windows))]
+            let resize_handles: Option<()> = None;
+            (stop_tx, destroy_cb, resize_handles)
         };
 
         if let Some(tx) = stop_tx {
             let _ = tx.send(true);
         }
+        #[cfg(windows)]
+        if let Some(ctrl) = resize_handles {
+            ctrl.shutdown();
+        }
+        #[cfg(not(windows))]
+        let _ = resize_handles;
         if let Some(cb) = destroy_cb {
             cb();
         }
@@ -574,7 +617,7 @@ impl RemoteChromeManager {
 
     /// Unconditionally stops tracking and destroys the floating toolbar (for stop_active & app exit).
     pub fn stop_and_destroy_sync(&self) {
-        let (stop_tx, destroy_cb) = {
+        let (stop_tx, destroy_cb, resize_handles) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -585,7 +628,7 @@ impl RemoteChromeManager {
             guard.toolbar_ready = false;
             guard.toolbar_state = DesktopRemoteToolbarState::default();
             #[cfg(windows)]
-            {
+            let resize_handles = {
                 if guard.toolbar_hwnd != 0 {
                     win32::hide_toolbar(guard.toolbar_hwnd);
                 }
@@ -598,14 +641,25 @@ impl RemoteChromeManager {
                 guard.drag_start_cursor = None;
                 guard.drag_start_win_rect = None;
                 guard.last_drag_instant = None;
+                guard.resizing = false;
+                guard.last_resize_instant = None;
                 guard.last_rgn_size = None;
-            }
-            (stop_tx, destroy_cb)
+                guard.resize_handles.take()
+            };
+            #[cfg(not(windows))]
+            let resize_handles: Option<()> = None;
+            (stop_tx, destroy_cb, resize_handles)
         };
 
         if let Some(tx) = stop_tx {
             let _ = tx.send(true);
         }
+        #[cfg(windows)]
+        if let Some(ctrl) = resize_handles {
+            ctrl.shutdown();
+        }
+        #[cfg(not(windows))]
+        let _ = resize_handles;
         if let Some(cb) = destroy_cb {
             cb();
         }
@@ -730,20 +784,26 @@ impl RemoteChromeManager {
             let Some(win_rect) = win32::get_window_rect(hwnd) else {
                 return Ok(false);
             };
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.moonlight_hwnd != hwnd
-                || guard.toolbar_state.fullscreen
-                || guard.toolbar_state.maximized
-            {
-                return Ok(false);
+            let resize_ctrl = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.moonlight_hwnd != hwnd
+                    || guard.toolbar_state.fullscreen
+                    || guard.toolbar_state.maximized
+                {
+                    return Ok(false);
+                }
+                guard.dragging = true;
+                guard.drag_start_cursor = Some(cursor);
+                guard.drag_start_win_rect = Some(win_rect);
+                guard.last_drag_instant = Some(std::time::Instant::now());
+                guard.resize_handles.clone()
+            };
+            if let Some(ctrl) = resize_ctrl {
+                ctrl.hide();
             }
-            guard.dragging = true;
-            guard.drag_start_cursor = Some(cursor);
-            guard.drag_start_win_rect = Some(win_rect);
-            guard.last_drag_instant = Some(std::time::Instant::now());
             Ok(true)
         }
         #[cfg(not(windows))]
@@ -907,7 +967,7 @@ impl RemoteChromeManager {
                 win32::return_focus_to_moonlight_if_toolbar_focused(hwnd, tb_hwnd);
             }
 
-            let next_state = {
+            let (next_state, resize_ctrl) = {
                 let mut guard = self
                     .inner
                     .lock()
@@ -922,8 +982,15 @@ impl RemoteChromeManager {
                 } else {
                     None
                 };
-                guard.toolbar_state.clone()
+                (guard.toolbar_state.clone(), guard.resize_handles.clone())
             };
+            if let Some(ctrl) = resize_ctrl {
+                if next_maximized {
+                    ctrl.hide();
+                } else {
+                    ctrl.sync_visible(hwnd, tb_hwnd, target_rect, scale);
+                }
+            }
 
             let _ = app.emit(DESKTOP_REMOTE_TOOLBAR_STATE_EVENT, &next_state);
             Ok(next_state)
@@ -1036,7 +1103,7 @@ impl RemoteChromeManager {
                 win32::return_focus_to_moonlight_if_toolbar_focused(hwnd, tb_hwnd);
             }
 
-            let next_state = {
+            let (next_state, resize_ctrl) = {
                 let mut guard = self
                     .inner
                     .lock()
@@ -1051,8 +1118,15 @@ impl RemoteChromeManager {
                 } else {
                     None
                 };
-                guard.toolbar_state.clone()
+                (guard.toolbar_state.clone(), guard.resize_handles.clone())
             };
+            if let Some(ctrl) = resize_ctrl {
+                if next_fs || next_max {
+                    ctrl.hide();
+                } else {
+                    ctrl.sync_visible(hwnd, tb_hwnd, target_rect, scale);
+                }
+            }
 
             let _ = app.emit(DESKTOP_REMOTE_TOOLBAR_STATE_EVENT, &next_state);
             Ok(next_state)
@@ -1078,13 +1152,20 @@ impl RemoteChromeManager {
     pub fn minimize_window(&self) -> Result<bool, String> {
         #[cfg(windows)]
         {
-            let (hwnd, tb_hwnd) = {
+            let (hwnd, tb_hwnd, resize_ctrl) = {
                 let guard = self
                     .inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (guard.moonlight_hwnd, guard.toolbar_hwnd)
+                (
+                    guard.moonlight_hwnd,
+                    guard.toolbar_hwnd,
+                    guard.resize_handles.clone(),
+                )
             };
+            if let Some(ctrl) = resize_ctrl {
+                ctrl.hide();
+            }
             if tb_hwnd != 0 && win32::is_window_valid(tb_hwnd) {
                 win32::hide_toolbar(tb_hwnd);
             }
@@ -1307,6 +1388,7 @@ mod win32 {
         y: i32,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     struct MONITORINFO {
@@ -1337,6 +1419,7 @@ mod win32 {
         fn IsWindow(h_wnd: HWND) -> BOOL;
         fn IsWindowVisible(h_wnd: HWND) -> BOOL;
         fn IsIconic(h_wnd: HWND) -> BOOL;
+        fn IsZoomed(h_wnd: HWND) -> BOOL;
         fn GetWindow(h_wnd: HWND, u_cmd: u32) -> HWND;
         fn GetWindowRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
         fn GetClientRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
@@ -1350,6 +1433,7 @@ mod win32 {
             u_flags: u32,
         ) -> BOOL;
         fn ShowWindow(h_wnd: HWND, n_cmd_show: i32) -> BOOL;
+        fn ShowWindowAsync(h_wnd: HWND, n_cmd_show: i32) -> BOOL;
         fn SetWindowTextW(h_wnd: HWND, lp_string: *const u16) -> BOOL;
         fn SendMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
         fn SendMessageTimeoutW(
@@ -1430,6 +1514,10 @@ mod win32 {
 
     fn is_iconic(hwnd: HWND) -> bool {
         hwnd != 0 && unsafe { IsIconic(hwnd) != 0 }
+    }
+
+    fn is_zoomed(hwnd: HWND) -> bool {
+        hwnd != 0 && unsafe { IsZoomed(hwnd) != 0 }
     }
 
     pub fn get_window_style(hwnd: HWND) -> u32 {
@@ -1595,7 +1683,7 @@ mod win32 {
     pub fn hide_toolbar(tb_hwnd: HWND) {
         if tb_hwnd != 0 {
             unsafe {
-                let _ = ShowWindow(tb_hwnd, SW_HIDE);
+                let _ = ShowWindowAsync(tb_hwnd, SW_HIDE);
             }
         }
     }
@@ -1614,7 +1702,7 @@ mod win32 {
     }
 
     pub fn position_toolbar_noactivate(tb_hwnd: HWND, rect: ScreenRect, show: bool) {
-        let mut flags = SWP_NOACTIVATE;
+        let mut flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         if show {
             flags |= SWP_SHOWWINDOW;
         }
@@ -1643,7 +1731,11 @@ mod win32 {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_ASYNCWINDOWPOS,
             );
         }
     }
@@ -2001,6 +2093,8 @@ mod win32 {
         let mut toolbar_creation_failed = false;
         let mut toolbar_visible = false;
         let mut last_toolbar_rect: Option<ScreenRect> = None;
+        let mut resize_ctrl: Option<super::resize_handles::ResizeHandlesController> = None;
+        let mut resize_spawn_failed = false;
         let mut styled_hwnd: HWND = 0;
         let mut last_applied_rounded: Option<bool> = None;
         let mut last_applied_theme = String::new();
@@ -2027,7 +2121,9 @@ mod win32 {
                 cur_max,
                 win11_hint,
                 last_rgn_size,
+                is_dragging,
                 recently_dragged,
+                recently_resized,
             ) = {
                 let guard = shared
                     .lock()
@@ -2039,6 +2135,10 @@ mod win32 {
                     || guard
                         .last_drag_instant
                         .is_some_and(|t| t.elapsed() < Duration::from_millis(DRAG_VISIBILITY_GRACE_MS));
+                let resized = guard.resizing
+                    || guard
+                        .last_resize_instant
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(DRAG_VISIBILITY_GRACE_MS));
                 (
                     guard.toolbar_state.device_name.clone(),
                     guard.toolbar_state.theme_mode.clone(),
@@ -2048,7 +2148,9 @@ mod win32 {
                     guard.toolbar_state.maximized,
                     guard.win11_dwm_supported,
                     guard.last_rgn_size,
+                    guard.dragging,
                     dragged,
+                    resized,
                 )
             };
 
@@ -2080,6 +2182,9 @@ mod win32 {
                     active_hwnd = 0;
                     styled_hwnd = 0;
                     last_applied_rounded = None;
+                    if let Some(ctrl) = resize_ctrl.as_ref() {
+                        ctrl.hide();
+                    }
                     if toolbar_visible && toolbar_hwnd != 0 {
                         hide_toolbar(toolbar_hwnd);
                         toolbar_visible = false;
@@ -2098,8 +2203,11 @@ mod win32 {
                 continue;
             }
 
-            // Hide toolbar immediately when Moonlight is minimized or hidden
+            // Hide toolbar and resize handles immediately when Moonlight is minimized or hidden
             if is_iconic(active_hwnd) || !is_window_visible(active_hwnd) {
+                if let Some(ctrl) = resize_ctrl.as_ref() {
+                    ctrl.hide();
+                }
                 if toolbar_visible && toolbar_hwnd != 0 {
                     hide_toolbar(toolbar_hwnd);
                     toolbar_visible = false;
@@ -2111,8 +2219,14 @@ mod win32 {
                 continue;
             };
             let (mon_rect, work_rect) = get_monitor_rects(active_hwnd).unwrap_or((win_rect, win_rect));
-            let (mut is_fs, mut is_max) =
-                detect_window_fullscreen_and_maximized(win_rect, mon_rect, work_rect, cur_fs, cur_max);
+            let (mut is_fs, mut is_max) = resolve_tracked_fullscreen_and_maximized(
+                win_rect,
+                mon_rect,
+                work_rect,
+                cur_fs,
+                cur_max,
+                is_zoomed(active_hwnd),
+            );
             let mut want_rounded = !is_fs && !is_max;
             let scale = get_window_scale_factor(active_hwnd);
 
@@ -2141,8 +2255,13 @@ mod win32 {
                         let adjusted = compute_stripped_client_window_rect(cw, ch, work_rect);
                         set_window_bounds(active_hwnd, adjusted, false);
                         win_rect = adjusted;
-                        let (next_fs, next_max) = detect_window_fullscreen_and_maximized(
-                            win_rect, mon_rect, work_rect, cur_fs, cur_max,
+                        let (next_fs, next_max) = resolve_tracked_fullscreen_and_maximized(
+                            win_rect,
+                            mon_rect,
+                            work_rect,
+                            cur_fs,
+                            cur_max,
+                            is_zoomed(active_hwnd),
                         );
                         is_fs = next_fs;
                         is_max = next_max;
@@ -2217,6 +2336,158 @@ mod win32 {
                 let _ = app.emit(DESKTOP_REMOTE_TOOLBAR_STATE_EVENT, &emitted_state);
             }
 
+            // 4a. Lazily spawn the dedicated Win32 transparent 8-edge resize handles controller
+            if resize_ctrl.is_none() && !resize_spawn_failed {
+                let shared_start = Arc::clone(&shared);
+                let shared_rect = Arc::clone(&shared);
+                let shared_end = Arc::clone(&shared);
+                let callbacks = super::resize_handles::ResizeCallbacks {
+                    on_resize_start: Arc::new(move || {
+                        let mut guard = shared_start
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.generation == generation {
+                            guard.resizing = true;
+                            guard.last_resize_instant = Some(std::time::Instant::now());
+                        }
+                    }),
+                    on_resize_rect: Arc::new(move |rect| {
+                        let snap = {
+                            let mut guard = shared_rect
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.generation != generation {
+                                return;
+                            }
+                            guard.last_resize_instant = Some(std::time::Instant::now());
+                            (
+                                guard.moonlight_hwnd,
+                                guard.toolbar_hwnd,
+                                guard.expanded || guard.toolbar_state.pinned,
+                                guard.toolbar_state.theme_mode.clone(),
+                                guard.win11_dwm_supported,
+                                guard.last_rgn_size,
+                            )
+                        };
+                        let (hwnd, tb_hwnd, exp, theme, win11_opt, prev_rgn) = snap;
+                        if hwnd == 0 || !is_window_valid(hwnd) {
+                            return;
+                        }
+                        let s = get_window_scale_factor(hwnd);
+                        if win11_opt != Some(true) {
+                            let diam = compute_win10_round_diameter(s);
+                            let key = (rect.width(), rect.height(), diam);
+                            if prev_rgn != Some(key) {
+                                let is_win11 = apply_corner_style(
+                                    hwnd,
+                                    &theme,
+                                    true,
+                                    key.0,
+                                    key.1,
+                                    s,
+                                    win11_opt,
+                                );
+                                let mut guard = shared_rect
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if guard.generation == generation {
+                                    guard.win11_dwm_supported = Some(is_win11);
+                                    guard.last_rgn_size = if !is_win11 { Some(key) } else { None };
+                                }
+                            }
+                        }
+                        if tb_hwnd != 0 && is_window_valid(tb_hwnd) {
+                            let tb_rect = compute_toolbar_rect(rect, exp, s);
+                            position_toolbar_noactivate(tb_hwnd, tb_rect, false);
+                        }
+                    }),
+                    on_resize_end: Arc::new(move |final_rect| {
+                        let snap = {
+                            let mut guard = shared_end
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.generation != generation {
+                                return;
+                            }
+                            guard.resizing = false;
+                            guard.last_resize_instant = Some(std::time::Instant::now());
+                            if let Some(r) = final_rect {
+                                if !guard.toolbar_state.maximized
+                                    && !guard.toolbar_state.fullscreen
+                                    && r.width() >= 320
+                                    && r.height() >= 200
+                                {
+                                    guard.restore_rect = Some(r);
+                                }
+                            }
+                            (
+                                guard.moonlight_hwnd,
+                                guard.toolbar_hwnd,
+                                guard.expanded || guard.toolbar_state.pinned,
+                                guard.toolbar_state.theme_mode.clone(),
+                                guard.win11_dwm_supported,
+                            )
+                        };
+                        let Some(rect) = final_rect else {
+                            return;
+                        };
+                        let (hwnd, tb_hwnd, exp, theme, win11_opt) = snap;
+                        if hwnd == 0 || !is_window_valid(hwnd) {
+                            return;
+                        }
+                        let s = get_window_scale_factor(hwnd);
+                        if win11_opt != Some(true) {
+                            let diam = compute_win10_round_diameter(s);
+                            let key = (rect.width(), rect.height(), diam);
+                            let is_win11 = apply_corner_style(
+                                hwnd,
+                                &theme,
+                                true,
+                                key.0,
+                                key.1,
+                                s,
+                                win11_opt,
+                            );
+                            let mut guard = shared_end
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.generation == generation {
+                                guard.win11_dwm_supported = Some(is_win11);
+                                guard.last_rgn_size = if !is_win11 { Some(key) } else { None };
+                            }
+                        }
+                        if tb_hwnd != 0 && is_window_valid(tb_hwnd) {
+                            let tb_rect = compute_toolbar_rect(rect, exp, s);
+                            position_toolbar_noactivate(tb_hwnd, tb_rect, false);
+                        }
+                    }),
+                };
+                if let Some(ctrl) = super::resize_handles::ResizeHandlesController::spawn(callbacks) {
+                    if *stop_rx.borrow() {
+                        ctrl.shutdown();
+                        break;
+                    }
+                    let still_current = {
+                        let mut guard = shared
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.generation == generation {
+                            guard.resize_handles = Some(ctrl.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !still_current {
+                        ctrl.shutdown();
+                        break;
+                    }
+                    resize_ctrl = Some(ctrl);
+                } else {
+                    resize_spawn_failed = true;
+                }
+            }
+
             // 4. Lazily create the transparent non-activating floating toolbar overlay
             if toolbar_hwnd == 0 && !toolbar_creation_failed {
                 if let Some(tb) = create_or_reuse_toolbar_window(&app) {
@@ -2255,11 +2526,26 @@ mod win32 {
                     guard.toolbar_hwnd = 0;
                     guard.toolbar_ready = false;
                 }
+                drop(guard);
+                if let Some(ctrl) = resize_ctrl.as_ref() {
+                    let fg_no_tb = unsafe { GetForegroundWindow() };
+                    let fg_is_handle = ctrl.owns_hwnd(fg_no_tb);
+                    if !is_fs
+                        && !is_max
+                        && !is_dragging
+                        && (fg_no_tb == active_hwnd || fg_is_handle || recently_resized)
+                    {
+                        ctrl.sync_visible(active_hwnd, 0, win_rect, scale);
+                    } else {
+                        ctrl.hide();
+                    }
+                }
                 continue;
             }
 
-            // 5. Follow Moonlight foreground & cursor strictly so toolbar never floats over other apps
+            // 5. Follow Moonlight foreground & cursor strictly so toolbar and handles never float over other apps
             let fg = unsafe { GetForegroundWindow() };
+            let fg_is_resize_handle = resize_ctrl.as_ref().is_some_and(|c| c.owns_hwnd(fg));
             let tb_target_rect = compute_toolbar_rect(win_rect, expanded, scale);
             let cursor_near_toolbar = get_cursor_point().is_some_and(|(cx, cy)| {
                 let probe_rect = last_toolbar_rect.unwrap_or(tb_target_rect);
@@ -2267,7 +2553,9 @@ mod win32 {
             });
             let should_show = fg == active_hwnd
                 || fg == toolbar_hwnd
+                || fg_is_resize_handle
                 || recently_dragged
+                || recently_resized
                 || (toolbar_visible && cursor_near_toolbar);
             let ready_to_show = toolbar_ready
                 || toolbar_created_at
@@ -2283,10 +2571,25 @@ mod win32 {
                 hide_toolbar(toolbar_hwnd);
                 toolbar_visible = false;
             }
+
+            if let Some(ctrl) = resize_ctrl.as_ref() {
+                let can_show_handles = !is_fs
+                    && !is_max
+                    && !is_dragging
+                    && (fg == active_hwnd
+                        || fg == toolbar_hwnd
+                        || fg_is_resize_handle
+                        || recently_resized);
+                if can_show_handles {
+                    ctrl.sync_visible(active_hwnd, toolbar_hwnd, win_rect, scale);
+                } else {
+                    ctrl.hide();
+                }
+            }
         }
 
         // Deterministic cleanup if this generation is still active when loop exits
-        let should_destroy = {
+        let (should_destroy, stored_resize) = {
             let mut guard = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2297,13 +2600,21 @@ mod win32 {
                 guard.dragging = false;
                 guard.drag_start_cursor = None;
                 guard.drag_start_win_rect = None;
+                guard.resizing = false;
+                guard.last_resize_instant = None;
                 guard.stop_tx = None;
                 guard.destroy_cb = None;
-                true
+                (true, guard.resize_handles.take())
             } else {
-                false
+                (false, None)
             }
         };
+        if let Some(ctrl) = resize_ctrl.take() {
+            ctrl.shutdown();
+        }
+        if let Some(ctrl) = stored_resize {
+            ctrl.shutdown();
+        }
         if should_destroy {
             if toolbar_hwnd != 0 {
                 hide_toolbar(toolbar_hwnd);
@@ -2540,5 +2851,82 @@ mod tests {
         assert_eq!(clamped.height(), 1032);
         assert!(clamped.left >= 0 && clamped.right <= 1920);
         assert!(clamped.top >= 0 && clamped.bottom <= 1032);
+    }
+
+    #[test]
+    fn tracked_maximize_distinguishes_explicit_or_zoomed_from_free_resize_to_work_area() {
+        let monitor = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let near_work = ScreenRect {
+            left: 2,
+            top: 2,
+            right: 2558,
+            bottom: 1390,
+        };
+
+        // Freely dragging resize handles until edges sit within <=4px of work_rect must NOT
+        // lock the window into maximized state or hide resize handles.
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(near_work, monitor, work, false, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(work, monitor, work, false, false, false),
+            (false, false)
+        );
+
+        // Explicit maximize via toolbar keeps maximized state.
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(work, monitor, work, false, true, false),
+            (false, true)
+        );
+
+        // Native OS maximize (IsZoomed != 0) covering work_rect is recognized as maximized.
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(work, monitor, work, false, false, true),
+            (false, true)
+        );
+
+        // Restored windowed size clears maximized even if native WS_MAXIMIZE bit lingered.
+        let normal = compute_centered_window_rect(work, 82, 100);
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(normal, monitor, work, false, false, true),
+            (false, false)
+        );
+
+        // Auto-hidden taskbar explicit maximize stays maximized instead of flipping to fullscreen.
+        let auto_hide_work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1438,
+        };
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(
+                auto_hide_work,
+                monitor,
+                auto_hide_work,
+                false,
+                true,
+                false
+            ),
+            (false, true)
+        );
+
+        // Full monitor coverage still resolves to fullscreen.
+        assert_eq!(
+            resolve_tracked_fullscreen_and_maximized(monitor, monitor, work, false, false, false),
+            (true, false)
+        );
     }
 }
