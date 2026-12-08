@@ -22,10 +22,12 @@ import {
   saveRemotePrefs,
 } from "../utils/remotePrefs";
 import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
+import { partitionDevicesForPlatform } from "../utils/profileSyncGuard";
 import { DeviceDetailPanel } from "./DeviceDetailPanel";
 
 interface DevicesPageProps {
   connected: boolean;
+  platform?: "tauri" | "android" | "web";
   status: GatewayStatusSnapshot | null;
   onSyncNow: () => Promise<void>;
   remoteDevices?: RemoteDeviceCard[];
@@ -68,6 +70,7 @@ function formatNodeState(state: string): string {
 
 export function DevicesPage({
   connected,
+  platform = "web",
   status,
   onSyncNow,
   remoteDevices = [],
@@ -109,10 +112,20 @@ export function DevicesPage({
     [remoteDevices, status?.machine_id, connected]
   );
 
-  const grouped = useMemo(() => groupRemoteDevices(effectiveDevices), [effectiveDevices]);
+  const { remoteTargets, localHost } = useMemo(
+    () =>
+      partitionDevicesForPlatform(effectiveDevices, {
+        platform,
+        localMachineId: status?.machine_id,
+        localPeerId: status?.peer_id,
+      }),
+    [effectiveDevices, platform, status?.machine_id, status?.peer_id]
+  );
+
+  const grouped = useMemo(() => groupRemoteDevices(remoteTargets), [remoteTargets]);
   const selectedDevice = useMemo(
-    () => findEffectiveRemoteDevice(effectiveDevices, selectedDeviceId),
-    [effectiveDevices, selectedDeviceId]
+    () => findEffectiveRemoteDevice(remoteTargets, selectedDeviceId),
+    [remoteTargets, selectedDeviceId]
   );
 
   const handleUpdatePrefs = (patch: Partial<RemoteSessionPrefs>) => {
@@ -139,6 +152,7 @@ export function DevicesPage({
       >
         <DeviceDetailPanel
           device={selectedDevice}
+          platform={platform}
           prefs={remotePrefs}
           busy={remoteBusy}
           loadingDevices={remoteDevicesLoading}
@@ -286,6 +300,48 @@ export function DevicesPage({
           </button>
         </div>
 
+        {/* Compact local host status bar on desktop (excludes self from remote target cards) */}
+        {localHost ? (
+          <div className="glass-panel rounded-[20px] px-4 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ background: localHost.online ? "var(--ok)" : "var(--text-secondary)" }}
+              />
+              <span className="text-[12.5px] font-semibold truncate">
+                当前本机 · {localHost.name}
+              </span>
+              <span
+                className="text-[11px] px-2 py-0.5 rounded-full shrink-0"
+                style={{
+                  background: isDeviceRemoteReady(localHost)
+                    ? "rgba(18, 184, 134, 0.14)"
+                    : "rgba(var(--surface-rgb), 0.65)",
+                  color: isDeviceRemoteReady(localHost) ? "var(--ok)" : "var(--text-secondary)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {isDeviceRemoteReady(localHost)
+                  ? localHost.apollo_running
+                    ? "被控高刷运行中"
+                    : "被控端待命 · 手机可直连"
+                  : "仅消息与文件同步"}
+              </span>
+            </div>
+            {(localHost.apollo_running || localHost.active_session) && onStopRemoteSession ? (
+              <button
+                type="button"
+                disabled={remoteBusy}
+                onClick={() => void onStopRemoteSession(localHost)}
+                className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+                style={{ color: "var(--danger)" }}
+              >
+                停止并释显存
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {/* Online devices section */}
         <section className="space-y-2.5">
           <button
@@ -293,7 +349,7 @@ export function DevicesPage({
             onClick={() => setShowOnline((v) => !v)}
             className="glass-chrome px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer"
           >
-            <span>在线设备 {grouped.online.length}</span>
+            <span>{localHost ? "其他在线设备" : "在线设备"} {grouped.online.length}</span>
             {showOnline ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
 
@@ -302,7 +358,9 @@ export function DevicesPage({
               <div className="space-y-2.5">{grouped.online.map(renderDeviceCard)}</div>
             ) : (
               <div className="glass-panel rounded-[22px] p-4 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-                暂未检测到在线远控设备，确认网关已连线后点击右上角「立即对账」。
+                {localHost
+                  ? "暂未检测到其他在线设备，确认对端网关已上线后点击右上角「立即对账」。"
+                  : "暂未检测到在线远控设备，确认网关已连线后点击右上角「立即对账」。"}
               </div>
             )
           ) : null}

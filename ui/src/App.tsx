@@ -88,6 +88,10 @@ import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage"
 import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
 import {
+  evaluateRemoteProfileSync,
+  isInternalControlOrStagingLeakMessage,
+} from "./utils/profileSyncGuard";
+import {
   TRANSFER_ENTITY_ID,
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
@@ -214,6 +218,9 @@ function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPay
 }
 
 function shouldFilterOutOfInbox(msg: CleanMessageView): boolean {
+  if (isInternalControlOrStagingLeakMessage(msg)) {
+    return true;
+  }
   const convEnt =
     typeof msg.meta?.conversation_entity === "string" ? msg.meta.conversation_entity : "";
   const logicalEnt =
@@ -1384,9 +1391,15 @@ export function App() {
   const applyRemoteProfile = useCallback(
     (remote: OwnerProfileSyncPayload) => {
       const cur = personalizationRef.current;
+      const guard = evaluateRemoteProfileSync(cur, remote);
+      if (!guard.accept) {
+        if (guard.reason === "incomplete_schema" || guard.reason === "destructive_wipe_guard") {
+          appendDiagLog("WARN", "PROFILE_SYNC_GUARD", `Rejected remote profile overwrite (${guard.reason})`);
+        }
+        return;
+      }
       const remoteTs = Number(remote.updated_at_ms || 0);
       const localTs = Number(cur.profile_updated_at_ms || 0);
-      if (remoteTs <= localTs) return;
 
       const safeRemoteAvatars = sanitizeAvatarMap(remote.entity_avatars);
       const safeRemoteOwnerAvatar = sanitizeRasterImageDataUrl(remote.owner_avatar_data_url);
@@ -1702,7 +1715,7 @@ export function App() {
           limit: 50,
           order: "asc",
         });
-        const rawFetched = res.messages || [];
+        const rawFetched = (res.messages || []).filter((m) => !isInternalControlOrStagingLeakMessage(m));
         const fetched =
           entityId === "owner:inbox"
             ? rawFetched.filter((m) => !shouldFilterOutOfInbox(m))
@@ -1943,6 +1956,9 @@ export function App() {
         void refreshDirectoryAndStatus(client);
       } else if ((ev.type === "message" || ev.type === "owner_notification") && ev.data) {
         const msg = ev.data as CleanMessageView;
+        if (isInternalControlOrStagingLeakMessage(msg)) {
+          return;
+        }
         const convMeta =
           typeof msg.meta?.conversation_entity === "string" ? msg.meta.conversation_entity : "";
         const logicalMeta =
@@ -4354,6 +4370,7 @@ export function App() {
           {activeTab === "devices" && (
             <DevicesPage
               connected={connected}
+              platform={detectPlatform()}
               status={gatewayStatus}
               remoteDevices={remoteDevices}
               remoteDevicesLoading={remoteDevicesLoading}

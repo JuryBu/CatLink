@@ -43,6 +43,7 @@ export interface RemoteActiveSessionSummary {
 export interface RemoteDeviceCard {
   device_id: string;
   machine_id: string;
+  peer_id?: string;
   name: string;
   platform?: "windows" | "linux" | "macos" | string;
   online: boolean;

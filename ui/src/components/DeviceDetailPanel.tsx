@@ -43,6 +43,7 @@ import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/
 
 interface DeviceDetailPanelProps {
   device: RemoteDeviceCard;
+  platform?: "tauri" | "android" | "web";
   prefs: RemoteSessionPrefs;
   busy?: boolean;
   loadingDevices?: boolean;
@@ -123,6 +124,7 @@ const IDLE_AUTO_DISCONNECT_OPTIONS: Array<{
 
 export function DeviceDetailPanel({
   device,
+  platform = "web",
   prefs,
   busy = false,
   loadingDevices = false,
@@ -142,6 +144,7 @@ export function DeviceDetailPanel({
   const isFallbackSyncing = Boolean(device.is_fallback && loadingDevices);
   const remoteDisabled = isDeviceRemoteExplicitlyDisabled(device, loadingDevices);
   const remoteReady = isDeviceRemoteReady(device);
+  const isDesktopPanelOnly = platform === "tauri";
   const primaryDisplay = device.displays?.find((d) => d.primary) || device.displays?.[0];
   const effectiveLanKbps = resolveEffectiveBitrateKbps(prefs, "lan");
   const effective5gKbps = resolveEffectiveBitrateKbps(prefs, "relay_443");
@@ -237,19 +240,21 @@ export function DeviceDetailPanel({
             <div className="flex items-center justify-center gap-2 flex-wrap">
               <button
                 type="button"
-                disabled={!remoteReady || busy}
+                disabled={!remoteReady || busy || isDesktopPanelOnly}
                 onClick={() => void onLaunchDesktop(device, { viewOnly: false })}
-                className="spring-btn px-6 py-2.5 rounded-full text-[14px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-70 disabled:cursor-not-allowed"
+                className="spring-btn px-6 py-2.5 rounded-full text-[14px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-75 disabled:cursor-not-allowed"
                 style={{
-                  background: remoteDisabled ? "rgba(15, 23, 42, 0.72)" : "var(--accent)",
+                  background: remoteDisabled || isDesktopPanelOnly ? "rgba(15, 23, 42, 0.72)" : "var(--accent)",
                   color: "#ffffff",
-                  border: remoteDisabled ? "1px solid rgba(255, 255, 255, 0.22)" : undefined,
+                  border: remoteDisabled || isDesktopPanelOnly ? "1px solid rgba(255, 255, 255, 0.22)" : undefined,
                 }}
               >
                 {busy ? (
                   <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                 ) : remoteDisabled ? (
                   <Monitor className="w-4 h-4 shrink-0 opacity-85" />
+                ) : isDesktopPanelOnly ? (
+                  <Smartphone className="w-4 h-4 shrink-0 opacity-90" />
                 ) : (
                   <Play className="w-4 h-4 fill-current shrink-0" />
                 )}
@@ -258,7 +263,9 @@ export function DeviceDetailPanel({
                     ? formatRemoteLaunchProgressLabel(launchElapsedSec)
                     : remoteDisabled
                       ? "未启用远控"
-                      : "进入桌面"}
+                      : isDesktopPanelOnly
+                        ? "手机端一键直连"
+                        : "进入桌面"}
                 </span>
               </button>
               {busy && onCancelLaunch ? (
@@ -287,11 +294,13 @@ export function DeviceDetailPanel({
             >
               {remoteDisabled
                 ? "消息与多机文件同步在线 · 零占 GPU 显存"
-                : `${prefs.fps} 帧 · ${
-                    prefs.quality_preset === "custom"
-                      ? `${Math.round(effectiveLanKbps / 1000)}M`
-                      : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
-                  } · 全解锁零会员墙`}
+                : isDesktopPanelOnly
+                  ? "高刷被控已就绪 · 请在手机版 CatLink 一键直连，电脑端支持文件传输与释显存"
+                  : `${prefs.fps} 帧 · ${
+                      prefs.quality_preset === "custom"
+                        ? `${Math.round(effectiveLanKbps / 1000)}M`
+                        : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
+                    } · 全解锁零会员墙`}
             </div>
             {!remoteDisabled &&
             device.online &&

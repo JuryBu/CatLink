@@ -532,6 +532,7 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
   return {
     device_id: deviceId,
     machine_id: machineId,
+    peer_id: typeof raw.peer_id === "string" && raw.peer_id.trim() ? raw.peer_id.trim() : undefined,
     name: explicitName || defaultMachineDisplayName(machineId, hostname),
     platform: typeof raw.platform === "string" ? raw.platform : typeof raw.os === "string" ? raw.os : "windows",
     online: raw.online !== false,
