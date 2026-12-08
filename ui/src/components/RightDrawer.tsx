@@ -5,23 +5,30 @@ import {
   BellOff,
   Camera,
   Check,
+  ChevronDown,
   ChevronRight,
   Cloud,
   Database,
+  Edit3,
   EyeOff,
   HardDrive,
   Hash,
   Image as ImageIcon,
   Inbox,
+  Loader2,
+  MessageCircle,
   Palette,
   Pin,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
   UserMinus,
   UserPlus,
+  Users,
   VolumeX,
   Wifi,
   X,
@@ -30,6 +37,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { registerCatLinkBackHandler } from "../api/platform";
 import type {
   BackendStorageStats,
+  BoardMemberInfo,
   CleanMessageView,
   DirectoryEntity,
   DirectorySourceKind,
@@ -37,6 +45,12 @@ import type {
   NotifyMode,
   UiPersonalization,
 } from "../api/types";
+import {
+  formatBoardFilterModeLabel,
+  isOwnerSubscribedToBoard,
+  resolveBoardMemberDisplay,
+  type ResolvedBoardActor,
+} from "../utils/boardHelpers";
 import {
   INBOX_ENTITY_ID,
   NOTIFY_MODE_META,
@@ -57,6 +71,10 @@ import { computeWallpaperTargetAspect } from "../utils/wallpaperAspect";
 export interface RightDrawerProps {
   mode: "session" | "cloud";
   entity: DirectoryEntity | null;
+  allEntities?: DirectoryEntity[];
+  ownerPeerId?: string;
+  boardMembers?: BoardMemberInfo[];
+  loadingBoardMembers?: boolean;
   displayTitle: string;
   personalization: UiPersonalization;
   notifyMode: NotifyMode;
@@ -74,6 +92,10 @@ export interface RightDrawerProps {
   onToggleMyContact: (entityId: string, add: boolean) => void;
   onHideFromMessages: (entityId: string) => void;
   onOpenGlobalAppearance: () => void;
+  onInviteBoardMembers?: () => void;
+  onSubscribeBoard?: () => Promise<void> | void;
+  onJumpToMemberDirect?: (entityId: string) => void;
+  onSearchInConversation?: (entityId: string) => void;
   onTriggerSync: () => Promise<void>;
   onDrainNode: (nodeId: string) => Promise<void>;
   onClearMemoryCache: () => Promise<void>;
@@ -125,6 +147,10 @@ function formatSourceKindLabel(sourceKind?: DirectorySourceKind, kind?: Director
 export function RightDrawer({
   mode,
   entity,
+  allEntities = [],
+  ownerPeerId,
+  boardMembers = [],
+  loadingBoardMembers = false,
   displayTitle,
   personalization,
   notifyMode,
@@ -142,6 +168,10 @@ export function RightDrawer({
   onToggleMyContact,
   onHideFromMessages,
   onOpenGlobalAppearance,
+  onInviteBoardMembers,
+  onSubscribeBoard,
+  onJumpToMemberDirect,
+  onSearchInConversation,
   onTriggerSync,
   onDrainNode,
   onClearMemoryCache,
@@ -152,6 +182,10 @@ export function RightDrawer({
   const [aliasInput, setAliasInput] = useState("");
   const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
   const [pendingWallpaperFile, setPendingWallpaperFile] = useState<File | null>(null);
+  const [membersExpanded, setMembersExpanded] = useState(false);
+  const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
+  const [editingMemberDraft, setEditingMemberDraft] = useState("");
+  const [subscribingBoard, setSubscribingBoard] = useState(false);
 
   const entityWallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -171,7 +205,30 @@ export function RightDrawer({
   useEffect(() => {
     setAliasInput(savedAlias);
     setNotice(null);
+    setMembersExpanded(false);
+    setEditingMemberId(null);
+    setEditingMemberDraft("");
   }, [entityId, savedAlias]);
+
+  const effectiveBoardMembers = useMemo(() => {
+    if (!entity || entity.kind !== "board") return [];
+    return boardMembers.length > 0 ? boardMembers : entity.members || [];
+  }, [boardMembers, entity]);
+
+  const resolvedBoardMembers = useMemo<ResolvedBoardActor[]>(() => {
+    if (!entity || entity.kind !== "board") return [];
+    const ctx = {
+      entities: allEntities,
+      personalization,
+      ownerPeerId,
+    };
+    return effectiveBoardMembers.map((m) => resolveBoardMemberDisplay(m, ctx));
+  }, [allEntities, effectiveBoardMembers, entity, ownerPeerId, personalization]);
+
+  const isBoardSubscribed = useMemo(() => {
+    if (!entity || entity.kind !== "board") return true;
+    return isOwnerSubscribedToBoard(entity, effectiveBoardMembers);
+  }, [effectiveBoardMembers, entity]);
 
   useEffect(() => {
     if (!notice) return;
@@ -640,6 +697,385 @@ export function RightDrawer({
                   </div>
                 </div>
 
+                {/* 1.5. QQ-Group Style Board Members Wall & Detailed Member Roster */}
+                {entity.kind === "board" && (
+                  <div
+                    className="p-3 rounded-2xl space-y-2.5"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.44)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[12px] flex items-center gap-1.5 min-w-0">
+                        <Users className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                        <span className="truncate">
+                          交流板成员（
+                          {resolvedBoardMembers.length > 0
+                            ? resolvedBoardMembers.length
+                            : entity.member_count || 0}
+                          ）
+                        </span>
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {onInviteBoardMembers && (
+                          <button
+                            type="button"
+                            onClick={onInviteBoardMembers}
+                            className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>邀请</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {!isBoardSubscribed && onSubscribeBoard && (
+                      <div
+                        className="p-2 rounded-xl flex items-center justify-between gap-2"
+                        style={{
+                          background: "rgba(229, 153, 24, 0.14)",
+                          border: "1px solid rgba(229, 153, 24, 0.28)",
+                        }}
+                      >
+                        <span className="text-[11px] leading-snug">你目前处于旁观状态</span>
+                        <button
+                          type="button"
+                          disabled={subscribingBoard}
+                          onClick={async () => {
+                            setSubscribingBoard(true);
+                            try {
+                              await onSubscribeBoard();
+                              setNotice("已加入该交流板");
+                            } catch (err) {
+                              setNotice(err instanceof Error ? err.message : "加入失败");
+                            } finally {
+                              setSubscribingBoard(false);
+                            }
+                          }}
+                          className="spring-btn px-2.5 py-1 rounded-lg text-[10.5px] font-semibold shrink-0 cursor-pointer"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          {subscribingBoard ? "加入中..." : "一键加入"}
+                        </button>
+                      </div>
+                    )}
+
+                    {loadingBoardMembers && resolvedBoardMembers.length === 0 ? (
+                      <div className="py-3 flex items-center justify-center gap-1.5 text-[11px] opacity-70">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>正在读取板内成员...</span>
+                      </div>
+                    ) : resolvedBoardMembers.length === 0 ? (
+                      <div className="text-[11px] opacity-70 py-2 text-center">
+                        暂未同步到板内成员列表，点「邀请」可拉新对话入板
+                      </div>
+                    ) : (
+                      <>
+                        {/* QQ-Style 5-column Circular Avatar Wall */}
+                        <div className="grid grid-cols-5 gap-1.5 pt-0.5">
+                          {resolvedBoardMembers.slice(0, onInviteBoardMembers ? 9 : 10).map((actor, idx) => (
+                            <button
+                              key={`${actor.entityId || actor.rawKey || actor.displayName}_${idx}`}
+                              type="button"
+                              onClick={() => {
+                                if (actor.canJumpDirect && actor.entityId && onJumpToMemberDirect) {
+                                  onJumpToMemberDirect(actor.entityId);
+                                } else {
+                                  setMembersExpanded(true);
+                                }
+                              }}
+                              title={
+                                actor.canJumpDirect
+                                  ? `${actor.displayName}（点击私聊）`
+                                  : actor.displayName
+                              }
+                              className="spring-btn flex flex-col items-center gap-1 min-w-0 cursor-pointer group"
+                            >
+                              <div
+                                className="w-9 h-9 rounded-full overflow-hidden flex items-center justify-center text-[11.5px] font-semibold shrink-0 ring-1 ring-white/20"
+                                style={{
+                                  background: actor.avatarDataUrl
+                                    ? "transparent"
+                                    : actor.isOwner
+                                      ? "rgba(245, 158, 11, 0.22)"
+                                      : "var(--accent-soft)",
+                                  color: actor.isOwner ? "var(--warn)" : "var(--accent-strong)",
+                                }}
+                              >
+                                {actor.avatarDataUrl ? (
+                                  <img
+                                    src={actor.avatarDataUrl}
+                                    alt={actor.displayName}
+                                    className="w-9 h-9 object-cover"
+                                  />
+                                ) : (
+                                  actor.displayName.slice(0, 1).toUpperCase()
+                                )}
+                              </div>
+                              <span className="text-[9.5px] opacity-80 truncate w-full text-center leading-tight">
+                                {actor.displayName}
+                              </span>
+                            </button>
+                          ))}
+                          {onInviteBoardMembers && (
+                            <button
+                              type="button"
+                              onClick={onInviteBoardMembers}
+                              title="邀请新对话加入交流板"
+                              className="spring-btn flex flex-col items-center gap-1 min-w-0 cursor-pointer"
+                            >
+                              <div
+                                className="w-9 h-9 rounded-full flex items-center justify-center shrink-0"
+                                style={{
+                                  background: "rgba(var(--surface-elevated-rgb), 0.52)",
+                                  border: "1.5px dashed var(--border-color)",
+                                  color: "var(--accent-strong)",
+                                }}
+                              >
+                                <Plus className="w-4 h-4" />
+                              </div>
+                              <span className="text-[9.5px] opacity-75 truncate w-full text-center leading-tight">
+                                邀请
+                              </span>
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Expandable Member Detail Roster (machine / host / workspace / delivery filter / rename / direct chat) */}
+                        <div className="pt-1 border-t border-[var(--border-subtle)] space-y-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setMembersExpanded((v) => !v)}
+                            className="w-full flex items-center justify-between text-[11px] font-medium opacity-80 hover:opacity-100 cursor-pointer py-0.5"
+                          >
+                            <span>
+                              {membersExpanded
+                                ? "收起成员详情"
+                                : `查看成员详情与策略（${resolvedBoardMembers.length} 人）`}
+                            </span>
+                            {membersExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+
+                          {membersExpanded && (
+                            <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-0.5">
+                              {resolvedBoardMembers.map((actor, idx) => {
+                                const filterBadge = formatBoardFilterModeLabel(
+                                  actor.filterMode,
+                                  actor.deliveryMode
+                                );
+                                const isEditing = Boolean(
+                                  actor.entityId && editingMemberId === actor.entityId
+                                );
+                                return (
+                                  <div
+                                    key={`${actor.entityId || actor.rawKey || idx}`}
+                                    className="p-2 rounded-xl space-y-1.5"
+                                    style={{
+                                      background: "rgba(var(--surface-elevated-rgb), 0.52)",
+                                      border: "1px solid var(--border-subtle)",
+                                    }}
+                                  >
+                                    <div className="flex items-start gap-2 min-w-0">
+                                      <div
+                                        className="w-7 h-7 rounded-full overflow-hidden shrink-0 flex items-center justify-center text-[10.5px] font-semibold mt-0.5"
+                                        style={{
+                                          background: actor.avatarDataUrl
+                                            ? "transparent"
+                                            : actor.isOwner
+                                              ? "rgba(245, 158, 11, 0.22)"
+                                              : "var(--accent-soft)",
+                                          color: actor.isOwner
+                                            ? "var(--warn)"
+                                            : "var(--accent-strong)",
+                                        }}
+                                      >
+                                        {actor.avatarDataUrl ? (
+                                          <img
+                                            src={actor.avatarDataUrl}
+                                            alt={actor.displayName}
+                                            className="w-7 h-7 object-cover"
+                                          />
+                                        ) : (
+                                          actor.displayName.slice(0, 1).toUpperCase()
+                                        )}
+                                      </div>
+
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1 flex-wrap">
+                                          <span className="font-semibold text-[11.5px] truncate max-w-full">
+                                            {actor.displayName}
+                                          </span>
+                                          {actor.isOwner && (
+                                            <span
+                                              className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold"
+                                              style={{
+                                                background: "rgba(245, 158, 11, 0.18)",
+                                                color: "var(--warn)",
+                                              }}
+                                            >
+                                              主人
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+                                          {actor.machineId && (
+                                            <span
+                                              className="px-1.5 py-[0.5px] rounded text-[9.5px]"
+                                              style={{
+                                                background: "var(--accent-soft)",
+                                                color: "var(--accent-strong)",
+                                              }}
+                                            >
+                                              {formatMachineName(actor.machineId)}
+                                            </span>
+                                          )}
+                                          {actor.host && actor.host !== "catlink" && (
+                                            <span
+                                              className="px-1.5 py-[0.5px] rounded text-[9.5px] opacity-85"
+                                              style={{
+                                                background: "rgba(var(--surface-rgb), 0.6)",
+                                              }}
+                                            >
+                                              {formatHostName(actor.host)}
+                                            </span>
+                                          )}
+                                          {actor.workspace && (
+                                            <span
+                                              className="px-1.5 py-[0.5px] rounded text-[9.5px] opacity-75 max-w-[96px] truncate"
+                                              style={{
+                                                background: "rgba(var(--surface-rgb), 0.45)",
+                                              }}
+                                              title={actor.workspace}
+                                            >
+                                              {actor.workspace}
+                                            </span>
+                                          )}
+                                          <span
+                                            className="px-1.5 py-[0.5px] rounded text-[9.5px]"
+                                            style={{
+                                              background:
+                                                filterBadge.tone === "active"
+                                                  ? "rgba(18, 184, 134, 0.15)"
+                                                  : filterBadge.tone === "selective"
+                                                    ? "rgba(229, 153, 24, 0.16)"
+                                                    : "rgba(128, 148, 178, 0.22)",
+                                              color:
+                                                filterBadge.tone === "active"
+                                                  ? "var(--ok)"
+                                                  : filterBadge.tone === "selective"
+                                                    ? "var(--warn)"
+                                                    : "var(--text-secondary)",
+                                            }}
+                                          >
+                                            {filterBadge.label}
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      {actor.canJumpDirect && actor.entityId && (
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          <button
+                                            type="button"
+                                            title="修改该成员备注名"
+                                            onClick={() => {
+                                              if (isEditing) {
+                                                setEditingMemberId(null);
+                                              } else {
+                                                setEditingMemberId(actor.entityId!);
+                                                setEditingMemberDraft(
+                                                  personalization.entity_aliases?.[actor.entityId!] ||
+                                                    ""
+                                                );
+                                              }
+                                            }}
+                                            className="spring-btn p-1 rounded-lg opacity-70 hover:opacity-100 cursor-pointer"
+                                            style={{ background: "rgba(var(--surface-rgb), 0.55)" }}
+                                          >
+                                            <Edit3 className="w-3 h-3" />
+                                          </button>
+                                          {onJumpToMemberDirect && (
+                                            <button
+                                              type="button"
+                                              title="进入私聊"
+                                              onClick={() => onJumpToMemberDirect(actor.entityId!)}
+                                              className="spring-btn p-1 rounded-lg cursor-pointer"
+                                              style={{
+                                                background: "var(--accent-soft)",
+                                                color: "var(--accent-strong)",
+                                              }}
+                                            >
+                                              <MessageCircle className="w-3 h-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {isEditing && actor.entityId && (
+                                      <div className="flex items-center gap-1 pt-0.5 min-w-0">
+                                        <input
+                                          type="text"
+                                          value={editingMemberDraft}
+                                          onChange={(e) => setEditingMemberDraft(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              e.preventDefault();
+                                              onRenameAlias(
+                                                actor.entityId!,
+                                                editingMemberDraft.trim()
+                                              );
+                                              setEditingMemberId(null);
+                                              setNotice("已保存成员备注名");
+                                            } else if (e.key === "Escape") {
+                                              setEditingMemberId(null);
+                                            }
+                                          }}
+                                          placeholder="输入成员备注名（留空恢复默认）"
+                                          className="flex-1 min-w-0 w-0 px-2 py-1 rounded-lg text-[11px] outline-none selectable-text"
+                                          style={{
+                                            background: "rgba(var(--surface-rgb), 0.72)",
+                                            border: "1px solid var(--border-subtle)",
+                                            color: "var(--text-primary)",
+                                          }}
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onRenameAlias(
+                                              actor.entityId!,
+                                              editingMemberDraft.trim()
+                                            );
+                                            setEditingMemberId(null);
+                                            setNotice("已保存成员备注名");
+                                          }}
+                                          className="spring-btn px-2 py-1 rounded-lg text-[10.5px] font-medium shrink-0 cursor-pointer"
+                                          style={{
+                                            background: "var(--accent)",
+                                            color: "var(--accent-text)",
+                                          }}
+                                        >
+                                          保存
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {/* 2. 4-Tier Notification Policy 2x2 Big Card Grid */}
                 <div className="space-y-2">
                   <div className="font-semibold text-[12px] opacity-90">消息提醒策略</div>
@@ -732,6 +1168,24 @@ export function RightDrawer({
                       />
                     </button>
                   </div>
+
+                  {onSearchInConversation && (
+                    <button
+                      type="button"
+                      onClick={() => onSearchInConversation(entity.entity_id)}
+                      className="spring-btn w-full py-1.5 px-2.5 rounded-xl text-[11.5px] font-medium flex items-center justify-between cursor-pointer"
+                      style={{
+                        background: "rgba(var(--surface-elevated-rgb), 0.55)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Search className="w-3.5 h-3.5" style={{ color: "var(--accent-strong)" }} />
+                        <span>查找本会话聊天记录</span>
+                      </span>
+                      <ChevronRight className="w-3.5 h-3.5 opacity-55" />
+                    </button>
+                  )}
 
                   {!isInbox && !isTransfer && entity.kind !== "board" && (
                     <button

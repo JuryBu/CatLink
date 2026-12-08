@@ -72,7 +72,12 @@ import {
   sanitizeRasterImageDataUrl,
 } from "../utils/storageBudget";
 import { updateDraftMapEntry } from "../utils/drafts";
-import { deriveTrailingDoneBanner } from "../utils/presence";
+import {
+  deriveTrailingDoneBanner,
+  deriveTrailingProcessingNote,
+  isGenericPresenceText,
+} from "../utils/presence";
+import { isOwnerSubscribedToBoard, resolveBoardMemberDisplay, type ResolvedBoardActor } from "../utils/boardHelpers";
 import {
   DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
   addQuoteExcerptItem,
@@ -81,6 +86,7 @@ import {
 } from "../utils/quoteExcerpt";
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { BoardMemberProfileModal } from "./BoardMemberProfileModal";
 import { FileActionSheet } from "./FileActionSheet";
 import { FileAttachmentModal } from "./FileAttachmentModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
@@ -159,7 +165,16 @@ export interface ChatViewProps {
   entityAvatarDataUrl: string | null;
   ownerAvatarDataUrl: string | null;
   allEntities?: DirectoryEntity[];
-  personalization?: Pick<UiPersonalization, "entity_aliases" | "resolved_titles" | "entity_avatars">;
+  personalization?: Pick<
+    UiPersonalization,
+    "entity_aliases" | "resolved_titles" | "entity_avatars" | "owner_display_name" | "owner_avatar_data_url"
+  >;
+  jumpTarget?: { entityId: string; msgId: string; cursorSeq?: number; nonce: number } | null;
+  onClearJumpTarget?: () => void;
+  onSubscribeBoard?: () => Promise<void> | void;
+  onToggleMyContact?: (entityId: string, add: boolean) => void;
+  onRenameAlias?: (entityId: string, alias: string) => void;
+  myContactEntityIds?: Set<string>;
   buildFileUrl: (fileId: string, variant?: "original" | "thumb") => string;
   buildEntryUrl: (bundleId: string, entryName: string) => string;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
@@ -518,6 +533,12 @@ export function ChatView({
   ownerAvatarDataUrl,
   allEntities = [],
   personalization,
+  jumpTarget = null,
+  onClearJumpTarget,
+  onSubscribeBoard,
+  onToggleMyContact,
+  onRenameAlias,
+  myContactEntityIds,
   buildFileUrl,
   buildEntryUrl,
   loadCachedImageUrl,
@@ -609,6 +630,9 @@ export function ChatView({
   const [notifyMenuOpen, setNotifyMenuOpen] = useState(false);
   const [stickerPanelOpen, setStickerPanelOpen] = useState(false);
   const [composerMoreOpen, setComposerMoreOpen] = useState(false);
+  const [boardMemberProfileActor, setBoardMemberProfileActor] = useState<ResolvedBoardActor | null>(
+    null
+  );
   const [stickerTab, setStickerTab] = useState<"emoji" | "stickers">("emoji");
   const [draftSticker, setDraftSticker] = useState<DraftStickerState | null>(null);
   const [compressingSticker, setCompressingSticker] = useState(false);
@@ -637,6 +661,10 @@ export function ChatView({
   // Scroll-to-bottom floating helper & burst live countdown
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [burstCountdownMs, setBurstCountdownMs] = useState(0);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [subscribingBoard, setSubscribingBoard] = useState(false);
+  const jumpLoadAttemptsRef = useRef<{ nonce: number; count: number }>({ nonce: -1, count: 0 });
+  const highlightClearTimerRef = useRef<number | null>(null);
 
   const chatMainRef = useRef<HTMLElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -1039,7 +1067,7 @@ export function ChatView({
     const syncHeight = () => {
       const h = Math.max(88, Math.ceil(barEl.getBoundingClientRect().height + 12));
       mainEl.style.setProperty("--composer-h", `${h}px`);
-      if (isNearBottomRef.current || Date.now() < stickyBottomUntilRef.current) {
+      if (!userScrolledUpRef.current && (isNearBottomRef.current || Date.now() < stickyBottomUntilRef.current)) {
         const container = scrollContainerRef.current;
         if (container) {
           container.scrollTop = container.scrollHeight;
@@ -1095,7 +1123,20 @@ export function ChatView({
     const initialHydrated = prev.msgCount === 0 && curCount > 0;
     const appendedNewMsg = Boolean(curLastId && curLastId !== prev.lastMsgId);
 
+    const hasPendingJump = Boolean(jumpTarget && curEntity && jumpTarget.entityId === curEntity);
     if (switchedEntity || becameVisible || initialHydrated) {
+      if (hasPendingJump) {
+        userScrolledUpRef.current = true;
+        isNearBottomRef.current = false;
+        stickyBottomUntilRef.current = 0;
+        prevScrollAnchorRef.current = {
+          entityId: curEntity,
+          lastMsgId: curLastId,
+          msgCount: curCount,
+          visibleKey: mobileVisibleKey,
+        };
+        return;
+      }
       userScrolledUpRef.current = false;
       stickyBottomUntilRef.current = Date.now() + 4500;
       scrollToBottom("auto");
@@ -1126,7 +1167,7 @@ export function ChatView({
       msgCount: curCount,
       visibleKey: mobileVisibleKey,
     };
-  }, [entity?.entity_id, messages, mobileVisibleKey, ownerPeerId, scrollToBottom]);
+  }, [entity?.entity_id, jumpTarget, messages, mobileVisibleKey, ownerPeerId, scrollToBottom]);
 
   // Keep latest message visible when Android IME keyboard opens (immune to transient layout height shrink race)
   useEffect(() => {
@@ -1165,6 +1206,7 @@ export function ChatView({
     setLightboxState(null);
     setDraftSticker(null);
     setStickerSaveModalState(null);
+    setBoardMemberProfileActor(null);
     setMentionTrigger(null);
     dismissedTriggerKeyRef.current = null;
     isComposingRef.current = false;
@@ -1183,8 +1225,86 @@ export function ChatView({
       setComposerMoreOpen(false);
       setPendingAvatarCrop(null);
       setStickerSaveModalState(null);
+      setBoardMemberProfileActor(null);
     }
   }, [isActiveChatVisible]);
+
+  const showFileToast = useCallback(
+    (text: string, tone: "info" | "success" | "error" = "info") => {
+      const clean = text.trim();
+      if (!clean || !mountedRef.current) return;
+      setFileToast({ id: Date.now(), text: clean, tone });
+      if (fileToastTimerRef.current !== null) {
+        window.clearTimeout(fileToastTimerRef.current);
+      }
+      fileToastTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) {
+          setFileToast(null);
+        }
+        fileToastTimerRef.current = null;
+      }, 3000);
+    },
+    []
+  );
+
+  // Locate & highlight message when jumping from global/in-chat message search
+  useEffect(() => {
+    if (!jumpTarget || !activeEntityId || jumpTarget.entityId !== activeEntityId) return;
+    const found = messages.some((m) => m.msg_id === jumpTarget.msgId);
+    if (found) {
+      userScrolledUpRef.current = true;
+      isNearBottomRef.current = false;
+      stickyBottomUntilRef.current = 0;
+      const scrollNow = () => {
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        const nodes = container.querySelectorAll<HTMLElement>("[data-msg-id]");
+        for (const el of nodes) {
+          if (el.getAttribute("data-msg-id") === jumpTarget.msgId) {
+            el.scrollIntoView({ behavior: "smooth", block: "center" });
+            break;
+          }
+        }
+      };
+      const raf = window.requestAnimationFrame(() => {
+        scrollNow();
+        window.setTimeout(scrollNow, 120);
+      });
+      setHighlightedMsgId(jumpTarget.msgId);
+      if (highlightClearTimerRef.current !== null) {
+        window.clearTimeout(highlightClearTimerRef.current);
+      }
+      highlightClearTimerRef.current = window.setTimeout(() => {
+        setHighlightedMsgId((cur) => (cur === jumpTarget.msgId ? null : cur));
+      }, 2400);
+      onClearJumpTarget?.();
+      return () => window.cancelAnimationFrame(raf);
+    }
+
+    if (hasMoreHistory && !loadingMore) {
+      if (jumpLoadAttemptsRef.current.nonce !== jumpTarget.nonce) {
+        jumpLoadAttemptsRef.current = { nonce: jumpTarget.nonce, count: 0 };
+      }
+      if (jumpLoadAttemptsRef.current.count < 4) {
+        jumpLoadAttemptsRef.current.count += 1;
+        onLoadMore();
+      } else {
+        onClearJumpTarget?.();
+        showFileToast("该条历史记录较早，可继续向上翻页查看", "info");
+      }
+    } else if (!hasMoreHistory && !loadingMore && messages.length > 0) {
+      // Target message not present even after loading available history: clear stale jumpTarget cleanly
+      onClearJumpTarget?.();
+    }
+  }, [activeEntityId, hasMoreHistory, jumpTarget, loadingMore, messages, onClearJumpTarget, onLoadMore, showFileToast]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightClearTimerRef.current !== null) {
+        window.clearTimeout(highlightClearTimerRef.current);
+      }
+    };
+  }, []);
 
   // Re-expand local fallback done banner whenever a fresh done_no_reply event arrives
   useEffect(() => {
@@ -1325,7 +1445,13 @@ export function ChatView({
 
       if (mentionTrigger && mentionTrigger.mode === "inline") {
         const { startIndex, endIndex } = mentionTrigger;
-        const replacement = `@${cleanAlias} `;
+        const displayHandle =
+          cleanAlias.toLowerCase() === "all"
+            ? "全体成员"
+            : cleanLabel && !cleanLabel.startsWith("[") && !cleanLabel.startsWith("conv:")
+              ? cleanLabel
+              : cleanAlias;
+        const replacement = `@${displayHandle} `;
         updateDraftForEntity(activeEntityId, (prev) => {
           if (startIndex < 0 || endIndex > prev.length) return prev;
           return `${prev.slice(0, startIndex)}${replacement}${prev.slice(endIndex)}`;
@@ -1992,23 +2118,45 @@ export function ChatView({
     }
   };
 
-  const showFileToast = useCallback(
-    (text: string, tone: "info" | "success" | "error" = "info") => {
-      const clean = text.trim();
-      if (!clean || !mountedRef.current) return;
-      setFileToast({ id: Date.now(), text: clean, tone });
-      if (fileToastTimerRef.current !== null) {
-        window.clearTimeout(fileToastTimerRef.current);
-      }
-      fileToastTimerRef.current = window.setTimeout(() => {
-        if (mountedRef.current) {
-          setFileToast(null);
-        }
-        fileToastTimerRef.current = null;
-      }, 3000);
+  const handleQuickMentionBoardMember = useCallback(
+    (actor: ResolvedBoardActor) => {
+      if (!activeEntityId || actor.isOwner) return;
+      // Prefer canonical member_key / entityId so backend mention lookup never mismatches duplicate titles
+      const routeAlias =
+        actor.member?.member_key?.trim() ||
+        actor.entityId ||
+        actor.rawKey ||
+        (actor.member?.alias && !actor.member.alias.trim().startsWith("[")
+          ? actor.member.alias.trim()
+          : "") ||
+        actor.displayName;
+      if (!routeAlias) return;
+      handleAddMention(routeAlias, actor.displayName);
+      showFileToast(`已 @ ${actor.displayName}`, "info");
     },
-    []
+    [activeEntityId, handleAddMention, showFileToast]
   );
+
+  const liveBoardMemberProfileActor = useMemo(() => {
+    if (!boardMemberProfileActor) return null;
+    if (!personalization) return boardMemberProfileActor;
+    const memberSource = boardMemberProfileActor.member || {
+      entity_id: boardMemberProfileActor.entityId,
+      member_key: boardMemberProfileActor.rawKey,
+      machine_id: boardMemberProfileActor.machineId,
+      host: boardMemberProfileActor.host,
+      workspace: boardMemberProfileActor.workspace,
+      role: boardMemberProfileActor.role,
+      delivery_mode: boardMemberProfileActor.deliveryMode,
+      filter_mode: boardMemberProfileActor.filterMode,
+      title: boardMemberProfileActor.displayName,
+    };
+    return resolveBoardMemberDisplay(memberSource, {
+      entities: allEntities,
+      personalization,
+      ownerPeerId,
+    });
+  }, [allEntities, boardMemberProfileActor, ownerPeerId, personalization]);
 
   // Keep desktop vs mobile selection quote UI mode aligned with viewport & pointer changes
   useEffect(() => {
@@ -2088,7 +2236,12 @@ export function ChatView({
   );
 
   const hasBlockingOverlay = Boolean(
-    lightboxState || previewFile || activeFileMenu || stickerSaveModalState || pendingAvatarCrop
+    lightboxState ||
+      previewFile ||
+      activeFileMenu ||
+      stickerSaveModalState ||
+      pendingAvatarCrop ||
+      boardMemberProfileActor
   );
 
   // Global Ctrl+L / Cmd+L shortcut: quote currently selected message excerpt and focus composer
@@ -2434,6 +2587,11 @@ export function ChatView({
     [entityWallpaperDataUrl]
   );
 
+  const trailingProcessingNote = useMemo(
+    () => (isTransferEntity ? null : deriveTrailingProcessingNote(messages, ownerPeerId)),
+    [isTransferEntity, messages, ownerPeerId]
+  );
+
   if (!entity) {
     return (
       <main className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -2449,6 +2607,13 @@ export function ChatView({
   }
 
   const resolvedTitle = displayTitle.trim() || entity.title;
+  const effectiveBoardMemberCount =
+    isBoardEntity
+      ? Math.max(entity.member_count || 0, activeBoardMembers.length, entity.members?.length || 0)
+      : 0;
+  const boardOwnerSubscribed = isBoardEntity
+    ? isOwnerSubscribedToBoard(entity, activeBoardMembers.length > 0 ? activeBoardMembers : entity.members)
+    : true;
 
   // Build default metadata subtitle (machine · host · workspace)
   const defaultSubtitleParts: string[] = [];
@@ -2461,14 +2626,17 @@ export function ChatView({
     const hostLabel = formatHostName(entity.host);
     if (hostLabel) defaultSubtitleParts.push(hostLabel);
     if (entity.workspace) defaultSubtitleParts.push(entity.workspace);
-    if (entity.kind === "board" && entity.member_count) {
-      defaultSubtitleParts.push(`${entity.member_count} 成员`);
+    if (isBoardEntity && effectiveBoardMemberCount > 0) {
+      defaultSubtitleParts.push(`${effectiveBoardMemberCount} 位成员`);
+    }
+    if (isBoardEntity && entity.latest_floor) {
+      defaultSubtitleParts.push(`#${entity.latest_floor} 楼`);
     }
     if (entity.online && !presence) defaultSubtitleParts.push("在线");
   }
   const defaultSubtitle = defaultSubtitleParts.join(" · ") || resolvedTitle;
 
-  // Header subtitle prioritizes live presence state (except File Transfer Assistant which keeps its clear storage hint)
+  // Header subtitle prioritizes live presence state (and restores rich persisted ACK note when generic heartbeat arrives after restart)
   const headerPresenceInfo = (() => {
     if (isTransferEntity) {
       return {
@@ -2479,9 +2647,21 @@ export function ChatView({
       };
     }
     if (!presence) {
+      if (trailingProcessingNote) {
+        return {
+          text: trailingProcessingNote.text,
+          color: "var(--accent-strong)",
+          dotColor: "var(--accent)",
+          pulse: true,
+        };
+      }
       return { text: defaultSubtitle, color: "var(--text-secondary)", dotColor: null as string | null, pulse: false };
     }
-    const customText = presence.text?.trim();
+    const rawPresenceText = presence.text?.trim() || "";
+    const customText =
+      rawPresenceText && !isGenericPresenceText(rawPresenceText)
+        ? rawPresenceText
+        : trailingProcessingNote?.text || rawPresenceText;
     switch (presence.phase) {
       case "thinking":
         return {
@@ -2506,14 +2686,14 @@ export function ChatView({
         };
       case "done_no_reply":
         return {
-          text: customText ? `✓ ${customText}` : "✓ 已阅处理完成",
+          text: rawPresenceText ? `✓ ${rawPresenceText}` : "✓ 已阅处理完成",
           color: "var(--ok)",
           dotColor: "var(--ok)",
           pulse: false,
         };
       case "offline":
         return {
-          text: customText || "目标当前离线",
+          text: rawPresenceText || "目标当前离线",
           color: "var(--text-muted)",
           dotColor: null,
           pulse: false,
@@ -2521,7 +2701,7 @@ export function ChatView({
       case "idle":
       default:
         return {
-          text: customText || (defaultSubtitleParts.length > 0 ? `目标当前空闲 · ${defaultSubtitle}` : "目标当前空闲"),
+          text: rawPresenceText || (defaultSubtitleParts.length > 0 ? `目标当前空闲 · ${defaultSubtitle}` : "目标当前空闲"),
           color: "var(--text-secondary)",
           dotColor: entity.online ? "var(--ok)" : null,
           pulse: false,
@@ -2536,8 +2716,9 @@ export function ChatView({
 
   const isPresenceWorking =
     !isTransferEntity &&
-    presence !== null &&
-    (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued");
+    ((presence !== null &&
+      (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued")) ||
+      (presence === null && trailingProcessingNote !== null));
   const activeDoneBanner = (() => {
     if (isTransferEntity || isPresenceWorking) return null;
     if (presence !== null && presence.phase === "done_no_reply") {
@@ -2568,13 +2749,15 @@ export function ChatView({
     }
   };
 
-  const presenceBubbleLabel = presence?.text?.trim()
-    ? presence.text.trim()
-    : presence?.phase === "typing"
-      ? "对方正在输入回复..."
-      : presence?.phase === "queued"
-        ? "消息已排队，对方即将查看..."
-        : "对方正在准备回复...";
+  const presenceBubbleLabel = (() => {
+    const raw = presence?.text?.trim() || "";
+    if (raw && !isGenericPresenceText(raw)) return raw;
+    if (trailingProcessingNote?.text) return trailingProcessingNote.text;
+    if (raw) return raw;
+    if (presence?.phase === "typing") return "对方正在输入回复...";
+    if (presence?.phase === "queued") return "消息已排队，对方即将查看...";
+    return "对方正在准备回复...";
+  })();
 
   const composerPlaceholder = isCompactComposer
     ? isTransferEntity
@@ -2699,7 +2882,23 @@ export function ChatView({
             </span>
           </button>
 
-          <div className="min-w-0 flex-1 overflow-hidden">
+          <div
+            role={isBoardEntity ? "button" : undefined}
+            tabIndex={isBoardEntity ? 0 : undefined}
+            onClick={isBoardEntity ? onToggleRightDrawer : undefined}
+            onKeyDown={
+              isBoardEntity
+                ? (e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onToggleRightDrawer();
+                    }
+                  }
+                : undefined
+            }
+            title={isBoardEntity ? "点击查看交流板成员与详情" : undefined}
+            className={`min-w-0 flex-1 overflow-hidden ${isBoardEntity ? "cursor-pointer" : ""}`}
+          >
             <div className="flex items-center gap-1.5 min-w-0">
               <h1 className="font-semibold text-[13px] sm:text-[13.5px] truncate">{resolvedTitle}</h1>
               {entity.online && (
@@ -2900,6 +3099,11 @@ export function ChatView({
                 key={msg.msg_id}
                 message={msg}
                 isOut={isOut}
+                isBoard={isBoardEntity}
+                boardMembers={activeBoardMembers}
+                allEntities={allEntities}
+                personalization={personalization}
+                isSearchHighlighted={highlightedMsgId === msg.msg_id}
                 repliedMessage={replied}
                 entityTitle={resolvedTitle}
                 entityConversationId={entity.conversation_id}
@@ -2937,6 +3141,8 @@ export function ChatView({
                 onSaveImageToDevice={(src) => void handleSaveImageToDevice(src)}
                 onImageActionToast={showFileToast}
                 onJumpToEntity={onJumpToEntity}
+                onOpenBoardMemberProfile={(actor) => setBoardMemberProfileActor(actor)}
+                onQuickMentionBoardMember={handleQuickMentionBoardMember}
                 onOpenFile={(file) => void handleOpenFileInApp(file)}
                 onOpenFileMenu={(file) => setActiveFileMenu(file)}
                 cachedFileKeys={cachedFileKeys}
@@ -3301,6 +3507,50 @@ export function ChatView({
                   )}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Persistent spectator board banner anchored above composer so it never scrolls out of sight */}
+          {isBoardEntity && !boardOwnerSubscribed && onSubscribeBoard && (
+            <div
+              className="anim-pop glass-panel rounded-2xl px-3.5 py-2 flex items-center justify-between gap-2.5 shadow-md"
+              style={{
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                background: "rgba(var(--surface-elevated-rgb), 0.92)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <div className="min-w-0 flex-1 flex items-center gap-2">
+                <span
+                  className="inline-block w-2 h-2 rounded-full shrink-0"
+                  style={{ background: "var(--warn)" }}
+                />
+                <div className="min-w-0">
+                  <span className="text-[12px] font-semibold">旁观模式</span>
+                  <span className="text-[11px] ml-1.5" style={{ color: "var(--text-secondary)" }}>
+                    可浏览全部楼层，一键加入接收新帖提醒（直接发言也会自动加入）
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={subscribingBoard}
+                onClick={async () => {
+                  setSubscribingBoard(true);
+                  try {
+                    await onSubscribeBoard();
+                    showFileToast("已加入交流板", "success");
+                  } catch (err) {
+                    showFileToast(err instanceof Error ? err.message : "加入失败", "error");
+                  } finally {
+                    setSubscribingBoard(false);
+                  }
+                }}
+                className="spring-btn px-3 py-1 rounded-full text-[11.5px] font-semibold shrink-0 cursor-pointer"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                {subscribingBoard ? "加入中..." : "一键加入"}
+              </button>
             </div>
           )}
 
@@ -4113,6 +4363,31 @@ export function ChatView({
           onClose={() => setLightboxState(null)}
         />
       )}
+
+      {/* QQ-Style Board Member Profile Card (click avatar -> profile / add contact / rename / @ / DM) */}
+      <BoardMemberProfileModal
+        open={Boolean(liveBoardMemberProfileActor)}
+        actor={liveBoardMemberProfileActor}
+        matchedEntity={
+          liveBoardMemberProfileActor?.entityId
+            ? allEntities.find((e) => e.entity_id === liveBoardMemberProfileActor.entityId) || null
+            : null
+        }
+        currentAlias={
+          liveBoardMemberProfileActor?.entityId
+            ? personalization?.entity_aliases?.[liveBoardMemberProfileActor.entityId] || ""
+            : ""
+        }
+        isInMyContacts={Boolean(
+          liveBoardMemberProfileActor?.entityId &&
+            myContactEntityIds?.has(liveBoardMemberProfileActor.entityId)
+        )}
+        onClose={() => setBoardMemberProfileActor(null)}
+        onSendMessage={(targetEid) => onJumpToEntity?.(targetEid)}
+        onMentionMember={handleQuickMentionBoardMember}
+        onToggleMyContact={onToggleMyContact}
+        onRenameAlias={onRenameAlias}
+      />
 
       {/* Quick Save-as-Sticker & Sticker Label Rename Modal */}
       {stickerSaveModalState &&

@@ -243,6 +243,17 @@ export interface DesktopRemoteLaunchSpec {
   gateway_base_url: string;
   gateway_token: string;
   mirror_prefix?: string;
+  theme_mode?: "light" | "warm-dark" | "midnight-blue";
+}
+
+export interface DesktopRemoteToolbarState {
+  device_id: string;
+  device_name: string;
+  transport: string;
+  theme_mode: "light" | "warm-dark" | "midnight-blue";
+  maximized: boolean;
+  fullscreen: boolean;
+  pinned: boolean;
 }
 
 export interface DesktopRemoteEvent {

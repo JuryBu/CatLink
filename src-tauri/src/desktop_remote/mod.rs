@@ -1,8 +1,10 @@
 pub mod launcher;
 pub mod runtime;
 pub mod tunnel;
+pub mod window_chrome;
 
 pub use launcher::DesktopRemoteState;
+pub use window_chrome::DesktopRemoteToolbarState;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -117,6 +119,8 @@ pub struct DesktopRemoteLaunchSpec {
     pub gateway_token: String,
     #[serde(default)]
     pub mirror_prefix: Option<String>,
+    #[serde(default)]
+    pub theme_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,11 +171,103 @@ pub async fn desktop_remote_launch<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn desktop_remote_stop(
+pub async fn desktop_remote_stop<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, DesktopRemoteState>,
 ) -> Result<bool, String> {
-    state.stop_active().await;
+    state.stop_active_with_app(&app).await;
     Ok(true)
+}
+
+#[tauri::command]
+pub fn desktop_remote_toolbar_state(
+    state: State<'_, DesktopRemoteState>,
+) -> DesktopRemoteToolbarState {
+    state.chrome.toolbar_state_and_mark_ready()
+}
+
+#[tauri::command]
+pub fn desktop_remote_sync_theme<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+    theme_mode: String,
+) {
+    state.sync_theme_mode(&app, &theme_mode);
+}
+
+#[tauri::command]
+pub async fn desktop_remote_toolbar_disconnect<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+) -> Result<bool, String> {
+    state.disconnect_from_toolbar(&app).await
+}
+
+#[tauri::command]
+pub fn desktop_remote_begin_drag(state: State<'_, DesktopRemoteState>) -> Result<bool, String> {
+    state.chrome.begin_drag()
+}
+
+#[tauri::command]
+pub fn desktop_remote_drag_tick(state: State<'_, DesktopRemoteState>) -> Result<bool, String> {
+    state.chrome.drag_tick()
+}
+
+#[tauri::command]
+pub fn desktop_remote_end_drag(state: State<'_, DesktopRemoteState>) -> Result<bool, String> {
+    state.chrome.end_drag()
+}
+
+#[tauri::command]
+pub fn desktop_remote_move_window(
+    state: State<'_, DesktopRemoteState>,
+    dx: i32,
+    dy: i32,
+) -> Result<bool, String> {
+    state.chrome.move_window(dx, dy)
+}
+
+#[tauri::command]
+pub fn desktop_remote_toggle_maximize<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+) -> Result<DesktopRemoteToolbarState, String> {
+    state.chrome.toggle_maximize(&app)
+}
+
+#[tauri::command]
+pub fn desktop_remote_toggle_fullscreen<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+) -> Result<DesktopRemoteToolbarState, String> {
+    state.chrome.toggle_fullscreen(&app)
+}
+
+#[tauri::command]
+pub fn desktop_remote_minimize(state: State<'_, DesktopRemoteState>) -> Result<bool, String> {
+    state.chrome.minimize_window()
+}
+
+#[tauri::command]
+pub fn desktop_remote_focus_main<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
+    Ok(window_chrome::focus_main_window(&app))
+}
+
+#[tauri::command]
+pub fn desktop_remote_set_toolbar_pinned<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+    pinned: bool,
+) -> Result<DesktopRemoteToolbarState, String> {
+    state.chrome.set_toolbar_pinned(&app, pinned)
+}
+
+#[tauri::command]
+pub fn desktop_remote_set_toolbar_expanded(
+    state: State<'_, DesktopRemoteState>,
+    expanded: bool,
+) -> Result<bool, String> {
+    state.chrome.set_toolbar_expanded(expanded)
 }
 
 #[cfg(test)]
@@ -233,13 +329,35 @@ mod tests {
         assert_eq!(spec.lan_hosts, vec!["198.51.100.8", "198.51.100.9"]);
         assert_eq!(spec.window_mode, "fullscreen");
         assert_eq!(spec.mirror_prefix, None);
+        assert_eq!(spec.theme_mode, None);
 
         // Omitting lan_hosts must default cleanly to an empty Vec
         let minimal_spec: DesktopRemoteLaunchSpec =
-            serde_json::from_str(r#"{"device_id":"dev-2","host_address":"198.51.100.10"}"#)
-                .expect("minimal spec must deserialize");
+            serde_json::from_str(
+                r#"{"device_id":"dev-2","host_address":"198.51.100.10","theme_mode":"warm-dark"}"#,
+            )
+            .expect("minimal spec must deserialize");
         assert!(minimal_spec.lan_hosts.is_empty());
         assert!(!minimal_spec.view_only);
+        assert_eq!(minimal_spec.theme_mode.as_deref(), Some("warm-dark"));
+
+        let tb_state = DesktopRemoteToolbarState {
+            device_id: "dev-1".to_string(),
+            device_name: "Workstation".to_string(),
+            transport: "relay_443".to_string(),
+            theme_mode: "midnight-blue".to_string(),
+            maximized: false,
+            fullscreen: true,
+            pinned: true,
+        };
+        let tb_json: serde_json::Value = serde_json::to_value(&tb_state).unwrap();
+        assert_eq!(tb_json["device_id"], "dev-1");
+        assert_eq!(tb_json["device_name"], "Workstation");
+        assert_eq!(tb_json["transport"], "relay_443");
+        assert_eq!(tb_json["theme_mode"], "midnight-blue");
+        assert_eq!(tb_json["maximized"], false);
+        assert_eq!(tb_json["fullscreen"], true);
+        assert_eq!(tb_json["pinned"], true);
 
         let ev = DesktopRemoteEvent {
             phase: "exited".to_string(),

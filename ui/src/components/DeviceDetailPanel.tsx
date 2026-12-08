@@ -54,6 +54,8 @@ interface DeviceDetailPanelProps {
   desktopRemoteEvent?: DesktopRemoteEvent | null;
   desktopRemoteRunning?: boolean;
   desktopRemoteActiveDeviceId?: string | null;
+  releasing?: boolean;
+  releaseNotice?: string | null;
   error?: string | null;
   wallpaperSrc?: string | null;
   onBack: () => void;
@@ -148,6 +150,8 @@ export function DeviceDetailPanel({
   desktopRemoteEvent = null,
   desktopRemoteRunning = false,
   desktopRemoteActiveDeviceId = null,
+  releasing = false,
+  releaseNotice = null,
   error = null,
   wallpaperSrc = null,
   onBack,
@@ -252,17 +256,30 @@ export function DeviceDetailPanel({
           </div>
         </div>
 
-        {(device.apollo_running || device.active_session || isActiveDesktopThisDevice) && onStopSession ? (
+        {releasing ? (
+          <span
+            className="glass-chrome px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 shrink-0"
+            style={{ color: "var(--accent-strong)" }}
+            title="正在后台释放目标电脑远控显存，无需等待"
+          >
+            <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+            <span>后台释显存中…</span>
+          </span>
+        ) : (device.apollo_running || device.active_session || isActiveDesktopThisDevice) && onStopSession ? (
           <button
             type="button"
             disabled={busy}
             onClick={() => void onStopSession(device)}
             className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0"
             style={{ color: "var(--danger)" }}
-            title="结束当前远控并回收显卡与虚拟屏"
+            title={
+              isActiveDesktopThisDevice
+                ? "结束当前远控并后台回收显卡与虚拟屏"
+                : "目标电脑远控服务正在运行（可能由另一台设备连接），点此可立即在后台停止并释放显存"
+            }
           >
             <Square className="w-3 h-3 fill-current" />
-            <span>{isActiveDesktopThisDevice ? "结束远控并释显存" : "停止并释显存"}</span>
+            <span>{isActiveDesktopThisDevice ? "结束远控并释显存" : "远端运行中 · 释显存"}</span>
           </button>
         ) : null}
       </div>
@@ -392,7 +409,30 @@ export function DeviceDetailPanel({
                           : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
                       } · 全解锁零会员墙`}
             </div>
-            {!remoteDisabled &&
+            {releasing || releaseNotice ? (
+              <div
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium backdrop-blur-md"
+                style={{
+                  background: "rgba(15, 23, 42, 0.58)",
+                  color: releasing ? "#93c5fd" : "#86efac",
+                  border: releasing
+                    ? "1px solid rgba(147, 197, 253, 0.3)"
+                    : "1px solid rgba(74, 222, 128, 0.3)",
+                }}
+              >
+                {releasing ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                    <span>{releaseNotice || "正在后台释放远端显存，可先进行其他操作…"}</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-3 h-3 shrink-0" />
+                    <span>{releaseNotice}</span>
+                  </>
+                )}
+              </div>
+            ) : !remoteDisabled &&
             device.online &&
             !busy &&
             (warmupState === "warming" ||
@@ -415,7 +455,11 @@ export function DeviceDetailPanel({
                       className="w-1.5 h-1.5 rounded-full shrink-0"
                       style={{ background: "#4ade80" }}
                     />
-                    <span>高刷引擎已待命 · 秒进</span>
+                    <span>
+                      {device.apollo_running && !isActiveDesktopThisDevice
+                        ? "目标电脑远控服务运行中 · 可随时直连或右上角释放显存"
+                        : "高刷引擎已待命 · 秒进"}
+                    </span>
                   </>
                 ) : warmupState === "warming" ? (
                   <>

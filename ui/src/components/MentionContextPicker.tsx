@@ -38,6 +38,10 @@ import {
   parseEntityCoordinates,
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
+import {
+  resolveBoardMemberDisplay,
+  type BoardResolveContext,
+} from "../utils/boardHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
 import { formatTransferSourceLabel } from "../utils/multiMachineSync";
@@ -244,25 +248,66 @@ export function MentionContextPicker({
     return { resolvedBoardMembers: fallback, usingFallbackMembers: true };
   }, [activeEntityId, allEntities, boardMembers, safePersonalization]);
 
+  const boardResolveCtx = useMemo<BoardResolveContext>(
+    () => ({
+      entities: allEntities,
+      personalization: {
+        entity_aliases: safePersonalization.entity_aliases || {},
+        resolved_titles: safePersonalization.resolved_titles || {},
+        entity_avatars: safePersonalization.entity_avatars || {},
+        owner_display_name: "主人",
+        owner_avatar_data_url: null,
+      },
+      ownerPeerId,
+    }),
+    [allEntities, ownerPeerId, safePersonalization]
+  );
+
+  const resolvedBoardEntries = useMemo(() => {
+    return resolvedBoardMembers
+      .map((member) => {
+        const actor = resolveBoardMemberDisplay(member, boardResolveCtx);
+        if (actor.isOwner) return null;
+        // Prefer canonical member_key / entity_id for exact backend mention resolution (avoids duplicate title mismatch)
+        const routeAlias =
+          member.member_key?.trim() ||
+          actor.entityId ||
+          (member.alias && !member.alias.trim().startsWith("[") ? member.alias.trim() : "") ||
+          member.member_id?.trim() ||
+          actor.displayName;
+        return { member, actor, routeAlias };
+      })
+      .filter((x): x is { member: BoardMemberInfo; actor: ReturnType<typeof resolveBoardMemberDisplay>; routeAlias: string } => Boolean(x));
+  }, [boardResolveCtx, resolvedBoardMembers]);
+
+  const showMentionAllOption = useMemo(() => {
+    if (!showBoardMentionSection) return false;
+    if (!effectiveQuery) return true;
+    const allHay = "all @all 全体成员 全体 所有人 广播 everyone";
+    return allHay.includes(effectiveQuery);
+  }, [effectiveQuery, showBoardMentionSection]);
+
   const filteredBoardMembers = useMemo(() => {
-    if (!effectiveQuery) return resolvedBoardMembers;
-    return resolvedBoardMembers.filter((m) => {
+    if (!effectiveQuery) return resolvedBoardEntries;
+    return resolvedBoardEntries.filter(({ member, actor }) => {
       const hay = [
-        m.title,
-        m.alias,
-        m.member_id,
-        m.role,
-        m.machine_id,
-        formatMachineName(m.machine_id),
-        m.host,
-        formatHostName(m.host),
+        actor.displayName,
+        member.title,
+        member.alias,
+        member.member_id,
+        member.role,
+        actor.machineId || member.machine_id,
+        formatMachineName(actor.machineId || member.machine_id),
+        actor.host || member.host,
+        formatHostName(actor.host || member.host),
+        actor.workspace || member.workspace,
       ]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
       return hay.includes(effectiveQuery);
     });
-  }, [effectiveQuery, resolvedBoardMembers]);
+  }, [effectiveQuery, resolvedBoardEntries]);
 
   // Filterable transfer items
   const filteredTransferItems = useMemo(() => {
@@ -600,25 +645,55 @@ export function MentionContextPicker({
                 </div>
               )}
 
-              {filteredBoardMembers.length > 0 ? (
+              {showMentionAllOption || filteredBoardMembers.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
-                  {filteredBoardMembers.map((member, idx) => {
-                    const alias = (member.alias || member.member_id || member.title).trim();
-                    const label = (member.title || alias).trim();
+                  {showMentionAllOption && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAddMention("all", "全体成员");
+                        onClose();
+                      }}
+                      title="唤醒交流板内全部成员（@all 穿透静音）"
+                      className="spring-btn max-w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-left cursor-pointer"
+                      style={{
+                        background:
+                          "linear-gradient(135deg, rgba(245, 158, 11, 0.22), rgba(249, 115, 22, 0.16))",
+                        border: "1px solid rgba(245, 158, 11, 0.45)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <Users
+                        className="w-3.5 h-3.5 shrink-0"
+                        style={{ color: "var(--warn)" }}
+                      />
+                      <span className="text-[12px] font-bold">全体成员</span>
+                      <span
+                        className="text-[10px] px-1.5 py-[1px] rounded-full font-semibold"
+                        style={{
+                          background: "rgba(245, 158, 11, 0.2)",
+                          color: "var(--warn)",
+                        }}
+                      >
+                        @all
+                      </span>
+                    </button>
+                  )}
+                  {filteredBoardMembers.map(({ member, actor, routeAlias }, idx) => {
                     const metaBits = [
-                      formatMachineName(member.machine_id),
-                      formatHostName(member.host),
-                      member.role,
+                      formatMachineName(actor.machineId || member.machine_id),
+                      formatHostName(actor.host || member.host),
+                      actor.role || member.role,
                     ].filter(Boolean);
                     return (
                       <button
-                        key={`${alias}_${idx}`}
+                        key={`${routeAlias}_${idx}`}
                         type="button"
                         onClick={() => {
-                          onAddMention(alias, label);
+                          onAddMention(routeAlias, actor.displayName);
                           onClose();
                         }}
-                        title={`精准唤醒 @${alias}${metaBits.length ? ` (${metaBits.join(" · ")})` : ""}`}
+                        title={`精准唤醒 @${actor.displayName}${metaBits.length ? ` (${metaBits.join(" · ")})` : ""}`}
                         className="spring-btn max-w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-left cursor-pointer"
                         style={{
                           background: "rgba(14, 165, 233, 0.13)",
@@ -626,12 +701,20 @@ export function MentionContextPicker({
                           color: "var(--text-primary)",
                         }}
                       >
-                        <AtSign
-                          className="w-3 h-3 shrink-0"
-                          style={{ color: "var(--accent-strong)" }}
-                        />
+                        {actor.avatarDataUrl ? (
+                          <img
+                            src={actor.avatarDataUrl}
+                            alt={actor.displayName}
+                            className="w-4 h-4 rounded-full object-cover shrink-0"
+                          />
+                        ) : (
+                          <AtSign
+                            className="w-3 h-3 shrink-0"
+                            style={{ color: "var(--accent-strong)" }}
+                          />
+                        )}
                         <span className="text-[12px] font-medium truncate max-w-[140px]">
-                          {label}
+                          {actor.displayName}
                         </span>
                         {member.online && (
                           <span

@@ -983,6 +983,41 @@ export async function subscribeDesktopRemoteEvents(
   }
 }
 
+export async function subscribeDesktopRemoteToolbarDisconnect(
+  handler: (payload: { device_id: string; device_name?: string; session_id?: string }) => void
+): Promise<() => void> {
+  if (detectPlatform() !== "tauri") return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<{
+      device_id?: string;
+      device_name?: string;
+      session_id?: string;
+    }>("desktop-remote-toolbar-disconnect", (ev) => {
+      const raw = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+      handler({
+        device_id: typeof raw.device_id === "string" ? raw.device_id : "",
+        device_name: typeof raw.device_name === "string" ? raw.device_name : undefined,
+        session_id: typeof raw.session_id === "string" ? raw.session_id : undefined,
+      });
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
+}
+
+export async function syncDesktopRemoteToolbarTheme(
+  themeMode: "light" | "warm-dark" | "midnight-blue"
+): Promise<void> {
+  if (detectPlatform() !== "tauri") return;
+  try {
+    await tauriInvoke("desktop_remote_sync_theme", { themeMode });
+  } catch {
+    // gracefully ignore on older desktop shells
+  }
+}
+
 export function launchAndroidRemoteSession(
   spec: AndroidRemoteLaunchSpec | Record<string, unknown>
 ): {

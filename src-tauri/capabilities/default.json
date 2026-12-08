@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for CatLink main desktop window",
-  "windows": ["main"],
+  "description": "Default capability for CatLink desktop main and remote toolbar windows",
+  "windows": ["main", "remote-toolbar"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",

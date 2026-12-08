@@ -1,5 +1,6 @@
 use super::runtime::{self, MOONLIGHT_VERSION, MOONLIGHT_ZIP_SHA256};
 use super::tunnel::{RelayTunnelConfig, RelayTunnelHandle};
+use super::window_chrome::{self, RemoteChromeManager, ToolbarSessionSeed};
 use super::{
     DesktopRemoteEvent, DesktopRemoteLaunchSpec, DesktopRemoteRuntimeStatus,
     emit_desktop_remote_event,
@@ -13,7 +14,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -61,6 +62,7 @@ pub struct DesktopRemoteState {
     launch_mutex: Arc<tokio::sync::Mutex<()>>,
     pub(crate) ensure_lock: Arc<tokio::sync::Mutex<()>>,
     current_generation: Arc<AtomicU64>,
+    pub(crate) chrome: Arc<RemoteChromeManager>,
 }
 
 impl Default for DesktopRemoteState {
@@ -71,6 +73,7 @@ impl Default for DesktopRemoteState {
             launch_mutex: Arc::new(tokio::sync::Mutex::new(())),
             ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
             current_generation: Arc::new(AtomicU64::new(0)),
+            chrome: Arc::new(RemoteChromeManager::default()),
         }
     }
 }
@@ -122,10 +125,11 @@ impl DesktopRemoteState {
     }
 
     /// Synchronous best-effort teardown invoked on application exit to prevent orphaned
-    /// Moonlight processes or leaked loopback relay ports.
+    /// Moonlight processes, leaked loopback relay ports, or lingering toolbar windows.
     pub fn cleanup_sync(&self) {
         self.current_generation.fetch_add(1, Ordering::SeqCst);
         self.cancel_inflight_launch();
+        self.chrome.stop_and_destroy_sync();
         let taken = {
             let mut guard = self
                 .active
@@ -146,7 +150,17 @@ impl DesktopRemoteState {
         }
     }
 
+    pub fn cleanup_sync_with_app<R: Runtime>(&self, app: &AppHandle<R>) {
+        self.cleanup_sync();
+        window_chrome::destroy_remote_toolbar(app);
+    }
+
+    pub fn sync_theme_mode<R: Runtime>(&self, app: &AppHandle<R>, theme_mode: &str) {
+        self.chrome.sync_theme_mode(app, theme_mode);
+    }
+
     async fn stop_active_session_only(&self) {
+        self.chrome.stop_and_destroy_sync();
         let taken = {
             let mut guard = self
                 .active
@@ -183,6 +197,58 @@ impl DesktopRemoteState {
         {
             self.stop_active_session_only().await;
         }
+    }
+
+    pub async fn stop_active_with_app<R: Runtime>(&self, app: &AppHandle<R>) {
+        self.stop_active().await;
+        window_chrome::destroy_remote_toolbar(app);
+    }
+
+    /// Atomically tears down the active Moonlight process & floating capsule first, then emits
+    /// `desktop-remote-toolbar-disconnect` from Rust so the main window releases remote GPU state
+    /// without cross-WebView timing races.
+    pub async fn disconnect_from_toolbar<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+    ) -> Result<bool, String> {
+        let active_snapshot = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.as_ref().map(|sess| {
+                let sid = sess.session_id.trim();
+                (
+                    sess.device_id.clone(),
+                    sess.device_name.clone(),
+                    (!sid.is_empty()).then(|| sid.to_string()),
+                )
+            })
+        };
+        let (device_id, device_name, session_id) = match active_snapshot {
+            Some(info) => info,
+            None => {
+                let tb = self.chrome.toolbar_state();
+                (tb.device_id, tb.device_name, None)
+            }
+        };
+
+        self.stop_active_with_app(app).await;
+
+        let trimmed_device_id = device_id.trim();
+        if !trimmed_device_id.is_empty() {
+            let trimmed_device_name = device_name.trim();
+            let device_name_val = (!trimmed_device_name.is_empty()).then_some(trimmed_device_name);
+            let _ = app.emit(
+                "desktop-remote-toolbar-disconnect",
+                serde_json::json!({
+                    "device_id": trimmed_device_id,
+                    "device_name": device_name_val,
+                    "session_id": session_id,
+                }),
+            );
+        }
+        Ok(true)
     }
 }
 
@@ -335,8 +401,7 @@ pub fn select_moonlight_app_name(apps: &[String], display_mode: &str) -> String 
 
 pub fn normalize_window_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "fullscreen" => "fullscreen",
-        "borderless" => "borderless",
+        "fullscreen" | "borderless" => "borderless",
         _ => "windowed",
     }
 }
@@ -432,9 +497,11 @@ pub fn build_moonlight_stream_args(
     args.push("--absolute-mouse".to_string());
 
     args.push("--capture-system-keys".to_string());
-    args.push("fullscreen".to_string());
+    args.push("always".to_string());
 
-    args.push("--quit-after".to_string());
+    // Do NOT pass `--quit-after`: Moonlight's blocking "Quitting Desktop..." dialog can hang
+    // for 15-25s after the user closes the window. Instead, CatLink closes the window instantly
+    // and silently releases the remote GPU session in the background via /api/v1/remote/session/stop.
     args.push("--no-audio-on-host".to_string());
     args.push("--keep-awake".to_string());
 
@@ -1403,6 +1470,7 @@ pub async fn launch_desktop_remote<R: Runtime>(
 
     // 1. Deterministically stop any lingering previous active session
     state.stop_active_session_only().await;
+    window_chrome::destroy_remote_toolbar(app);
     if check_cancelled(&cancel_rx) {
         return Err("远控连接已取消".to_string());
     }
@@ -1726,6 +1794,23 @@ pub async fn launch_desktop_remote<R: Runtime>(
         });
     }
 
+    let initial_fullscreen = matches!(
+        normalize_window_mode(&spec.window_mode),
+        "fullscreen" | "borderless"
+    );
+    state.chrome.start_session(
+        app.clone(),
+        my_gen,
+        child_pid,
+        ToolbarSessionSeed {
+            device_id: spec.device_id.clone(),
+            device_name: spec.device_name.clone(),
+            transport: effective_transport.clone(),
+            theme_mode: spec.theme_mode.clone(),
+            initial_fullscreen,
+        },
+    );
+
     emit_desktop_remote_event(
         app,
         DesktopRemoteEvent {
@@ -1739,10 +1824,11 @@ pub async fn launch_desktop_remote<R: Runtime>(
         },
     );
 
-    // 6. Spawn background exit watcher: tears down tunnel, clears state, emits exited event
-    // ONLY when this session's generation is still the active generation.
+    // 6. Spawn background exit watcher: tears down tunnel, chrome overlay & state, and emits
+    // exited event ONLY when this session's generation is still the active generation.
     let watch_app = app.clone();
     let watch_active = Arc::clone(&state.active);
+    let watch_chrome = Arc::clone(&state.chrome);
     let watch_current_gen = Arc::clone(&state.current_generation);
     let watch_device_id = spec.device_id.clone();
     let watch_session_id = spec.session_id.clone();
@@ -1758,6 +1844,8 @@ pub async fn launch_desktop_remote<R: Runtime>(
                 child.wait().await.ok().and_then(|s| s.code())
             }
         };
+
+        watch_chrome.stop_session_for_generation(my_gen, &watch_app);
 
         if let Some(tunnel) = active_tunnel {
             tunnel.shutdown();
@@ -1829,6 +1917,7 @@ mod tests {
             gateway_base_url: "https://gateway.example.com".to_string(),
             gateway_token: "test_token_short".to_string(),
             mirror_prefix: None,
+            theme_mode: None,
         }
     }
 
@@ -1858,8 +1947,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--video-decoder", "hardware"]));
         assert!(args.windows(2).any(|w| w == ["--video-codec", "HEVC"]));
         assert!(args.iter().any(|a| a == "--absolute-mouse"));
-        assert!(args.windows(2).any(|w| w == ["--capture-system-keys", "fullscreen"]));
-        assert!(args.iter().any(|a| a == "--quit-after"));
+        assert!(args.windows(2).any(|w| w == ["--capture-system-keys", "always"]));
+        assert!(!args.iter().any(|a| a == "--quit-after"));
         assert!(args.iter().any(|a| a == "--no-audio-on-host"));
         assert!(args.iter().any(|a| a == "--keep-awake"));
         assert!(!args.iter().any(|a| a == "--mute-on-focus-loss"));
@@ -1890,6 +1979,16 @@ mod tests {
         assert!(args2.windows(2).any(|w| w == ["--video-codec", "H.264"]));
         assert!(args2.windows(2).any(|w| w == ["--display-mode", "windowed"]));
         assert!(args2.iter().any(|a| a == "--mute-on-focus-loss"));
+
+        // Exclusive fullscreen maps to borderless fullscreen for seamless overlay & exit compatibility
+        assert_eq!(normalize_window_mode("fullscreen"), "borderless");
+        assert_eq!(normalize_window_mode("FULLSCREEN"), "borderless");
+        assert_eq!(normalize_window_mode("borderless"), "borderless");
+        assert_eq!(normalize_window_mode("windowed"), "windowed");
+        let mut fs_spec = sample_spec();
+        fs_spec.window_mode = "fullscreen".to_string();
+        let fs_args = build_moonlight_stream_args("198.51.100.12", "Desktop", &fs_spec, None);
+        assert!(fs_args.windows(2).any(|w| w == ["--display-mode", "borderless"]));
     }
 
     #[test]

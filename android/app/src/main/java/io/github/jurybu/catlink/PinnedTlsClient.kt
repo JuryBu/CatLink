@@ -15,6 +15,7 @@ import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
@@ -33,9 +34,11 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -146,6 +149,65 @@ object PinnedTlsClientFactory {
 }
 
 /**
+ * Minimal 5G transport surface consumed by [LocalHttpProxyBridge], decoupling the loopback
+ * proxy from concrete [CloudRelay5gTransport] instances for deterministic JVM testing.
+ */
+interface Proxy5gTransport {
+    fun isConnected(): Boolean
+    fun dispatchRpc(
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        bodyJson: String?,
+        timeoutMs: Long = 15_000L,
+    ): RpcHttpResponse
+
+    fun uploadFileOver5g(
+        input: InputStream,
+        contentLength: Long,
+        fileName: String,
+        mimeType: String,
+        scope: String,
+        tempDir: File,
+    ): RpcHttpResponse
+
+    fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+    ): DownloadedFileResult
+}
+
+private class CloudRelay5gTransportAdapter(
+    private val delegate: CloudRelay5gTransport,
+) : Proxy5gTransport {
+    override fun isConnected(): Boolean = delegate.isConnected()
+
+    override fun dispatchRpc(
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        bodyJson: String?,
+        timeoutMs: Long,
+    ): RpcHttpResponse = delegate.dispatchRpc(method, path, query, bodyJson, timeoutMs)
+
+    override fun uploadFileOver5g(
+        input: InputStream,
+        contentLength: Long,
+        fileName: String,
+        mimeType: String,
+        scope: String,
+        tempDir: File,
+    ): RpcHttpResponse = delegate.uploadFileOver5g(input, contentLength, fileName, mimeType, scope, tempDir)
+
+    override fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+    ): DownloadedFileResult = delegate.downloadFileOver5g(fileId, query, tempDir)
+}
+
+/**
  * Lightweight loopback HTTP bridge so WebView can seamlessly call pure-IP TLS 443 endpoints
  * with custom SNI and SHA-256 certificate pinning, and stream up to 64 MiB attachments over
  * both LAN direct HTTP and 5G native binary CBIN-V1 bundle frames with bounded RAM.
@@ -156,9 +218,18 @@ class LocalHttpProxyBridge(
     private val clientProvider: (RelayEndpoint) -> OkHttpClient,
     private val rpcFallbackProvider: () -> CloudRelay5gTransport? = { null },
     private val tempDirProvider: () -> File = { File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp") },
+    private val rpcTransportProvider: (() -> Proxy5gTransport?)? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
+    private val workerThreadSeq = AtomicInteger(0)
+
+    @Volatile
+    internal var onWorkerFinishedForTest: (() -> Unit)? = null
+
+    @Volatile
+    internal var onWorkerUncaughtForTest: ((Throwable) -> Unit)? = null
+
     private val acceptExecutor = Executors.newSingleThreadExecutor()
     private val workerExecutor = ThreadPoolExecutor(
         4,
@@ -166,7 +237,27 @@ class LocalHttpProxyBridge(
         60L,
         TimeUnit.SECONDS,
         LinkedBlockingQueue(64),
+        ThreadFactory { runnable ->
+            Thread(runnable, "catlink-proxy-worker-${workerThreadSeq.incrementAndGet()}").apply {
+                uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { thread, throwable ->
+                    val hook = onWorkerUncaughtForTest
+                    if (hook != null) {
+                        hook.invoke(throwable)
+                    } else {
+                        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+                        if (defaultHandler != null) {
+                            defaultHandler.uncaughtException(thread, throwable)
+                        } else {
+                            thread.threadGroup?.uncaughtException(thread, throwable)
+                        }
+                    }
+                }
+            }
+        },
     )
+
+    private fun resolveRpc5g(): Proxy5gTransport? =
+        rpcTransportProvider?.invoke() ?: rpcFallbackProvider()?.let { CloudRelay5gTransportAdapter(it) }
 
     @Volatile
     var localPort: Int = 0
@@ -200,7 +291,29 @@ class LocalHttpProxyBridge(
                 val client = ss.accept()
                 client.soTimeout = SOCKET_TIMEOUT_MS
                 try {
-                    workerExecutor.execute { handleSocket(client) }
+                    workerExecutor.execute {
+                        try {
+                            handleSocket(client)
+                        } catch (e: IOException) {
+                            // Client WebView timed out, aborted fetch, or went to background before response write finished.
+                            // Never let expected Broken pipe / Connection reset exceptions escape worker threads and crash the app.
+                            if (!isExpectedClientDisconnect(e)) {
+                                CatLinkDiagLogger.log(
+                                    "WARN",
+                                    "Proxy",
+                                    "Client socket I/O ended: ${e.javaClass.simpleName}: ${e.message ?: "io"}"
+                                )
+                            }
+                        } catch (e: Exception) {
+                            CatLinkDiagLogger.log(
+                                "WARN",
+                                "Proxy",
+                                "Unhandled proxy worker error: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+                            )
+                        } finally {
+                            onWorkerFinishedForTest?.invoke()
+                        }
+                    }
                 } catch (_: RejectedExecutionException) {
                     try {
                         client.use { sock ->
@@ -281,7 +394,7 @@ class LocalHttpProxyBridge(
             }
 
             val endpoint = endpointProvider()
-            val rpc5g = rpcFallbackProvider()
+            val rpc5g = resolveRpc5g()
             if ((endpoint == null || endpoint.url.isBlank()) && (rpc5g == null || !rpc5g.isConnected())) {
                 writeJsonError(output, 503, "Service Unavailable", "NOT_CONFIGURED", "尚未配置猫猫连线网关地址")
                 return
@@ -460,7 +573,7 @@ class LocalHttpProxyBridge(
                         streamOkHttpResponse(output, method, resp) { headersSent = true }
                     }
                 } catch (e: Exception) {
-                    if (headersSent) return
+                    if (headersSent || isExpectedClientDisconnect(e)) return
                     if (canFailover5g && rpc5g != null) {
                         CatLinkDiagLogger.log(
                             "WARN",
@@ -540,7 +653,7 @@ class LocalHttpProxyBridge(
                     writeJsonError(output, 502, "Bad Gateway", "UPSTREAM_UNREACHABLE", e.message ?: "upstream_error")
                 }
             } catch (e: Exception) {
-                if (!headersSent) {
+                if (!headersSent && !isExpectedClientDisconnect(e)) {
                     CatLinkDiagLogger.log(
                         "WARN",
                         "Proxy",
@@ -563,7 +676,7 @@ class LocalHttpProxyBridge(
     }
 
     private fun handle5gFileUpload(
-        rpc5g: CloudRelay5gTransport,
+        rpc5g: Proxy5gTransport,
         input: InputStream,
         contentLength: Long,
         headers: Map<String, String>,
@@ -613,7 +726,7 @@ class LocalHttpProxyBridge(
     }
 
     private fun handle5gThumbUpload(
-        rpc5g: CloudRelay5gTransport,
+        rpc5g: Proxy5gTransport,
         pathOnly: String,
         headers: Map<String, String>,
         queryMap: Map<String, String>,
@@ -706,7 +819,7 @@ class LocalHttpProxyBridge(
     }
 
     private fun handle5gFileDownload(
-        rpc5g: CloudRelay5gTransport,
+        rpc5g: Proxy5gTransport,
         method: String,
         fileId: String,
         headers: Map<String, String>,
@@ -718,6 +831,7 @@ class LocalHttpProxyBridge(
             rpc5g.downloadFileOver5g(fileId, queryMap, resolveTempDir()).use { dl ->
                 if (dl.errorBodyJson != null) {
                     val errBytes = dl.errorBodyJson.toByteArray(Charsets.UTF_8)
+                    headersSent = true
                     writeResponseHeaders(
                         output = output,
                         status = dl.status,
@@ -725,7 +839,6 @@ class LocalHttpProxyBridge(
                         contentType = "application/json; charset=utf-8",
                         contentLength = errBytes.size.toLong(),
                     )
-                    headersSent = true
                     if (method != "HEAD" && errBytes.isNotEmpty()) {
                         output.write(errBytes)
                     }
@@ -755,6 +868,7 @@ class LocalHttpProxyBridge(
                 when (rangeSpec) {
                     is ByteRangeSpec.Invalid -> {
                         baseHeaders.add("Content-Range" to "bytes */$totalLength")
+                        headersSent = true
                         writeResponseHeaders(
                             output = output,
                             status = 416,
@@ -763,7 +877,6 @@ class LocalHttpProxyBridge(
                             contentLength = 0L,
                             extraHeaders = baseHeaders,
                         )
-                        headersSent = true
                         output.flush()
                         return
                     }
@@ -771,6 +884,7 @@ class LocalHttpProxyBridge(
                     is ByteRangeSpec.Satisfiable -> {
                         val sliceLen = rangeSpec.end - rangeSpec.start + 1L
                         baseHeaders.add("Content-Range" to "bytes ${rangeSpec.start}-${rangeSpec.end}/$totalLength")
+                        headersSent = true
                         writeResponseHeaders(
                             output = output,
                             status = 206,
@@ -779,7 +893,6 @@ class LocalHttpProxyBridge(
                             contentLength = sliceLen,
                             extraHeaders = baseHeaders,
                         )
-                        headersSent = true
                         if (method != "HEAD") {
                             if (inlineBytes != null) {
                                 output.write(inlineBytes, rangeSpec.start.toInt(), sliceLen.toInt())
@@ -795,6 +908,7 @@ class LocalHttpProxyBridge(
                     }
 
                     is ByteRangeSpec.None -> {
+                        headersSent = true
                         writeResponseHeaders(
                             output = output,
                             status = dl.status,
@@ -803,7 +917,6 @@ class LocalHttpProxyBridge(
                             contentLength = totalLength,
                             extraHeaders = baseHeaders,
                         )
-                        headersSent = true
                         if (method != "HEAD") {
                             if (inlineBytes != null) {
                                 if (inlineBytes.isNotEmpty()) {
@@ -821,6 +934,7 @@ class LocalHttpProxyBridge(
                 }
             }
         } catch (e: Exception) {
+            if (isExpectedClientDisconnect(e)) return
             CatLinkDiagLogger.log(
                 "WARN",
                 "Proxy",
@@ -836,7 +950,7 @@ class LocalHttpProxyBridge(
     }
 
     private fun handle5gJsonRpc(
-        rpc5g: CloudRelay5gTransport,
+        rpc5g: Proxy5gTransport,
         method: String,
         pathOnly: String,
         queryMap: Map<String, String>,
@@ -876,7 +990,11 @@ class LocalHttpProxyBridge(
     }
 
     private fun rpcTimeoutMsForPath(pathOnly: String): Long =
-        if (pathOnly.endsWith("/remote/session/prepare")) 30_000L else 15_000L
+        if (pathOnly.endsWith("/remote/session/prepare") || pathOnly.endsWith("/remote/session/stop")) {
+            35_000L
+        } else {
+            15_000L
+        }
 
     private fun streamOkHttpResponse(
         output: OutputStream,
@@ -884,6 +1002,11 @@ class LocalHttpProxyBridge(
         resp: Response,
         onHeadersSent: () -> Unit,
     ) {
+        // Mark the upstream response as committed before writing to the local client socket so a
+        // client-side Broken pipe / Connection reset during writeResponseHeaders() is never
+        // misclassified as a LAN failure and replayed to 5G.
+        onHeadersSent()
+
         val respType = resp.header("Content-Type") ?: "application/octet-stream"
         val extraHeaders = buildList {
             resp.header("Content-Disposition")?.let { add("Content-Disposition" to it) }
@@ -905,7 +1028,6 @@ class LocalHttpProxyBridge(
             contentLength = respLen,
             extraHeaders = extraHeaders,
         )
-        onHeadersSent()
 
         if (!noBody && respBody != null) {
             respBody.byteStream().use { bodyIn ->
@@ -1124,18 +1246,28 @@ class LocalHttpProxyBridge(
         body: ByteArray,
         extraHeaders: List<Pair<String, String>> = emptyList(),
     ) {
-        writeResponseHeaders(
-            output = output,
-            status = status,
-            reason = reason,
-            contentType = contentType,
-            contentLength = body.size.toLong(),
-            extraHeaders = extraHeaders,
-        )
-        if (body.isNotEmpty()) {
-            output.write(body)
+        try {
+            writeResponseHeaders(
+                output = output,
+                status = status,
+                reason = reason,
+                contentType = contentType,
+                contentLength = body.size.toLong(),
+                extraHeaders = extraHeaders,
+            )
+            if (body.isNotEmpty()) {
+                output.write(body)
+            }
+            output.flush()
+        } catch (e: IOException) {
+            if (!isExpectedClientDisconnect(e)) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "Proxy",
+                    "Failed writing local proxy response ($status): ${e.javaClass.simpleName}: ${e.message ?: "io"}"
+                )
+            }
         }
-        output.flush()
     }
 
     private fun reasonPhrase(status: Int): String = when (status) {
@@ -1247,6 +1379,35 @@ class LocalHttpProxyBridge(
         private const val MAX_THUMB_UPLOAD_BYTES = CatLinkNativeHelpers.MAX_THUMB_UPLOAD_BYTES
         private const val MAX_THUMB_JSON_BODY_BYTES = CatLinkNativeHelpers.MAX_THUMB_JSON_BODY_BYTES
         private const val SOCKET_TIMEOUT_MS = 300_000
+        private const val MAX_CAUSE_CHAIN_DEPTH = 8
+
+        internal fun isExpectedClientDisconnect(e: Throwable): Boolean {
+            var cur: Throwable? = e
+            var depth = 0
+            val visited = ArrayList<Throwable>(MAX_CAUSE_CHAIN_DEPTH)
+            while (cur != null && depth < MAX_CAUSE_CHAIN_DEPTH) {
+                if (visited.any { it === cur }) break
+                visited.add(cur)
+                if (cur is EOFException) return true
+                val msg = cur.message?.lowercase(Locale.ROOT).orEmpty()
+                if (
+                    msg.contains("broken pipe") ||
+                    msg.contains("connection reset") ||
+                    msg.contains("socket closed") ||
+                    msg.contains("eof") ||
+                    msg.contains("connection aborted") ||
+                    msg.contains("econnaborted") ||
+                    msg.contains("epipe") ||
+                    msg.contains("econnreset") ||
+                    msg.contains("software caused connection abort")
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
 
         fun extractFileThumbUploadId(method: String, pathOnly: String): String? =
             CatLinkNativeHelpers.extractFileThumbUploadId(method, pathOnly)

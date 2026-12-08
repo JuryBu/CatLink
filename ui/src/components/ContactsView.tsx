@@ -9,8 +9,10 @@ import {
   Edit3,
   Folder,
   FolderOpen,
+  Hash,
   History,
   MessageCircle,
+  Plus,
   RefreshCw,
   Search,
   Server,
@@ -22,7 +24,6 @@ import {
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { looksLikeRawConversationId } from "../api/client";
 import type {
   ConversationSearchHit,
   DirectoryEntity,
@@ -34,11 +35,12 @@ import {
   formatHostName,
   formatMachineName,
   formatRelativeTimeShort,
-  getDisplayTitle,
   getEffectiveNotifyMode,
+  getFriendlyDisplayTitle,
   hostFilterToApiValue,
   isEntityInMyContacts,
 } from "../utils/entityHelpers";
+import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 
 export interface ContactsViewProps {
@@ -50,6 +52,7 @@ export interface ContactsViewProps {
   onAddToMyContacts: (entityId: string) => void;
   onRemoveFromMyContacts: (entityId: string) => void;
   onRenameAlias: (entityId: string, alias: string) => void;
+  onCreateBoard?: () => void;
   onSearchRemote: (params: {
     q: string;
     machine_id?: string;
@@ -59,7 +62,7 @@ export interface ContactsViewProps {
   onRefreshDirectory: () => Promise<void>;
 }
 
-type ContactsSectionTab = "my" | "shared" | "recent" | "history";
+type ContactsSectionTab = "my" | "boards" | "shared" | "recent" | "history";
 
 const HOST_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
 
@@ -75,16 +78,7 @@ function getReadableContactTitle(
   entity: DirectoryEntity,
   personalization: UiPersonalization
 ): string {
-  const title = getDisplayTitle(entity, personalization);
-  if (!looksLikeRawConversationId(title, entity.conversation_id)) {
-    return title;
-  }
-  const shortTail = (entity.conversation_id || entity.entity_id).replace(/^conv:[^:]+:/, "").slice(0, 8);
-  const host = formatHostName(entity.host);
-  const machine = entity.machine_id ? formatMachineName(entity.machine_id) : "";
-  if (entity.workspace) return `${entity.workspace} · ${shortTail}`;
-  if (machine || host) return `${[machine, host].filter(Boolean).join(" ")} · ${shortTail}`;
-  return `会话 ${shortTail}`;
+  return getFriendlyDisplayTitle(entity, personalization);
 }
 
 export function ContactsView({
@@ -96,6 +90,7 @@ export function ContactsView({
   onAddToMyContacts,
   onRemoveFromMyContacts,
   onRenameAlias,
+  onCreateBoard,
   onSearchRemote,
   onRefreshDirectory,
 }: ContactsViewProps) {
@@ -135,6 +130,41 @@ export function ContactsView({
       ),
     [entities]
   );
+
+  const boardEntities = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = entities.filter((e) => {
+      if (e.kind !== "board") return false;
+      if (machineFilter !== "all" && normalizeMachineKey(e.machine_id) !== machineFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const readable = getReadableContactTitle(e, personalization).toLowerCase();
+      const memberHit = (e.members || []).some((m) =>
+        [m.alias, m.display_name, m.title, m.workspace, m.machine_id]
+          .filter(Boolean)
+          .some((s) => String(s).toLowerCase().includes(q))
+      );
+      return (
+        readable.includes(q) ||
+        e.title.toLowerCase().includes(q) ||
+        e.entity_id.toLowerCase().includes(q) ||
+        (e.board_id || "").toLowerCase().includes(q) ||
+        (e.machine_id || "").toLowerCase().includes(q) ||
+        formatMachineName(e.machine_id).toLowerCase().includes(q) ||
+        (e.last_preview || "").toLowerCase().includes(q) ||
+        memberHit
+      );
+    });
+    return [...list].sort((a, b) => {
+      const tDiff = (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+      if (tDiff !== 0) return tDiff;
+      return getReadableContactTitle(a, personalization).localeCompare(
+        getReadableContactTitle(b, personalization),
+        "zh-CN"
+      );
+    });
+  }, [entities, query, machineFilter, personalization]);
 
   const visibleRemoteHits = useMemo(
     () =>
@@ -571,6 +601,7 @@ export function ContactsView({
     Icon: typeof BookUser;
   }> = [
     { id: "my", label: "我的通讯录", count: myContacts.length, Icon: BookUser },
+    { id: "boards", label: "协作交流板", count: boardEntities.length, Icon: Hash },
     { id: "shared", label: "双机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
     { id: "recent", label: "各机器最近对话", count: recentLiveTree.total, Icon: Server },
     {
@@ -598,7 +629,7 @@ export function ContactsView({
               按机器、宿主端与工作区秒找任意新老对话；常用伙伴收进「我的通讯录」，主消息页从此清清爽爽。
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
             <span
               className="text-[11px] font-medium px-2.5 py-1 rounded-full tabular-nums"
               style={{
@@ -606,8 +637,19 @@ export function ContactsView({
                 border: "1px solid var(--border-subtle)",
               }}
             >
-              已同步 {chatableEntities.length} 个会话
+              已同步 {chatableEntities.length} 会话 · {entities.filter((e) => e.kind === "board").length} 板
             </span>
+            {onCreateBoard && (
+              <button
+                type="button"
+                onClick={onCreateBoard}
+                className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1 cursor-pointer"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>创建交流板</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={refreshing}
@@ -623,7 +665,7 @@ export function ContactsView({
         {/* Dedicated File Transfer Assistant Quick-Launch Banner */}
         {(() => {
           const transferTitle = transferEntity
-            ? getDisplayTitle(transferEntity, personalization)
+            ? getFriendlyDisplayTitle(transferEntity, personalization)
             : personalization.entity_aliases?.[TRANSFER_ENTITY_ID]?.trim() || "文件传输助手";
           const transferAvatar = sanitizeRasterImageDataUrl(entityAvatars[TRANSFER_ENTITY_ID]);
           return (
@@ -916,6 +958,182 @@ export function ContactsView({
             ) : (
               <div className="space-y-2">
                 {myContacts.map((entity) => renderEntityCard(entity, { showGroupBadge: true }))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Section 1.5: All Connected Machines Collaboration Boards */}
+        {activeSection === "boards" && (
+          <section className="glass-panel rounded-[24px] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <div className="text-[13.5px] font-semibold">全机协作交流板</div>
+                <div className="text-[11px] opacity-70">
+                  浏览与查找全部已连接机器上的协作交流板（支持按板名、机器与成员名称检索），随时旁观、加入或发起新板。
+                </div>
+              </div>
+              {onCreateBoard && (
+                <button
+                  type="button"
+                  onClick={onCreateBoard}
+                  className="spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>发起交流板</span>
+                </button>
+              )}
+            </div>
+
+            {boardEntities.length === 0 ? (
+              <div className="py-10 text-center space-y-2.5 opacity-80">
+                <Hash className="w-6 h-6 mx-auto opacity-60" />
+                <div className="text-[13px] font-medium">
+                  {query.trim() || machineFilter !== "all"
+                    ? "当前筛选条件下未找到协作交流板"
+                    : "暂无已发现的协作交流板"}
+                </div>
+                <p className="text-[11.5px]">
+                  可点击「刷新目录」同步最新交流板，或点右上角「创建交流板」拉群开启多端协作。
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {boardEntities.map((board) => {
+                  const title = getReadableContactTitle(board, personalization);
+                  const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[board.entity_id]);
+                  const memberCount =
+                    board.member_count && board.member_count > 0
+                      ? board.member_count
+                      : board.members?.length || 0;
+                  const notJoined = !isOwnerSubscribedToBoard(board);
+                  return (
+                    <div
+                      key={board.entity_id}
+                      className="rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.44)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+                        <div
+                          className="w-10 h-10 rounded-[14px] shrink-0 flex items-center justify-center font-semibold"
+                          style={{
+                            background: customAvatar ? "transparent" : "rgba(16, 185, 129, 0.18)",
+                            color: "var(--ok)",
+                          }}
+                        >
+                          {customAvatar ? (
+                            <img
+                              src={customAvatar}
+                              alt={title}
+                              className="w-10 h-10 rounded-[14px] object-cover"
+                            />
+                          ) : (
+                            <Hash className="w-4 h-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-[13px] truncate max-w-full">
+                              {title}
+                            </span>
+                            {notJoined ? (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                style={{
+                                  background: "rgba(229, 153, 24, 0.16)",
+                                  color: "var(--warn)",
+                                }}
+                              >
+                                未加入 · 可旁观
+                              </span>
+                            ) : (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                style={{
+                                  background: "rgba(18, 184, 134, 0.15)",
+                                  color: "var(--ok)",
+                                }}
+                              >
+                                已加入
+                              </span>
+                            )}
+                            {board.last_activity_ms ? (
+                              <span className="text-[10.5px] opacity-60 tabular-nums flex items-center gap-0.5">
+                                <Clock className="w-2.5 h-2.5" />
+                                {formatRelativeTimeShort(board.last_activity_ms)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1 mt-1 flex-wrap">
+                            {board.machine_id && (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                style={{
+                                  background: "var(--accent-soft)",
+                                  color: "var(--accent-strong)",
+                                }}
+                              >
+                                {formatMachineName(board.machine_id)}
+                              </span>
+                            )}
+                            {memberCount > 0 && (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                              >
+                                {memberCount} 位成员
+                              </span>
+                            )}
+                            {board.latest_floor ? (
+                              <span
+                                className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80"
+                                style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                              >
+                                最新 #{board.latest_floor} 楼
+                              </span>
+                            ) : null}
+                          </div>
+                          {board.last_preview && (
+                            <p
+                              className="text-[11.5px] truncate mt-1"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {board.last_preview}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                        <button
+                          type="button"
+                          onClick={() => openRename(board)}
+                          title="修改交流板备注名"
+                          className="spring-btn p-1.5 rounded-xl cursor-pointer opacity-75 hover:opacity-100"
+                          style={{
+                            background: "rgba(var(--surface-rgb), 0.5)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenConversation(board.entity_id, board)}
+                          className="spring-btn px-3 py-1.5 rounded-xl text-[11.5px] font-medium flex items-center gap-1 cursor-pointer"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>{notJoined ? "查看板子" : "进入交流板"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>

@@ -138,6 +138,36 @@ body,
   user-select: none;
 }
 
+:root[data-transparent-overlay="true"],
+:root[data-transparent-overlay="true"] body,
+:root[data-transparent-overlay="true"] #root {
+  background: transparent !important;
+}
+
+@keyframes catlinkSearchFlash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(47, 155, 244, 0.72);
+    transform: scale(1);
+  }
+  28% {
+    box-shadow: 0 0 0 6px rgba(47, 155, 244, 0.36);
+    transform: scale(1.012);
+  }
+  70% {
+    box-shadow: 0 0 0 3px rgba(47, 155, 244, 0.24);
+    transform: scale(1);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(47, 155, 244, 0);
+    transform: scale(1);
+  }
+}
+
+.catlink-msg-search-flash {
+  animation: catlinkSearchFlash 1.8s var(--smooth-ease) both;
+  border-radius: 20px;
+}
+
 /* Built-in zero-external-asset high-taste wallpaper presets */
 .catlink-wp-sky-mist {
   background:

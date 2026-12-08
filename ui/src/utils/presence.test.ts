@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CleanMessageView, EntityPresenceState, StateTrackEntry } from "../api/types.ts";
 import {
+  CUSTOM_NOTE_GUARD_MS,
   DONE_BANNER_IDLE_GUARD_MS,
   deriveTrailingDoneBanner,
+  deriveTrailingProcessingNote,
   isConversationActivelyViewed,
   isGenericPresenceText,
   mergeMessageWithCachedNote,
@@ -282,4 +284,137 @@ test("isConversationActivelyViewed guards mobile list tab and unfocused desktop 
     }),
     false
   );
+});
+
+test("deriveTrailingProcessingNote restores rich custom ACK note across app restarts and long runs (>9 min)", () => {
+  const base = 1_700_000_500_000;
+  const inFlightMsg: CleanMessageView = {
+    msg_id: "m-long-1",
+    target_entity: "conv:dev:ag:1",
+    from_peer: "P_owner",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: base,
+    op: "send",
+    recipients: [],
+    body: "顶部搜索栏增加搜索聊天内容",
+    meta: {},
+    sender_display: { title: "主人", host: "owner", machine_id: "development" },
+    states: [
+      {
+        msg_id: "m-long-1",
+        target_entity: "conv:dev:ag:1",
+        from_peer: "bridge",
+        reporter_peer: "bridge",
+        stage: 5,
+        stage_name: "PROCESSED",
+        ack_seq: 1,
+        result: "processing",
+        note: "已收到 5 张 QQ 搜索聊天内容参考图，正在细看并纳入 v0.5.0 统一规划与落地",
+        meta: {},
+        updated_at_ms: base + 1_000,
+      },
+    ],
+  };
+
+  const restored = deriveTrailingProcessingNote([inFlightMsg], "P_owner");
+  assert.deepEqual(restored, {
+    msgId: "m-long-1",
+    text: "已收到 5 张 QQ 搜索聊天内容参考图，正在细看并纳入 v0.5.0 统一规划与落地",
+  });
+
+  // Even 10 minutes later (> old 3 min guard), a generic bridge heartbeat must NOT overwrite the custom note
+  const curPresence: EntityPresenceState = {
+    phase: "typing",
+    text: restored!.text,
+    updated_at_ms: base + 1_000,
+    last_msg_id: "m-long-1",
+    custom_note: true,
+  };
+  assert.ok(CUSTOM_NOTE_GUARD_MS >= 60 * 60 * 1000);
+  const afterTenMin = reducePresenceFromPresenceUpdate(
+    curPresence,
+    { phase: "thinking", text: "对方正在处理中...", updated_at_ms: base + 10 * 60 * 1000 },
+    base + 10 * 60 * 1000
+  );
+  assert.equal(afterTenMin.text, restored!.text);
+  assert.equal(afterTenMin.custom_note, true);
+
+  // Once an agent reply arrives after the owner message, no trailing processing note should remain
+  const agentReply: CleanMessageView = {
+    ...inFlightMsg,
+    msg_id: "m-long-2",
+    from_peer: "agent-1",
+    origin_kind: "agent_peer",
+    created_at_ms: base + 12 * 60 * 1000,
+    body: "已经全部做完啦",
+    states: [],
+  };
+  assert.equal(deriveTrailingProcessingNote([inFlightMsg, agentReply], "P_owner"), null);
+});
+
+test("cross-machine transit text '投递结果确认中...' never locks subsequent delivery/thinking/custom notes", () => {
+  const base = 1_700_000_900_000;
+  assert.equal(isGenericPresenceText("投递结果确认中..."), true);
+  assert.equal(isGenericPresenceText("正在跨机投递中..."), true);
+
+  // 1. Cross-machine transit presence arrives first
+  const transit = reducePresenceFromPresenceUpdate(
+    undefined,
+    { phase: "queued", text: "投递结果确认中...", updated_at_ms: base },
+    base
+  );
+  assert.equal(transit.custom_note, false);
+  assert.equal(transit.text, "投递结果确认中...");
+
+  // 2. Stage 4 delivered updates smoothly without being blocked
+  const delivered = reducePresenceFromStateUpdate(
+    transit,
+    {
+      msg_id: "m-cross-1",
+      target_entity: "conv:training:ag:1",
+      from_peer: "bridge",
+      reporter_peer: "bridge",
+      stage: 4,
+      stage_name: "DELIVERED",
+      ack_seq: 1,
+      result: null,
+      note: "已送达，对方正在准备回复...",
+      meta: {},
+      updated_at_ms: base + 5_000,
+    },
+    base + 5_000
+  );
+  assert.equal(delivered?.text, "已送达，对方正在准备回复...");
+  assert.equal(delivered?.custom_note, false);
+
+  // 3. Generic thinking heartbeat advances smoothly
+  const thinking = reducePresenceFromPresenceUpdate(
+    delivered,
+    { phase: "thinking", text: "对方正在思考中...", updated_at_ms: base + 12_000 },
+    base + 12_000
+  );
+  assert.equal(thinking.text, "对方正在思考中...");
+  assert.equal(thinking.custom_note, false);
+
+  // 4. Stage 5 custom ACK note from training agent takes over and stays protected
+  const customAck = reducePresenceFromStateUpdate(
+    thinking,
+    {
+      msg_id: "m-cross-1",
+      target_entity: "conv:training:ag:1",
+      from_peer: "bridge",
+      reporter_peer: "bridge",
+      stage: 5,
+      stage_name: "PROCESSED",
+      ack_seq: 2,
+      result: "processing",
+      note: "收到截图啦，正在检查训练机日志喵",
+      meta: {},
+      updated_at_ms: base + 20_000,
+    },
+    base + 20_000
+  );
+  assert.equal(customAck?.text, "收到截图啦，正在检查训练机日志喵");
+  assert.equal(customAck?.custom_note, true);
 });

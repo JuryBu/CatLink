@@ -25,6 +25,9 @@ import type {
   DirectoryEntity,
   DirectorySourceKind,
   GatewayStatusSnapshot,
+  MessageSearchGroup,
+  MessageSearchHit,
+  MessageSearchResponse,
   OwnerProfileSyncPayload,
   PairingQrPayload,
   StateTrackEntry,
@@ -178,6 +181,15 @@ function normalizeDirectoryItem(
     title = lastMsg.sender_display.title;
   }
 
+  const rawMembers = Array.isArray(raw.members) ? (raw.members as BoardMemberInfo[]) : undefined;
+  const rawMemberCount = raw.member_count !== undefined ? Number(raw.member_count) : undefined;
+  const effectiveMemberCount =
+    rawMemberCount !== undefined && rawMemberCount > 0
+      ? rawMemberCount
+      : rawMembers && rawMembers.length > 0
+        ? rawMembers.length
+        : rawMemberCount;
+
   return {
     entity_id: entityId,
     title,
@@ -202,8 +214,21 @@ function normalizeDirectoryItem(
     pinned: Boolean(raw.pinned),
     unread_count: Number(raw.unread_count ?? 0) || 0,
     read_cursor_seq: Number(raw.read_cursor_seq ?? 0) || 0,
-    member_count: raw.member_count !== undefined ? Number(raw.member_count) : undefined,
+    member_count: effectiveMemberCount,
+    members: rawMembers,
     latest_floor: raw.latest_floor !== undefined ? Number(raw.latest_floor) : undefined,
+    subscribed: raw.subscribed !== undefined ? Boolean(raw.subscribed) : undefined,
+    joined: raw.joined !== undefined ? Boolean(raw.joined) : undefined,
+    owner_subscribed: raw.owner_subscribed !== undefined ? Boolean(raw.owner_subscribed) : undefined,
+    is_member: typeof raw.is_member === "boolean" ? raw.is_member : undefined,
+    delivery_mode: typeof raw.delivery_mode === "string" ? raw.delivery_mode : undefined,
+    subscription_state:
+      raw.subscription_state === null
+        ? null
+        : typeof raw.subscription_state === "string"
+          ? raw.subscription_state
+          : undefined,
+    status: typeof raw.status === "string" ? raw.status : undefined,
     last_preview:
       typeof raw.last_preview === "string"
         ? raw.last_preview
@@ -642,6 +667,27 @@ export class CatLinkGatewayClient {
               last_preview: item.last_preview || prev.last_preview,
               last_activity_ms: Math.max(prev.last_activity_ms ?? 0, item.last_activity_ms ?? 0) || undefined,
               unread_count: Math.max(prev.unread_count ?? 0, item.unread_count ?? 0),
+              members:
+                item.members && item.members.length > 0
+                  ? item.members
+                  : prev.members,
+              member_count:
+                (item.member_count ?? 0) > 0
+                  ? item.member_count
+                  : (prev.member_count ?? 0) > 0
+                    ? prev.member_count
+                    : item.members?.length ?? prev.members?.length ?? item.member_count,
+              subscribed: item.subscribed !== undefined ? item.subscribed : prev.subscribed,
+              joined: item.joined !== undefined ? item.joined : prev.joined,
+              owner_subscribed:
+                item.owner_subscribed !== undefined ? item.owner_subscribed : prev.owner_subscribed,
+              is_member: item.is_member !== undefined ? item.is_member : prev.is_member,
+              delivery_mode: item.delivery_mode || prev.delivery_mode,
+              subscription_state:
+                item.subscription_state !== undefined
+                  ? item.subscription_state
+                  : prev.subscription_state,
+              status: item.status || prev.status,
             });
           }
         };
@@ -999,6 +1045,115 @@ export class CatLinkGatewayClient {
     );
   }
 
+  async createBoard(payload: {
+    machine_id?: string;
+    title: string;
+    members?: string[];
+    settings?: Record<string, unknown>;
+  }): Promise<{
+    entity_id: string;
+    board_id: string;
+    machine_id: string;
+    board?: Record<string, unknown>;
+  }> {
+    return this.requestJson("/api/v1/boards", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 15_000,
+    });
+  }
+
+  async inviteBoardMembers(
+    machineId: string,
+    boardId: string,
+    members: string[]
+  ): Promise<{
+    board_id: string;
+    host_machine_id?: string;
+    invited?: number | string[];
+    members?: BoardMemberInfo[];
+    total?: number;
+  }> {
+    return this.requestJson(
+      `/api/v1/boards/${encodeURIComponent(machineId)}/${encodeURIComponent(boardId)}/invite`,
+      {
+        method: "POST",
+        body: { members },
+        timeoutMs: 15_000,
+      }
+    );
+  }
+
+  async subscribeBoard(
+    machineId: string,
+    boardId: string,
+    opts?: { delivery_mode?: string; filter_mode?: string }
+  ): Promise<{
+    board_id: string;
+    host_machine_id?: string;
+    subscribed: boolean;
+    changed?: boolean;
+  }> {
+    return this.requestJson(
+      `/api/v1/boards/${encodeURIComponent(machineId)}/${encodeURIComponent(boardId)}/subscribe`,
+      {
+        method: "POST",
+        body: opts || {},
+        timeoutMs: 12_000,
+      }
+    );
+  }
+
+  async searchMessages(params: {
+    q: string;
+    entity_id?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<MessageSearchResponse> {
+    const trimmed = params.q.trim();
+    if (!trimmed) {
+      return { supported: true, q: "", total_hits: 0, groups: [], hits: [] };
+    }
+    const qs = new URLSearchParams();
+    qs.set("q", trimmed);
+    if (params.entity_id) qs.set("entity_id", params.entity_id);
+    if (params.limit !== undefined) {
+      qs.set("limit", String(Math.max(1, Math.min(200, Math.round(params.limit)))));
+    }
+    try {
+      const data = await this.requestJson<{
+        q?: string;
+        total_hits?: number;
+        groups?: MessageSearchGroup[];
+        hits?: MessageSearchHit[];
+      }>(`/api/v1/messages/search?${qs.toString()}`, {
+        timeoutMs: 10_000,
+        signal: params.signal,
+      });
+      const hits = Array.isArray(data?.hits) ? data.hits : [];
+      const groups = Array.isArray(data?.groups) ? data.groups : [];
+      const totalHits =
+        typeof data?.total_hits === "number" && Number.isFinite(data.total_hits)
+          ? data.total_hits
+          : hits.length;
+      return {
+        supported: true,
+        q: typeof data?.q === "string" ? data.q : trimmed,
+        total_hits: totalHits,
+        groups,
+        hits,
+      };
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 404 || status === 405 || status === 501 || /404|NOT_FOUND/i.test(msg)) {
+        return { supported: false, q: trimmed, total_hits: 0, groups: [], hits: [] };
+      }
+      return { supported: false, q: trimmed, total_hits: 0, groups: [], hits: [] };
+    }
+  }
+
   async uploadFile(
     file: File | Blob,
     explicitName?: string,
@@ -1229,10 +1384,11 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async fetchRemoteDevices(): Promise<{ supported: boolean; ok: boolean; devices: RemoteDeviceCard[] }> {
+  async fetchRemoteDevices(forceRefresh = false): Promise<{ supported: boolean; ok: boolean; devices: RemoteDeviceCard[] }> {
     try {
+      const refreshQs = forceRefresh ? "&refresh=1" : "";
       const data = await this.requestJson<{ devices?: Array<Record<string, unknown>> }>(
-        "/api/v1/remote/devices?include_wallpaper_b64=1",
+        `/api/v1/remote/devices?include_wallpaper_b64=1${refreshQs}`,
         {
           timeoutMs: 12_000,
         }
@@ -1377,16 +1533,21 @@ export class CatLinkGatewayClient {
     session_id?: string;
     immediate?: boolean;
     idle_shutdown_sec?: number;
-  }): Promise<{ ok: boolean }> {
+  }): Promise<{ ok: boolean; error?: string; apollo_stop_action?: string }> {
     try {
-      await this.requestJson("/api/v1/remote/session/stop", {
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/remote/session/stop", {
         method: "POST",
         body: params,
-        timeoutMs: 35_000,
+        timeoutMs: 38_000,
       });
-      return { ok: true };
-    } catch {
-      return { ok: false };
+      return {
+        ok: true,
+        apollo_stop_action:
+          typeof data?.apollo_stop_action === "string" ? data.apollo_stop_action : undefined,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "停止远控会话失败");
+      return { ok: false, error: msg };
     }
   }
 

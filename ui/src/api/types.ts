@@ -140,12 +140,21 @@ export interface TransferItem {
 
 export interface BoardMemberInfo {
   member_id?: string;
+  entity_id?: string;
+  member_key?: string;
   alias?: string;
   title: string;
+  display_name?: string;
   machine_id?: string;
   host?: string;
+  surface?: string;
   conversation_id?: string;
+  workspace?: string;
   role?: string;
+  delivery_mode?: string;
+  filter_mode?: string;
+  subscription_state?: string;
+  joined_at?: string;
   online?: boolean;
 }
 
@@ -215,12 +224,51 @@ export interface BoardPostItem {
   floor?: number;
   post_id?: string;
   author_title?: string;
+  author_key?: string;
+  author_entity_id?: string;
   author_host?: string;
   author_machine?: string;
+  author?: {
+    machine_id?: string;
+    host?: string;
+    surface?: string;
+    conversation_id?: string;
+  };
+  origin_kind?: string;
+  author_role?: string;
+  mentions?: string[];
   body: string;
   created_at_ms?: number;
   created_at?: string;
   attachments?: SafeAttachmentMeta[];
+}
+
+export interface MessageSearchGroup {
+  entity_id: string;
+  count: number;
+  latest_at_ms: number;
+  latest_msg_id?: string;
+  latest_snippet?: string;
+}
+
+export interface MessageSearchHit {
+  msg_id: string;
+  entity_id: string;
+  body: string;
+  snippet?: string;
+  sender_title?: string;
+  origin_kind?: OriginKind;
+  created_at_ms: number;
+  local_cursor_seq?: number | null;
+  floor_number?: number | null;
+}
+
+export interface MessageSearchResponse {
+  supported: boolean;
+  q: string;
+  total_hits: number;
+  groups: MessageSearchGroup[];
+  hits: MessageSearchHit[];
 }
 
 export interface DirectoryEntity {
@@ -249,6 +297,13 @@ export interface DirectoryEntity {
   last_preview?: string;
   last_activity_ms?: number;
   pin_protected?: boolean;
+  subscribed?: boolean;
+  joined?: boolean;
+  owner_subscribed?: boolean;
+  is_member?: boolean;
+  delivery_mode?: string;
+  subscription_state?: string | null;
+  status?: string;
 }
 
 export interface ConversationSearchHit {

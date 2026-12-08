@@ -26,16 +26,24 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { registerCatLinkBackHandler } from "../api/platform";
 import type {
+  BoardMemberInfo,
   CleanMessageView,
   ContextReference,
   DeliveryStage,
+  DirectoryEntity,
   SafeAttachmentMeta,
   StateTrackEntry,
+  UiPersonalization,
 } from "../api/types";
+import {
+  resolveBoardMentionChip,
+  resolveBoardPostAuthor,
+  type ResolvedBoardActor,
+} from "../utils/boardHelpers";
 import {
   TRANSFER_ENTITY_ID,
   formatHostName,
@@ -69,6 +77,14 @@ import { MarkdownMessage } from "./MarkdownMessage";
 export interface MessageBubbleProps {
   message: CleanMessageView;
   isOut: boolean;
+  isBoard?: boolean;
+  boardMembers?: BoardMemberInfo[];
+  allEntities?: DirectoryEntity[];
+  personalization?: Pick<
+    UiPersonalization,
+    "entity_aliases" | "resolved_titles" | "entity_avatars" | "owner_display_name" | "owner_avatar_data_url"
+  >;
+  isSearchHighlighted?: boolean;
   repliedMessage?: CleanMessageView;
   entityTitle: string;
   entityConversationId?: string;
@@ -93,6 +109,8 @@ export interface MessageBubbleProps {
   onSaveImageToDevice?: (source: { url: string; rawUrl?: string; name?: string }) => void;
   onImageActionToast?: (text: string, tone?: "info" | "success" | "error") => void;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
+  onOpenBoardMemberProfile?: (actor: ResolvedBoardActor) => void;
+  onQuickMentionBoardMember?: (actor: ResolvedBoardActor) => void;
   onOpenFile?: (file: FileAttachmentDescriptor) => void;
   onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
   cachedFileKeys?: Record<string, boolean>;
@@ -367,6 +385,11 @@ async function copyImageSourceToClipboard(url: string, rawUrl?: string): Promise
 export function MessageBubble({
   message,
   isOut,
+  isBoard = false,
+  boardMembers = [],
+  allEntities = [],
+  personalization,
+  isSearchHighlighted = false,
   repliedMessage,
   entityTitle,
   entityConversationId,
@@ -391,6 +414,8 @@ export function MessageBubble({
   onSaveImageToDevice,
   onImageActionToast,
   onJumpToEntity,
+  onOpenBoardMemberProfile,
+  onQuickMentionBoardMember,
   onOpenFile,
   onOpenFileMenu,
   cachedFileKeys,
@@ -652,7 +677,105 @@ export function MessageBubble({
     return lines.join("\n");
   }, [displayElapsedLabel, stageSummary, stateByStage]);
 
-  const senderTitle = resolveSafeMessageSenderTitle(message, entityTitle, entityConversationId);
+  const boardResolveCtx = useMemo(
+    () => ({
+      entities: allEntities,
+      personalization: personalization || {
+        entity_aliases: {},
+        resolved_titles: {},
+        entity_avatars: {},
+        owner_display_name: ownerDisplayName,
+        owner_avatar_data_url: ownerAvatarDataUrl,
+      },
+      ownerPeerId,
+    }),
+    [allEntities, ownerAvatarDataUrl, ownerDisplayName, ownerPeerId, personalization]
+  );
+
+  const resolvedBoardAuthor = useMemo(
+    () => (isBoard ? resolveBoardPostAuthor(message, boardMembers, boardResolveCtx) : null),
+    [boardMembers, boardResolveCtx, isBoard, message]
+  );
+
+  const resolvedMentionChips = useMemo(
+    () =>
+      mentions.map((raw) =>
+        resolveBoardMentionChip(raw, boardMembers, boardResolveCtx)
+      ),
+    [boardMembers, boardResolveCtx, mentions]
+  );
+
+  const senderTitle =
+    isBoard && resolvedBoardAuthor
+      ? resolvedBoardAuthor.displayName
+      : resolveSafeMessageSenderTitle(message, entityTitle, entityConversationId);
+  const incomingAvatarUrl =
+    isBoard && resolvedBoardAuthor
+      ? resolvedBoardAuthor.avatarDataUrl
+      : entityAvatarDataUrl;
+  const senderMachineId =
+    (isBoard && resolvedBoardAuthor?.machineId) || message.sender_display?.machine_id || message.from_machine;
+  const senderHost =
+    (isBoard && resolvedBoardAuthor?.host) || message.sender_display?.host;
+  const senderHostTag =
+    isBoard && senderHost && senderHost !== "board" && senderHost !== "owner"
+      ? formatHostName(senderHost)
+      : "";
+  const canOpenAuthorProfile = Boolean(
+    isBoard && resolvedBoardAuthor && !resolvedBoardAuthor.isOwner && onOpenBoardMemberProfile
+  );
+  const canJumpToAuthorDirect = Boolean(
+    isBoard && resolvedBoardAuthor?.canJumpDirect && resolvedBoardAuthor.entityId && onJumpToEntity
+  );
+  const avatarLongPressTimerRef = useRef<number | null>(null);
+  const avatarLongPressedRef = useRef(false);
+  const avatarPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    return () => {
+      if (avatarLongPressTimerRef.current !== null) {
+        window.clearTimeout(avatarLongPressTimerRef.current);
+        avatarLongPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const clearAvatarLongPress = useCallback(() => {
+    if (avatarLongPressTimerRef.current !== null) {
+      window.clearTimeout(avatarLongPressTimerRef.current);
+      avatarLongPressTimerRef.current = null;
+    }
+    avatarPressStartRef.current = null;
+  }, []);
+
+  const handleAvatarPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLButtonElement>) => {
+      if (!isBoard || !resolvedBoardAuthor || resolvedBoardAuthor.isOwner || !onQuickMentionBoardMember) {
+        return;
+      }
+      avatarLongPressedRef.current = false;
+      clearAvatarLongPress();
+      avatarPressStartRef.current = { x: e.clientX, y: e.clientY };
+      avatarLongPressTimerRef.current = window.setTimeout(() => {
+        avatarLongPressTimerRef.current = null;
+        avatarPressStartRef.current = null;
+        avatarLongPressedRef.current = true;
+        onQuickMentionBoardMember(resolvedBoardAuthor);
+      }, 420);
+    },
+    [clearAvatarLongPress, isBoard, onQuickMentionBoardMember, resolvedBoardAuthor]
+  );
+
+  const handleAvatarPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLButtonElement>) => {
+      const start = avatarPressStartRef.current;
+      if (!start) return;
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
+        clearAvatarLongPress();
+      }
+    },
+    [clearAvatarLongPress]
+  );
+
   const quoteSenderTitle = isOut ? ownerDisplayName || "主人" : senderTitle;
   const ownerInitial = (ownerDisplayName || "我").trim().slice(0, 1).toUpperCase();
   const showWholeReplyCard = Boolean(
@@ -661,25 +784,56 @@ export function MessageBubble({
 
   return (
     <div
+      data-msg-id={message.msg_id}
       className={`anim-bubble flex items-start gap-2 max-w-full min-w-0 ${
         isOut ? "justify-end" : "justify-start"
-      }`}
+      } ${isSearchHighlighted ? "catlink-msg-search-flash" : ""}`}
     >
-      {/* Incoming peer avatar — strictly top-aligned (items-start) */}
+      {/* Incoming peer avatar — strictly top-aligned (items-start); long-press/right-click @ in boards */}
       {!isOut && (
         <button
           type="button"
-          onClick={onClickEntityAvatar}
-          title="点击更换该对话头像"
-          className="w-8 h-8 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[12px] font-semibold cursor-pointer mt-0.5 shadow-sm ring-1 ring-white/25"
+          onPointerDown={handleAvatarPointerDown}
+          onPointerMove={handleAvatarPointerMove}
+          onPointerUp={clearAvatarLongPress}
+          onPointerLeave={clearAvatarLongPress}
+          onPointerCancel={clearAvatarLongPress}
+          onContextMenu={(e) => {
+            if (isBoard && resolvedBoardAuthor && !resolvedBoardAuthor.isOwner && onQuickMentionBoardMember) {
+              e.preventDefault();
+              clearAvatarLongPress();
+              onQuickMentionBoardMember(resolvedBoardAuthor);
+            }
+          }}
+          onClick={() => {
+            if (avatarLongPressedRef.current) {
+              avatarLongPressedRef.current = false;
+              return;
+            }
+            if (canOpenAuthorProfile && resolvedBoardAuthor) {
+              onOpenBoardMemberProfile?.(resolvedBoardAuthor);
+            } else if (canJumpToAuthorDirect && resolvedBoardAuthor?.entityId) {
+              onJumpToEntity?.(resolvedBoardAuthor.entityId);
+            } else {
+              onClickEntityAvatar();
+            }
+          }}
+          title={
+            isBoard && resolvedBoardAuthor && !resolvedBoardAuthor.isOwner
+              ? `点击查看「${senderTitle}」资料与私聊 · 长按/右键快捷 @TA`
+              : canJumpToAuthorDirect
+                ? `点击进入与「${senderTitle}」的单聊`
+                : "点击更换该对话头像"
+          }
+          className="w-8 h-8 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[12px] font-semibold cursor-pointer mt-0.5 shadow-sm ring-1 ring-white/25 select-none"
           style={{
-            background: entityAvatarDataUrl ? "transparent" : "var(--accent-soft)",
+            background: incomingAvatarUrl ? "transparent" : "var(--accent-soft)",
             color: "var(--accent-strong)",
           }}
         >
-          {entityAvatarDataUrl ? (
+          {incomingAvatarUrl ? (
             <img
-              src={entityAvatarDataUrl}
+              src={incomingAvatarUrl}
               alt={senderTitle}
               className="w-8 h-8 object-cover"
             />
@@ -698,18 +852,48 @@ export function MessageBubble({
         {/* Sender header row right beside the top-aligned avatar with frosted chip backing */}
         {!isOut && (
           <div className="flex items-center gap-1.5 mb-1 catlink-scaled-preview max-w-full flex-wrap">
-            <span
-              className="catlink-sender-chip inline-flex items-center px-2 py-0.5 rounded-full font-semibold max-w-full shadow-xs"
-              style={{ color: "var(--text-primary)" }}
-            >
-              <span className="truncate">{senderTitle}</span>
-            </span>
-            {message.sender_display?.machine_id && (
+            {canOpenAuthorProfile && resolvedBoardAuthor ? (
+              <button
+                type="button"
+                onClick={() => onOpenBoardMemberProfile?.(resolvedBoardAuthor)}
+                title={`查看「${senderTitle}」资料、私聊或加通讯录`}
+                className="catlink-sender-chip inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold max-w-full shadow-xs cursor-pointer hover:opacity-90"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <span className="truncate">{senderTitle}</span>
+              </button>
+            ) : canJumpToAuthorDirect && resolvedBoardAuthor?.entityId ? (
+              <button
+                type="button"
+                onClick={() => onJumpToEntity?.(resolvedBoardAuthor.entityId!)}
+                title={`进入「${senderTitle}」单聊`}
+                className="catlink-sender-chip inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold max-w-full shadow-xs cursor-pointer hover:opacity-90"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <span className="truncate">{senderTitle}</span>
+              </button>
+            ) : (
+              <span
+                className="catlink-sender-chip inline-flex items-center px-2 py-0.5 rounded-full font-semibold max-w-full shadow-xs"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <span className="truncate">{senderTitle}</span>
+              </span>
+            )}
+            {senderMachineId && (
               <span
                 className="catlink-sender-chip px-1.5 py-[1px] rounded-full text-[0.86em] shrink-0"
                 style={{ color: "var(--text-secondary)" }}
               >
-                {formatMachineName(message.sender_display.machine_id)}
+                {formatMachineName(senderMachineId)}
+              </span>
+            )}
+            {senderHostTag && (
+              <span
+                className="catlink-sender-chip px-1.5 py-[1px] rounded-full text-[0.86em] shrink-0"
+                style={{ color: "var(--accent-strong)" }}
+              >
+                {senderHostTag}
               </span>
             )}
             {message.floor_number ? (
@@ -811,23 +995,57 @@ export function MessageBubble({
           )}
 
           {/* @Mention wake tags */}
-          {mentions.length > 0 && (
+          {resolvedMentionChips.length > 0 && (
             <div className="mb-1.5 flex flex-wrap items-center gap-1 max-w-full">
-              {mentions.map((alias) => (
-                <span
-                  key={alias}
-                  title={`精准唤醒 @${alias}`}
-                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
-                  style={{
-                    background: "rgba(14, 165, 233, 0.16)",
-                    border: "1px solid rgba(14, 165, 233, 0.34)",
-                    color: "var(--accent-strong)",
-                  }}
-                >
-                  <AtSign className="w-3 h-3 shrink-0" />
-                  <span className="truncate">{alias}</span>
-                </span>
-              ))}
+              {resolvedMentionChips.map((chip, idx) => {
+                const canJumpChip = Boolean(!chip.isAll && !chip.isOwner && chip.entityId && onJumpToEntity);
+                if (canJumpChip) {
+                  return (
+                    <button
+                      key={`${chip.raw}_${idx}`}
+                      type="button"
+                      onClick={() => onJumpToEntity?.(chip.entityId!)}
+                      title={`精准唤醒 @${chip.label}（点击进入单聊）`}
+                      className="spring-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full cursor-pointer"
+                      style={{
+                        background: "rgba(14, 165, 233, 0.16)",
+                        border: "1px solid rgba(14, 165, 233, 0.34)",
+                        color: "var(--accent-strong)",
+                      }}
+                    >
+                      {chip.avatarDataUrl ? (
+                        <img
+                          src={chip.avatarDataUrl}
+                          alt={chip.label}
+                          className="w-3.5 h-3.5 rounded-full object-cover shrink-0"
+                        />
+                      ) : (
+                        <AtSign className="w-3 h-3 shrink-0" />
+                      )}
+                      <span className="truncate">{chip.label}</span>
+                    </button>
+                  );
+                }
+                return (
+                  <span
+                    key={`${chip.raw}_${idx}`}
+                    title={`精准唤醒 @${chip.label}`}
+                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
+                    style={{
+                      background: chip.isAll
+                        ? "rgba(245, 158, 11, 0.18)"
+                        : "rgba(14, 165, 233, 0.16)",
+                      border: chip.isAll
+                        ? "1px solid rgba(245, 158, 11, 0.34)"
+                        : "1px solid rgba(14, 165, 233, 0.34)",
+                      color: chip.isAll ? "var(--warn)" : "var(--accent-strong)",
+                    }}
+                  >
+                    <AtSign className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{chip.label}</span>
+                  </span>
+                );
+              })}
             </div>
           )}
 

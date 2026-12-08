@@ -43,6 +43,8 @@ interface DevicesPageProps {
   desktopRemoteEvent?: DesktopRemoteEvent | null;
   desktopRemoteRunning?: boolean;
   desktopRemoteActiveDeviceId?: string | null;
+  remoteReleasingByDevice?: Record<string, boolean>;
+  remoteReleaseNoticeByDevice?: Record<string, string>;
   remoteError?: string | null;
   selectedDeviceId?: string | null;
   onSelectDevice?: (deviceId: string | null) => void;
@@ -89,6 +91,8 @@ export function DevicesPage({
   desktopRemoteEvent = null,
   desktopRemoteRunning = false,
   desktopRemoteActiveDeviceId = null,
+  remoteReleasingByDevice = {},
+  remoteReleaseNoticeByDevice = {},
   remoteError = null,
   selectedDeviceId: controlledDeviceId,
   onSelectDevice,
@@ -172,6 +176,8 @@ export function DevicesPage({
           desktopRemoteEvent={desktopRemoteEvent}
           desktopRemoteRunning={desktopRemoteRunning}
           desktopRemoteActiveDeviceId={desktopRemoteActiveDeviceId}
+          releasing={Boolean(remoteReleasingByDevice[selectedDevice.device_id])}
+          releaseNotice={remoteReleaseNoticeByDevice[selectedDevice.device_id] ?? null}
           error={remoteError}
           wallpaperSrc={wpSrc}
           onBack={() => setSelectedDeviceId(null)}
@@ -326,6 +332,35 @@ export function DevicesPage({
           </button>
         </div>
 
+        {/* Background release progress or error banner visible on device list page too */}
+        {remoteError ? (
+          <div
+            className="rounded-2xl px-4 py-2.5 text-[12px]"
+            style={{
+              background: "rgba(229, 72, 77, 0.16)",
+              color: "var(--danger)",
+              border: "1px solid rgba(229, 72, 77, 0.35)",
+            }}
+          >
+            {remoteError}
+          </div>
+        ) : Object.keys(remoteReleaseNoticeByDevice).length > 0 ? (
+          <div
+            className="glass-panel rounded-2xl px-4 py-2.5 text-[12px] flex items-center gap-2"
+            style={{
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {Object.values(remoteReleasingByDevice).some(Boolean) ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: "var(--accent)" }} />
+            ) : null}
+            <span className="truncate">
+              {Object.values(remoteReleaseNoticeByDevice).filter(Boolean).join(" · ")}
+            </span>
+          </div>
+        ) : null}
+
         {/* Compact local host status bar on desktop (excludes self from remote target cards) */}
         {localHost ? (
           <div className="glass-panel rounded-[20px] px-4 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
@@ -366,7 +401,15 @@ export function DevicesPage({
                 </span>
               ) : null}
             </div>
-            {(localHost.apollo_running || localHost.active_session) && onStopRemoteSession ? (
+            {remoteReleasingByDevice[localHost.device_id] ? (
+              <span
+                className="glass-chrome px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 shrink-0"
+                style={{ color: "var(--accent-strong)" }}
+              >
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span>后台释显存中…</span>
+              </span>
+            ) : (localHost.apollo_running || localHost.active_session) && onStopRemoteSession ? (
               <button
                 type="button"
                 disabled={remoteBusy}

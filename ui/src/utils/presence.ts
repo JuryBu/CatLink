@@ -17,18 +17,31 @@ const GENERIC_PRESENCE_TEXTS = new Set([
   "已送达对话，正在查看消息…",
   "已送达交流核心，等待对方查收...",
   "已中途插队投递，模型将在当前步骤边界看到...",
+  "投递结果确认中...",
+  "投递结果确认中…",
+  "正在跨机投递中...",
+  "正在跨机投递中…",
+  "消息已排队等待处理...",
+  "消息已排队等待处理…",
+  "已送达对端机器，等待确认...",
+  "已送达对端机器，等待确认…",
+  "等待对端确认...",
+  "等待对端确认…",
   "正在处理...",
   "正在处理…",
   "已阅并处理完成",
   "对方已回复",
 ]);
 
-export const CUSTOM_NOTE_GUARD_MS = 180_000;
+const GENERIC_TRANSIT_NOTE_RE =
+  /^(?:投递结果确认中|正在跨机投递|已送达.*(?:等待|查看|准备|确认)|消息已排队|等待对端确认|对方正在(?:处理|思考|查看|准备|输入))/;
+
+export const CUSTOM_NOTE_GUARD_MS = 2 * 60 * 60 * 1000;
 export const DONE_BANNER_IDLE_GUARD_MS = 600_000;
 
 export function isGenericPresenceText(raw?: string | null): boolean {
   const t = (raw || "").trim();
-  return !t || GENERIC_PRESENCE_TEXTS.has(t);
+  return !t || GENERIC_PRESENCE_TEXTS.has(t) || GENERIC_TRANSIT_NOTE_RE.test(t);
 }
 
 export function isMeaningfulStateNote(raw?: string | null): boolean {
@@ -50,7 +63,8 @@ export function reducePresenceFromStateUpdate(
   }
 
   const trimmedNote = (st.note || "").trim();
-  const hasCustomNote = !isGenericPresenceText(trimmedNote);
+  // Only stage >= 5 reflects a real agent-authored progress note; stage <= 4 are transport/routing transitions
+  const hasCustomNote = st.stage >= 5 && !isGenericPresenceText(trimmedNote);
   const keepExistingCustom =
     Boolean(
       cur &&
@@ -75,7 +89,7 @@ export function reducePresenceFromStateUpdate(
       text: trimmedNote || "已送达对话，正在查看消息...",
       updated_at_ms: nowMs,
       last_msg_id: st.msg_id,
-      custom_note: hasCustomNote,
+      custom_note: false,
     };
   }
 
@@ -271,6 +285,49 @@ export function deriveTrailingDoneBanner(
     text: hasCustomNote ? rawNote : "",
     hasCustomNote,
   };
+}
+
+/**
+ * Hydrates the latest meaningful custom processing note from the trailing owner-sent message
+ * whenever it is still in-flight (stage 4 or stage 5 processing) with no subsequent reply.
+ * Prevents app restarts or generic bridge heartbeats ("对方正在处理中...") from wiping out
+ * rich ACK progress notes (e.g., "已收到 5 张参考图...").
+ */
+export function deriveTrailingProcessingNote(
+  messages: CleanMessageView[],
+  ownerPeerId: string
+): { msgId: string; text: string } | null {
+  if (!messages || messages.length === 0) return null;
+  let scanned = 0;
+  for (let idx = messages.length - 1; idx >= 0 && scanned < 6; idx -= 1) {
+    const msg = messages[idx];
+    const isOwnerMsg = msg.origin_kind === "human_owner" || msg.from_peer === ownerPeerId;
+    if (!isOwnerMsg) {
+      // Stop as soon as an agent reply is encountered
+      break;
+    }
+    scanned += 1;
+    const summary = summarizeMessageStage(msg);
+    const isInFlight =
+      summary.isLiveTicking ||
+      summary.stage === 4 ||
+      (summary.stage === 5 && summary.tone === "working");
+    if (!isInFlight) continue;
+
+    const summaryNote = (summary.note || "").trim();
+    if (isMeaningfulStateNote(summaryNote)) {
+      return { msgId: msg.msg_id, text: summaryNote };
+    }
+
+    const states = Array.isArray(msg.states) ? msg.states : [];
+    for (let i = states.length - 1; i >= 0; i -= 1) {
+      const candidate = (states[i]?.note || "").trim();
+      if (isMeaningfulStateNote(candidate)) {
+        return { msgId: msg.msg_id, text: candidate };
+      }
+    }
+  }
+  return null;
 }
 
 export interface ActiveViewCheckInput {

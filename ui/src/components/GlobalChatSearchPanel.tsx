@@ -1,0 +1,1332 @@
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Database,
+  Hash,
+  Inbox,
+  Loader2,
+  MessageSquare,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
+import type {
+  CleanMessageView,
+  DirectoryEntity,
+  MessageSearchGroup,
+  MessageSearchHit,
+  MessageSearchResponse,
+  UiPersonalization,
+} from "../api/types";
+import {
+  INBOX_ENTITY_ID,
+  TRANSFER_ENTITY_ID,
+  formatHostName,
+  formatMachineName,
+  getFriendlyDisplayTitle,
+  isGenericOrRawTitle,
+  parseEntityCoordinates,
+} from "../utils/entityHelpers";
+import {
+  buildHighlightSegments,
+  formatSearchHitTimestamp,
+  matchesAllTokens,
+  mergeAndGroupMessageSearchHits,
+  searchLocalMessages,
+  tokenizeSearchQuery,
+  type AggregatedEntitySearchGroup,
+  type UnifiedMessageHit,
+} from "../utils/messageSearch";
+import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
+
+export interface GlobalChatSearchPanelProps {
+  /** Current search query (controlled when embedded in ConversationList; optional in scopedEntityId mode) */
+  query?: string;
+  /** Optional query change callback (used in scopedEntityId mode when parent controls the query) */
+  onQueryChange?: (nextQuery: string) => void;
+  /** When set, directly enters single-conversation chat history search mode for this entity */
+  scopedEntityId?: string | null;
+  /** Full entity directory used to resolve titles, avatars, machine/host tags and entity matches */
+  entities: DirectoryEntity[];
+  /** Optional pre-filtered matching entities for Section 1; automatically computed if omitted */
+  matchedEntities?: DirectoryEntity[];
+  /** In-memory messages keyed by entity_id for instant zero-latency local search */
+  messagesByEntity: Record<string, CleanMessageView[]>;
+  /** Remote message search hits returned by `/api/v1/messages/search` */
+  remoteHits?: MessageSearchHit[];
+  /** Remote per-entity summary groups returned by `/api/v1/messages/search` */
+  remoteGroups?: MessageSearchGroup[];
+  /** Whether a global remote message search request is currently running */
+  remoteSearching?: boolean;
+  /** Whether the connected gateway supports `/api/v1/messages/search` */
+  remoteSearchSupported?: boolean;
+  /** User personalization (remarks, entity avatars, owner avatar & name, resolved titles) */
+  personalization: UiPersonalization;
+  /** Owner peer ID for accurate sender attribution */
+  ownerPeerId?: string;
+  /** Opens the selected conversation directly (Section 1 click) */
+  onSelectEntity: (entityId: string) => void;
+  /** Opens the target conversation and scrolls/highlights the clicked message bubble */
+  onJumpToMessage: (entityId: string, msgId: string, cursorSeq?: number) => void;
+  /**
+   * Optional secondary fetch callback triggered when drilling into an entity's hits or
+   * searching in `scopedEntityId` mode. May either return hits/response directly or update parent props.
+   */
+  onFetchScopedEntityHits?: (
+    entityId: string,
+    query: string
+  ) => Promise<MessageSearchHit[] | MessageSearchResponse | void> | void;
+  /** Optional close callback (primarily for single-conversation modal/drawer search mode) */
+  onClose?: () => void;
+  /** Optional extra container classes */
+  className?: string;
+}
+
+const DEFAULT_ENTITY_PREVIEW_LIMIT = 4;
+const SCOPED_FETCH_DEBOUNCE_MS = 220;
+
+interface ScopedFetchCache {
+  entityId: string;
+  query: string;
+  hits: MessageSearchHit[];
+  groups: MessageSearchGroup[];
+  supported?: boolean;
+}
+
+function isTransferEntityId(entityId: string, kind?: DirectoryEntity["kind"]): boolean {
+  return kind === "transfer" || entityId === TRANSFER_ENTITY_ID;
+}
+
+function isInboxEntityId(entityId: string, kind?: DirectoryEntity["kind"]): boolean {
+  return kind === "inbox" || entityId === INBOX_ENTITY_ID;
+}
+
+function isBoardEntityId(entityId: string, kind?: DirectoryEntity["kind"]): boolean {
+  return kind === "board" || entityId.startsWith("board:") || entityId.startsWith("L_board");
+}
+
+function resolveEntityReadableTitle(
+  entity: DirectoryEntity | undefined,
+  entityId: string,
+  personalization: UiPersonalization
+): string {
+  if (entity) {
+    return getFriendlyDisplayTitle(entity, personalization);
+  }
+  const customAlias = personalization.entity_aliases?.[entityId]?.trim();
+  if (customAlias) return customAlias;
+  const coords = parseEntityCoordinates({ entity_id: entityId });
+  const resolved = personalization.resolved_titles?.[entityId]?.trim();
+  if (resolved && !isGenericOrRawTitle(resolved, coords.conversation_id)) {
+    return resolved;
+  }
+  return getFriendlyDisplayTitle(
+    {
+      entity_id: entityId,
+      title: entityId,
+      conversation_id: coords.conversation_id,
+      machine_id: coords.machine_id,
+      host: coords.host,
+    },
+    personalization
+  );
+}
+
+function entityMatchesTokens(
+  entity: DirectoryEntity,
+  tokens: string[],
+  personalization: UiPersonalization
+): boolean {
+  if (tokens.length === 0) return false;
+  const displayTitle = getFriendlyDisplayTitle(entity, personalization);
+  const transferKeywords = isTransferEntityId(entity.entity_id, entity.kind)
+    ? "文件传输助手 手机 电脑 互传 备忘 transfer file"
+    : "";
+  const boardKeywords = isBoardEntityId(entity.entity_id, entity.kind) ? "交流板 board" : "";
+  const haystack = [
+    displayTitle,
+    personalization.entity_aliases?.[entity.entity_id] || "",
+    entity.alias || "",
+    entity.title || "",
+    entity.workspace || "",
+    entity.group || "",
+    entity.note || "",
+    entity.machine_id || "",
+    formatMachineName(entity.machine_id),
+    entity.host || "",
+    formatHostName(entity.host),
+    entity.entity_id,
+    transferKeywords,
+    boardKeywords,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return matchesAllTokens(haystack, tokens);
+}
+
+function HighlightedText({
+  text,
+  query,
+  maxLen = 88,
+  className,
+}: {
+  text: string;
+  query: string;
+  maxLen?: number;
+  className?: string;
+}) {
+  const segments = useMemo(
+    () => buildHighlightSegments(text, query, maxLen),
+    [text, query, maxLen]
+  );
+
+  if (segments.length === 0) return null;
+
+  return (
+    <span className={className}>
+      {segments.map((seg, idx) =>
+        seg.highlight ? (
+          <span
+            key={idx}
+            className="font-semibold"
+            style={{ color: "var(--accent-strong)" }}
+          >
+            {seg.text}
+          </span>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        )
+      )}
+    </span>
+  );
+}
+
+function SearchEntityAvatar({
+  entity,
+  entityId,
+  title,
+  personalization,
+  size = "md",
+}: {
+  entity?: DirectoryEntity;
+  entityId: string;
+  title: string;
+  personalization: UiPersonalization;
+  size?: "sm" | "md";
+}) {
+  const transfer = isTransferEntityId(entityId, entity?.kind);
+  const inbox = isInboxEntityId(entityId, entity?.kind);
+  const board = isBoardEntityId(entityId, entity?.kind);
+  const roundedClass = board || inbox || transfer ? "rounded-[12px]" : "rounded-full";
+  const boxSize = size === "sm" ? "w-7 h-7 text-[11.5px]" : "w-9 h-9 text-[13px]";
+  const iconSize = size === "sm" ? "w-3.5 h-3.5" : "w-4 h-4";
+  const customAvatar = sanitizeRasterImageDataUrl(personalization.entity_avatars?.[entityId]);
+
+  return (
+    <div
+      className={`relative shrink-0 flex items-center justify-center font-semibold overflow-hidden ${boxSize} ${roundedClass}`}
+      style={{
+        background: customAvatar
+          ? "transparent"
+          : transfer
+            ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
+            : board
+              ? "rgba(16, 185, 129, 0.18)"
+              : inbox
+                ? "rgba(245, 158, 11, 0.20)"
+                : "var(--accent-soft)",
+        color: transfer
+          ? "#ffffff"
+          : board
+            ? "var(--ok)"
+            : "var(--accent-strong)",
+        boxShadow:
+          !customAvatar && transfer
+            ? "0 3px 10px rgba(16, 185, 129, 0.24)"
+            : undefined,
+      }}
+    >
+      {customAvatar ? (
+        <img
+          src={customAvatar}
+          alt={title}
+          className={`w-full h-full object-cover ${roundedClass}`}
+        />
+      ) : transfer ? (
+        <ArrowLeftRight className={iconSize} strokeWidth={2.2} />
+      ) : board ? (
+        <Hash className={iconSize} />
+      ) : inbox ? (
+        <Inbox className={iconSize} />
+      ) : (
+        (title.trim().slice(0, 1) || "聊").toUpperCase()
+      )}
+    </div>
+  );
+}
+
+function SearchSenderAvatar({
+  hit,
+  entity,
+  entityTitle,
+  personalization,
+}: {
+  hit: UnifiedMessageHit;
+  entity?: DirectoryEntity;
+  entityTitle: string;
+  personalization: UiPersonalization;
+}) {
+  if (hit.is_owner) {
+    const ownerAvatar = sanitizeRasterImageDataUrl(personalization.owner_avatar_data_url);
+    const ownerLabel = personalization.owner_display_name?.trim() || hit.sender_title || "主";
+    return (
+      <div
+        className="w-9 h-9 rounded-full shrink-0 flex items-center justify-center font-semibold text-[13px] overflow-hidden"
+        style={{
+          background: ownerAvatar ? "transparent" : "var(--accent)",
+          color: "var(--accent-text)",
+        }}
+      >
+        {ownerAvatar ? (
+          <img
+            src={ownerAvatar}
+            alt={ownerLabel}
+            className="w-full h-full object-cover rounded-full"
+          />
+        ) : (
+          ownerLabel.slice(0, 1).toUpperCase()
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <SearchEntityAvatar
+      entity={entity}
+      entityId={hit.entity_id}
+      title={entityTitle || hit.sender_title}
+      personalization={personalization}
+      size="md"
+    />
+  );
+}
+
+export function GlobalChatSearchPanel({
+  query: controlledQuery,
+  onQueryChange,
+  scopedEntityId,
+  entities,
+  matchedEntities: matchedEntitiesProp,
+  messagesByEntity,
+  remoteHits,
+  remoteGroups,
+  remoteSearching = false,
+  remoteSearchSupported,
+  personalization,
+  ownerPeerId,
+  onSelectEntity,
+  onJumpToMessage,
+  onFetchScopedEntityHits,
+  onClose,
+  className = "",
+}: GlobalChatSearchPanelProps) {
+  const isScopedMode = Boolean(scopedEntityId && scopedEntityId.trim());
+  const normalizedScopedEntityId = isScopedMode ? scopedEntityId!.trim() : null;
+
+  const [internalQuery, setInternalQuery] = useState(controlledQuery ?? "");
+  const isQueryControlled = controlledQuery !== undefined && (!isScopedMode || onQueryChange !== undefined);
+  const effectiveQuery = isQueryControlled ? controlledQuery! : internalQuery;
+  const trimmedQuery = effectiveQuery.trim();
+  const tokens = useMemo(() => tokenizeSearchQuery(trimmedQuery), [trimmedQuery]);
+
+  const handleUpdateQuery = useCallback(
+    (next: string) => {
+      if (!isQueryControlled) {
+        setInternalQuery(next);
+      }
+      onQueryChange?.(next);
+    },
+    [isQueryControlled, onQueryChange]
+  );
+
+  // Sync internal query if parent supplies an initial query when entering scoped mode
+  useEffect(() => {
+    if (isScopedMode && controlledQuery !== undefined && !isQueryControlled) {
+      setInternalQuery(controlledQuery);
+    }
+  }, [isScopedMode, normalizedScopedEntityId, controlledQuery, isQueryControlled]);
+
+  // Global mode drill-down state ("该会话相关聊天记录")
+  const [drillEntityId, setDrillEntityId] = useState<string | null>(null);
+  const [showAllEntities, setShowAllEntities] = useState(false);
+
+  // Scoped secondary fetch state (shared by global drill-down and single-conversation search mode)
+  const [scopedFetchLoading, setScopedFetchLoading] = useState(false);
+  const [scopedFetchCache, setScopedFetchCache] = useState<ScopedFetchCache | null>(null);
+  const scopedRequestSeqRef = useRef(0);
+  const lastGlobalQueryRef = useRef(trimmedQuery);
+  const scopedInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Reset global drill-down and expansion whenever the global search query changes
+  useEffect(() => {
+    if (isScopedMode) return;
+    if (lastGlobalQueryRef.current !== trimmedQuery) {
+      lastGlobalQueryRef.current = trimmedQuery;
+      setDrillEntityId(null);
+      setShowAllEntities(false);
+    }
+  }, [isScopedMode, trimmedQuery]);
+
+  // Reset scoped fetch cache when target entity changes
+  useEffect(() => {
+    setScopedFetchCache(null);
+    setScopedFetchLoading(false);
+    scopedRequestSeqRef.current += 1;
+  }, [normalizedScopedEntityId]);
+
+  const entityMap = useMemo(() => {
+    const map = new Map<string, DirectoryEntity>();
+    for (const ent of entities) {
+      map.set(ent.entity_id, ent);
+    }
+    return map;
+  }, [entities]);
+
+  const resolveEntityTitle = useCallback(
+    (entityId: string) =>
+      resolveEntityReadableTitle(entityMap.get(entityId), entityId, personalization),
+    [entityMap, personalization]
+  );
+
+  const activeDetailEntityId = normalizedScopedEntityId || drillEntityId;
+
+  // Trigger secondary remote fetch for scoped mode or global drill-down
+  const triggerScopedFetch = useCallback(
+    (entityId: string, q: string) => {
+      if (!onFetchScopedEntityHits || !entityId || !q) return;
+      const reqId = ++scopedRequestSeqRef.current;
+      setScopedFetchLoading(true);
+      Promise.resolve(onFetchScopedEntityHits(entityId, q))
+        .then((res) => {
+          if (scopedRequestSeqRef.current !== reqId) return;
+          if (Array.isArray(res)) {
+            setScopedFetchCache({
+              entityId,
+              query: q,
+              hits: res,
+              groups: [],
+              supported: true,
+            });
+          } else if (res && typeof res === "object") {
+            setScopedFetchCache({
+              entityId,
+              query: q,
+              hits: Array.isArray(res.hits) ? res.hits : [],
+              groups: Array.isArray(res.groups) ? res.groups : [],
+              supported: typeof res.supported === "boolean" ? res.supported : undefined,
+            });
+          }
+        })
+        .catch(() => {
+          // Graceful fallback to local in-memory results
+        })
+        .finally(() => {
+          if (scopedRequestSeqRef.current === reqId) {
+            setScopedFetchLoading(false);
+          }
+        });
+    },
+    [onFetchScopedEntityHits]
+  );
+
+  // Debounced auto-fetch in single-conversation scoped mode
+  useEffect(() => {
+    if (!isScopedMode || !normalizedScopedEntityId) return;
+    if (!trimmedQuery) {
+      scopedRequestSeqRef.current += 1;
+      setScopedFetchLoading(false);
+      setScopedFetchCache(null);
+      return;
+    }
+    if (!onFetchScopedEntityHits) return;
+    const timer = window.setTimeout(() => {
+      triggerScopedFetch(normalizedScopedEntityId, trimmedQuery);
+    }, SCOPED_FETCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [isScopedMode, normalizedScopedEntityId, trimmedQuery, onFetchScopedEntityHits, triggerScopedFetch]);
+
+  useEffect(() => {
+    if (isScopedMode || !drillEntityId) return;
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setDrillEntityId(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isScopedMode, drillEntityId]);
+
+  // Register Android/mobile back handler for smooth navigation out of drill-down or scoped modal
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (isScopedMode && onClose) {
+      return registerCatLinkBackHandler(() => {
+        onCloseRef.current?.();
+        return true;
+      }, 25);
+    }
+    if (!isScopedMode && drillEntityId) {
+      return registerCatLinkBackHandler(() => {
+        setDrillEntityId(null);
+        return true;
+      }, 22);
+    }
+    return undefined;
+  }, [isScopedMode, onClose, drillEntityId]);
+
+  // Section 1: matching conversations & boards (global mode only)
+  const resolvedMatchedEntities = useMemo(() => {
+    if (isScopedMode || tokens.length === 0) return [];
+    if (matchedEntitiesProp) return matchedEntitiesProp;
+    return entities
+      .filter((e) => entityMatchesTokens(e, tokens, personalization))
+      .sort((a, b) => (b.last_activity_ms || 0) - (a.last_activity_ms || 0));
+  }, [isScopedMode, tokens, matchedEntitiesProp, entities, personalization]);
+
+  // Local in-memory message search (global or scoped)
+  const localHits = useMemo(() => {
+    if (tokens.length === 0) return [];
+    return searchLocalMessages({
+      query: trimmedQuery,
+      messagesByEntity,
+      entityIdFilter: normalizedScopedEntityId ?? undefined,
+      ownerPeerId,
+      ownerDisplayName: personalization.owner_display_name || "主人",
+      resolveEntityTitle,
+    });
+  }, [
+    tokens.length,
+    trimmedQuery,
+    messagesByEntity,
+    normalizedScopedEntityId,
+    ownerPeerId,
+    personalization.owner_display_name,
+    resolveEntityTitle,
+  ]);
+
+  // Combine parent remote hits with any scoped secondary fetch results for the active query
+  const effectiveRemoteHits = useMemo(() => {
+    const out: MessageSearchHit[] = [];
+    if (Array.isArray(remoteHits)) {
+      for (const h of remoteHits) {
+        if (normalizedScopedEntityId && h.entity_id !== normalizedScopedEntityId) continue;
+        out.push(h);
+      }
+    }
+    if (
+      scopedFetchCache &&
+      scopedFetchCache.query === trimmedQuery &&
+      (!normalizedScopedEntityId || scopedFetchCache.entityId === normalizedScopedEntityId)
+    ) {
+      out.push(...scopedFetchCache.hits);
+    }
+    return out;
+  }, [remoteHits, scopedFetchCache, trimmedQuery, normalizedScopedEntityId]);
+
+  const effectiveRemoteGroups = useMemo(() => {
+    const out: MessageSearchGroup[] = [];
+    if (Array.isArray(remoteGroups)) {
+      for (const g of remoteGroups) {
+        if (normalizedScopedEntityId && g.entity_id !== normalizedScopedEntityId) continue;
+        out.push(g);
+      }
+    }
+    if (
+      scopedFetchCache &&
+      scopedFetchCache.query === trimmedQuery &&
+      (!normalizedScopedEntityId || scopedFetchCache.entityId === normalizedScopedEntityId)
+    ) {
+      out.push(...scopedFetchCache.groups);
+    }
+    return out;
+  }, [remoteGroups, scopedFetchCache, trimmedQuery, normalizedScopedEntityId]);
+
+  const mergedSearch = useMemo(() => {
+    if (tokens.length === 0) {
+      return { totalHits: 0, groups: [] as AggregatedEntitySearchGroup[] };
+    }
+    return mergeAndGroupMessageSearchHits({
+      query: trimmedQuery,
+      remoteHits: effectiveRemoteHits,
+      remoteGroups: effectiveRemoteGroups,
+      localHits,
+      ownerPeerId,
+      ownerDisplayName: personalization.owner_display_name || "主人",
+      resolveEntityTitle,
+    });
+  }, [
+    tokens.length,
+    trimmedQuery,
+    effectiveRemoteHits,
+    effectiveRemoteGroups,
+    localHits,
+    ownerPeerId,
+    personalization.owner_display_name,
+    resolveEntityTitle,
+  ]);
+
+  const activeDetailGroup = useMemo(() => {
+    if (!activeDetailEntityId) return null;
+    return mergedSearch.groups.find((g) => g.entity_id === activeDetailEntityId) || null;
+  }, [activeDetailEntityId, mergedSearch.groups]);
+
+  const activeDetailEntity = activeDetailEntityId
+    ? entityMap.get(activeDetailEntityId)
+    : undefined;
+  const activeDetailTitle = activeDetailEntityId
+    ? resolveEntityTitle(activeDetailEntityId)
+    : "";
+
+  const effectiveRemoteSupported = useMemo(() => {
+    if (
+      scopedFetchCache &&
+      scopedFetchCache.query === trimmedQuery &&
+      typeof scopedFetchCache.supported === "boolean"
+    ) {
+      return scopedFetchCache.supported;
+    }
+    if (typeof remoteSearchSupported === "boolean") {
+      return remoteSearchSupported;
+    }
+    if (effectiveRemoteHits.length > 0 || effectiveRemoteGroups.length > 0) {
+      return true;
+    }
+    return undefined;
+  }, [scopedFetchCache, trimmedQuery, remoteSearchSupported, effectiveRemoteHits.length, effectiveRemoteGroups.length]);
+
+  const isAnyRemoteLoading = remoteSearching || scopedFetchLoading;
+
+  const handleOpenEntityGroup = useCallback(
+    (group: AggregatedEntitySearchGroup) => {
+      // Single concrete hit jumps straight to the target message bubble; multi-hit drills into detail list
+      if (group.count <= 1 && group.hits.length === 1 && group.hits[0].msg_id) {
+        const hit = group.hits[0];
+        onJumpToMessage(hit.entity_id, hit.msg_id, hit.local_cursor_seq ?? undefined);
+        return;
+      }
+      setDrillEntityId(group.entity_id);
+      const alreadyFetched =
+        scopedFetchCache &&
+        scopedFetchCache.entityId === group.entity_id &&
+        scopedFetchCache.query === trimmedQuery;
+      if (onFetchScopedEntityHits && !alreadyFetched) {
+        triggerScopedFetch(group.entity_id, trimmedQuery);
+      }
+    },
+    [onJumpToMessage, onFetchScopedEntityHits, scopedFetchCache, trimmedQuery, triggerScopedFetch]
+  );
+
+  const renderRemoteStatusBadge = () => {
+    if (isAnyRemoteLoading) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 max-w-full"
+          style={{
+            background: "var(--accent-soft)",
+            color: "var(--accent-strong)",
+          }}
+        >
+          <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+          <span className="truncate">检索全机中</span>
+        </span>
+      );
+    }
+    if (effectiveRemoteSupported === true) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 max-w-full"
+          style={{
+            background: "rgba(16, 185, 129, 0.14)",
+            color: "var(--ok)",
+          }}
+        >
+          <Database className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">已搜全机历史</span>
+        </span>
+      );
+    }
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 max-w-full opacity-80"
+        style={{
+          background: "rgba(var(--surface-rgb), 0.48)",
+          color: "var(--text-secondary)",
+          border: "1px solid var(--border-subtle)",
+        }}
+      >
+        <span className="truncate">仅本机已载记录</span>
+      </span>
+    );
+  };
+
+  const renderEntityMetaBadges = (entity?: DirectoryEntity, entityId?: string) => {
+    const coords = parseEntityCoordinates({
+      entity_id: entityId || entity?.entity_id || "",
+      machine_id: entity?.machine_id,
+      host: entity?.host,
+    });
+    const mTag = coords.machine_id ? formatMachineName(coords.machine_id) : "";
+    const hTag = formatHostName(coords.host);
+    const board = entityId ? isBoardEntityId(entityId, entity?.kind) : false;
+    const transfer = entityId ? isTransferEntityId(entityId, entity?.kind) : false;
+
+    if (!mTag && !hTag && !board && !transfer) return null;
+
+    return (
+      <div className="flex items-center gap-1 min-w-0 flex-wrap">
+        {transfer && (
+          <span
+            className="px-1.5 py-[1px] rounded-md text-[9.5px] font-semibold shrink-0"
+            style={{
+              background:
+                "linear-gradient(135deg, rgba(6, 182, 212, 0.16), rgba(16, 185, 129, 0.16))",
+              color: "var(--ok)",
+            }}
+          >
+            手机↔电脑
+          </span>
+        )}
+        {board && (
+          <span
+            className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0"
+            style={{ background: "rgba(16, 185, 129, 0.16)", color: "var(--ok)" }}
+          >
+            交流板
+          </span>
+        )}
+        {mTag && (
+          <span
+            className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0 max-w-[72px] truncate"
+            style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+          >
+            {mTag}
+          </span>
+        )}
+        {hTag && (
+          <span
+            className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium opacity-80 shrink-0 max-w-[60px] truncate"
+            style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
+          >
+            {hTag}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  // Shared detail hit list renderer (used by both global drill-down and scopedEntityId mode)
+  const renderEntityHitDetailList = (
+    targetEntityId: string,
+    group: AggregatedEntitySearchGroup | null
+  ) => {
+    const targetEntity = entityMap.get(targetEntityId);
+    const targetTitle = resolveEntityTitle(targetEntityId);
+    const hits = group?.hits ?? [];
+    const totalCount = group?.count ?? 0;
+
+    if (!trimmedQuery) {
+      return (
+        <div className="px-4 py-10 text-center space-y-2 opacity-80">
+          <Search className="w-6 h-6 mx-auto opacity-55" />
+          <div className="text-[12.5px] font-medium">搜索本会话聊天记录</div>
+          <p className="text-[11px] leading-relaxed opacity-75 break-words">
+            支持搜正文、引用片段与附件文件名，多个关键词可用空格分隔。
+          </p>
+        </div>
+      );
+    }
+
+    if (hits.length === 0) {
+      if (isAnyRemoteLoading) {
+        return (
+          <div className="px-4 py-10 text-center space-y-2 opacity-80">
+            <Loader2
+              className="w-5 h-5 mx-auto animate-spin"
+              style={{ color: "var(--accent-strong)" }}
+            />
+            <div className="text-[12px] font-medium">正在检索全机聊天记录…</div>
+          </div>
+        );
+      }
+      return (
+        <div className="px-4 py-10 text-center space-y-2 opacity-80">
+          <MessageSquare className="w-6 h-6 mx-auto opacity-50" />
+          <div className="text-[12.5px] font-medium">未找到相关聊天记录</div>
+          <p className="text-[11px] leading-relaxed opacity-75 break-words">
+            当前会话中暂无匹配「{trimmedQuery}」的消息，试试缩短或更换关键词。
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-1">
+        {hits.map((hit) => {
+          const timeLabel = formatSearchHitTimestamp(hit.created_at_ms, { compact: false });
+          return (
+            <button
+              key={`${hit.entity_id}:${hit.msg_id}`}
+              type="button"
+              onClick={() =>
+                onJumpToMessage(hit.entity_id, hit.msg_id, hit.local_cursor_seq ?? undefined)
+              }
+              className="spring-btn w-full min-w-0 text-left px-2.5 py-2.5 rounded-[15px] flex items-start gap-2.5 cursor-pointer hover:bg-[rgba(128,148,178,0.12)]"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.32)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <SearchSenderAvatar
+                hit={hit}
+                entity={targetEntity}
+                entityTitle={targetTitle}
+                personalization={personalization}
+              />
+
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span
+                      className="text-[12px] font-semibold truncate"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      {hit.sender_title}
+                    </span>
+                    {typeof hit.floor_number === "number" && hit.floor_number > 0 && (
+                      <span
+                        className="px-1.5 py-[0.5px] rounded-md text-[9.5px] font-semibold shrink-0 tabular-nums"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-strong)",
+                        }}
+                      >
+                        #{hit.floor_number}
+                      </span>
+                    )}
+                  </div>
+                  {timeLabel && (
+                    <span className="text-[10px] opacity-60 shrink-0 whitespace-nowrap tabular-nums">
+                      {timeLabel}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  className="catlink-scaled-preview leading-snug line-clamp-3 break-words [overflow-wrap:anywhere]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <HighlightedText
+                    text={hit.snippet || hit.body}
+                    query={trimmedQuery}
+                    maxLen={96}
+                  />
+                </div>
+              </div>
+            </button>
+          );
+        })}
+
+        {totalCount > hits.length && (
+          <div className="pt-1.5 pb-1 px-1 flex items-center justify-between gap-2 text-[10.5px] opacity-75">
+            <span className="truncate">
+              已展示最新 {hits.length} / {totalCount} 条相关记录
+            </span>
+            {onFetchScopedEntityHits && !scopedFetchLoading && (
+              <button
+                type="button"
+                onClick={() => triggerScopedFetch(targetEntityId, trimmedQuery)}
+                className="spring-btn shrink-0 px-2 py-0.5 rounded-full font-medium cursor-pointer"
+                style={{
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-strong)",
+                }}
+              >
+                拉取更多
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // =========================================================================
+  // Mode 2: Single-conversation scoped chat history search panel
+  // =========================================================================
+  if (isScopedMode && normalizedScopedEntityId) {
+    const scopedEntity = entityMap.get(normalizedScopedEntityId);
+    const scopedTitle = resolveEntityTitle(normalizedScopedEntityId);
+    const scopedCount = activeDetailGroup?.count ?? 0;
+
+    return (
+      <div
+        className={`w-full min-w-0 max-w-full flex flex-col h-full overflow-hidden glass-panel ${className}`}
+      >
+        {/* Top frosted header + entity pill + search box */}
+        <div
+          className="px-3 pt-3 pb-2.5 shrink-0 space-y-2 border-b border-[var(--border-subtle)]"
+          style={{ paddingTop: "calc(12px + var(--safe-top))" }}
+        >
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="返回会话"
+                  className="spring-btn p-1.5 rounded-full cursor-pointer shrink-0"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.48)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <span className="font-semibold text-[13.5px] truncate">查找聊天记录</span>
+            </div>
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭查找"
+                className="spring-btn p-1 rounded-full opacity-65 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Active scoped conversation identity chip */}
+          <div
+            className="flex items-center gap-2 px-2.5 py-1.5 rounded-[14px] min-w-0"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.38)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <SearchEntityAvatar
+              entity={scopedEntity}
+              entityId={normalizedScopedEntityId}
+              title={scopedTitle}
+              personalization={personalization}
+              size="sm"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-[12px] font-semibold truncate">{scopedTitle}</div>
+              {renderEntityMetaBadges(scopedEntity, normalizedScopedEntityId)}
+            </div>
+          </div>
+
+          {/* Search input capsule */}
+          <div className="glass-chrome flex items-center gap-2 px-3 py-1.5 rounded-full min-w-0">
+            <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
+            <input
+              ref={scopedInputRef}
+              type="text"
+              autoFocus
+              value={effectiveQuery}
+              onChange={(e) => handleUpdateQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  if (effectiveQuery) {
+                    handleUpdateQuery("");
+                  } else {
+                    onClose?.();
+                  }
+                } else if (e.key === "Enter" && trimmedQuery && onFetchScopedEntityHits) {
+                  triggerScopedFetch(normalizedScopedEntityId, trimmedQuery);
+                }
+              }}
+              placeholder="搜本会话正文、引用或文件名…"
+              className="w-full min-w-0 bg-transparent outline-none text-[12.5px] placeholder:opacity-55"
+              style={{ color: "var(--text-primary)" }}
+            />
+            {effectiveQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  handleUpdateQuery("");
+                  scopedInputRef.current?.focus();
+                }}
+                aria-label="清空搜索词"
+                className="opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {trimmedQuery && (
+            <div className="flex items-center justify-between gap-2 px-0.5 flex-wrap">
+              <span className="text-[11px] opacity-75 truncate">
+                找到 <strong style={{ color: "var(--accent-strong)" }}>{scopedCount}</strong> 条相关记录
+              </span>
+              {renderRemoteStatusBadge()}
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable hit detail list */}
+        <div className="catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden px-2.5 py-2 pb-24 md:pb-3">
+          {renderEntityHitDetailList(normalizedScopedEntityId, activeDetailGroup)}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // Mode 1B: Global search drill-down view ("该会话相关聊天记录")
+  // =========================================================================
+  if (drillEntityId) {
+    const drillCount = activeDetailGroup?.count ?? 0;
+
+    return (
+      <div
+        className={`anim-slide-in w-full min-w-0 max-w-full flex-1 flex flex-col overflow-hidden ${className}`}
+      >
+        <div className="px-2.5 pt-1 pb-2 shrink-0 space-y-1.5 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setDrillEntityId(null)}
+              aria-label="返回全部搜索结果"
+              className="spring-btn flex items-center gap-1 px-2 py-1 rounded-full text-[11.5px] font-medium cursor-pointer shrink-0"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.5)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>返回</span>
+            </button>
+
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <SearchEntityAvatar
+                entity={activeDetailEntity}
+                entityId={drillEntityId}
+                title={activeDetailTitle}
+                personalization={personalization}
+                size="sm"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-semibold truncate">{activeDetailTitle}</div>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 px-0.5 flex-wrap">
+            <span className="text-[11px] opacity-75 truncate">
+              共 <strong style={{ color: "var(--accent-strong)" }}>{drillCount}</strong> 条相关聊天记录
+            </span>
+            {renderRemoteStatusBadge()}
+          </div>
+        </div>
+
+        <div className="catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden px-2 py-2 pb-28 md:pb-3">
+          {renderEntityHitDetailList(drillEntityId, activeDetailGroup)}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // Mode 1A: Global search primary view (Section 1 Entities + Section 2 Chat Records)
+  // =========================================================================
+  const visibleEntities = showAllEntities
+    ? resolvedMatchedEntities
+    : resolvedMatchedEntities.slice(0, DEFAULT_ENTITY_PREVIEW_LIMIT);
+  const hiddenEntitiesCount = Math.max(0, resolvedMatchedEntities.length - visibleEntities.length);
+  const hasAnyResults =
+    resolvedMatchedEntities.length > 0 || mergedSearch.groups.length > 0;
+
+  if (!trimmedQuery) {
+    return (
+      <div
+        className={`w-full min-w-0 max-w-full flex-1 flex flex-col items-center justify-center px-4 py-10 text-center opacity-75 ${className}`}
+      >
+        <Sparkles className="w-5 h-5 mb-2 opacity-60" />
+        <div className="text-[12.5px] font-medium">全局搜会话与聊天记录</div>
+        <p className="text-[11px] mt-1 leading-relaxed opacity-80">
+          输入关键词实时匹配会话标题、备注名与全机历史消息。
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`catlink-mobile-list-fade w-full min-w-0 max-w-full flex-1 overflow-y-auto overflow-x-hidden px-2 pb-28 md:pb-3 space-y-3 ${className}`}
+    >
+      {/* Section 1: Matching conversations & boards */}
+      {resolvedMatchedEntities.length > 0 && (
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center justify-between gap-2 px-1.5 pt-1">
+            <span className="text-[11px] font-semibold tracking-wide opacity-70 truncate">
+              会话与交流板
+            </span>
+            <span
+              className="px-1.5 py-[1px] rounded-full text-[10px] font-semibold tabular-nums shrink-0"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.45)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {resolvedMatchedEntities.length}
+            </span>
+          </div>
+
+          <div className="space-y-1">
+            {visibleEntities.map((entity) => {
+              const displayTitle = getFriendlyDisplayTitle(entity, personalization);
+              const timeLabel = formatSearchHitTimestamp(entity.last_activity_ms, {
+                compact: true,
+              });
+              return (
+                <button
+                  key={entity.entity_id}
+                  type="button"
+                  onClick={() => onSelectEntity(entity.entity_id)}
+                  className="spring-btn w-full min-w-0 text-left px-2.5 py-2 rounded-[15px] flex items-center gap-2.5 cursor-pointer hover:bg-[rgba(128,148,178,0.12)]"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.28)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <SearchEntityAvatar
+                    entity={entity}
+                    entityId={entity.entity_id}
+                    title={displayTitle}
+                    personalization={personalization}
+                    size="md"
+                  />
+
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center justify-between gap-1.5 min-w-0">
+                      <span className="font-semibold catlink-scaled-title truncate min-w-0">
+                        <HighlightedText text={displayTitle} query={trimmedQuery} maxLen={44} />
+                      </span>
+                      {timeLabel && (
+                        <span className="text-[10px] opacity-55 shrink-0 whitespace-nowrap tabular-nums">
+                          {timeLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                      {renderEntityMetaBadges(entity, entity.entity_id)}
+                      {entity.workspace && (
+                        <span
+                          className="px-1.5 py-[1px] rounded-md text-[9.5px] opacity-80 max-w-[96px] truncate"
+                          style={{ background: "rgba(var(--surface-rgb), 0.38)" }}
+                          title={entity.workspace}
+                        >
+                          <HighlightedText
+                            text={entity.workspace}
+                            query={trimmedQuery}
+                            maxLen={28}
+                          />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {resolvedMatchedEntities.length > DEFAULT_ENTITY_PREVIEW_LIMIT && (
+            <button
+              type="button"
+              onClick={() => setShowAllEntities((v) => !v)}
+              className="spring-btn w-full px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center justify-center gap-1 cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.42)",
+                color: "var(--accent-strong)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {showAllEntities ? (
+                <>
+                  <span>收起部分会话</span>
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                </>
+              ) : (
+                <>
+                  <span className="truncate">
+                    展开全部 {resolvedMatchedEntities.length} 个会话
+                    {hiddenEntitiesCount > 0 ? `（还有 ${hiddenEntitiesCount} 个）` : ""}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Section 2: Aggregated chat records */}
+      <div className="space-y-1.5 min-w-0">
+        <div className="flex items-center justify-between gap-1.5 px-1.5 pt-0.5 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-[11px] font-semibold tracking-wide opacity-70 shrink-0">
+              聊天记录
+            </span>
+            {mergedSearch.totalHits > 0 && (
+              <span className="text-[10.5px] opacity-75 truncate">
+                找到 <strong style={{ color: "var(--accent-strong)" }}>{mergedSearch.totalHits}</strong> 条相关记录
+              </span>
+            )}
+          </div>
+          {renderRemoteStatusBadge()}
+        </div>
+
+        {mergedSearch.groups.length > 0 ? (
+          <div className="space-y-1">
+            {mergedSearch.groups.map((group) => {
+              const entity = entityMap.get(group.entity_id);
+              const displayTitle = resolveEntityTitle(group.entity_id);
+              const coords = parseEntityCoordinates({
+                entity_id: group.entity_id,
+                machine_id: entity?.machine_id,
+              });
+              const mTag = coords.machine_id ? formatMachineName(coords.machine_id) : "";
+              const timeLabel = formatSearchHitTimestamp(group.latest_at_ms, { compact: true });
+              const isMultiHit = group.count >= 2;
+              const previewText = group.latest_hit.snippet || group.latest_hit.body;
+
+              return (
+                <button
+                  key={group.entity_id}
+                  type="button"
+                  onClick={() => handleOpenEntityGroup(group)}
+                  className="spring-btn w-full min-w-0 text-left px-2.5 py-2.5 rounded-[15px] flex items-start gap-2.5 cursor-pointer hover:bg-[rgba(128,148,178,0.12)]"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.3)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <SearchEntityAvatar
+                    entity={entity}
+                    entityId={group.entity_id}
+                    title={displayTitle}
+                    personalization={personalization}
+                    size="md"
+                  />
+
+                  <div className="min-w-0 flex-1 space-y-1">
+                    {/* Top row: entity title + machine tag + latest hit timestamp */}
+                    <div className="flex items-center justify-between gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1 min-w-0 flex-1">
+                        <span className="font-semibold catlink-scaled-title truncate min-w-0">
+                          {displayTitle}
+                        </span>
+                        {mTag && (
+                          <span
+                            className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0 max-w-[54px] truncate"
+                            style={{
+                              background: "var(--accent-soft)",
+                              color: "var(--accent-strong)",
+                            }}
+                          >
+                            {mTag}
+                          </span>
+                        )}
+                      </div>
+                      {timeLabel && (
+                        <span className="text-[10px] opacity-55 shrink-0 whitespace-nowrap tabular-nums">
+                          {timeLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Subtitle: single hit shows highlighted snippet; >=2 hits shows count + chevron */}
+                    {isMultiHit ? (
+                      <div
+                        className="flex items-center justify-between gap-1.5 catlink-scaled-preview min-w-0"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <span className="truncate font-medium">
+                          <span style={{ color: "var(--accent-strong)" }}>{group.count}</span>{" "}
+                          条相关聊天记录
+                        </span>
+                        <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                      </div>
+                    ) : (
+                      <div
+                        className="catlink-scaled-preview leading-snug line-clamp-2 break-words [overflow-wrap:anywhere]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {typeof group.latest_hit.floor_number === "number" &&
+                          group.latest_hit.floor_number > 0 && (
+                            <span
+                              className="inline-block mr-1 px-1 py-[0.5px] rounded text-[9.5px] font-semibold align-middle"
+                              style={{
+                                background: "var(--accent-soft)",
+                                color: "var(--accent-strong)",
+                              }}
+                            >
+                              #{group.latest_hit.floor_number}
+                            </span>
+                          )}
+                        <HighlightedText
+                          text={previewText}
+                          query={trimmedQuery}
+                          maxLen={76}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        ) : isAnyRemoteLoading ? (
+          <div
+            className="px-3 py-4 rounded-[15px] flex items-center justify-center gap-2 text-[11.5px] opacity-80"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.28)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Loader2
+              className="w-3.5 h-3.5 animate-spin shrink-0"
+              style={{ color: "var(--accent-strong)" }}
+            />
+            <span className="truncate">正在检索全机历史聊天记录…</span>
+          </div>
+        ) : hasAnyResults ? (
+          <div className="px-2.5 py-2 text-[11px] opacity-65">
+            未找到包含「{trimmedQuery}」的聊天记录
+          </div>
+        ) : (
+          <div className="px-4 py-8 text-center space-y-2 opacity-80">
+            <Search className="w-6 h-6 mx-auto opacity-50" />
+            <div className="text-[12.5px] font-medium">未找到相关会话或聊天记录</div>
+            <p className="text-[11px] leading-relaxed opacity-75 break-words">
+              试试更换关键词，或用空格分隔多个词缩小匹配范围。
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -404,6 +404,9 @@ fn set_tray_state<R: Runtime>(
             let _ = tray.set_menu(Some(menu));
         }
     }
+    if let Some(remote_state) = app.try_state::<desktop_remote::DesktopRemoteState>() {
+        remote_state.sync_theme_mode(&app, &next_snap.theme_mode);
+    }
     Ok(())
 }
 
@@ -2191,7 +2194,7 @@ async fn install_desktop_update<R: Runtime>(
                 std::thread::sleep(Duration::from_millis(320));
                 app_for_exit
                     .state::<desktop_remote::DesktopRemoteState>()
-                    .cleanup_sync();
+                    .cleanup_sync_with_app(&app_for_exit);
                 if let Some(tray) = app_for_exit.remove_tray_by_id(TRAY_ID) {
                     let _ = tray.set_visible(false);
                 }
@@ -2294,7 +2297,7 @@ pub fn run() {
                     }
                     "quit" => {
                         app.state::<desktop_remote::DesktopRemoteState>()
-                            .cleanup_sync();
+                            .cleanup_sync_with_app(app);
                         // Explicitly remove tray icon before exit to avoid stale ghost icons
                         if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
                             let _ = tray.set_visible(false);
@@ -2343,7 +2346,20 @@ pub fn run() {
             desktop_remote::desktop_remote_get_status,
             desktop_remote::desktop_remote_ensure_runtime,
             desktop_remote::desktop_remote_launch,
-            desktop_remote::desktop_remote_stop
+            desktop_remote::desktop_remote_stop,
+            desktop_remote::desktop_remote_sync_theme,
+            desktop_remote::desktop_remote_toolbar_state,
+            desktop_remote::desktop_remote_toolbar_disconnect,
+            desktop_remote::desktop_remote_begin_drag,
+            desktop_remote::desktop_remote_drag_tick,
+            desktop_remote::desktop_remote_end_drag,
+            desktop_remote::desktop_remote_move_window,
+            desktop_remote::desktop_remote_toggle_maximize,
+            desktop_remote::desktop_remote_toggle_fullscreen,
+            desktop_remote::desktop_remote_minimize,
+            desktop_remote::desktop_remote_focus_main,
+            desktop_remote::desktop_remote_set_toolbar_pinned,
+            desktop_remote::desktop_remote_set_toolbar_expanded
         ])
         .build(tauri::generate_context!())
         .expect("error while building CatLink desktop application")
@@ -2351,7 +2367,7 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 app_handle
                     .state::<desktop_remote::DesktopRemoteState>()
-                    .cleanup_sync();
+                    .cleanup_sync_with_app(app_handle);
             }
         });
 }

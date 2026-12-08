@@ -16,9 +16,11 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Radio,
   Search,
   Sparkles,
+  Users,
   VolumeX,
   X,
 } from "lucide-react";
@@ -28,9 +30,13 @@ import type {
   ContextReference,
   DirectoryEntity,
   EntityPresenceState,
+  MessageSearchGroup,
+  MessageSearchHit,
+  MessageSearchResponse,
   NotifyMode,
   UiPersonalization,
 } from "../api/types";
+import { GlobalChatSearchPanel } from "./GlobalChatSearchPanel";
 import {
   INBOX_ENTITY_ID,
   NOTIFY_MODE_META,
@@ -46,6 +52,7 @@ import {
   shouldShowInMainMessages,
 } from "../utils/entityHelpers";
 import { formatDraftPreview } from "../utils/drafts";
+import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 
 export type ListFilterKind = "all" | "board" | "inbox" | "direct";
@@ -57,6 +64,8 @@ export interface ConversationListProps {
   personalization: UiPersonalization;
   chattedEntityIds: Set<string>;
   presenceByEntity: Record<string, EntityPresenceState>;
+  messagesByEntity?: Record<string, CleanMessageView[]>;
+  ownerPeerId?: string;
   draftByEntity?: Record<string, string>;
   pendingUploadsByEntity?: Record<string, Array<{ id: string; name?: string; mime_type?: string }>>;
   replyTargetByEntity?: Record<string, CleanMessageView>;
@@ -66,6 +75,16 @@ export interface ConversationListProps {
   connected: boolean;
   inAssistantView?: boolean;
   onChangeAssistantView?: (open: boolean) => void;
+  scopedSearchEntityId?: string | null;
+  onCloseScopedSearch?: () => void;
+  onSearchMessagesRemote?: (params: {
+    q: string;
+    entity_id?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }) => Promise<MessageSearchResponse>;
+  onJumpToMessage?: (entityId: string, msgId: string, cursorSeq?: number) => void;
+  onCreateBoard?: () => void;
   onSelectEntity: (entityId: string) => void;
   onOpenContacts: () => void;
   onOpenSettings: () => void;
@@ -105,22 +124,22 @@ function getReadableEntityTitle(
   entity: DirectoryEntity,
   personalization: UiPersonalization
 ): { title: string; isFallbackShortId: boolean } {
-  const customAlias = personalization.entity_aliases?.[entity.entity_id]?.trim();
-  if (customAlias) {
-    return { title: customAlias, isFallbackShortId: false };
-  }
   const convId = entity.conversation_id || parseEntityCoordinates(entity).conversation_id;
-  const resolved = personalization.resolved_titles?.[entity.entity_id]?.trim();
-  if (resolved && !isGenericOrRawTitle(resolved, convId)) {
-    return { title: resolved, isFallbackShortId: false };
-  }
-  const entityAlias = entity.alias?.trim();
-  if (entityAlias && !isGenericOrRawTitle(entityAlias, convId)) {
-    return { title: entityAlias, isFallbackShortId: false };
-  }
-  const entityTitle = entity.title?.trim();
-  if (entityTitle && !isGenericOrRawTitle(entityTitle, convId)) {
-    return { title: entityTitle, isFallbackShortId: false };
+  // Strictly follow the single authoritative precedence from entityHelpers:
+  // custom remark (entity_aliases) > backend shared alias (entity.alias) > backend title (entity.title) > cached resolved_titles > friendly fallback.
+  // Prevents left list titles from jumping back and forth when resolved_titles updates from incoming messages.
+  const unified = getFriendlyDisplayTitle(entity, personalization);
+  const customAlias = personalization.entity_aliases?.[entity.entity_id]?.trim();
+  const hasAuthoritative =
+    Boolean(customAlias) ||
+    Boolean(entity.alias?.trim() && !isGenericOrRawTitle(entity.alias.trim(), convId)) ||
+    Boolean(entity.title?.trim() && !isGenericOrRawTitle(entity.title.trim(), convId)) ||
+    Boolean(
+      personalization.resolved_titles?.[entity.entity_id]?.trim() &&
+        !isGenericOrRawTitle(personalization.resolved_titles[entity.entity_id].trim(), convId)
+    );
+  if (hasAuthoritative) {
+    return { title: unified, isFallbackShortId: false };
   }
   const shortTail = (entity.conversation_id || entity.entity_id)
     .replace(/^(?:conv|board):[^:]+:(?:[^:]+:)?/, "")
@@ -129,7 +148,7 @@ function getReadableEntityTitle(
     return { title: `${entity.workspace} · ${shortTail}`, isFallbackShortId: true };
   }
   return {
-    title: getFriendlyDisplayTitle(entity, personalization),
+    title: unified,
     isFallbackShortId: true,
   };
 }
@@ -170,6 +189,8 @@ export function ConversationList({
   personalization,
   chattedEntityIds,
   presenceByEntity,
+  messagesByEntity = {},
+  ownerPeerId,
   draftByEntity,
   pendingUploadsByEntity,
   replyTargetByEntity,
@@ -179,6 +200,11 @@ export function ConversationList({
   connected,
   inAssistantView: inAssistantViewProp,
   onChangeAssistantView,
+  scopedSearchEntityId = null,
+  onCloseScopedSearch,
+  onSearchMessagesRemote,
+  onJumpToMessage,
+  onCreateBoard,
   onSelectEntity,
   onOpenContacts,
   onOpenSettings,
@@ -218,12 +244,73 @@ export function ConversationList({
 
   const [renameTarget, setRenameTarget] = useState<DirectoryEntity | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [remoteSearchHits, setRemoteSearchHits] = useState<MessageSearchHit[]>([]);
+  const [remoteSearchGroups, setRemoteSearchGroups] = useState<MessageSearchGroup[]>([]);
+  const [remoteSearching, setRemoteSearching] = useState(false);
+  const [remoteSearchSupported, setRemoteSearchSupported] = useState<boolean | undefined>(undefined);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setFilter(defaultFilter);
   }, [defaultFilter]);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (plusMenuRef.current && !plusMenuRef.current.contains(ev.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setPlusMenuOpen(false);
+    };
+    window.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleEsc);
+    return () => {
+      window.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleEsc);
+    };
+  }, [plusMenuOpen]);
+
+  // Debounced full-history message search when top search input has a keyword
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || !onSearchMessagesRemote || scopedSearchEntityId) {
+      setRemoteSearchHits([]);
+      setRemoteSearchGroups([]);
+      setRemoteSearching(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRemoteSearching(true);
+    const timer = window.setTimeout(() => {
+      void onSearchMessagesRemote({ q: trimmed, limit: 80, signal: controller.signal })
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setRemoteSearchSupported(res.supported);
+          setRemoteSearchHits(res.hits || []);
+          setRemoteSearchGroups(res.groups || []);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setRemoteSearchHits([]);
+            setRemoteSearchGroups([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setRemoteSearching(false);
+          }
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [onSearchMessagesRemote, query, scopedSearchEntityId]);
 
   useEffect(() => {
     if (!menuState) return;
@@ -349,6 +436,16 @@ export function ConversationList({
         return aTitle.localeCompare(bTitle, "zh-CN");
       });
   }, [personalization]);
+
+  const globalSearchMatchedEntities = useMemo(() => {
+    if (!query.trim()) return [];
+    const matched = entities.filter(
+      (e) =>
+        matchesSearchAndDims(e) &&
+        (e.kind !== "peer" || e.entity_id === INBOX_ENTITY_ID || e.entity_id === TRANSFER_ENTITY_ID)
+    );
+    return sortEntities(matched);
+  }, [entities, matchesSearchAndDims, query, sortEntities]);
 
   const { mainList, assistantList, assistantUnreadTotal, hiddenCatalogCount } = useMemo(() => {
     const isBoardTab = defaultFilter === "board";
@@ -549,7 +646,37 @@ export function ConversationList({
       </div>
 
       {/* Assistant Folder Sub-Header when drilling into Message Assistant */}
-      {inAssistantView ? (
+      {scopedSearchEntityId ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-2 pt-2.5 pb-2">
+          <GlobalChatSearchPanel
+            scopedEntityId={scopedSearchEntityId}
+            entities={entities}
+            messagesByEntity={messagesByEntity}
+            personalization={personalization}
+            ownerPeerId={ownerPeerId}
+            remoteSearchSupported={remoteSearchSupported}
+            onFetchScopedEntityHits={
+              onSearchMessagesRemote
+                ? (eid, q) => onSearchMessagesRemote({ q, entity_id: eid, limit: 120 })
+                : undefined
+            }
+            onSelectEntity={(eid) => {
+              onCloseScopedSearch?.();
+              onSelectEntity(eid);
+            }}
+            onJumpToMessage={(eid, msgId, cursorSeq) => {
+              onCloseScopedSearch?.();
+              if (onJumpToMessage) {
+                onJumpToMessage(eid, msgId, cursorSeq);
+              } else {
+                onSelectEntity(eid);
+              }
+            }}
+            onClose={() => onCloseScopedSearch?.()}
+            className="flex-1 min-h-0"
+          />
+        </div>
+      ) : inAssistantView ? (
         <div className="px-3 pt-3 pb-2 shrink-0 space-y-2 border-b border-[var(--border-subtle)]">
           <div className="flex items-center justify-between gap-2">
             <button
@@ -576,28 +703,92 @@ export function ConversationList({
           </div>
         </div>
       ) : (
-        /* Search pill, primary category tabs & compact multi-dim filter strip */
+        /* Search pill + QQ-style quick `+` action menu, primary category tabs & compact multi-dim filter strip */
         <div className="px-3 pt-3 pb-2 space-y-2 shrink-0">
-          <div className="glass-chrome flex items-center gap-2 px-3 py-1.5 rounded-full">
-            <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={isBoardOnlyTab ? "搜索协作交流板..." : "搜备注、对话、机器或工作区..."}
-              className="w-full min-w-0 bg-transparent outline-none text-[12.5px] placeholder:opacity-55"
-              style={{ color: "var(--text-primary)" }}
-            />
-            {query && (
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="glass-chrome flex-1 min-w-0 flex items-center gap-2 px-3 py-1.5 rounded-full">
+              <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={
+                  isBoardOnlyTab
+                    ? "搜交流板、成员或聊天内容..."
+                    : "搜会话、备注或聊天记录..."
+                }
+                className="w-full min-w-0 bg-transparent outline-none text-[12.5px] placeholder:opacity-55"
+                style={{ color: "var(--text-primary)" }}
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="清空搜索"
+                  className="opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div ref={plusMenuRef} className="relative shrink-0">
               <button
                 type="button"
-                onClick={() => setQuery("")}
-                aria-label="清空搜索"
-                className="opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+                onClick={() => setPlusMenuOpen((v) => !v)}
+                aria-label="发起交流板或快捷操作"
+                title="发起交流板（拉群）与快捷入口"
+                className="glass-chrome spring-btn w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
+                style={{
+                  color: plusMenuOpen ? "var(--accent-strong)" : "var(--text-primary)",
+                }}
               >
-                <X className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4" />
               </button>
-            )}
+
+              {plusMenuOpen && (
+                <div
+                  className="anim-pop glass-panel absolute right-0 top-full mt-1.5 w-[186px] rounded-[18px] p-1.5 z-40 shadow-2xl space-y-0.5 text-[12px]"
+                  style={{ background: "rgba(var(--surface-elevated-rgb), 0.96)" }}
+                >
+                  {onCreateBoard && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onCreateBoard();
+                      }}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer font-medium"
+                    >
+                      <Users className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                      <span>发起协作交流板</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      onOpenContacts();
+                    }}
+                    className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                  >
+                    <BookUser className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                    <span>找全机对话与板子</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      onSelectEntity(TRANSFER_ENTITY_ID);
+                    }}
+                    className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                    <span>文件传输助手</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {!isBoardOnlyTab && (
@@ -770,7 +961,40 @@ export function ConversationList({
         </div>
       )}
 
-      {/* Scrollable conversation list (mobile bottom feather prevents bleed-through behind bottom pill bar) */}
+      {/* Scrollable conversation list or unified QQ-style global search results */}
+      {!scopedSearchEntityId && !inAssistantView && query.trim().length > 0 ? (
+        <div className="catlink-mobile-list-fade flex-1 min-h-0 overflow-hidden px-2 pb-24 md:pb-3 flex flex-col">
+          <GlobalChatSearchPanel
+            query={query}
+            onQueryChange={setQuery}
+            entities={entities}
+            matchedEntities={globalSearchMatchedEntities}
+            messagesByEntity={messagesByEntity}
+            remoteHits={remoteSearchHits}
+            remoteGroups={remoteSearchGroups}
+            remoteSearching={remoteSearching}
+            remoteSearchSupported={remoteSearchSupported}
+            personalization={personalization}
+            ownerPeerId={ownerPeerId}
+            onFetchScopedEntityHits={
+              onSearchMessagesRemote
+                ? (eid, q) => onSearchMessagesRemote({ q, entity_id: eid, limit: 120 })
+                : undefined
+            }
+            onSelectEntity={(eid) => {
+              onSelectEntity(eid);
+            }}
+            onJumpToMessage={(eid, msgId, cursorSeq) => {
+              if (onJumpToMessage) {
+                onJumpToMessage(eid, msgId, cursorSeq);
+              } else {
+                onSelectEntity(eid);
+              }
+            }}
+            className="flex-1 min-h-0"
+          />
+        </div>
+      ) : !scopedSearchEntityId ? (
       <div className="catlink-mobile-list-fade flex-1 overflow-y-auto px-2 pb-28 md:pb-3 space-y-1">
         {/* Folded Message Assistant capsule card at top of main list (including Board tab) */}
         {!inAssistantView &&
@@ -1075,6 +1299,26 @@ export function ConversationList({
                         交流板
                       </span>
                     )}
+                    {item.kind === "board" &&
+                      ((item.member_count && item.member_count > 0) || (item.members?.length || 0) > 0) && (
+                        <span
+                          className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-80"
+                          style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                        >
+                          {item.member_count && item.member_count > 0
+                            ? item.member_count
+                            : item.members?.length}
+                          人
+                        </span>
+                      )}
+                    {item.kind === "board" && !isOwnerSubscribedToBoard(item) && (
+                        <span
+                          className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                          style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
+                        >
+                          旁观
+                        </span>
+                      )}
                     {item.kind === "board" && item.latest_floor ? (
                       <span
                         className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-75"
@@ -1269,7 +1513,25 @@ export function ConversationList({
             </button>
           </div>
         )}
+        {!inAssistantView && isBoardOnlyTab && onCreateBoard && (
+          <div className="pt-2 px-1">
+            <button
+              type="button"
+              onClick={onCreateBoard}
+              className="spring-btn w-full px-3 py-2 rounded-[16px] flex items-center justify-center gap-1.5 text-[12px] font-semibold cursor-pointer"
+              style={{
+                background: "var(--accent-soft)",
+                color: "var(--accent-strong)",
+                border: "1px dashed var(--border-color)",
+              }}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>发起新协作交流板</span>
+            </button>
+          </div>
+        )}
       </div>
+      ) : null}
 
       {/* Context / three-dot floating glass action menu */}
       {menuState && activeMenuEntity && (
