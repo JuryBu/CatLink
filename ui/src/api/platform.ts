@@ -15,6 +15,7 @@ import {
   buildNativeRemoteGesturePrefsPayload,
   parseNativeRemoteGesturePrefs,
 } from "../utils/remotePrefs";
+import { parseFileFetchErrorHint } from "../utils/multiMachineSync";
 
 export type { AndroidRemoteLaunchSpec, NativeRemoteGesturePrefs };
 import {
@@ -1020,11 +1021,20 @@ function triggerAnchorDownload(href: string, fileName: string): void {
   a.remove();
 }
 
-async function fetchAndTriggerBlobDownload(rawUrl: string, fileName: string): Promise<boolean> {
-  if (typeof document === "undefined" || typeof fetch !== "function") return false;
+async function fetchAndTriggerBlobDownload(
+  rawUrl: string,
+  fileName: string
+): Promise<{ ok: true } | { ok: false; fatalError?: string }> {
+  if (typeof document === "undefined" || typeof fetch !== "function") return { ok: false };
   try {
     const resp = await fetch(rawUrl);
-    if (!resp.ok) return false;
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => "");
+      if (resp.status === 503 || resp.status === 410 || resp.status === 404 || resp.status === 401) {
+        return { ok: false, fatalError: parseFileFetchErrorHint(resp.status, errBody) };
+      }
+      return { ok: false };
+    }
     const blob = await resp.blob();
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1034,9 +1044,9 @@ async function fetchAndTriggerBlobDownload(rawUrl: string, fileName: string): Pr
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
-    return true;
+    return { ok: true };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
@@ -1220,7 +1230,10 @@ export async function openAttachmentWithExternalApp(params: {
   }
 
   const saved = await fetchAndTriggerBlobDownload(rawUrl, fileName);
-  if (!saved) {
+  if (!saved.ok) {
+    if (saved.fatalError) {
+      return { ok: false, error: saved.fatalError };
+    }
     triggerAnchorDownload(rawUrl, fileName);
   }
   return { ok: true, message: "已开始下载文件" };
@@ -1281,7 +1294,10 @@ export async function saveAttachmentToDevice(params: {
       const msg = err instanceof Error ? err.message : String(err || "保存文件失败");
       if (/not found|unknown command/i.test(msg)) {
         const downloaded = await fetchAndTriggerBlobDownload(rawUrl, fileName);
-        if (!downloaded) triggerAnchorDownload(rawUrl, fileName);
+        if (!downloaded.ok) {
+          if (downloaded.fatalError) return { ok: false, error: downloaded.fatalError };
+          triggerAnchorDownload(rawUrl, fileName);
+        }
         return { ok: true, message: "已触发浏览器下载保存" };
       }
       return { ok: false, error: msg };
@@ -1289,7 +1305,10 @@ export async function saveAttachmentToDevice(params: {
   }
 
   const downloaded = await fetchAndTriggerBlobDownload(rawUrl, fileName);
-  if (!downloaded) {
+  if (!downloaded.ok) {
+    if (downloaded.fatalError) {
+      return { ok: false, error: downloaded.fatalError };
+    }
     triggerAnchorDownload(rawUrl, fileName);
   }
   return { ok: true, message: `已开始下载 ${fileName}` };

@@ -126,6 +126,16 @@ export interface TransferItem {
   body_preview?: string;
   created_at_ms: number;
   from_machine?: string;
+  /** v1.7+ multi-machine origin machine id (e.g. "development" / "training") */
+  source_machine?: string;
+  /** v1.7+ multi-machine origin peer id */
+  source_peer?: string;
+  /** Whether the file payload is already cached on the currently connected local bridge */
+  local_cached?: boolean;
+  /** Optional relative/absolute lightweight thumbnail URL */
+  thumb_url?: string;
+  /** Whether a lightweight thumbnail exists for quick preview */
+  has_thumb?: boolean;
 }
 
 export interface BoardMemberInfo {

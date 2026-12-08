@@ -21,6 +21,7 @@ import {
   sanitizeRemotePrefs,
   saveRemotePrefs,
 } from "../utils/remotePrefs";
+import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
 import { DeviceDetailPanel } from "./DeviceDetailPanel";
 
 interface DevicesPageProps {
@@ -159,29 +160,32 @@ export function DevicesPage({
   }
 
   const renderDeviceCard = (dev: RemoteDeviceCard) => {
+    const primaryDisp = dev.displays?.find((d) => d.primary) || dev.displays?.[0];
+    const remoteReady = isDeviceRemoteReady(dev);
+    const remoteDisabled = isDeviceRemoteExplicitlyDisabled(dev, remoteDevicesLoading);
     const wpSrc =
       (dev.wallpaper_b64 ? `data:image/webp;base64,${dev.wallpaper_b64}` : null) ||
-      resolveWallpaperUrl?.(dev) ||
-      null;
-    const primaryDisp = dev.displays?.find((d) => d.primary) || dev.displays?.[0];
+      (!remoteDisabled ? resolveWallpaperUrl?.(dev) || null : null);
+    const fallbackBg = dev.online
+      ? "linear-gradient(135deg, rgba(56,189,248,0.48), rgba(129,140,248,0.52))"
+      : "linear-gradient(135deg, rgba(100,116,139,0.35), rgba(71,85,105,0.42))";
     return (
       <button
         key={dev.device_id}
         type="button"
         onClick={() => setSelectedDeviceId(dev.device_id)}
-        className="glass-panel spring-btn w-full rounded-[22px] p-3 flex items-center gap-3.5 text-left cursor-pointer"
+        className="glass-panel spring-btn w-full rounded-[22px] p-3 flex items-center gap-3 text-left cursor-pointer"
       >
         <div
-          className="relative w-[112px] h-[66px] rounded-2xl overflow-hidden shrink-0"
+          className="relative w-[96px] sm:w-[112px] h-[62px] sm:h-[66px] rounded-2xl overflow-hidden shrink-0"
           style={{
-            background: wpSrc
-              ? `url("${wpSrc}") center/cover no-repeat`
-              : dev.online
-                ? "linear-gradient(135deg, rgba(56,189,248,0.45), rgba(129,140,248,0.45))"
-                : "linear-gradient(135deg, rgba(100,116,139,0.35), rgba(71,85,105,0.4))",
+            background: wpSrc ? `url("${wpSrc}") center/cover no-repeat, ${fallbackBg}` : fallbackBg,
             border: "1px solid var(--border-subtle)",
           }}
         >
+          {!wpSrc ? (
+            <Monitor className="w-5 h-5 absolute bottom-2 right-2.5 text-white/75 pointer-events-none" />
+          ) : null}
           <span
             className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 backdrop-blur-md"
             style={{
@@ -212,7 +216,18 @@ export function DevicesPage({
                 <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
                 <span>同步中</span>
               </span>
-            ) : dev.apollo_running ? (
+            ) : remoteDisabled ? (
+              <span
+                className="px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.65)",
+                  color: "var(--text-secondary)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                未开远控
+              </span>
+            ) : dev.apollo_running && remoteReady ? (
               <span
                 className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
                 style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
@@ -224,11 +239,17 @@ export function DevicesPage({
           <div className="text-[11.5px] mt-1 truncate" style={{ color: "var(--text-secondary)" }}>
             {dev.is_fallback && remoteDevicesLoading
               ? "正在同步设备规格与远控状态…"
-              : primaryDisp
-                ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
-                : dev.online
-                  ? "点击进入高刷原画桌面"
-                  : "当前离线"}
+              : remoteDisabled
+                ? dev.online
+                  ? primaryDisp
+                    ? `已在线 · 未开远控 · ${primaryDisp.width}×${primaryDisp.height}`
+                    : "已在线 · 消息与文件同步就绪"
+                  : "当前离线 · 未启用远控"
+                : primaryDisp
+                  ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
+                  : dev.online
+                    ? "点击进入高刷原画桌面"
+                    : "当前离线"}
             {dev.gpu_name ? ` · ${dev.gpu_name}` : ""}
           </div>
         </div>

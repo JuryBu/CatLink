@@ -24,6 +24,7 @@ import {
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
 import { formatBytes } from "../utils/themeSchedule";
+import { parseFileFetchErrorHint } from "../utils/multiMachineSync";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 export interface FileAttachmentModalProps {
@@ -292,12 +293,9 @@ export function FileAttachmentModal({
         const resp = await fetch(targetUrl, { signal: controller.signal });
         if (cancelled) return;
         if (!resp.ok) {
-          const hint =
-            resp.status === 410
-              ? "该文件已超过缓存保留周期或已被清理"
-              : resp.status === 401
-                ? "访问认证已过期，请刷新会话后重试"
-                : `文件拉取失败 (HTTP ${resp.status})`;
+          const errBody = await resp.text().catch(() => "");
+          if (cancelled) return;
+          const hint = parseFileFetchErrorHint(resp.status, errBody);
           setPreview({ status: "error", message: hint });
           return;
         }

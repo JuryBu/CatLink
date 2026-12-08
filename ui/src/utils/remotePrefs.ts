@@ -309,7 +309,6 @@ export function resolveEffectiveRemoteDevices(
       name: formatRemoteMachineLabel(machineId),
       platform: "windows",
       online: connected,
-      apollo_installed: false,
       apollo_running: false,
       is_fallback: true,
     },
@@ -467,9 +466,14 @@ export function groupRemoteDevices(devices: RemoteDeviceCard[]): {
     if (d.online) online.push(d);
     else offline.push(d);
   }
-  const byName = (a: RemoteDeviceCard, b: RemoteDeviceCard) => a.name.localeCompare(b.name, "zh-CN");
-  online.sort(byName);
-  offline.sort(byName);
+  const byReadyThenName = (a: RemoteDeviceCard, b: RemoteDeviceCard) => {
+    const aReady = a.remote_ready !== false && a.apollo_installed !== false ? 0 : 1;
+    const bReady = b.remote_ready !== false && b.apollo_installed !== false ? 0 : 1;
+    if (aReady !== bReady) return aReady - bReady;
+    return a.name.localeCompare(b.name, "zh-CN");
+  };
+  online.sort(byReadyThenName);
+  offline.sort(byReadyThenName);
   return { online, offline };
 }
 
@@ -515,13 +519,24 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
       ? raw.lan_ips
       : [];
 
+  const explicitRemoteReady =
+    typeof raw.remote_ready === "boolean" ? raw.remote_ready : undefined;
+  const apolloInstalled =
+    typeof raw.apollo_installed === "boolean"
+      ? raw.apollo_installed
+      : explicitRemoteReady !== undefined
+        ? explicitRemoteReady
+        : true;
+  const remoteReady = explicitRemoteReady !== undefined ? explicitRemoteReady : apolloInstalled;
+
   return {
     device_id: deviceId,
     machine_id: machineId,
     name: explicitName || defaultMachineDisplayName(machineId, hostname),
     platform: typeof raw.platform === "string" ? raw.platform : typeof raw.os === "string" ? raw.os : "windows",
     online: raw.online !== false,
-    apollo_installed: Boolean(raw.apollo_installed ?? raw.remote_ready),
+    remote_ready: remoteReady,
+    apollo_installed: apolloInstalled,
     apollo_running: Boolean(raw.apollo_running),
     apollo_http_port:
       typeof raw.apollo_http_port === "number"

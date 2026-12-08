@@ -78,7 +78,10 @@ import { ChatView, type PendingUpload, type SelectedMention } from "./components
 import { ContactsView } from "./components/ContactsView";
 import { ConversationList } from "./components/ConversationList";
 import { DevicesPage } from "./components/DevicesPage";
-import { ORIGINAL_EVICTED_SENTINEL } from "./components/ImageLightboxModal";
+import {
+  ORIGINAL_EVICTED_SENTINEL,
+  SOURCE_OFFLINE_SENTINEL_PREFIX,
+} from "./components/ImageLightboxModal";
 import { NavRail, type MainNavTab } from "./components/NavRail";
 import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage";
@@ -118,6 +121,11 @@ import {
   sanitizeRasterImageDataUrl,
 } from "./utils/storageBudget";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
+import {
+  extractDeletedTransferFileIds,
+  isDeviceRemoteReady,
+  parseFileFetchErrorHint,
+} from "./utils/multiMachineSync";
 import {
   normalizeSolarLocation,
   resolveEffectiveThemeSchedule,
@@ -314,6 +322,8 @@ export function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
   const [remoteDevicesLoading, setRemoteDevicesLoading] = useState(false);
+  const [transferSyncVersion, setTransferSyncVersion] = useState(0);
+  const deletedTransferFileIdsRef = useRef<Set<string>>(new Set());
   const [selectedRemoteDeviceId, setSelectedRemoteDeviceId] = useState<string | null>(null);
   const [remotePrefs, setRemotePrefs] = useState<RemoteSessionPrefs>(() => loadRemotePrefs());
   const [remoteBusy, setRemoteBusy] = useState(false);
@@ -1320,6 +1330,9 @@ export function App() {
             if (/ORIGINAL_EVICTED/i.test(errText)) {
               return ORIGINAL_EVICTED_SENTINEL;
             }
+            if (resp.status === 503 && /SOURCE_MACHINE_OFFLINE/i.test(errText)) {
+              return `${SOURCE_OFFLINE_SENTINEL_PREFIX}${parseFileFetchErrorHint(resp.status, errText)}`;
+            }
           } catch {
             // ignore
           }
@@ -1723,9 +1736,33 @@ export function App() {
             );
             mergedMap.set(m.msg_id, enriched);
           }
-          const sorted = Array.from(mergedMap.values()).sort(
-            (a, b) => a.created_at_ms - b.created_at_ms
-          );
+          const sorted = Array.from(mergedMap.values())
+            .map((msg) => {
+              if (entityId !== TRANSFER_ENTITY_ID || deletedTransferFileIdsRef.current.size === 0) {
+                return msg;
+              }
+              const delSet = deletedTransferFileIdsRef.current;
+              const rawMeta = (msg.meta || {}) as {
+                attachments?: SafeAttachmentMeta[];
+                voice?: { file_id?: string };
+              };
+              const atts = Array.isArray(rawMeta.attachments) ? rawMeta.attachments : null;
+              const keptAtts = atts ? atts.filter((a) => !a.file_id || !delSet.has(a.file_id)) : null;
+              const voiceDeleted = Boolean(rawMeta.voice?.file_id && delSet.has(rawMeta.voice.file_id));
+              const attsChanged = Boolean(atts && keptAtts && keptAtts.length !== atts.length);
+              if (!attsChanged && !voiceDeleted) return msg;
+              const nextMeta: Record<string, unknown> = { ...(msg.meta || {}) };
+              if (keptAtts) nextMeta.attachments = keptAtts;
+              if (voiceDeleted) delete nextMeta.voice;
+              const hasAnyContent =
+                Boolean(msg.body.trim()) ||
+                Boolean(keptAtts && keptAtts.length > 0) ||
+                Boolean(nextMeta.voice);
+              if (!hasAnyContent) return null;
+              return { ...msg, meta: nextMeta };
+            })
+            .filter((msg): msg is CleanMessageView => msg !== null)
+            .sort((a, b) => a.created_at_ms - b.created_at_ms);
           return { ...prev, [entityId]: sorted };
         });
         const maxCursor = rawFetched.reduce(
@@ -1919,6 +1956,9 @@ export function App() {
           (isTransferMsg || (convMeta && (convMeta.startsWith("conv:") || convMeta.startsWith("board:"))))
         ) {
           return;
+        }
+        if (isTransferMsg) {
+          setTransferSyncVersion((v) => v + 1);
         }
         let eid = isTransferMsg
           ? TRANSFER_ENTITY_ID
@@ -2194,6 +2234,62 @@ export function App() {
             }
           }
         }
+      } else if (ev.type === "transfer_item_deleted") {
+        const deletedIds = extractDeletedTransferFileIds(ev);
+        if (deletedIds.length > 0) {
+          const delSet = new Set(deletedIds);
+          for (const fid of deletedIds) {
+            deletedTransferFileIdsRef.current.add(fid);
+          }
+          if (deletedTransferFileIdsRef.current.size > 500) {
+            const recent = Array.from(deletedTransferFileIdsRef.current).slice(-400);
+            deletedTransferFileIdsRef.current = new Set(recent);
+          }
+          const matchesDeletedFile = (urlKey: string) =>
+            deletedIds.some((fid) => urlKey.includes(`/api/v1/files/${encodeURIComponent(fid)}`));
+          const evictedA = imageCacheRef.current.deleteByPredicate(matchesDeletedFile);
+          const evictedB = origImageCacheRef.current.deleteByPredicate(matchesDeletedFile);
+          if (evictedA > 0 || evictedB > 0) {
+            setImageCacheBytes(
+              imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
+            );
+          }
+          setMessagesByEntity((prev) => {
+            const list = prev[TRANSFER_ENTITY_ID];
+            if (!list || list.length === 0) return prev;
+            let changed = false;
+            const nextList: CleanMessageView[] = [];
+            for (const m of list) {
+              const rawMeta = (m.meta || {}) as {
+                attachments?: SafeAttachmentMeta[];
+                voice?: { file_id?: string };
+              };
+              const atts = Array.isArray(rawMeta.attachments) ? rawMeta.attachments : null;
+              const kept = atts ? atts.filter((a) => !a.file_id || !delSet.has(a.file_id)) : null;
+              const voiceDeleted = Boolean(rawMeta.voice?.file_id && delSet.has(rawMeta.voice.file_id));
+              const attsChanged = Boolean(atts && kept && kept.length !== atts.length);
+              if (!attsChanged && !voiceDeleted) {
+                nextList.push(m);
+                continue;
+              }
+              changed = true;
+              const nextMeta: Record<string, unknown> = { ...(m.meta || {}) };
+              if (kept) nextMeta.attachments = kept;
+              if (voiceDeleted) delete nextMeta.voice;
+              if ((!kept || kept.length === 0) && !nextMeta.voice && !m.body.trim()) {
+                continue;
+              }
+              nextList.push({ ...m, meta: nextMeta });
+            }
+            if (!changed) return prev;
+            return { ...prev, [TRANSFER_ENTITY_ID]: nextList };
+          });
+          setTransferSyncVersion((v) => v + 1);
+        }
+      } else if (ev.type === "remote_devices_updated") {
+        void client.fetchRemoteDevices().then((res) => {
+          if (res.supported && res.ok) setRemoteDevices(res.devices);
+        });
       } else if (
         ev.type === "directory_updated" ||
         ev.type === "topology_updated" ||
@@ -2202,6 +2298,11 @@ export function App() {
         ev.type === "bridge_ready"
       ) {
         void refreshDirectoryAndStatus(client);
+        if (ev.type === "peer_presence" || ev.type === "bridge_ready") {
+          void client.fetchRemoteDevices().then((res) => {
+            if (res.supported && res.ok) setRemoteDevices(res.devices);
+          });
+        }
       } else if (ev.type === "open_entity" && ev.data) {
         const d = ev.data as { entity_id?: string };
         if (d.entity_id) {
@@ -2484,6 +2585,7 @@ export function App() {
       : null;
   const selectedRemoteOnline = Boolean(selectedRemoteDevice?.online);
   const selectedRemoteIsFallback = Boolean(selectedRemoteDevice?.is_fallback);
+  const selectedRemoteReady = isDeviceRemoteReady(selectedRemoteDevice);
 
   const handleCancelRemoteLaunch = useCallback(() => {
     remoteLaunchSeqRef.current += 1;
@@ -2534,7 +2636,7 @@ export function App() {
       return;
     }
     const dev = selectedRemoteDeviceRef.current;
-    if (!dev || !dev.online) {
+    if (!dev || !isDeviceRemoteReady(dev)) {
       setRemoteWarmupState("idle");
       return;
     }
@@ -2607,7 +2709,7 @@ export function App() {
                 setRemoteWarmupState("ready");
                 return;
               }
-              if (refreshedDev && !refreshedDev.online) {
+              if (refreshedDev && !isDeviceRemoteReady(refreshedDev)) {
                 setRemoteWarmupState("idle");
                 return;
               }
@@ -2719,6 +2821,7 @@ export function App() {
     connected,
     selectedRemoteOnline,
     selectedRemoteIsFallback,
+    selectedRemoteReady,
     remoteDevicesLoading,
   ]);
 
@@ -2726,14 +2829,17 @@ export function App() {
   useEffect(() => {
     if (!activeRemoteDetailDeviceId || !connected || detectPlatform() !== "android") return;
     if (remoteWarmupUnsupportedRef.current) return;
-    if (selectedRemoteDevice?.online && selectedRemoteDevice.apollo_running) {
+    if (!selectedRemoteDevice || !isDeviceRemoteReady(selectedRemoteDevice)) {
+      setRemoteWarmupState("idle");
+    } else if (selectedRemoteDevice.apollo_running) {
       setRemoteWarmupState("ready");
-    } else if (selectedRemoteDevice && !selectedRemoteDevice.apollo_running) {
+    } else {
       setRemoteWarmupState((prev) => (prev === "ready" ? "idle" : prev));
     }
   }, [
     activeRemoteDetailDeviceId,
     connected,
+    selectedRemoteReady,
     selectedRemoteDevice?.online,
     selectedRemoteDevice?.apollo_running,
   ]);
@@ -2744,6 +2850,14 @@ export function App() {
       prefs: RemoteSessionPrefs,
       override?: { viewOnly?: boolean }
     ) => {
+      if (!isDeviceRemoteReady(device)) {
+        setRemoteError(
+          device.online
+            ? "该设备当前仅开启消息与多机文件同步，尚未启用远程控制"
+            : "该设备当前离线，请待其上线后再尝试远控"
+        );
+        return;
+      }
       if (detectPlatform() !== "android") {
         setRemoteError("当前电脑端仅支持作为被控主机与控制面板，请在安卓手机版 CatLink 内一键进入高刷远控桌面");
         return;
@@ -3530,6 +3644,7 @@ export function App() {
           sha256: a.sha256,
           created_at_ms: m.created_at_ms,
           from_machine: m.from_machine,
+          source_machine: m.from_machine,
         });
       }
       if (m.body.trim()) {
@@ -3541,6 +3656,7 @@ export function App() {
           body_preview: m.body.trim().slice(0, 160),
           created_at_ms: m.created_at_ms,
           from_machine: m.from_machine,
+          source_machine: m.from_machine,
         });
       }
     }
@@ -4092,6 +4208,7 @@ export function App() {
                   allEntities={entities}
                   personalization={personalization}
                   onFetchTransferItems={handleFetchTransferItems}
+                  transferSyncVersion={transferSyncVersion}
                   onFetchBoardMembers={handleFetchBoardMembers}
                   onFetchConversationMessages={handleFetchConversationMessages}
                   onJumpToEntity={handleJumpToEntity}

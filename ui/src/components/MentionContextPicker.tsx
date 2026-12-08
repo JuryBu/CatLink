@@ -39,6 +39,7 @@ import {
 } from "../utils/entityHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
+import { formatTransferSourceLabel } from "../utils/multiMachineSync";
 
 export interface MentionContextPickerProps {
   open: boolean;
@@ -113,6 +114,15 @@ export function MentionContextPicker({
   const [manualAliasInput, setManualAliasInput] = useState("");
   const [transferExpanded, setTransferExpanded] = useState(false);
   const [selectedTransferIds, setSelectedTransferIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSelectedTransferIds((prev) => {
+      if (prev.length === 0) return prev;
+      const validIds = new Set(transferItems.map((it) => it.item_id));
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [transferItems]);
 
   // Selected conversation for 2nd-level depth picker
   const [expandedEntityId, setExpandedEntityId] = useState<string | null>(null);
@@ -255,7 +265,16 @@ export function MentionContextPicker({
   const filteredTransferItems = useMemo(() => {
     if (!effectiveQuery) return transferItems;
     return transferItems.filter((item) => {
-      const hay = [item.name, item.body_preview, item.kind, formatMachineName(item.from_machine)]
+      const hay = [
+        item.name,
+        item.body_preview,
+        item.kind,
+        item.source_machine,
+        item.from_machine,
+        item.source_peer,
+        formatTransferSourceLabel(item),
+        item.local_cached === false ? "按需拉取" : "",
+      ]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
@@ -814,14 +833,27 @@ export function MentionContextPicker({
                                 <div className="text-[11.5px] font-medium truncate">
                                   {primaryLabel}
                                 </div>
-                                <div className="text-[10px] opacity-65 truncate">
-                                  {[
-                                    item.bytes ? formatBytes(item.bytes) : null,
-                                    item.from_machine ? formatMachineName(item.from_machine) : null,
-                                    formatRelativeTimeShort(item.created_at_ms),
-                                  ]
-                                    .filter(Boolean)
-                                    .join(" · ")}
+                                <div className="text-[10px] opacity-65 flex items-center gap-1 min-w-0">
+                                  <span className="truncate">
+                                    {[
+                                      item.bytes ? formatBytes(item.bytes) : null,
+                                      formatTransferSourceLabel(item) || null,
+                                      formatRelativeTimeShort(item.created_at_ms),
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")}
+                                  </span>
+                                  {item.local_cached === false && (
+                                    <span
+                                      className="px-1 py-px rounded text-[9px] font-medium shrink-0"
+                                      style={{
+                                        background: "rgba(6, 182, 212, 0.14)",
+                                        color: "#0284c7",
+                                      }}
+                                    >
+                                      按需拉取
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             </button>

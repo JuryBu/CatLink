@@ -26,6 +26,7 @@ export interface ImageLightboxModalProps {
 }
 
 export const ORIGINAL_EVICTED_SENTINEL = "__CATLINK_ORIGINAL_EVICTED__";
+export const SOURCE_OFFLINE_SENTINEL_PREFIX = "__CATLINK_SOURCE_OFFLINE__:";
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 4.0;
@@ -69,6 +70,7 @@ export function ImageLightboxModal({
   const [originalUrlByRaw, setOriginalUrlByRaw] = useState<Record<string, string>>({});
   const [failedOriginalRaws, setFailedOriginalRaws] = useState<Record<string, boolean>>({});
   const [evictedOriginalRaws, setEvictedOriginalRaws] = useState<Record<string, boolean>>({});
+  const [offlineOriginalHints, setOfflineOriginalHints] = useState<Record<string, string>>({});
   const [loadingOriginalRaw, setLoadingOriginalRaw] = useState<string | null>(null);
   const [imgBrokenIdx, setImgBrokenIdx] = useState<number | null>(null);
 
@@ -140,6 +142,7 @@ export function ImageLightboxModal({
       setFallbackRawKeys({});
       setFailedOriginalRaws({});
       setEvictedOriginalRaws({});
+      setOfflineOriginalHints({});
       setImgBrokenIdx(null);
       brokenBlobUrlsRef.current.clear();
       retriedOriginalRawRef.current.clear();
@@ -245,9 +248,11 @@ export function ImageLightboxModal({
     needsOriginalUpgrade && !resolvedOriginalUrl && loadingOriginalRaw === currentRawUrl
   );
   const isOriginalEvicted = Boolean(currentRawUrl && evictedOriginalRaws[currentRawUrl]);
+  const offlineOriginalHint = currentRawUrl ? offlineOriginalHints[currentRawUrl] || "" : "";
   const isShowingOriginal = Boolean(
     current &&
       !isOriginalEvicted &&
+      !offlineOriginalHint &&
       (resolvedOriginalUrl ||
         !currentRawUrl ||
         currentRawUrl === current.url ||
@@ -274,6 +279,13 @@ export function ImageLightboxModal({
           setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
           return;
         }
+        if (origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX)) {
+          const hint = origUrl.slice(SOURCE_OFFLINE_SENTINEL_PREFIX.length) || "来源设备当前离线，上线后可自动拉取";
+          setOfflineOriginalHints((prev) => ({ ...prev, [currentRawUrl]: hint }));
+          setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+          return;
+        }
         if (!origUrl || brokenBlobUrlsRef.current.has(origUrl)) {
           // Stale or empty blob URL — fall back cleanly to safe rawUrl instead of looping
           setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
@@ -288,6 +300,18 @@ export function ImageLightboxModal({
           setOriginalUrlByRaw((prev) =>
             prev[currentRawUrl] === origUrl ? prev : { ...prev, [currentRawUrl]: origUrl }
           );
+          setOfflineOriginalHints((prev) => {
+            if (!prev[currentRawUrl]) return prev;
+            const copy = { ...prev };
+            delete copy[currentRawUrl];
+            return copy;
+          });
+          setEvictedOriginalRaws((prev) => {
+            if (!prev[currentRawUrl]) return prev;
+            const copy = { ...prev };
+            delete copy[currentRawUrl];
+            return copy;
+          });
           setImgBrokenIdx((prev) => (prev === safeIdx ? null : prev));
           setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
         };
@@ -321,9 +345,33 @@ export function ImageLightboxModal({
       (fallbackRawKeys[safeIdx] && current.rawUrl ? current.rawUrl : current.url)
     : "";
 
+  const handleRetryOfflineOriginal = useCallback(() => {
+    if (!currentRawUrl) return;
+    retriedOriginalRawRef.current.delete(currentRawUrl);
+    setOfflineOriginalHints((prev) => {
+      if (!prev[currentRawUrl]) return prev;
+      const copy = { ...prev };
+      delete copy[currentRawUrl];
+      return copy;
+    });
+    setEvictedOriginalRaws((prev) => {
+      if (!prev[currentRawUrl]) return prev;
+      const copy = { ...prev };
+      delete copy[currentRawUrl];
+      return copy;
+    });
+    setFailedOriginalRaws((prev) => {
+      if (!prev[currentRawUrl]) return prev;
+      const copy = { ...prev };
+      delete copy[currentRawUrl];
+      return copy;
+    });
+  }, [currentRawUrl]);
+
   const handleDownload = async () => {
     if (!current || downloading) return;
     const filename = current.name || `image-${safeIdx + 1}.png`;
+    const isOfflineOriginal = Boolean(offlineOriginalHint);
     // When original rolled off 512 MiB LRU pool (410), download the crisp persistent thumbnail instead of failing on 410
     const preferThumbHref = isOriginalEvicted ? current.url : "";
     const originalHref = preferThumbHref || current.rawUrl || current.url;
@@ -337,7 +385,7 @@ export function ImageLightboxModal({
 
     // Android WebView cannot open/download synthetic blob: URLs reliably
     if (detectPlatform() === "android") {
-      if (isOriginalEvicted && current.rawUrl) {
+      if ((isOriginalEvicted || isOfflineOriginal) && current.rawUrl) {
         const thumbHref = current.rawUrl.includes("variant=thumb")
           ? current.rawUrl
           : `${current.rawUrl}${current.rawUrl.includes("?") ? "&" : "?"}variant=thumb`;
@@ -349,6 +397,7 @@ export function ImageLightboxModal({
     }
 
     setDownloading(true);
+    let sourceOfflineBlocked = false;
     try {
       let blob: Blob | null = null;
       if (candidateBlobUrl) {
@@ -375,13 +424,32 @@ export function ImageLightboxModal({
         const rawResp = await fetch(originalHref);
         if (rawResp.ok) {
           const b = await rawResp.blob();
-          if (b.size > 0) blob = b;
-        } else if (rawResp.status === 410 && current.url && current.url !== originalHref) {
+          if (b.size > 0) {
+            blob = b;
+            if (currentRawUrl && isOfflineOriginal) {
+              setOfflineOriginalHints((prev) => {
+                if (!prev[currentRawUrl]) return prev;
+                const copy = { ...prev };
+                delete copy[currentRawUrl];
+                return copy;
+              });
+              setFailedOriginalRaws((prev) => {
+                if (!prev[currentRawUrl]) return prev;
+                const copy = { ...prev };
+                delete copy[currentRawUrl];
+                return copy;
+              });
+            }
+          }
+        } else if ((rawResp.status === 410 || rawResp.status === 503) && current.url && current.url !== originalHref) {
+          if (rawResp.status === 503) sourceOfflineBlocked = true;
           const thumbResp = await fetch(current.url);
           if (thumbResp.ok) {
             const b = await thumbResp.blob();
             if (b.size > 0) blob = b;
           }
+        } else if (rawResp.status === 503) {
+          sourceOfflineBlocked = true;
         }
       }
       if (blob) {
@@ -396,11 +464,17 @@ export function ImageLightboxModal({
         return;
       }
     } catch {
-      // Fallback to rawUrl / url direct download below
+      // Fallback below
     } finally {
       setDownloading(false);
     }
 
+    if (sourceOfflineBlocked || isOfflineOriginal) {
+      if (current.url && current.url !== originalHref) {
+        triggerDirectDownload(current.url, filename);
+      }
+      return;
+    }
     triggerDirectDownload(isOriginalEvicted ? current.url : originalHref, filename);
   };
 
@@ -580,8 +654,8 @@ export function ImageLightboxModal({
             type="button"
             disabled={downloading}
             onClick={() => void handleDownload()}
-            title="下载保存原图"
-            aria-label="下载原图"
+            title={offlineOriginalHint ? "来源设备离线，尝试拉取或保存高清缩略图" : "下载保存原图"}
+            aria-label={offlineOriginalHint ? "保存缩略图" : "下载原图"}
             className="spring-btn flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/20 cursor-pointer disabled:opacity-50"
           >
             <Download className="w-4 h-4" />
@@ -646,8 +720,22 @@ export function ImageLightboxModal({
                     delete copy[currentRawUrl];
                     return copy;
                   });
+                  setOfflineOriginalHints((prev) => {
+                    if (!prev[currentRawUrl]) return prev;
+                    const copy = { ...prev };
+                    delete copy[currentRawUrl];
+                    return copy;
+                  });
+                  setEvictedOriginalRaws((prev) => {
+                    if (!prev[currentRawUrl]) return prev;
+                    const copy = { ...prev };
+                    delete copy[currentRawUrl];
+                    return copy;
+                  });
                 }
-                setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+                if (!offlineOriginalHint) {
+                  setFallbackRawKeys((prev) => ({ ...prev, [safeIdx]: true }));
+                }
               }}
               className="spring-btn px-3.5 py-1 rounded-full text-[11.5px] font-medium bg-white/20 hover:bg-white/30 cursor-pointer"
             >
@@ -753,6 +841,16 @@ export function ImageLightboxModal({
             >
               <span>高清缩略图（原图已回收）</span>
             </span>
+          ) : offlineOriginalHint ? (
+            <button
+              type="button"
+              onClick={handleRetryOfflineOriginal}
+              title={`${offlineOriginalHint}（点击重试拉取原图）`}
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/35 text-amber-200 text-[10.5px] font-medium max-w-[60vw] truncate cursor-pointer"
+            >
+              <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate">{offlineOriginalHint}</span>
+            </button>
           ) : isShowingOriginal ? (
             <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400/20 border border-emerald-300/35 text-emerald-200 text-[10.5px] font-medium">
               <Sparkles className="w-2.5 h-2.5" />

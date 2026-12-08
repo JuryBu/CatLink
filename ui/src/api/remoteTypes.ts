@@ -46,6 +46,8 @@ export interface RemoteDeviceCard {
   name: string;
   platform?: "windows" | "linux" | "macos" | string;
   online: boolean;
+  /** False when host is online for messaging/transfer only (zero GPU / no remote streaming daemon) */
+  remote_ready?: boolean;
   apollo_installed?: boolean;
   apollo_running?: boolean;
   apollo_https_port?: number;

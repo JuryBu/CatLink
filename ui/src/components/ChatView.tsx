@@ -143,6 +143,7 @@ export interface ChatViewProps {
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
   onFetchTransferItems?: () => Promise<TransferItem[]>;
+  transferSyncVersion?: number;
   onFetchBoardMembers?: (machineId: string, boardId: string) => Promise<BoardMemberInfo[]>;
   onFetchConversationMessages?: (entityId: string) => Promise<CleanMessageView[]>;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
@@ -497,6 +498,7 @@ export function ChatView({
   loadCachedImageUrl,
   loadOriginalImageUrl,
   onFetchTransferItems,
+  transferSyncVersion = 0,
   onFetchBoardMembers,
   onFetchConversationMessages,
   onJumpToEntity,
@@ -1139,6 +1141,19 @@ export function ChatView({
   }, [onFetchTransferItems]);
 
   const mentionPickerOpen = mentionTrigger !== null;
+  const mentionPickerOpenRef = useRef(mentionPickerOpen);
+  mentionPickerOpenRef.current = mentionPickerOpen;
+  const transferItemsCountRef = useRef(transferItems.length);
+  transferItemsCountRef.current = transferItems.length;
+  const lastHandledTransferSyncRef = useRef(transferSyncVersion);
+
+  // Refresh cached transfer items ONLY when transferSyncVersion actually increments
+  useEffect(() => {
+    if (transferSyncVersion <= lastHandledTransferSyncRef.current) return;
+    lastHandledTransferSyncRef.current = transferSyncVersion;
+    if (!mentionPickerOpenRef.current && transferItemsCountRef.current === 0) return;
+    void refreshTransferItems();
+  }, [transferSyncVersion, refreshTransferItems]);
 
   // Lazily fetch transfer items & board members whenever mention/context picker opens
   useEffect(() => {

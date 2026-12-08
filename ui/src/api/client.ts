@@ -37,6 +37,7 @@ import {
   normalizeRemotePrepareResponse,
   normalizeRemoteWarmupResponse,
 } from "../utils/remotePrefs";
+import { normalizeTransferItem } from "../utils/multiMachineSync";
 import type {
   RemoteClipboardPayload,
   RemoteDeviceCard,
@@ -98,6 +99,8 @@ export interface GatewayRealtimeEvent {
     | "bridge_ready"
     | "ime_changed"
     | "ip_geo_result"
+    | "transfer_item_deleted"
+    | "remote_devices_updated"
     | string;
   data?: unknown;
 }
@@ -928,11 +931,14 @@ export class CatLinkGatewayClient {
         `/api/v1/transfer/items?limit=${Math.max(1, Math.min(200, limit))}`,
         { timeoutMs: 8000 }
       );
-      const items = Array.isArray(data.items)
+      const rawItems = Array.isArray(data.items)
         ? data.items
         : Array.isArray(data.files)
           ? data.files
           : [];
+      const items = rawItems
+        .filter((it): it is TransferItem => Boolean(it && typeof it === "object"))
+        .map((it) => normalizeTransferItem(it as TransferItem & Record<string, unknown>));
       return { supported: true, items };
     } catch {
       return { supported: false, items: [] };

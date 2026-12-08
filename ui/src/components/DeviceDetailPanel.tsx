@@ -39,6 +39,7 @@ import {
   formatRemoteLaunchProgressLabel,
   resolveEffectiveBitrateKbps,
 } from "../utils/remotePrefs";
+import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
 
 interface DeviceDetailPanelProps {
   device: RemoteDeviceCard;
@@ -138,6 +139,9 @@ export function DeviceDetailPanel({
 }: DeviceDetailPanelProps) {
   const [showSettings, setShowSettings] = useState(false);
 
+  const isFallbackSyncing = Boolean(device.is_fallback && loadingDevices);
+  const remoteDisabled = isDeviceRemoteExplicitlyDisabled(device, loadingDevices);
+  const remoteReady = isDeviceRemoteReady(device);
   const primaryDisplay = device.displays?.find((d) => d.primary) || device.displays?.[0];
   const effectiveLanKbps = resolveEffectiveBitrateKbps(prefs, "lan");
   const effective5gKbps = resolveEffectiveBitrateKbps(prefs, "relay_443");
@@ -178,13 +182,17 @@ export function DeviceDetailPanel({
               <h2 className="text-[15.5px] font-bold truncate">{device.name}</h2>
             </div>
             <p className="text-[11.5px] truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
-              {device.is_fallback && loadingDevices
+              {isFallbackSyncing
                 ? "正在同步显示器与硬件编码信息…"
-                : `${
-                    primaryDisplay
-                      ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
-                      : "自适应高刷桌面"
-                  } · ${encodersText}`}
+                : remoteDisabled
+                  ? device.online
+                    ? "已在线 · 消息与文件同步模式（零占显存）"
+                    : "当前离线 · 未启用远控被控端"
+                  : `${
+                      primaryDisplay
+                        ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
+                        : "自适应高刷桌面"
+                    } · ${encodersText}`}
             </p>
           </div>
         </div>
@@ -209,9 +217,12 @@ export function DeviceDetailPanel({
         <div
           className="relative w-full aspect-[16/9] max-h-[260px] flex flex-col items-center justify-center overflow-hidden"
           style={{
-            background: wallpaperSrc
-              ? `url("${wallpaperSrc}") center/cover no-repeat`
-              : "linear-gradient(135deg, rgba(56,189,248,0.28) 0%, rgba(99,102,241,0.34) 55%, rgba(236,72,153,0.24) 100%)",
+            background:
+              !remoteDisabled || device.wallpaper_b64
+                ? wallpaperSrc
+                  ? `url("${wallpaperSrc}") center/cover no-repeat, linear-gradient(135deg, rgba(56,189,248,0.34) 0%, rgba(99,102,241,0.42) 55%, rgba(236,72,153,0.28) 100%)`
+                  : "linear-gradient(135deg, rgba(56,189,248,0.34) 0%, rgba(99,102,241,0.42) 55%, rgba(236,72,153,0.28) 100%)"
+                : "linear-gradient(135deg, rgba(56,189,248,0.34) 0%, rgba(99,102,241,0.42) 55%, rgba(236,72,153,0.28) 100%)",
           }}
         >
           <div
@@ -226,20 +237,29 @@ export function DeviceDetailPanel({
             <div className="flex items-center justify-center gap-2 flex-wrap">
               <button
                 type="button"
-                disabled={!device.online || busy}
+                disabled={!remoteReady || busy}
                 onClick={() => void onLaunchDesktop(device, { viewOnly: false })}
-                className="spring-btn px-6 py-2.5 rounded-full text-[14px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-85 disabled:cursor-not-allowed"
+                className="spring-btn px-6 py-2.5 rounded-full text-[14px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-70 disabled:cursor-not-allowed"
                 style={{
-                  background: "var(--accent)",
+                  background: remoteDisabled ? "rgba(15, 23, 42, 0.72)" : "var(--accent)",
                   color: "#ffffff",
+                  border: remoteDisabled ? "1px solid rgba(255, 255, 255, 0.22)" : undefined,
                 }}
               >
                 {busy ? (
                   <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : remoteDisabled ? (
+                  <Monitor className="w-4 h-4 shrink-0 opacity-85" />
                 ) : (
                   <Play className="w-4 h-4 fill-current shrink-0" />
                 )}
-                <span>{busy ? formatRemoteLaunchProgressLabel(launchElapsedSec) : "进入桌面"}</span>
+                <span>
+                  {busy
+                    ? formatRemoteLaunchProgressLabel(launchElapsedSec)
+                    : remoteDisabled
+                      ? "未启用远控"
+                      : "进入桌面"}
+                </span>
               </button>
               {busy && onCancelLaunch ? (
                 <button
@@ -259,23 +279,26 @@ export function DeviceDetailPanel({
               ) : null}
             </div>
             <div
-              className="px-3 py-1 rounded-full text-[11px] font-medium backdrop-blur-md"
+              className="max-w-full px-3 py-1 rounded-2xl text-[11px] font-medium backdrop-blur-md leading-snug"
               style={{
                 background: "rgba(15, 23, 42, 0.56)",
                 color: "#f8fafc",
               }}
             >
-              {prefs.fps} 帧 ·{" "}
-              {prefs.quality_preset === "custom"
-                ? `${Math.round(effectiveLanKbps / 1000)}M`
-                : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`}{" "}
-              · 全解锁零会员墙
+              {remoteDisabled
+                ? "消息与多机文件同步在线 · 零占 GPU 显存"
+                : `${prefs.fps} 帧 · ${
+                    prefs.quality_preset === "custom"
+                      ? `${Math.round(effectiveLanKbps / 1000)}M`
+                      : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
+                  } · 全解锁零会员墙`}
             </div>
-            {device.online &&
+            {!remoteDisabled &&
+            device.online &&
             !busy &&
             (warmupState === "warming" ||
               warmupState === "ready" ||
-              (device.is_fallback && loadingDevices)) ? (
+              isFallbackSyncing) ? (
               <div
                 className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium backdrop-blur-md"
                 style={{
@@ -327,9 +350,9 @@ export function DeviceDetailPanel({
 
           <button
             type="button"
-            disabled={!device.online || busy}
+            disabled={!remoteReady || busy}
             onClick={() => void onLaunchDesktop(device, { viewOnly: true })}
-            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors disabled:opacity-50"
+            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Eye className="w-4.5 h-4.5" style={{ color: "var(--ok)" }} />
             <span className="text-[11.5px] font-medium">仅观看</span>

@@ -68,6 +68,18 @@ export class BoundedObjectUrlCache {
     return url;
   }
 
+  deleteByPredicate(predicate: (key: string) => boolean): number {
+    let removed = 0;
+    for (const [key, entry] of Array.from(this.map.entries())) {
+      if (!predicate(key)) continue;
+      URL.revokeObjectURL(entry.url);
+      this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+      this.map.delete(key);
+      removed += 1;
+    }
+    return removed;
+  }
+
   clear(): void {
     for (const entry of this.map.values()) {
       URL.revokeObjectURL(entry.url);
