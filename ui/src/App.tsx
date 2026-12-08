@@ -27,8 +27,10 @@ import {
   startNativeSelfUpdate,
   stopDesktopRemoteSession,
   subscribeDesktopRemoteEvents,
+  subscribeDesktopRemotePrivacyChanged,
   subscribeDesktopRemoteToolbarDisconnect,
   syncAndroidNotificationSound,
+  syncDesktopRemotePrivacy,
   syncDesktopRemoteToolbarTheme,
   notifyDesktopRemoteClipboard,
   syncSystemStatusBar,
@@ -69,6 +71,8 @@ import type {
   DesktopRemoteEvent,
   NativeRemoteGesturePrefs,
   RemoteDeviceCard,
+  RemotePrivacyPrefMode,
+  RemotePrivacyStateEvent,
   RemoteSessionPrefs,
   RemoteWarmupState,
 } from "./api/remoteTypes";
@@ -76,10 +80,13 @@ import {
   REMOTE_WARMUP_MAX_POLL_ATTEMPTS,
   REMOTE_WARMUP_POLL_INTERVAL_MS,
   findEffectiveRemoteDevice,
+  formatRemotePrivacyWarning,
   isRemoteWarmupReady,
   isRemoteWarmupSkipped,
   loadRemotePrefs,
+  normalizeRemotePrivacyMode,
   resolveEffectiveBitrateKbps,
+  resolveEffectivePrivacyPrefMode,
   resolveEffectiveRemoteDevices,
   sanitizeRemotePrefs,
   saveRemotePrefs,
@@ -378,6 +385,12 @@ export function App() {
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remoteReleasingByDevice, setRemoteReleasingByDevice] = useState<Record<string, boolean>>({});
   const [remoteReleaseNoticeByDevice, setRemoteReleaseNoticeByDevice] = useState<
+    Record<string, string>
+  >({});
+  const [remotePrivacyTogglingByDevice, setRemotePrivacyTogglingByDevice] = useState<
+    Record<string, boolean>
+  >({});
+  const [remotePrivacyAlertByDevice, setRemotePrivacyAlertByDevice] = useState<
     Record<string, string>
   >({});
   const [boardModalState, setBoardModalState] = useState<{
@@ -2686,7 +2699,14 @@ export function App() {
           setRemoteDevices((prev) =>
             prev.map((d) =>
               d.device_id === payload.device_id
-                ? { ...d, apollo_running: false, active_session: null }
+                ? {
+                    ...d,
+                    apollo_running: false,
+                    active_session: null,
+                    privacy_active: false,
+                    privacy_mode: "none",
+                    privacy_warning: null,
+                  }
                 : d
             )
           );
@@ -2694,6 +2714,73 @@ export function App() {
         void client.fetchRemoteDevices(true).then((res) => {
           if (res.supported && res.ok) setRemoteDevices(res.devices);
         });
+      } else if (ev.type === "remote_privacy_state" && ev.data) {
+        const p = ev.data as Partial<RemotePrivacyStateEvent> & {
+          privacy_warning?: string | null;
+        };
+        const devId = typeof p.device_id === "string" ? p.device_id.trim() : "";
+        const nextActive = Boolean(p.privacy_active);
+        const nextMode = normalizeRemotePrivacyMode(p.privacy_mode);
+        const rawWarnInput =
+          (typeof p.warning === "string" && p.warning.trim()) ||
+          (typeof p.privacy_warning === "string" && p.privacy_warning.trim()) ||
+          (typeof p.reason === "string" && p.reason.trim()) ||
+          null;
+        const formattedWarn = formatRemotePrivacyWarning(rawWarnInput, Boolean(p.privacy_lost)) || "";
+        if (devId) {
+          const matchedKeys = new Set<string>([devId]);
+          const lowDevId = devId.toLowerCase();
+          setRemoteDevices((prev) =>
+            prev.map((d) => {
+              if (
+                d.device_id.toLowerCase() === lowDevId ||
+                d.machine_id.toLowerCase() === lowDevId
+              ) {
+                matchedKeys.add(d.device_id);
+                return {
+                  ...d,
+                  privacy_supported: true,
+                  privacy_active: nextActive,
+                  privacy_mode: nextMode,
+                  privacy_warning: formattedWarn || null,
+                };
+              }
+              return d;
+            })
+          );
+          if (formattedWarn) {
+            setRemotePrivacyAlertByDevice((prev) => {
+              const next = { ...prev };
+              for (const key of matchedKeys) {
+                next[key] = formattedWarn;
+              }
+              return next;
+            });
+          } else {
+            setRemotePrivacyAlertByDevice((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const key of matchedKeys) {
+                if (key in next) {
+                  delete next[key];
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+        }
+        if (detectPlatform() === "tauri" && desktopRemoteRunningRef.current) {
+          const activeDev = desktopRemoteActiveSessionRef.current?.deviceId;
+          if (!devId || !activeDev || devId.toLowerCase() === activeDev.toLowerCase()) {
+            void syncDesktopRemotePrivacy({
+              deviceId: devId || activeDev,
+              privacyActive: nextActive,
+              privacyMode: nextMode,
+              privacyWarning: formattedWarn || null,
+            });
+          }
+        }
       } else if (ev.type === "remote_clipboard" && ev.data) {
         const clip = ev.data as { device_id?: string; origin_device_id?: string };
         if (
@@ -3103,7 +3190,16 @@ export function App() {
             // Optimistically clear running badge immediately so stale cross-machine cache never sticks
             setRemoteDevices((prev) =>
               prev.map((d) =>
-                d.device_id === deviceId ? { ...d, apollo_running: false, active_session: null } : d
+                d.device_id === deviceId
+                  ? {
+                      ...d,
+                      apollo_running: false,
+                      active_session: null,
+                      privacy_active: false,
+                      privacy_mode: "none",
+                      privacy_warning: null,
+                    }
+                  : d
               )
             );
             scheduleRemoteReleaseNotice(deviceId, "远端显存已释放", 4500);
@@ -3172,6 +3268,7 @@ export function App() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let unlistenToolbarDisconnect: (() => void) | null = null;
+    let unlistenPrivacyChanged: (() => void) | null = null;
     void getDesktopRemoteRuntimeStatus().then((st) => {
       if (!disposed && st) {
         const running = Boolean(st.running);
@@ -3263,10 +3360,63 @@ export function App() {
         unlistenToolbarDisconnect = fn;
       }
     });
+    void subscribeDesktopRemotePrivacyChanged((payload) => {
+      if (disposed) return;
+      const devId = payload.device_id.trim();
+      if (!devId) return;
+      const nextMode = normalizeRemotePrivacyMode(payload.privacy_mode);
+      const formattedWarn = formatRemotePrivacyWarning(payload.privacy_warning);
+      const matchedKeys = new Set<string>([devId]);
+      const lowDevId = devId.toLowerCase();
+      setRemoteDevices((prev) =>
+        prev.map((d) => {
+          if (
+            d.device_id.toLowerCase() === lowDevId ||
+            d.machine_id.toLowerCase() === lowDevId
+          ) {
+            matchedKeys.add(d.device_id);
+            return {
+              ...d,
+              privacy_supported: true,
+              privacy_active: payload.privacy_active,
+              privacy_mode: nextMode,
+              privacy_warning: formattedWarn,
+            };
+          }
+          return d;
+        })
+      );
+      if (formattedWarn) {
+        setRemotePrivacyAlertByDevice((prev) => {
+          const next = { ...prev };
+          for (const key of matchedKeys) next[key] = formattedWarn;
+          return next;
+        });
+      } else {
+        setRemotePrivacyAlertByDevice((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const key of matchedKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenPrivacyChanged = fn;
+      }
+    });
     return () => {
       disposed = true;
       unlisten?.();
       unlistenToolbarDisconnect?.();
+      unlistenPrivacyChanged?.();
     };
   }, [triggerBackgroundRemoteRelease]);
 
@@ -3651,6 +3801,7 @@ export function App() {
 
         // Do not hard-abort prepareRemoteSession on UI cancel: keep its 25s timeout so a newly created
         // session_id is received and explicitly stopped below without leaving an orphaned host session.
+        const effectivePrivacyPref = resolveEffectivePrivacyPrefMode(prefs.privacy_mode, device);
         const prepared = await client.prepareRemoteSession({
           device_id: device.device_id,
           display_mode: prefs.display_mode,
@@ -3660,8 +3811,45 @@ export function App() {
           bitrate_kbps: bitrateKbps,
           transport: effectiveTransport,
           auto_spawn_relay_tunnel: platform === "tauri" && effectiveTransport === "auto",
+          privacy_mode: effectivePrivacyPref !== "none" ? effectivePrivacyPref : undefined,
         });
         preparedSessionId = prepared.session_id || "";
+        const preparedPrivacyWarn = formatRemotePrivacyWarning(prepared.privacy_warning);
+        if (
+          prepared.privacy_active !== undefined ||
+          prepared.privacy_mode !== undefined ||
+          preparedPrivacyWarn
+        ) {
+          setRemoteDevices((prev) =>
+            prev.map((d) =>
+              d.device_id === device.device_id
+                ? {
+                    ...d,
+                    privacy_active:
+                      prepared.privacy_active !== undefined
+                        ? prepared.privacy_active
+                        : d.privacy_active,
+                    privacy_mode:
+                      prepared.privacy_mode !== undefined ? prepared.privacy_mode : d.privacy_mode,
+                    privacy_warning: preparedPrivacyWarn,
+                  }
+                : d
+            )
+          );
+        }
+        if (preparedPrivacyWarn) {
+          setRemotePrivacyAlertByDevice((prev) => ({
+            ...prev,
+            [device.device_id]: preparedPrivacyWarn,
+          }));
+        } else {
+          setRemotePrivacyAlertByDevice((prev) => {
+            if (!(device.device_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[device.device_id];
+            return next;
+          });
+        }
 
         if (remoteLaunchSeqRef.current !== launchSeq) {
           cleanupOrphanSession(preparedSessionId);
@@ -3814,6 +4002,13 @@ export function App() {
             gateway_token: client.getAuthToken(),
             mirror_prefix: personalizationRef.current.update_mirror_prefix || "",
             theme_mode: resolvedTheme,
+            privacy_supported: Boolean(
+              device.privacy_supported || (device.privacy_modes && device.privacy_modes.length > 0)
+            ),
+            privacy_active: Boolean(prepared.privacy_active ?? device.privacy_active),
+            privacy_mode: prepared.privacy_mode || device.privacy_mode || "none",
+            privacy_warning: preparedPrivacyWarn,
+            recommended_app_name: prepared.recommended_app_name ?? null,
           });
           if (remoteLaunchSeqRef.current !== launchSeq) {
             void stopDesktopRemoteSession();
@@ -3892,6 +4087,12 @@ export function App() {
           relay_sni: relayEp?.sni || "catremote-v1.internal",
           relay_cert_sha256: relayEp?.cert_sha256 || "",
           relay_node_id: relayEp?.node_id || "",
+          privacy_supported: Boolean(
+            device.privacy_supported || (device.privacy_modes && device.privacy_modes.length > 0)
+          ),
+          privacy_active: Boolean(prepared.privacy_active ?? device.privacy_active),
+          privacy_mode: prepared.privacy_mode || device.privacy_mode || "none",
+          recommended_app_name: prepared.recommended_app_name ?? null,
         });
         if (launchRes.ok) {
           launchedSuccessfully = true;
@@ -3933,6 +4134,89 @@ export function App() {
     },
     [mergeNativeRemoteGesturePrefs, resolvedTheme]
   );
+
+  const handleToggleRemotePrivacy = useCallback(
+    async (device: RemoteDeviceCard, enabled: boolean, mode?: RemotePrivacyPrefMode) => {
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) return;
+      const devId = device.device_id;
+      setRemotePrivacyTogglingByDevice((prev) => ({ ...prev, [devId]: true }));
+      setRemoteError(null);
+      try {
+        const effectiveToggleMode = enabled
+          ? resolveEffectivePrivacyPrefMode(mode || "capture_exempt_curtain", device)
+          : "none";
+        const res = await client.toggleRemotePrivacy({
+          device_id: devId,
+          enabled,
+          mode: enabled
+            ? effectiveToggleMode !== "none"
+              ? effectiveToggleMode
+              : "capture_exempt_curtain"
+            : "none",
+        });
+        if (!res.ok) {
+          setRemoteError(res.error || "切换隐私黑屏失败，请确认目标电脑底座在线并已更新");
+          return;
+        }
+        const formattedWarn = formatRemotePrivacyWarning(res.privacy_warning);
+        setRemoteDevices((prev) =>
+          prev.map((d) =>
+            d.device_id === devId
+              ? {
+                  ...d,
+                  privacy_supported: true,
+                  privacy_active: res.privacy_active,
+                  privacy_mode: res.privacy_mode,
+                  privacy_warning: formattedWarn,
+                }
+              : d
+          )
+        );
+        if (formattedWarn) {
+          setRemotePrivacyAlertByDevice((prev) => ({ ...prev, [devId]: formattedWarn }));
+        } else {
+          setRemotePrivacyAlertByDevice((prev) => {
+            if (!(devId in prev)) return prev;
+            const next = { ...prev };
+            delete next[devId];
+            return next;
+          });
+        }
+        const activeDevId = desktopRemoteActiveSessionRef.current?.deviceId;
+        if (
+          detectPlatform() === "tauri" &&
+          desktopRemoteRunningRef.current &&
+          activeDevId &&
+          activeDevId.toLowerCase() === devId.toLowerCase()
+        ) {
+          void syncDesktopRemotePrivacy({
+            deviceId: devId,
+            privacyActive: res.privacy_active,
+            privacyMode: res.privacy_mode,
+            privacyWarning: formattedWarn,
+          });
+        }
+      } finally {
+        setRemotePrivacyTogglingByDevice((prev) => {
+          if (!prev[devId]) return prev;
+          const next = { ...prev };
+          delete next[devId];
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const handleDismissRemotePrivacyAlert = useCallback((deviceId: string) => {
+    setRemotePrivacyAlertByDevice((prev) => {
+      if (!(deviceId in prev)) return prev;
+      const next = { ...prev };
+      delete next[deviceId];
+      return next;
+    });
+  }, []);
 
   const handleStopRemoteSession = useCallback(async (device: RemoteDeviceCard) => {
     const client = clientRef.current;
@@ -5568,10 +5852,14 @@ export function App() {
               desktopRemoteActiveDeviceId={desktopRemoteActiveSession?.deviceId ?? null}
               remoteReleasingByDevice={remoteReleasingByDevice}
               remoteReleaseNoticeByDevice={remoteReleaseNoticeByDevice}
+              remotePrivacyTogglingByDevice={remotePrivacyTogglingByDevice}
+              remotePrivacyAlertByDevice={remotePrivacyAlertByDevice}
               remoteError={remoteError}
               selectedDeviceId={selectedRemoteDeviceId}
               remotePrefs={remotePrefs}
               onChangeRemotePrefs={handleUpdateRemotePrefs}
+              onToggleRemotePrivacy={handleToggleRemotePrivacy}
+              onDismissRemotePrivacyAlert={handleDismissRemotePrivacyAlert}
               onSelectDevice={(nextId) => {
                 setSelectedRemoteDeviceId(nextId);
                 setRemoteError(null);

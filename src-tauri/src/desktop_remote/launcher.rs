@@ -1,7 +1,9 @@
 use super::clipboard_sync::{self, ClipboardSyncConfig};
 use super::runtime::{self, MOONLIGHT_VERSION, MOONLIGHT_ZIP_SHA256};
 use super::tunnel::{RelayTunnelConfig, RelayTunnelHandle};
-use super::window_chrome::{self, RemoteChromeManager, ToolbarSessionSeed};
+use super::window_chrome::{
+    self, DesktopRemoteToolbarState, RemoteChromeManager, ToolbarSessionSeed,
+};
 use super::{
     DesktopRemoteEvent, DesktopRemoteLaunchSpec, DesktopRemoteRuntimeStatus,
     emit_desktop_remote_event,
@@ -50,6 +52,8 @@ struct ActiveRemoteSession {
     device_id: String,
     device_name: String,
     transport: String,
+    gateway_base_url: String,
+    gateway_token: String,
     child_pid: Option<u32>,
     kill_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
@@ -70,6 +74,7 @@ pub struct DesktopRemoteState {
     launch_mutex: Arc<tokio::sync::Mutex<()>>,
     pub(crate) ensure_lock: Arc<tokio::sync::Mutex<()>>,
     current_generation: Arc<AtomicU64>,
+    privacy_seq: Arc<AtomicU64>,
     pub(crate) chrome: Arc<RemoteChromeManager>,
 }
 
@@ -81,6 +86,7 @@ impl Default for DesktopRemoteState {
             launch_mutex: Arc::new(tokio::sync::Mutex::new(())),
             ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
             current_generation: Arc::new(AtomicU64::new(0)),
+            privacy_seq: Arc::new(AtomicU64::new(0)),
             chrome: Arc::new(RemoteChromeManager::default()),
         }
     }
@@ -184,6 +190,168 @@ impl DesktopRemoteState {
             }
         }
         sess.clipboard_notify.notify_one();
+        true
+    }
+
+    /// Toggles remote privacy screen on the active session host via `/api/v1/remote/privacy`,
+    /// atomically updates the floating toolbar capsule, and notifies the main window.
+    pub async fn toggle_privacy<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        enabled: Option<bool>,
+        mode: Option<String>,
+    ) -> Result<DesktopRemoteToolbarState, String> {
+        let active_ctx = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.as_ref().map(|sess| {
+                (
+                    sess.generation,
+                    sess.device_id.clone(),
+                    sess.gateway_base_url.clone(),
+                    sess.gateway_token.clone(),
+                )
+            })
+        };
+        let Some((generation, device_id, gateway_base_url, gateway_token)) = active_ctx else {
+            return Err("当前没有进行中的桌面远控会话，无法切换隐私黑屏".to_string());
+        };
+        if gateway_base_url.trim().is_empty() {
+            return Err("当前远控会话缺少网关地址，无法切换隐私黑屏".to_string());
+        }
+
+        let cur_tb = self.chrome.toolbar_state();
+        let next_enabled = enabled.unwrap_or(!cur_tb.privacy_active);
+        let req_mode = resolve_toggle_privacy_request_mode(
+            next_enabled,
+            mode.as_deref(),
+            &cur_tb.privacy_mode,
+        );
+        let my_seq = self.privacy_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let mut payload = serde_json::json!({
+            "device_id": device_id,
+            "enabled": next_enabled,
+        });
+        if let Some(m) = req_mode {
+            payload["mode"] = serde_json::Value::String(m.to_string());
+        }
+
+        let resp = tokio::time::timeout(
+            GATEWAY_CURL_TIMEOUT,
+            curl_post_gateway_json(
+                &gateway_base_url,
+                "/api/v1/remote/privacy",
+                &gateway_token,
+                &payload,
+            ),
+        )
+        .await
+        .map_err(|_| "切换隐私黑屏超时，请检查网络连接".to_string())??;
+
+        let still_same_session = || {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|sess| sess.generation == generation)
+        };
+
+        if matches!(resp.status, 404 | 405 | 501) && !is_device_not_found_error(&resp.body) {
+            if still_same_session() && self.privacy_seq.load(Ordering::SeqCst) == my_seq {
+                let _ = self
+                    .chrome
+                    .update_privacy_state(app, false, "none", None, Some(false));
+            }
+            return Err("目标电脑底座暂不支持隐私黑屏".to_string());
+        }
+        if !(200..300).contains(&resp.status) {
+            if let Some(detail) = extract_gateway_error_message(&resp.body) {
+                return Err(detail);
+            }
+            return Err(format!("切换隐私黑屏失败（HTTP {}）", resp.status));
+        }
+
+        let parsed = match parse_privacy_toggle_response(&resp.body, req_mode) {
+            Ok(parsed) => parsed,
+            Err(PrivacyToggleParseError::Unsupported(msg)) => {
+                if still_same_session() && self.privacy_seq.load(Ordering::SeqCst) == my_seq {
+                    let _ = self
+                        .chrome
+                        .update_privacy_state(app, false, "none", None, Some(false));
+                }
+                return Err(msg);
+            }
+            Err(PrivacyToggleParseError::Failed(msg)) => return Err(msg),
+        };
+
+        // Guard against race conditions if the session disconnected/switched or a newer WS/toggle won mid-request
+        if !still_same_session() {
+            return Err("远控会话已结束或已切换".to_string());
+        }
+        if self.privacy_seq.load(Ordering::SeqCst) != my_seq {
+            return Ok(self.chrome.toolbar_state());
+        }
+
+        let next_state = self.chrome.update_privacy_state(
+            app,
+            parsed.privacy_active,
+            &parsed.privacy_mode,
+            parsed.privacy_warning.clone(),
+            parsed.privacy_supported,
+        );
+
+        let _ = app.emit(
+            "desktop-remote-privacy-changed",
+            serde_json::json!({
+                "device_id": device_id,
+                "privacy_active": next_state.privacy_active,
+                "privacy_mode": next_state.privacy_mode,
+                "privacy_warning": next_state.privacy_warning,
+            }),
+        );
+
+        Ok(next_state)
+    }
+
+    /// Syncs a privacy state update received via WebSocket/main window into the active floating capsule.
+    pub fn sync_privacy_state<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        device_id: Option<&str>,
+        privacy_active: bool,
+        privacy_mode: &str,
+        privacy_warning: Option<String>,
+    ) -> bool {
+        let matched = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(sess) = guard.as_ref() else {
+                return false;
+            };
+            match device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(target_dev) => sess.device_id.eq_ignore_ascii_case(target_dev),
+                None => true,
+            }
+        };
+        if !matched {
+            return false;
+        }
+        self.privacy_seq.fetch_add(1, Ordering::SeqCst);
+        let supported_hint = if privacy_active { Some(true) } else { None };
+        let _ = self.chrome.update_privacy_state(
+            app,
+            privacy_active,
+            privacy_mode,
+            privacy_warning,
+            supported_hint,
+        );
         true
     }
 
@@ -475,9 +643,33 @@ pub fn parse_moonlight_list_output(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn select_moonlight_app_name(apps: &[String], display_mode: &str) -> String {
+pub fn select_moonlight_app_name(
+    apps: &[String],
+    display_mode: &str,
+    recommended_app_name: Option<&str>,
+    privacy_mode: &str,
+) -> String {
+    let wants_virtual_privacy =
+        normalize_privacy_result_mode(Some(privacy_mode)) == "virtual_exclusive";
+    if let Some(rec) = recommended_app_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(exact) = apps.iter().find(|name| name.eq_ignore_ascii_case(rec)) {
+            return exact.clone();
+        }
+        if rec.to_ascii_lowercase().contains("virtual") || wants_virtual_privacy {
+            if let Some(virtual_app) = apps
+                .iter()
+                .find(|name| name.to_ascii_lowercase().contains("virtual"))
+            {
+                return virtual_app.clone();
+            }
+        }
+        return rec.to_string();
+    }
     let mode = display_mode.trim().to_ascii_lowercase();
-    if mode != "primary" && !mode.is_empty() {
+    if (mode != "primary" && !mode.is_empty()) || wants_virtual_privacy {
         if let Some(virtual_app) = apps
             .iter()
             .find(|name| name.to_ascii_lowercase().contains("virtual"))
@@ -1340,6 +1532,199 @@ async fn curl_post_gateway_json(
     })
 }
 
+pub(crate) fn normalize_privacy_mode_wire(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => "auto",
+        Some("virtual_exclusive") => "virtual_exclusive",
+        Some("capture_exempt_curtain") => "capture_exempt_curtain",
+        _ => "none",
+    }
+}
+
+pub(crate) fn normalize_privacy_result_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("virtual_exclusive") => "virtual_exclusive",
+        Some("capture_exempt_curtain") => "capture_exempt_curtain",
+        _ => "none",
+    }
+}
+
+pub(crate) fn resolve_toggle_privacy_request_mode(
+    next_enabled: bool,
+    requested_mode: Option<&str>,
+    current_mode: &str,
+) -> Option<&'static str> {
+    if !next_enabled {
+        return None;
+    }
+    let req = normalize_privacy_mode_wire(requested_mode);
+    if req != "none" {
+        return Some(req);
+    }
+    let cur = normalize_privacy_mode_wire(Some(current_mode));
+    if cur != "none" {
+        return Some(cur);
+    }
+    Some("capture_exempt_curtain")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedPrivacyToggleResponse {
+    pub privacy_active: bool,
+    pub privacy_mode: String,
+    pub privacy_warning: Option<String>,
+    pub privacy_supported: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrivacyToggleParseError {
+    Unsupported(String),
+    Failed(String),
+}
+
+fn extract_gateway_error_code(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let obj = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+    for candidate in [obj.get("error_code"), v.get("error_code")] {
+        if let Some(s) = candidate
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_gateway_error_message(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let obj = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+    for candidate in [
+        obj.get("error_message"),
+        v.get("error_message"),
+        obj.get("error"),
+        obj.get("message"),
+        v.get("error"),
+        v.get("message"),
+        obj.get("error_code"),
+        v.get("error_code"),
+    ] {
+        if let Some(s) = candidate
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn is_device_not_found_error(body: &str) -> bool {
+    if let Some(code) = extract_gateway_error_code(body) {
+        if code.eq_ignore_ascii_case("DEVICE_NOT_FOUND") {
+            return true;
+        }
+    }
+    if let Some(msg) = extract_gateway_error_message(body) {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("device_not_found") || lower.contains("unknown remote device") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn parse_privacy_toggle_response(
+    body: &str,
+    fallback_mode: Option<&str>,
+) -> Result<ParsedPrivacyToggleResponse, PrivacyToggleParseError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(PrivacyToggleParseError::Failed(
+            "隐私黑屏接口返回空响应".to_string(),
+        ));
+    }
+
+    let v: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|_| PrivacyToggleParseError::Failed("无法解析隐私黑屏响应数据".to_string()))?;
+    let obj = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+
+    let explicit_supported = obj
+        .get("privacy_supported")
+        .or_else(|| v.get("privacy_supported"))
+        .or_else(|| obj.get("supported"))
+        .or_else(|| v.get("supported"))
+        .and_then(serde_json::Value::as_bool);
+
+    // Check explicit unsupported before ok: false so HTTP 200 {"ok":true,"data":{"supported":false}}
+    // is never treated as a valid toggle or allowed to fall through.
+    if explicit_supported == Some(false) {
+        return Err(PrivacyToggleParseError::Unsupported(
+            extract_gateway_error_message(trimmed)
+                .unwrap_or_else(|| "目标电脑底座暂不支持隐私黑屏".to_string()),
+        ));
+    }
+
+    let ok_false = v.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        || obj.get("ok").and_then(serde_json::Value::as_bool) == Some(false);
+    if ok_false {
+        return Err(PrivacyToggleParseError::Failed(
+            extract_gateway_error_message(trimmed)
+                .unwrap_or_else(|| "目标主机未能切换隐私黑屏".to_string()),
+        ));
+    }
+
+    let Some(privacy_active) = obj
+        .get("privacy_active")
+        .or_else(|| v.get("privacy_active"))
+        .and_then(serde_json::Value::as_bool)
+    else {
+        return Err(PrivacyToggleParseError::Failed(
+            "网关未返回有效的隐私黑屏状态".to_string(),
+        ));
+    };
+
+    let raw_mode = obj
+        .get("privacy_mode")
+        .or_else(|| v.get("privacy_mode"))
+        .and_then(serde_json::Value::as_str);
+
+    let privacy_mode = if privacy_active {
+        let parsed_mode = normalize_privacy_result_mode(raw_mode);
+        if parsed_mode != "none" {
+            parsed_mode
+        } else {
+            let fb = normalize_privacy_result_mode(fallback_mode);
+            if fb != "none" {
+                fb
+            } else {
+                "capture_exempt_curtain"
+            }
+        }
+    } else {
+        "none"
+    };
+
+    let privacy_warning = obj
+        .get("privacy_warning")
+        .or_else(|| v.get("privacy_warning"))
+        .or_else(|| obj.get("warning"))
+        .or_else(|| v.get("warning"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    Ok(ParsedPrivacyToggleResponse {
+        privacy_active,
+        privacy_mode: privacy_mode.to_string(),
+        privacy_warning,
+        privacy_supported: Some(explicit_supported.unwrap_or(true)),
+    })
+}
+
 pub(crate) fn parse_gateway_pair_confirmed(body: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
@@ -1920,7 +2305,7 @@ pub async fn launch_desktop_remote<R: Runtime>(
             DesktopRemoteEvent {
                 phase: "tunnel_connecting".to_string(),
                 percent: None,
-                message: Some("正在建立双云 443 TLS 1.3 加密远控隧道...".to_string()),
+                message: Some("正在建立云阵列 443 TLS 1.3 加密远控隧道...".to_string()),
                 device_id: Some(spec.device_id.clone()),
                 session_id: Some(spec.session_id.clone()),
                 transport: Some("relay_443".to_string()),
@@ -2078,7 +2463,12 @@ pub async fn launch_desktop_remote<R: Runtime>(
     if apps.is_empty() {
         apps.push("Desktop".to_string());
     }
-    let app_name = select_moonlight_app_name(&apps, &spec.display_mode);
+    let app_name = select_moonlight_app_name(
+        &apps,
+        &spec.display_mode,
+        spec.recommended_app_name.as_deref(),
+        &spec.privacy_mode,
+    );
 
     // 5. Launch visible Moonlight streaming window (NEVER pass CREATE_NO_WINDOW to stream!)
     emit_desktop_remote_event(
@@ -2153,6 +2543,8 @@ pub async fn launch_desktop_remote<R: Runtime>(
             device_id: spec.device_id.clone(),
             device_name: spec.device_name.clone(),
             transport: effective_transport.clone(),
+            gateway_base_url: spec.gateway_base_url.clone(),
+            gateway_token: spec.gateway_token.clone(),
             child_pid,
             kill_tx: Some(kill_tx),
             done_rx: Some(done_rx),
@@ -2183,6 +2575,7 @@ pub async fn launch_desktop_remote<R: Runtime>(
         normalize_window_mode(&spec.window_mode),
         "fullscreen" | "borderless"
     );
+    state.privacy_seq.fetch_add(1, Ordering::SeqCst);
     state.chrome.start_session(
         app.clone(),
         my_gen,
@@ -2193,6 +2586,10 @@ pub async fn launch_desktop_remote<R: Runtime>(
             transport: effective_transport.clone(),
             theme_mode: spec.theme_mode.clone(),
             initial_fullscreen,
+            privacy_supported: spec.privacy_supported,
+            privacy_active: spec.privacy_active,
+            privacy_mode: spec.privacy_mode.clone(),
+            privacy_warning: spec.privacy_warning.clone(),
         },
     );
 
@@ -2327,6 +2724,11 @@ mod tests {
             gateway_token: "test_token_short".to_string(),
             mirror_prefix: None,
             theme_mode: None,
+            privacy_supported: false,
+            privacy_active: false,
+            privacy_mode: "none".to_string(),
+            privacy_warning: None,
+            recommended_app_name: None,
         }
     }
 
@@ -2541,18 +2943,54 @@ mod tests {
         let apps = parse_moonlight_list_output("Desktop\r\n  Virtual Display \nSteam\n");
         assert_eq!(apps, vec!["Desktop", "Virtual Display", "Steam"]);
 
-        assert_eq!(select_moonlight_app_name(&apps, "primary"), "Desktop");
         assert_eq!(
-            select_moonlight_app_name(&apps, "virtual_20_9"),
-            "Virtual Display"
-        );
-        assert_eq!(
-            select_moonlight_app_name(&apps, "virtual_custom"),
-            "Virtual Display"
-        );
-        assert_eq!(
-            select_moonlight_app_name(&["Desktop".to_string()], "virtual_20_9"),
+            select_moonlight_app_name(&apps, "primary", None, "none"),
             "Desktop"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&apps, "virtual_20_9", None, "none"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&apps, "virtual_custom", None, "none"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&["Desktop".to_string()], "virtual_20_9", None, "none"),
+            "Desktop"
+        );
+
+        // Hardware virtual_exclusive privacy automatically picks Virtual Display even when display_mode is primary
+        assert_eq!(
+            select_moonlight_app_name(&apps, "primary", None, "virtual_exclusive"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&apps, "primary", None, "capture_exempt_curtain"),
+            "Desktop"
+        );
+
+        // Explicit recommended_app_name matches case-insensitively first, then falls back to virtual or direct name
+        assert_eq!(
+            select_moonlight_app_name(&apps, "primary", Some("virtual display"), "none"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&apps, "primary", Some("Virtual Screen"), "virtual_exclusive"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(
+                &["Desktop".to_string()],
+                "primary",
+                Some("Virtual Display"),
+                "virtual_exclusive"
+            ),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&[], "primary", Some("Virtual Display"), "none"),
+            "Virtual Display"
         );
 
         assert_eq!(format_moonlight_target("127.0.0.2", 47989), "127.0.0.2");
@@ -2584,6 +3022,8 @@ mod tests {
                 device_id: "dev-win-01".to_string(),
                 device_name: "Studio PC".to_string(),
                 transport: "lan".to_string(),
+                gateway_base_url: "https://gateway.example.com".to_string(),
+                gateway_token: "test_token_short".to_string(),
                 child_pid: None,
                 kill_tx: None,
                 done_rx: None,
@@ -2697,5 +3137,169 @@ mod tests {
             build_stream_exited_message(None, b"   \x00\x1b[0m  \n"),
             "远控桌面会话已结束"
         );
+    }
+
+    #[test]
+    fn privacy_mode_normalization_and_toggle_response_parsing() {
+        assert_eq!(normalize_privacy_mode_wire(Some("auto")), "auto");
+        assert_eq!(
+            normalize_privacy_mode_wire(Some("VIRTUAL_EXCLUSIVE")),
+            "virtual_exclusive"
+        );
+        assert_eq!(
+            normalize_privacy_mode_wire(Some(" capture_exempt_curtain ")),
+            "capture_exempt_curtain"
+        );
+        assert_eq!(normalize_privacy_mode_wire(Some("none")), "none");
+        assert_eq!(normalize_privacy_mode_wire(Some("invalid")), "none");
+        assert_eq!(normalize_privacy_mode_wire(None), "none");
+
+        // Request mode resolution for toggle_privacy
+        assert_eq!(
+            resolve_toggle_privacy_request_mode(false, Some("capture_exempt_curtain"), "virtual_exclusive"),
+            None
+        );
+        assert_eq!(
+            resolve_toggle_privacy_request_mode(true, Some("auto"), "none"),
+            Some("auto")
+        );
+        assert_eq!(
+            resolve_toggle_privacy_request_mode(true, Some("none"), "virtual_exclusive"),
+            Some("virtual_exclusive")
+        );
+        assert_eq!(
+            resolve_toggle_privacy_request_mode(true, None, "none"),
+            Some("capture_exempt_curtain")
+        );
+
+        // Wrapped gateway `data` envelope
+        let wrapped = parse_privacy_toggle_response(
+            r#"{"ok":true,"data":{"privacy_active":true,"privacy_mode":"capture_exempt_curtain","privacy_warning":null,"supported":true}}"#,
+            Some("capture_exempt_curtain"),
+        )
+        .expect("wrapped privacy response must parse");
+        assert_eq!(
+            wrapped,
+            ParsedPrivacyToggleResponse {
+                privacy_active: true,
+                privacy_mode: "capture_exempt_curtain".to_string(),
+                privacy_warning: None,
+                privacy_supported: Some(true),
+            }
+        );
+
+        // Top-level object with warning & alias `warning`
+        let top_level = parse_privacy_toggle_response(
+            r#"{"privacy_active":true,"privacy_mode":"virtual_exclusive","privacy_warning":"  物理屏幕未完全关闭  "}"#,
+            Some("auto"),
+        )
+        .expect("top-level privacy response must parse");
+        assert!(top_level.privacy_active);
+        assert_eq!(top_level.privacy_mode, "virtual_exclusive");
+        assert_eq!(
+            top_level.privacy_warning.as_deref(),
+            Some("物理屏幕未完全关闭")
+        );
+        assert_eq!(top_level.privacy_supported, Some(true));
+
+        let alias_warn = parse_privacy_toggle_response(
+            r#"{"ok":true,"data":{"privacy_active":true,"privacy_mode":"capture_exempt_curtain","warning":"physical_display_active"}}"#,
+            Some("capture_exempt_curtain"),
+        )
+        .expect("alias warning field must parse");
+        assert_eq!(
+            alias_warn.privacy_warning.as_deref(),
+            Some("physical_display_active")
+        );
+
+        // Disabling resets mode to "none"
+        let disabled = parse_privacy_toggle_response(
+            r#"{"ok":true,"data":{"privacy_active":false,"privacy_mode":"capture_exempt_curtain"}}"#,
+            None,
+        )
+        .expect("disabled privacy response must parse");
+        assert!(!disabled.privacy_active);
+        assert_eq!(disabled.privacy_mode, "none");
+        assert_eq!(disabled.privacy_warning, None);
+
+        // HTTP 200 with ok:true and supported:false must fail as Unsupported (never false-green)
+        let err_200_unsupported = parse_privacy_toggle_response(
+            r#"{"ok":true,"data":{"supported":false}}"#,
+            Some("capture_exempt_curtain"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_200_unsupported,
+            PrivacyToggleParseError::Unsupported(ref m) if m.contains("暂不支持隐私黑屏")
+        ));
+
+        // Empty 200 body must return Err instead of optimistic privacy_active = true
+        let err_empty = parse_privacy_toggle_response("   ", Some("capture_exempt_curtain"))
+            .unwrap_err();
+        assert_eq!(
+            err_empty,
+            PrivacyToggleParseError::Failed("隐私黑屏接口返回空响应".to_string())
+        );
+
+        // Missing boolean privacy_active must return Err instead of optimistic fallback
+        let err_missing_active = parse_privacy_toggle_response(
+            r#"{"ok":true,"data":{"privacy_mode":"capture_exempt_curtain"}}"#,
+            Some("capture_exempt_curtain"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing_active,
+            PrivacyToggleParseError::Failed("网关未返回有效的隐私黑屏状态".to_string())
+        );
+
+        // ok: false surfaces explicit error_message / error / error_code or unsupported message
+        let err_unsupported = parse_privacy_toggle_response(
+            r#"{"ok":false,"supported":false}"#,
+            Some("capture_exempt_curtain"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_unsupported,
+            PrivacyToggleParseError::Unsupported(ref m) if m.contains("暂不支持隐私黑屏")
+        ));
+
+        let err_error_message = parse_privacy_toggle_response(
+            r#"{"ok":false,"error_code":"PRIVACY_LOCKED","error_message":"目标桌面已锁屏，无法创建隐私幕布","error":"generic"}"#,
+            Some("capture_exempt_curtain"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_error_message,
+            PrivacyToggleParseError::Failed("目标桌面已锁屏，无法创建隐私幕布".to_string())
+        );
+
+        let err_code_fallback = parse_privacy_toggle_response(
+            r#"{"ok":false,"error_code":"SUDOVDA_REQUIRED"}"#,
+            Some("virtual_exclusive"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_code_fallback,
+            PrivacyToggleParseError::Failed("SUDOVDA_REQUIRED".to_string())
+        );
+
+        assert_eq!(
+            extract_gateway_error_message(
+                r#"{"data":{"error_message":"子对象优先"},"error_message":"顶层次之"}"#
+            )
+            .as_deref(),
+            Some("子对象优先")
+        );
+        assert!(is_device_not_found_error(
+            r#"{"ok":false,"error_code":"DEVICE_NOT_FOUND","error_message":"Unknown remote device"}"#
+        ));
+        assert!(!is_device_not_found_error(r#"{"error":"Not Found"}"#));
+        assert!(!is_device_not_found_error(""));
+
+        assert!(parse_privacy_toggle_response("not-json", None).is_err());
+
+        let state = DesktopRemoteState::default();
+        assert_eq!(state.privacy_seq.load(Ordering::SeqCst), 0);
+        assert_eq!(state.privacy_seq.fetch_add(1, Ordering::SeqCst) + 1, 1);
     }
 }

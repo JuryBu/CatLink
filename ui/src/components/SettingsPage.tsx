@@ -265,7 +265,7 @@ function summarizeEndpointCompact(ep: RelayEndpointConfig): {
   const hasPin = Boolean((ep.cert_sha256 || "").trim());
   if (isCloud) {
     return {
-      badge: "双云 443",
+      badge: "云端 443",
       badgeColor: "#8b5cf6",
       badgeBg: "rgba(139, 92, 246, 0.14)",
       title: ep.label || (ep.node_id ? `云节点 ${ep.node_id}` : "云中继节点"),
@@ -508,7 +508,7 @@ export function SettingsPage({
               });
               const lanCount = parsed.endpoints.filter((e) => e.mode !== "cloud_rpc" && !e.node_id).length;
               const cloudCount = parsed.endpoints.length - lanCount;
-              summaryText = `已自动封装 ${lanCount} 条局域网直连 + ${cloudCount} 条双云 443 加密通道`;
+              summaryText = `已自动封装 ${lanCount} 条局域网直连 + ${cloudCount} 条云阵列 443 加密通道`;
             } catch {
               compactVal = rawStr;
             }
@@ -517,9 +517,9 @@ export function SettingsPage({
               const parsed = parseCatLinkPairingInput(compactVal);
               const lanCount = parsed.endpoints.filter((e) => e.mode !== "cloud_rpc" && !e.node_id).length;
               const cloudCount = parsed.endpoints.length - lanCount;
-              summaryText = `已自动封装 ${lanCount} 条局域网直连 + ${cloudCount} 条双云 443 加密通道`;
+              summaryText = `已自动封装 ${lanCount} 条局域网直连 + ${cloudCount} 条云阵列 443 加密通道`;
             } catch {
-              summaryText = "包含局域网直连、双云 443 指纹与访问令牌";
+              summaryText = "包含局域网直连、云阵列 443 指纹与访问令牌";
             }
           }
           setPairingText(compactVal);
@@ -1065,7 +1065,7 @@ export function SettingsPage({
                             打开手机猫猫连线 → 扫一扫即连
                           </div>
                           <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                            {pairingSummary || "内置本机局域网加密直连 + 双云 443 证书指纹与访问令牌，手机切换 Wi-Fi 与 5G 自动无感续联。"}
+                            {pairingSummary || "内置本机局域网加密直连 + 云阵列 443 证书指纹与访问令牌，手机切换 Wi-Fi 与 5G 自动无感续联。"}
                           </p>
                           <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap pt-0.5">
                             <button
@@ -1236,7 +1236,7 @@ export function SettingsPage({
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-[13.5px] font-semibold">
-                        {isAndroidUnpaired ? "高级：手动填写节点与令牌" : "网关与双云 443 端点列表"}
+                        {isAndroidUnpaired ? "高级：手动填写节点与令牌" : "网关与云阵列 443 端点列表"}
                       </span>
                       <span
                         className="px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums shrink-0"

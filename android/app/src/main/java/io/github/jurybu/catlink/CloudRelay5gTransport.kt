@@ -65,7 +65,7 @@ data class DownloadedFileResult(
 }
 
 /**
- * Native 5G / off-LAN dual-cloud TCP 443 encrypted transport (CRLY\x01 + ChaCha20-Poly1305 + catlink_rpc + 0x20..0x25 bundles).
+ * Native 5G / off-LAN cloud-array TCP 443 encrypted transport (CRLY\x01 + ChaCha20-Poly1305 + catlink_rpc + 0x20..0x25 bundles).
  * Shares one low-power TLS connection for RPC requests, real-time P_owner push notifications,
  * and streaming CBIN-V1 binary attachment upload/download up to 64 MiB.
  */
@@ -128,6 +128,13 @@ class CloudRelay5gTransport(
         }
     }
 
+    internal data class DevicePrivacySnapshot(
+        val privacyActive: Boolean,
+        val privacyMode: String,
+        val privacyWarning: String?,
+        val updatedAtMs: Long,
+    )
+
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
     private val reconnectRequested = AtomicBoolean(false)
@@ -139,6 +146,7 @@ class CloudRelay5gTransport(
     private val pendingDownloads = ConcurrentHashMap<String, BundleDownloadSession>()
     private val activeUploadChunkAborts = ConcurrentHashMap<String, AtomicReference<Throwable?>>()
     private val endpointNodeIds = ConcurrentHashMap<String, String>()
+    private val devicePrivacySnapshots = ConcurrentHashMap<String, DevicePrivacySnapshot>()
     private val bundleTransferSemaphore = Semaphore(MAX_CONCURRENT_BUNDLE_TRANSFERS, true)
     private val pingSeq = AtomicLong(0)
     private val lastPongAtMs = AtomicLong(0L)
@@ -340,6 +348,7 @@ class CloudRelay5gTransport(
         }
         closeActiveSocket("stop")
         failAllInflight(IllegalStateException("5G cloud transport closed"))
+        devicePrivacySnapshots.clear()
         ioThreadRef.get()?.interrupt()
         pingExecutor.shutdownNow()
         ioExecutor.shutdownNow()
@@ -379,7 +388,7 @@ class CloudRelay5gTransport(
         timeoutMs: Long = 15_000L,
     ): RpcHttpResponse {
         if (!connected.get()) {
-            throw IllegalStateException("双云 443 加密通道尚未就绪")
+            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
         val nowMs = System.currentTimeMillis()
         val reqId = "rpc_${nowMs}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
@@ -486,7 +495,7 @@ class CloudRelay5gTransport(
         tempDir: File,
     ): RpcHttpResponse {
         if (!connected.get()) {
-            throw IllegalStateException("双云 443 加密通道尚未就绪")
+            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
         if (contentLength <= 0L) {
             throw IllegalArgumentException("上传文件不能为空")
@@ -530,7 +539,7 @@ class CloudRelay5gTransport(
 
             val targetNodeId = currentNodeId
             if (!connected.get() || targetNodeId.isBlank()) {
-                throw IllegalStateException("双云 443 通道在加密期间已断开，请重试")
+                throw IllegalStateException("云阵列 443 通道在加密期间已断开，请重试")
             }
 
             // 2. Send 0x20 BUNDLE_UPLOAD_INIT and await cloud readiness
@@ -672,7 +681,7 @@ class CloudRelay5gTransport(
         tempDir: File,
     ): DownloadedFileResult {
         if (!connected.get()) {
-            throw IllegalStateException("双云 443 加密通道尚未就绪")
+            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
         val targetNodeId = currentNodeId
         val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
@@ -1430,7 +1439,7 @@ class CloudRelay5gTransport(
 
                     if (forced) {
                         backoffMs = INITIAL_BACKOFF_MS
-                        onConnectionState(false, "网络切换，正在重连双云...")
+                        onConnectionState(false, "网络切换，正在重连云阵列...")
                         try {
                             Thread.sleep(150L)
                         } catch (_: InterruptedException) {
@@ -1443,7 +1452,7 @@ class CloudRelay5gTransport(
                     if (endpoints.size > 1) {
                         advanceEndpointCursor()
                     }
-                    onConnectionState(false, "双云切换重连中 (${t.message ?: "网络波动"})")
+                    onConnectionState(false, "云阵列切换重连中 (${t.message ?: "网络波动"})")
                     try {
                         Thread.sleep(backoffMs)
                     } catch (_: InterruptedException) {
@@ -1767,6 +1776,25 @@ class CloudRelay5gTransport(
                         return
                     }
 
+                    if (op == "catlink_remote_privacy_state") {
+                        handleRemotePrivacyStateFrame(
+                            fromPeer = fromPeer,
+                            targetEntity = targetEntity,
+                            createdAtMs = createdAt,
+                            payloadObj = payloadObj,
+                        )
+                        return
+                    }
+
+                    if (op == "catlink_device_presence") {
+                        handleDevicePresenceFrame(
+                            fromPeer = fromPeer,
+                            targetEntity = targetEntity,
+                            payloadObj = payloadObj,
+                        )
+                        return
+                    }
+
                     if (originKind == "system_control") {
                         return
                     }
@@ -1805,6 +1833,336 @@ class CloudRelay5gTransport(
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    internal fun handleRemotePrivacyStateFrame(
+        fromPeer: String,
+        targetEntity: String,
+        createdAtMs: Long,
+        payloadObj: JSONObject,
+    ): Boolean {
+        if (fromPeer.isBlank() || fromPeer == peerId) return false
+        if (targetEntity.isNotBlank() && targetEntity != ownerEntity) return false
+        val meta = payloadObj.optJSONObject("meta") ?: return false
+        val bodyStr = payloadObj.optString("body", "")
+        val bodyObj = if (bodyStr.trimStart().startsWith("{")) {
+            try {
+                JSONObject(bodyStr)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        val devId = optNonNullString(meta, "device_id")
+            ?: optNonNullString(bodyObj, "device_id")
+            ?: return false
+        val privacyActive = optBooleanCompat(meta, "privacy_active")
+            ?: optBooleanCompat(bodyObj, "privacy_active")
+            ?: false
+        val rawMode = optNonNullString(meta, "privacy_mode")
+            ?: optNonNullString(bodyObj, "privacy_mode")
+            ?: "none"
+        val effectiveMode = if (privacyActive) rawMode else "none"
+        val privacyLost = optBooleanCompat(meta, "privacy_lost")
+            ?: optBooleanCompat(bodyObj, "privacy_lost")
+            ?: false
+        val reason = optNonNullString(meta, "reason")
+            ?: optNonNullString(bodyObj, "reason")
+        val privacyWarning = optNonNullString(meta, "privacy_warning")
+            ?: optNonNullString(meta, "warning")
+            ?: optNonNullString(bodyObj, "privacy_warning")
+            ?: optNonNullString(bodyObj, "warning")
+        val ts = optPositiveLong(meta, "ts")
+            ?: optPositiveLong(meta, "updated_at_ms")
+            ?: optPositiveLong(bodyObj, "ts")
+            ?: optPositiveLong(bodyObj, "updated_at_ms")
+            ?: createdAtMs
+
+        if (!verifyRemotePrivacyStateProof(
+                meta = meta,
+                bodyStr = bodyStr,
+                devId = devId,
+                privacyActive = privacyActive,
+                rawMode = rawMode,
+                privacyLost = privacyLost,
+                reason = reason,
+                privacyWarning = privacyWarning,
+                ts = ts,
+            )
+        ) {
+            return false
+        }
+
+        val cacheKey = devId.lowercase(Locale.ROOT)
+        val prev = devicePrivacySnapshots[cacheKey]
+        if (prev != null && ts > 0L && ts < prev.updatedAtMs) {
+            return false
+        }
+        putDevicePrivacySnapshot(
+            cacheKey = cacheKey,
+            snapshot = DevicePrivacySnapshot(
+                privacyActive = privacyActive,
+                privacyMode = effectiveMode,
+                privacyWarning = privacyWarning ?: if (privacyLost) reason else null,
+                updatedAtMs = if (ts > 0L) ts else System.currentTimeMillis(),
+            ),
+        )
+
+        val eventData = JSONObject()
+            .put("device_id", devId)
+            .put("privacy_active", privacyActive)
+            .put("privacy_mode", effectiveMode)
+            .put("privacy_lost", privacyLost)
+            .put("reason", reason ?: JSONObject.NULL)
+            .put("privacy_warning", privacyWarning ?: JSONObject.NULL)
+            .put("ts", if (ts > 0L) ts else createdAtMs)
+        onRealtimeEvent(
+            JSONObject()
+                .put("type", "remote_privacy_state")
+                .put("data", eventData)
+                .toString()
+        )
+        return true
+    }
+
+    internal fun handleDevicePresenceFrame(
+        fromPeer: String,
+        targetEntity: String,
+        payloadObj: JSONObject,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (fromPeer.isBlank() || fromPeer == peerId) return false
+        if (targetEntity.isNotBlank() && targetEntity != ownerEntity) return false
+        val bodyStr = payloadObj.optString("body", "")
+        if (bodyStr.isEmpty()) return false
+        val bodyBytes = bodyStr.toByteArray(Charsets.UTF_8)
+        if (bodyBytes.size > MAX_DEVICE_PRESENCE_BYTES) return false
+
+        val meta = payloadObj.optJSONObject("meta") ?: return false
+        val metaDevId = optNonNullString(meta, "device_id") ?: return false
+        val updatedAtMs = optPositiveLong(meta, "updated_at_ms") ?: return false
+        if (kotlin.math.abs(nowMs - updatedAtMs) > DEVICE_PRESENCE_TIMESTAMP_WINDOW_MS) return false
+
+        val bodySha = CatLinkRelayCrypto.sha256Hex(bodyBytes)
+        val declaredSha = optNonNullString(meta, "payload_sha256") ?: return false
+        if (!CatLinkRelayCrypto.constantTimeHexEquals(declaredSha, bodySha)) return false
+
+        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+            authToken = authToken,
+            op = "catlink_device_presence",
+            entityId = metaDevId,
+            versionToken = updatedAtMs.toString(),
+            payloadFields = mapOf("payload_sha256" to bodySha),
+        )
+        val proofProvided = optNonNullString(meta, "sync_proof_v2")
+            ?: optNonNullString(meta, "sync_proof")
+            ?: return false
+        if (!CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)) return false
+
+        val presenceObj = try {
+            JSONObject(bodyStr)
+        } catch (_: Exception) {
+            return false
+        }
+        val hasPrivacyFields = presenceObj.has("privacy_active") ||
+            presenceObj.has("privacy_mode") ||
+            presenceObj.has("privacy_warning")
+        if (!hasPrivacyFields) return false
+
+        val devId = optNonNullString(presenceObj, "device_id") ?: metaDevId
+        val nextActive = optBooleanCompat(presenceObj, "privacy_active") ?: false
+        val rawMode = optNonNullString(presenceObj, "privacy_mode") ?: "none"
+        val nextMode = if (nextActive) rawMode else "none"
+        val nextWarning = optNonNullString(presenceObj, "privacy_warning")
+            ?: optNonNullString(presenceObj, "warning")
+        val presenceTs = optPositiveLong(presenceObj, "updated_at_ms") ?: updatedAtMs
+
+        val cacheKey = devId.lowercase(Locale.ROOT)
+        val prev = devicePrivacySnapshots[cacheKey]
+        if (prev != null && presenceTs < prev.updatedAtMs) {
+            return false
+        }
+        val nextSnap = DevicePrivacySnapshot(
+            privacyActive = nextActive,
+            privacyMode = nextMode,
+            privacyWarning = nextWarning,
+            updatedAtMs = presenceTs,
+        )
+        putDevicePrivacySnapshot(cacheKey, nextSnap)
+
+        val shouldEmit = if (prev == null) {
+            nextActive || !nextWarning.isNullOrBlank()
+        } else {
+            prev.privacyActive != nextActive ||
+                !prev.privacyMode.equals(nextMode, ignoreCase = true) ||
+                prev.privacyWarning != nextWarning
+        }
+        if (!shouldEmit) return false
+
+        val privacyLost = !nextWarning.isNullOrBlank()
+        val eventData = JSONObject()
+            .put("device_id", devId)
+            .put("privacy_active", nextActive)
+            .put("privacy_mode", nextMode)
+            .put("privacy_lost", privacyLost)
+            .put("reason", nextWarning ?: JSONObject.NULL)
+            .put("privacy_warning", nextWarning ?: JSONObject.NULL)
+            .put("ts", presenceTs)
+        onRealtimeEvent(
+            JSONObject()
+                .put("type", "remote_privacy_state")
+                .put("data", eventData)
+                .toString()
+        )
+        return true
+    }
+
+    private fun verifyRemotePrivacyStateProof(
+        meta: JSONObject,
+        bodyStr: String,
+        devId: String,
+        privacyActive: Boolean,
+        rawMode: String,
+        privacyLost: Boolean,
+        reason: String?,
+        privacyWarning: String?,
+        ts: Long,
+    ): Boolean {
+        val op = "catlink_remote_privacy_state"
+        val proofV2 = optNonNullString(meta, "sync_proof_v2")
+        val legacyProof = optNonNullString(meta, "sync_proof")
+        val proofProvided = proofV2 ?: legacyProof ?: return false
+
+        val versionTokens = LinkedHashSet<String>()
+        optNonNullLong(meta, "seq")?.takeIf { it >= 0L }?.let { versionTokens.add(it.toString()) }
+        optPositiveLong(meta, "updated_at_ms")?.let { versionTokens.add(it.toString()) }
+        optPositiveLong(meta, "ts")?.let { versionTokens.add(it.toString()) }
+        if (ts > 0L) versionTokens.add(ts.toString())
+        if (versionTokens.isEmpty()) return false
+
+        val declaredSha = optNonNullString(meta, "payload_sha256")
+        if (declaredSha != null && bodyStr.isNotEmpty()) {
+            val actualSha = CatLinkRelayCrypto.sha256Hex(bodyStr.toByteArray(Charsets.UTF_8))
+            if (CatLinkRelayCrypto.constantTimeHexEquals(declaredSha, actualSha)) {
+                val shaFields = mapOf("payload_sha256" to actualSha)
+                for (vt in versionTokens) {
+                    val expected = CatLinkRelayCrypto.computeSyncProofV2(authToken, op, devId, vt, shaFields)
+                    if (CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expected)) return true
+                }
+            }
+        }
+
+        val candidatePayloads = ArrayList<Map<String, Any?>>(6)
+        candidatePayloads.add(
+            mapOf(
+                "privacy_active" to privacyActive,
+                "privacy_mode" to rawMode,
+                "privacy_lost" to privacyLost,
+                "reason" to (reason ?: ""),
+                "privacy_warning" to (privacyWarning ?: ""),
+                "ts" to ts,
+            )
+        )
+        candidatePayloads.add(
+            mapOf(
+                "privacy_active" to privacyActive,
+                "privacy_mode" to rawMode,
+                "privacy_lost" to privacyLost,
+                "reason" to (reason ?: ""),
+                "privacy_warning" to (privacyWarning ?: ""),
+            )
+        )
+        candidatePayloads.add(
+            mapOf(
+                "privacy_active" to privacyActive,
+                "privacy_mode" to rawMode,
+                "privacy_lost" to privacyLost,
+                "reason" to (reason ?: ""),
+                "updated_at_ms" to (optPositiveLong(meta, "updated_at_ms") ?: ts),
+            )
+        )
+        candidatePayloads.add(
+            mapOf(
+                "privacy_active" to privacyActive,
+                "privacy_mode" to rawMode,
+                "privacy_lost" to privacyLost,
+                "reason" to (reason ?: ""),
+            )
+        )
+
+        val dynamicMetaWithVer = LinkedHashMap<String, Any?>()
+        val dynamicMetaWithoutVer = LinkedHashMap<String, Any?>()
+        val keys = meta.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k == "sync_proof" || k == "sync_proof_v2" || k == "device_id") continue
+            val v = meta.opt(k)
+            val normVal = if (v == JSONObject.NULL) null else v
+            dynamicMetaWithVer[k] = normVal
+            if (k != "ts" && k != "updated_at_ms" && k != "seq") {
+                dynamicMetaWithoutVer[k] = normVal
+            }
+        }
+        if (dynamicMetaWithVer.isNotEmpty()) candidatePayloads.add(dynamicMetaWithVer)
+        if (dynamicMetaWithoutVer.isNotEmpty()) candidatePayloads.add(dynamicMetaWithoutVer)
+
+        for (vt in versionTokens) {
+            for (fields in candidatePayloads) {
+                val expected = CatLinkRelayCrypto.computeSyncProofV2(authToken, op, devId, vt, fields)
+                if (CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expected)) return true
+            }
+            if (proofV2 == null && legacyProof != null) {
+                val expectedV1 = CatLinkRelayCrypto.computeSyncProof(authToken, op, devId, vt)
+                if (CatLinkRelayCrypto.constantTimeHexEquals(legacyProof, expectedV1)) return true
+            }
+        }
+        return false
+    }
+
+    private fun putDevicePrivacySnapshot(cacheKey: String, snapshot: DevicePrivacySnapshot) {
+        if (!devicePrivacySnapshots.containsKey(cacheKey) &&
+            devicePrivacySnapshots.size >= MAX_DEVICE_PRIVACY_CACHE_SIZE
+        ) {
+            val oldestKey = devicePrivacySnapshots.entries
+                .minByOrNull { it.value.updatedAtMs }
+                ?.key
+            if (oldestKey != null) {
+                devicePrivacySnapshots.remove(oldestKey)
+            }
+        }
+        devicePrivacySnapshots[cacheKey] = snapshot
+    }
+
+    private fun optNonNullString(obj: JSONObject?, key: String): String? {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null
+        return obj.optString(key, "").trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun optNonNullLong(obj: JSONObject?, key: String): Long? {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null
+        return when (val v = obj.opt(key)) {
+            is Number -> v.toLong()
+            is String -> v.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+    private fun optPositiveLong(obj: JSONObject?, key: String): Long? =
+        optNonNullLong(obj, key)?.takeIf { it > 0L }
+
+    private fun optBooleanCompat(obj: JSONObject?, key: String): Boolean? {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null
+        return when (val v = obj.opt(key)) {
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            is String -> when (v.trim().lowercase(Locale.ROOT)) {
+                "true", "1", "yes" -> true
+                "false", "0", "no" -> false
+                else -> null
+            }
+            else -> null
         }
     }
 
@@ -1918,6 +2276,9 @@ class CloudRelay5gTransport(
         private const val DOWNLOAD_QUEUE_ENQUEUE_TIMEOUT_MS = 15_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
         private const val INITIAL_BACKOFF_MS = 1000L
+        private const val MAX_DEVICE_PRIVACY_CACHE_SIZE = 128
+        private const val MAX_DEVICE_PRESENCE_BYTES = 32 * 1024
+        private const val DEVICE_PRESENCE_TIMESTAMP_WINDOW_MS = 5L * 60L * 1000L
 
         private const val FRAME_SERVER_HELLO = 0x01
         private const val FRAME_CLIENT_AUTH = 0x02

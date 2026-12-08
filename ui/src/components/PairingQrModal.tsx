@@ -125,7 +125,7 @@ export function PairingQrSvg({
 export function PairingQrModal({
   value,
   title = "扫码一键配对",
-  subtitle = "手机扫一扫即可同步连接凭证与双云节点",
+  subtitle = "手机扫一扫即可同步连接凭证与云阵列节点",
   endpointSummary,
   expiresHint,
   onClose,

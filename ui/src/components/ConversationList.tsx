@@ -48,6 +48,7 @@ import {
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
   isGenericOrRawTitle,
+  normalizeMachineIdKey,
   parseEntityCoordinates,
   shouldShowInMainMessages,
 } from "../utils/entityHelpers";
@@ -110,14 +111,6 @@ function isTransferEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind">): 
 
 function isInboxEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind">): boolean {
   return entity.kind === "inbox" || entity.entity_id === INBOX_ENTITY_ID;
-}
-
-function normalizeMachineKey(machineId?: string): string {
-  if (!machineId) return "";
-  const low = machineId.toLowerCase();
-  if (low === "development" || low.includes("dev")) return "development";
-  if (low === "training" || low.includes("train")) return "training";
-  return machineId;
 }
 
 function getReadableEntityTitle(
@@ -331,12 +324,17 @@ export function ConversationList({
   }, [menuState]);
 
   const machineOptions = useMemo(() => {
-    const base = new Set<string>(["development", "training"]);
+    const set = new Set<string>();
     for (const e of entities) {
-      const k = normalizeMachineKey(e.machine_id);
-      if (k) base.add(k);
+      const k = normalizeMachineIdKey(e.machine_id);
+      if (k) set.add(k);
     }
-    return ["all", ...Array.from(base)];
+    const machineOrder = (m: string) =>
+      m === "development" ? 0 : m === "training" ? 1 : 2;
+    const sorted = Array.from(set).sort(
+      (a, b) => machineOrder(a) - machineOrder(b) || a.localeCompare(b, "zh-CN")
+    );
+    return ["all", ...sorted];
   }, [entities]);
 
   const workspaceOptions = useMemo(() => {
@@ -348,23 +346,44 @@ export function ConversationList({
     return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
   }, [entities]);
 
+  const effectiveMachineFilter = machineOptions.includes(machineFilter) ? machineFilter : "all";
+  const effectiveWorkspaceFilter =
+    workspaceFilter === "all" || workspaceOptions.includes(workspaceFilter)
+      ? workspaceFilter
+      : "all";
+
+  useEffect(() => {
+    if (machineFilter !== "all" && !machineOptions.includes(machineFilter)) {
+      setMachineFilter("all");
+    }
+  }, [machineFilter, machineOptions]);
+
+  useEffect(() => {
+    if (workspaceFilter !== "all" && !workspaceOptions.includes(workspaceFilter)) {
+      setWorkspaceFilter("all");
+    }
+  }, [workspaceFilter, workspaceOptions]);
+
   const activeDimFilterCount =
-    (machineFilter !== "all" ? 1 : 0) +
+    (effectiveMachineFilter !== "all" ? 1 : 0) +
     (hostFilter !== "all" ? 1 : 0) +
-    (workspaceFilter !== "all" ? 1 : 0);
+    (effectiveWorkspaceFilter !== "all" ? 1 : 0);
 
   const matchesSearchAndDims = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (e: DirectoryEntity) => {
-      if (machineFilter !== "all" && normalizeMachineKey(e.machine_id) !== machineFilter) {
+      if (
+        effectiveMachineFilter !== "all" &&
+        normalizeMachineIdKey(e.machine_id) !== effectiveMachineFilter
+      ) {
         return false;
       }
       if (hostFilter !== "all" && formatHostName(e.host) !== hostFilter) {
         return false;
       }
-      if (workspaceFilter !== "all") {
+      if (effectiveWorkspaceFilter !== "all") {
         const ws = (e.workspace || e.group || "").trim();
-        if (ws !== workspaceFilter) return false;
+        if (ws !== effectiveWorkspaceFilter) return false;
       }
       if (!q) return true;
       const readable = getReadableEntityTitle(e, personalization).title.toLowerCase();
@@ -406,9 +425,9 @@ export function ConversationList({
     };
   }, [
     query,
-    machineFilter,
+    effectiveMachineFilter,
     hostFilter,
-    workspaceFilter,
+    effectiveWorkspaceFilter,
     personalization,
     draftByEntity,
     pendingUploadsByEntity,
@@ -845,7 +864,7 @@ export function ConversationList({
               </button>
 
               {machineOptions.map((m) => {
-                const active = machineFilter === m;
+                const active = effectiveMachineFilter === m;
                 const label = m === "all" ? "全机" : formatMachineName(m);
                 return (
                   <button
@@ -876,15 +895,15 @@ export function ConversationList({
                 </button>
               )}
 
-              {workspaceFilter !== "all" && !filtersExpanded && (
+              {effectiveWorkspaceFilter !== "all" && !filtersExpanded && (
                 <button
                   type="button"
                   onClick={() => setWorkspaceFilter("all")}
-                  title={`取消工作区筛选：${workspaceFilter}`}
+                  title={`取消工作区筛选：${effectiveWorkspaceFilter}`}
                   className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium max-w-[96px] cursor-pointer"
                   style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                 >
-                  <span className="truncate">{workspaceFilter}</span>
+                  <span className="truncate">{effectiveWorkspaceFilter}</span>
                   <X className="w-2.5 h-2.5 shrink-0" />
                 </button>
               )}
@@ -937,7 +956,7 @@ export function ConversationList({
                   <div className="space-y-1">
                     <div className="text-[10px] font-medium opacity-65 px-0.5">工作区 / 分组</div>
                     <select
-                      value={workspaceFilter}
+                      value={effectiveWorkspaceFilter}
                       onChange={(e) => setWorkspaceFilter(e.target.value)}
                       className="w-full px-2.5 py-1 rounded-xl text-[11px] outline-none cursor-pointer"
                       style={{
@@ -1068,7 +1087,7 @@ export function ConversationList({
               {inAssistantView
                 ? "在主列表中将任意会话的提醒级别设为「收录到消息助手」即可在此统一批阅。"
                 : !connected
-                  ? "前往「设置」填入或扫码配对本地/双云网关，即刻接收全机消息。"
+                  ? "前往「设置」填入或扫码配对本地/云阵列网关，即刻接收全机消息。"
                   : query || activeDimFilterCount > 0
                     ? "试试放宽机器、宿主或工作区筛选，或去通讯录做全机检索。"
                     : "已自动过滤未聊过天的闲置绑定；有新消息或从通讯录发起聊天就会立刻出现。"}

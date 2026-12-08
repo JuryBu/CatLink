@@ -3,6 +3,8 @@ import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent }
 import {
   Copy,
   Expand,
+  Eye,
+  EyeOff,
   GripVertical,
   Minus,
   Pin,
@@ -12,9 +14,11 @@ import {
   Square,
 } from "lucide-react";
 import type { DesktopRemoteToolbarState } from "../api/remoteTypes";
+import { formatRemotePrivacyWarning } from "../utils/remotePrefs";
 
 const AUTO_COLLAPSE_INITIAL_MS = 3000;
 const AUTO_COLLAPSE_LEAVE_MS = 900;
+const AUTO_COLLAPSE_WARNING_MS = 5000;
 const COLLAPSE_WINDOW_SHRINK_DELAY_MS = 140;
 const HOVER_EXPAND_DEBOUNCE_MS = 220;
 const COLLAPSED_DRAG_THRESHOLD_PX = 3;
@@ -34,11 +38,44 @@ function normalizeTheme(raw: unknown): ToolbarTheme {
   return "midnight-blue";
 }
 
+function normalizePrivacyMode(raw: unknown): string {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "virtual_exclusive" || s === "capture_exempt_curtain") {
+    return s;
+  }
+  return "none";
+}
+
+function formatPrivacyModeTooltip(
+  active: boolean,
+  mode: string,
+  warning: string | null | undefined
+): string {
+  const warnText = formatRemotePrivacyWarning(warning);
+  const actionHint = active ? "点击关闭隐私黑屏" : "点击开启隐私黑屏";
+  if (warnText) {
+    return `隐私黑屏告警：${warnText}（${actionHint}）`;
+  }
+  if (!active) {
+    return "开启隐私黑屏（纯黑幕布 · 零闪秒切 · 不遮开始菜单/UAC）";
+  }
+  if (mode === "virtual_exclusive") {
+    return "隐私黑屏已开启（硬件真熄屏 · 点击关闭隐私黑屏）";
+  }
+  return "隐私黑屏已开启（纯黑幕布 · 零闪秒切 · 不遮开始菜单/UAC · 点击关闭隐私黑屏）";
+}
+
 function normalizeToolbarState(
   raw: Partial<DesktopRemoteToolbarState> | null | undefined,
   fallback: DesktopRemoteToolbarState
 ): DesktopRemoteToolbarState {
   if (!raw || typeof raw !== "object") return fallback;
+  const hasWarningKey = Object.prototype.hasOwnProperty.call(raw, "privacy_warning");
+  const resolvedWarning = hasWarningKey
+    ? typeof raw.privacy_warning === "string" && raw.privacy_warning.trim()
+      ? raw.privacy_warning.trim()
+      : null
+    : fallback.privacy_warning ?? null;
   return {
     device_id: typeof raw.device_id === "string" ? raw.device_id : fallback.device_id,
     device_name: typeof raw.device_name === "string" ? raw.device_name : fallback.device_name,
@@ -47,6 +84,17 @@ function normalizeToolbarState(
     maximized: typeof raw.maximized === "boolean" ? raw.maximized : fallback.maximized,
     fullscreen: typeof raw.fullscreen === "boolean" ? raw.fullscreen : fallback.fullscreen,
     pinned: typeof raw.pinned === "boolean" ? raw.pinned : fallback.pinned,
+    privacy_supported:
+      typeof raw.privacy_supported === "boolean"
+        ? raw.privacy_supported
+        : fallback.privacy_supported,
+    privacy_active:
+      typeof raw.privacy_active === "boolean" ? raw.privacy_active : fallback.privacy_active,
+    privacy_mode:
+      typeof raw.privacy_mode === "string"
+        ? normalizePrivacyMode(raw.privacy_mode)
+        : fallback.privacy_mode,
+    privacy_warning: resolvedWarning,
   };
 }
 
@@ -63,6 +111,10 @@ function readPreviewInitialState(): {
     maximized: false,
     fullscreen: false,
     pinned: false,
+    privacy_supported: true,
+    privacy_active: false,
+    privacy_mode: "none",
+    privacy_warning: null,
   };
   if (typeof window === "undefined") {
     return { state: base, initialExpanded: true, lockExpanded: false };
@@ -75,6 +127,14 @@ function readPreviewInitialState(): {
     const collapsedParam = params.get("collapsed") === "1";
     const expandedParam = params.get("expanded") === "1";
     const pinnedParam = params.get("pinned") === "1";
+    const privacyParam = params.get("privacy");
+    const privacyModeParam = params.get("privacy_mode");
+    const privacyWarningParam = params.get("privacy_warning")?.trim() || null;
+    const privacyActive =
+      privacyParam === "1" || privacyParam === "true" || privacyParam === "on";
+    const privacyMode = privacyActive
+      ? normalizePrivacyMode(privacyModeParam || "capture_exempt_curtain")
+      : "none";
     return {
       state: {
         ...base,
@@ -82,9 +142,13 @@ function readPreviewInitialState(): {
         transport: transport?.trim() || base.transport,
         theme_mode: theme ? normalizeTheme(theme) : base.theme_mode,
         pinned: pinnedParam || expandedParam,
+        privacy_supported: true,
+        privacy_active: privacyActive,
+        privacy_mode: privacyMode,
+        privacy_warning: privacyWarningParam,
       },
-      initialExpanded: !collapsedParam,
-      lockExpanded: expandedParam,
+      initialExpanded: Boolean(privacyWarningParam) || !collapsedParam,
+      lockExpanded: expandedParam || Boolean(privacyWarningParam),
     };
   } catch {
     return { state: base, initialExpanded: true, lockExpanded: false };
@@ -93,13 +157,18 @@ function readPreviewInitialState(): {
 
 async function invokeToolbarCommand<T>(
   cmd: string,
-  args?: Record<string, unknown>
+  args?: Record<string, unknown>,
+  onError?: (message: string) => void
 ): Promise<T | null> {
   if (!isTauriRuntime()) return null;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     return await invoke<T>(cmd, args);
-  } catch {
+  } catch (err) {
+    if (onError) {
+      const msg = err instanceof Error ? err.message : String(err || "操作失败");
+      onError(msg);
+    }
     return null;
   }
 }
@@ -167,6 +236,9 @@ export function RemoteToolbarOverlay() {
   );
   const [expanded, setExpanded] = useState<boolean>(() => previewInitRef.current.initialExpanded);
   const [disconnecting, setDisconnecting] = useState<boolean>(false);
+  const [togglingPrivacy, setTogglingPrivacy] = useState<boolean>(false);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const [dismissedWarningText, setDismissedWarningText] = useState<string | null>(null);
   const [hoveredBtn, setHoveredBtn] = useState<string | null>(null);
   const [dragging, setDragging] = useState<boolean>(false);
 
@@ -177,6 +249,8 @@ export function RemoteToolbarOverlay() {
   const collapseTimerRef = useRef<number | null>(null);
   const shrinkWindowTimerRef = useRef<number | null>(null);
   const hoverExpandTimerRef = useRef<number | null>(null);
+  const privacyErrorTimerRef = useRef<number | null>(null);
+  const lastAutoExpandedWarningRef = useRef<string | null>(null);
 
   const dragBeginPromiseRef = useRef<Promise<boolean | null> | null>(null);
   const dragTickInFlightRef = useRef<boolean>(false);
@@ -263,13 +337,11 @@ export function RemoteToolbarOverlay() {
       void invokeToolbarCommand<DesktopRemoteToolbarState>("desktop_remote_toolbar_state").then(
         (res) => {
           if (!disposed && res) {
-            setToolbarState((prev) => {
-              const next = normalizeToolbarState(res, prev);
-              if (next.pinned) {
-                expandToolbar();
-              }
-              return next;
-            });
+            if (res.pinned) {
+              pinnedRef.current = true;
+              expandToolbar();
+            }
+            setToolbarState((prev) => normalizeToolbarState(res, prev));
           }
         }
       );
@@ -278,13 +350,11 @@ export function RemoteToolbarOverlay() {
         .then(({ listen }) =>
           listen<DesktopRemoteToolbarState>("desktop-remote-toolbar-state", (ev) => {
             if (disposed || !ev.payload) return;
-            setToolbarState((prev) => {
-              const next = normalizeToolbarState(ev.payload, prev);
-              if (next.pinned) {
-                expandToolbar();
-              }
-              return next;
-            });
+            if (ev.payload.pinned) {
+              pinnedRef.current = true;
+              expandToolbar();
+            }
+            setToolbarState((prev) => normalizeToolbarState(ev.payload, prev));
           })
         )
         .then((fn) => {
@@ -308,6 +378,10 @@ export function RemoteToolbarOverlay() {
       unlisten?.();
       clearHoverExpandTimer();
       clearCollapseTimers();
+      if (privacyErrorTimerRef.current !== null) {
+        window.clearTimeout(privacyErrorTimerRef.current);
+        privacyErrorTimerRef.current = null;
+      }
       if (dragRafRef.current !== null) {
         window.cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
@@ -505,10 +579,108 @@ export function RemoteToolbarOverlay() {
     [expandToolbar]
   );
 
+  const rawPrivacyWarningText =
+    typeof toolbarState.privacy_warning === "string" && toolbarState.privacy_warning.trim()
+      ? toolbarState.privacy_warning.trim()
+      : null;
+  const translatedPrivacyWarning = formatRemotePrivacyWarning(rawPrivacyWarningText);
+  const translatedPrivacyError = formatRemotePrivacyWarning(privacyError);
+
+  useEffect(() => {
+    if (!translatedPrivacyWarning) {
+      lastAutoExpandedWarningRef.current = null;
+      setDismissedWarningText(null);
+      return;
+    }
+    if (lastAutoExpandedWarningRef.current !== translatedPrivacyWarning) {
+      lastAutoExpandedWarningRef.current = translatedPrivacyWarning;
+      setDismissedWarningText(null);
+      expandToolbar();
+      if (!pinnedRef.current) {
+        scheduleAutoCollapse(AUTO_COLLAPSE_WARNING_MS);
+      }
+    }
+  }, [expandToolbar, scheduleAutoCollapse, translatedPrivacyWarning]);
+
   // Prevent browser mousedown focus steal so Moonlight retains keyboard focus for --capture-system-keys always
   const preventFocusSteal = useCallback((e: ReactMouseEvent<HTMLElement>) => {
     e.preventDefault();
   }, []);
+
+  const handleDismissPrivacyWarning = useCallback(
+    (e: ReactMouseEvent<HTMLButtonElement>) => {
+      if (!translatedPrivacyWarning && !privacyError) return;
+      e.preventDefault();
+      if (translatedPrivacyWarning) {
+        setDismissedWarningText(translatedPrivacyWarning);
+      }
+      setPrivacyError(null);
+      if (privacyErrorTimerRef.current !== null) {
+        window.clearTimeout(privacyErrorTimerRef.current);
+        privacyErrorTimerRef.current = null;
+      }
+    },
+    [privacyError, translatedPrivacyWarning]
+  );
+
+  const handleTogglePrivacy = useCallback(async () => {
+    if (togglingPrivacy) return;
+    const nextEnabled = !toolbarState.privacy_active;
+    setTogglingPrivacy(true);
+    setPrivacyError(null);
+    if (translatedPrivacyWarning) {
+      setDismissedWarningText(translatedPrivacyWarning);
+    }
+    if (privacyErrorTimerRef.current !== null) {
+      window.clearTimeout(privacyErrorTimerRef.current);
+      privacyErrorTimerRef.current = null;
+    }
+    try {
+      let invokeErr: string | null = null;
+      const updated = await invokeToolbarCommand<DesktopRemoteToolbarState>(
+        "desktop_remote_toggle_privacy",
+        {
+          enabled: nextEnabled,
+          mode: "capture_exempt_curtain",
+        },
+        (msg) => {
+          invokeErr = msg;
+        }
+      );
+      if (updated) {
+        setToolbarState((prev) => normalizeToolbarState(updated, prev));
+      } else if (invokeErr) {
+        setPrivacyError(invokeErr);
+        expandToolbar();
+        if (!pinnedRef.current) {
+          scheduleAutoCollapse(AUTO_COLLAPSE_WARNING_MS);
+        }
+        privacyErrorTimerRef.current = window.setTimeout(() => {
+          privacyErrorTimerRef.current = null;
+          setPrivacyError(null);
+          if (!isHoveredRef.current && !pinnedRef.current) {
+            scheduleAutoCollapse(AUTO_COLLAPSE_LEAVE_MS);
+          }
+        }, AUTO_COLLAPSE_WARNING_MS);
+      } else if (!isTauriRuntime()) {
+        setToolbarState((prev) => ({
+          ...prev,
+          privacy_supported: true,
+          privacy_active: nextEnabled,
+          privacy_mode: nextEnabled ? "capture_exempt_curtain" : "none",
+          privacy_warning: null,
+        }));
+      }
+    } finally {
+      setTogglingPrivacy(false);
+    }
+  }, [
+    expandToolbar,
+    scheduleAutoCollapse,
+    togglingPrivacy,
+    toolbarState.privacy_active,
+    translatedPrivacyWarning,
+  ]);
 
   const handleTogglePin = useCallback(async () => {
     const nextPinned = !toolbarState.pinned;
@@ -610,6 +782,81 @@ export function RemoteToolbarOverlay() {
   const surface = getCapsuleSurfaceStyle(toolbarState.theme_mode);
   const badge = formatTransportBadge(toolbarState.transport);
   const displayDeviceName = toolbarState.device_name.trim() || "远程桌面";
+  const activePrivacyWarning =
+    translatedPrivacyWarning && dismissedWarningText !== translatedPrivacyWarning
+      ? translatedPrivacyWarning
+      : null;
+  const effectivePrivacyWarning = activePrivacyWarning || translatedPrivacyError;
+  const hasPrivacyWarning = Boolean(effectivePrivacyWarning);
+  const privacyTooltip = formatPrivacyModeTooltip(
+    toolbarState.privacy_active,
+    toolbarState.privacy_mode,
+    effectivePrivacyWarning
+  );
+  const collapsedPrivacyPrefix = hasPrivacyWarning
+    ? `隐私黑屏告警：${effectivePrivacyWarning} · `
+    : toolbarState.privacy_active
+      ? `隐私黑屏已开启（${toolbarState.privacy_mode === "virtual_exclusive" ? "硬件真熄屏" : "纯黑幕布"}） · `
+      : "";
+  const collapsedPulseStyle = hasPrivacyWarning
+    ? {
+        background: "var(--warn)",
+        boxShadow: "0 0 7px var(--warn)",
+      }
+    : toolbarState.privacy_active
+      ? toolbarState.theme_mode === "light"
+        ? {
+            background: "#6366f1",
+            boxShadow: "0 0 7px rgba(99, 102, 241, 0.85)",
+          }
+        : {
+            background: "#a78bfa",
+            boxShadow: "0 0 8px rgba(167, 139, 250, 0.90)",
+          }
+      : {
+          background: "var(--ok)",
+          boxShadow: "0 0 6px var(--ok)",
+        };
+
+  const privacyBtnStyle = () => {
+    if (hasPrivacyWarning) {
+      return {
+        background:
+          hoveredBtn === "privacy"
+            ? "rgba(245, 158, 11, 0.34)"
+            : "rgba(245, 158, 11, 0.22)",
+        color: "var(--warn)",
+        border: "1px solid rgba(245, 158, 11, 0.62)",
+        boxShadow: "0 0 8px rgba(245, 158, 11, 0.36)",
+      };
+    }
+    if (toolbarState.privacy_active) {
+      if (toolbarState.theme_mode === "light") {
+        return {
+          background:
+            hoveredBtn === "privacy"
+              ? "rgba(99, 102, 241, 0.24)"
+              : "rgba(99, 102, 241, 0.16)",
+          color: "#4f46e5",
+          border: "1px solid rgba(99, 102, 241, 0.44)",
+          boxShadow: "0 0 8px rgba(99, 102, 241, 0.22)",
+        };
+      }
+      return {
+        background:
+          hoveredBtn === "privacy"
+            ? "rgba(139, 124, 255, 0.30)"
+            : "rgba(139, 124, 255, 0.20)",
+        color: "#b7abff",
+        border: "1px solid rgba(155, 140, 255, 0.50)",
+        boxShadow: "0 0 10px rgba(139, 124, 255, 0.30)",
+      };
+    }
+    return {
+      ...iconBtnStyle("privacy"),
+      opacity: !toolbarState.privacy_supported && isTauriRuntime() ? 0.55 : 1,
+    };
+  };
 
   const iconBtnStyle = (id: string, active = false, danger = false) => ({
     background: danger
@@ -662,9 +909,10 @@ export function RemoteToolbarOverlay() {
           onMouseDown={preventFocusSteal}
           aria-label="按住拖动远控窗口或点击展开顶栏"
           title={
-            canDragWindow
+            collapsedPrivacyPrefix +
+            (canDragWindow
               ? "按住直接拖动窗口 · 单击/悬停展开顶栏 · 双击最大化"
-              : "单击/悬停展开猫猫连线远控顶栏 · 双击还原窗口"
+              : "单击/悬停展开猫猫连线远控顶栏 · 双击还原窗口")
           }
           className="flex items-center justify-center w-full h-full border-0 p-0"
           style={{
@@ -691,8 +939,7 @@ export function RemoteToolbarOverlay() {
               style={{
                 width: "4px",
                 height: "4px",
-                background: "var(--ok)",
-                boxShadow: "0 0 6px var(--ok)",
+                ...collapsedPulseStyle,
                 animation: "catlinkRemotePulse 2.4s ease-in-out infinite",
               }}
             />
@@ -721,7 +968,7 @@ export function RemoteToolbarOverlay() {
           style={{
             marginTop: "2px",
             height: "36px",
-            maxWidth: "432px",
+            maxWidth: "472px",
             background: surface.capsuleBg,
             border: surface.capsuleBorder,
             boxShadow: surface.capsuleShadow,
@@ -814,6 +1061,41 @@ export function RemoteToolbarOverlay() {
 
           {/* Quick action buttons */}
           <div className="flex items-center gap-[3px] shrink-0">
+            <button
+              type="button"
+              disabled={togglingPrivacy}
+              onMouseDown={preventFocusSteal}
+              onMouseEnter={() => setHoveredBtn("privacy")}
+              onMouseLeave={() => setHoveredBtn(null)}
+              onClick={() => void handleTogglePrivacy()}
+              onContextMenu={handleDismissPrivacyWarning}
+              title={privacyTooltip}
+              aria-label={privacyTooltip}
+              aria-pressed={toolbarState.privacy_active}
+              className="spring-btn relative flex items-center justify-center rounded-full cursor-pointer disabled:opacity-55"
+              style={{ width: "26px", height: "26px", ...privacyBtnStyle() }}
+            >
+              {toolbarState.privacy_active ? (
+                <EyeOff className="w-3.5 h-3.5" />
+              ) : (
+                <Eye className="w-3.5 h-3.5" />
+              )}
+              {hasPrivacyWarning && (
+                <span
+                  aria-hidden="true"
+                  className="absolute rounded-full pointer-events-none"
+                  style={{
+                    top: "2px",
+                    right: "2px",
+                    width: "5px",
+                    height: "5px",
+                    background: "var(--danger)",
+                    boxShadow: "0 0 6px var(--danger)",
+                  }}
+                />
+              )}
+            </button>
+
             <button
               type="button"
               onMouseDown={preventFocusSteal}

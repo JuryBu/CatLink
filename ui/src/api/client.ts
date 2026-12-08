@@ -34,10 +34,12 @@ import type {
   TransferItem,
 } from "./types";
 import {
+  formatRemotePrivacyWarning,
   isUnsupportedWarmupStatus,
   mapTransportForGateway,
   normalizeRemoteDeviceCard,
   normalizeRemotePrepareResponse,
+  normalizeRemotePrivacyMode,
   normalizeRemoteWarmupResponse,
 } from "../utils/remotePrefs";
 import { normalizeTransferItem } from "../utils/multiMachineSync";
@@ -46,6 +48,8 @@ import type {
   RemoteDeviceCard,
   RemotePrepareRequest,
   RemotePrepareResponse,
+  RemotePrivacyPrefMode,
+  RemotePrivacyToggleResult,
   RemoteWarmupResult,
 } from "./remoteTypes";
 
@@ -1464,10 +1468,13 @@ export class CatLinkGatewayClient {
     req: RemotePrepareRequest,
     options?: { signal?: AbortSignal }
   ): Promise<RemotePrepareResponse> {
-    const body = {
+    const body: Record<string, unknown> = {
       ...req,
       transport: req.transport ? mapTransportForGateway(req.transport) : "auto",
     };
+    if (!req.privacy_mode || req.privacy_mode === "none") {
+      delete body.privacy_mode;
+    }
     const raw = await this.requestJson<Record<string, unknown>>("/api/v1/remote/session/prepare", {
       method: "POST",
       body,
@@ -1475,6 +1482,88 @@ export class CatLinkGatewayClient {
       signal: options?.signal,
     });
     return normalizeRemotePrepareResponse(raw);
+  }
+
+  async toggleRemotePrivacy(params: {
+    device_id?: string;
+    enabled: boolean;
+    mode?: RemotePrivacyPrefMode;
+  }): Promise<RemotePrivacyToggleResult> {
+    try {
+      const body: Record<string, unknown> = {
+        enabled: params.enabled,
+      };
+      if (params.device_id) body.device_id = params.device_id;
+      if (params.mode && params.mode !== "none") body.mode = params.mode;
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/remote/privacy", {
+        method: "POST",
+        body,
+        timeoutMs: 12_000,
+      });
+      if (data?.supported === false || data?.privacy_supported === false) {
+        const detail =
+          (typeof data?.error_message === "string" && data.error_message.trim()) ||
+          (typeof data?.message === "string" && data.message.trim()) ||
+          "目标电脑底座尚未支持隐私黑屏";
+        return {
+          ok: false,
+          supported: false,
+          device_id: typeof data?.device_id === "string" ? data.device_id : params.device_id,
+          privacy_active: false,
+          privacy_mode: "none",
+          error: detail,
+        };
+      }
+      if (data?.ok === false) {
+        const detail =
+          (typeof data?.error_message === "string" && data.error_message.trim()) ||
+          (typeof data?.error === "string" && data.error.trim()) ||
+          (typeof data?.message === "string" && data.message.trim()) ||
+          "切换隐私黑屏失败";
+        return {
+          ok: false,
+          supported: true,
+          device_id: typeof data?.device_id === "string" ? data.device_id : params.device_id,
+          privacy_active: Boolean(data?.privacy_active),
+          privacy_mode: normalizeRemotePrivacyMode(data?.privacy_mode),
+          error: detail,
+        };
+      }
+      const rawWarn =
+        (typeof data?.privacy_warning === "string" && data.privacy_warning.trim()) ||
+        (typeof data?.warning === "string" && data.warning.trim()) ||
+        null;
+      return {
+        ok: true,
+        supported: true,
+        device_id: typeof data?.device_id === "string" ? data.device_id : params.device_id,
+        privacy_active: Boolean(data?.privacy_active),
+        privacy_mode: normalizeRemotePrivacyMode(data?.privacy_mode),
+        privacy_warning: formatRemotePrivacyWarning(rawWarn),
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const errorCode = err instanceof GatewayHttpError ? err.code : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "切换隐私黑屏失败");
+      if (isUnsupportedWarmupStatus(status, msg, errorCode)) {
+        return {
+          ok: false,
+          supported: false,
+          device_id: params.device_id,
+          privacy_active: false,
+          privacy_mode: "none",
+          error: "目标电脑底座尚未升级至支持隐私黑屏的版本",
+        };
+      }
+      return {
+        ok: false,
+        supported: true,
+        device_id: params.device_id,
+        privacy_active: false,
+        privacy_mode: "none",
+        error: msg,
+      };
+    }
   }
 
   getAuthToken(): string {

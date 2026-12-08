@@ -1029,6 +1029,56 @@ export async function notifyDesktopRemoteClipboard(deviceId?: string): Promise<v
   }
 }
 
+export async function syncDesktopRemotePrivacy(params: {
+  deviceId?: string;
+  privacyActive: boolean;
+  privacyMode: string;
+  privacyWarning?: string | null;
+}): Promise<void> {
+  if (detectPlatform() !== "tauri") return;
+  try {
+    await tauriInvoke("desktop_remote_sync_privacy", {
+      deviceId: params.deviceId?.trim() || null,
+      privacyActive: params.privacyActive,
+      privacyMode: params.privacyMode,
+      privacyWarning: params.privacyWarning ?? null,
+    });
+  } catch {
+    // gracefully ignore on older desktop shells
+  }
+}
+
+export async function subscribeDesktopRemotePrivacyChanged(
+  handler: (payload: {
+    device_id: string;
+    privacy_active: boolean;
+    privacy_mode: string;
+    privacy_warning?: string | null;
+  }) => void
+): Promise<() => void> {
+  if (detectPlatform() !== "tauri") return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<{
+      device_id?: string;
+      privacy_active?: boolean;
+      privacy_mode?: string;
+      privacy_warning?: string | null;
+    }>("desktop-remote-privacy-changed", (ev) => {
+      const raw = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+      handler({
+        device_id: typeof raw.device_id === "string" ? raw.device_id : "",
+        privacy_active: Boolean(raw.privacy_active),
+        privacy_mode: typeof raw.privacy_mode === "string" ? raw.privacy_mode : "none",
+        privacy_warning: typeof raw.privacy_warning === "string" ? raw.privacy_warning : null,
+      });
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
+}
+
 export function launchAndroidRemoteSession(
   spec: AndroidRemoteLaunchSpec | Record<string, unknown>
 ): {

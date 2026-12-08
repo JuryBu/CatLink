@@ -279,11 +279,24 @@ export function isOwnerMessage(
   return Boolean(msg.from_peer && msg.from_peer === normalizedOwner);
 }
 
-export function formatMachineName(machineId?: string): string {
-  if (!machineId) return "本机";
-  if (machineId === "development") return "开发机";
-  if (machineId === "training") return "训练机";
-  return machineId;
+export function normalizeMachineIdKey(machineId?: string): string {
+  const clean = typeof machineId === "string" ? machineId.trim() : "";
+  if (!clean) return "";
+  const lower = clean.toLowerCase();
+  if (lower === "development") return "development";
+  if (lower === "training") return "training";
+  return clean;
+}
+
+export function formatMachineName(machineId?: string, displayName?: string): string {
+  const explicit = typeof displayName === "string" ? displayName.trim() : "";
+  if (explicit) return explicit;
+  const clean = typeof machineId === "string" ? machineId.trim() : "";
+  if (!clean) return "本机";
+  const lower = clean.toLowerCase();
+  if (lower === "development") return "开发机";
+  if (lower === "training") return "训练机";
+  return clean;
 }
 
 export function formatHostName(host?: string): string {

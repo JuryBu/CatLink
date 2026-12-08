@@ -19,11 +19,12 @@ function getBestLinkSummary(connected: boolean, status: GatewayStatusSnapshot | 
   if (!connected && !status) {
     return { tone: "offline", text: "未连线 · 点击配置" };
   }
+  const activeNodes = (status?.nodes || []).filter((n) => n.state === "ACTIVE" && n.connected !== false);
   if (status?.lan_mesh?.enabled && (status.lan_mesh.connected_peers?.length ?? 0) > 0) {
     const rtt = status.lan_mesh.rtt_ms != null ? `${Math.round(status.lan_mesh.rtt_ms)}ms` : "1ms";
-    return { tone: "ok", text: `局域网 ${rtt} · 双云443` };
+    const cloudTag = activeNodes.length > 1 ? `云阵列(${activeNodes.length})` : "云阵列";
+    return { tone: "ok", text: `局域网 ${rtt} · ${cloudTag}` };
   }
-  const activeNodes = (status?.nodes || []).filter((n) => n.state === "ACTIVE" && n.connected !== false);
   if (activeNodes.length > 0) {
     const bestRtt = activeNodes
       .map((n) => n.ewma_rtt_ms ?? n.last_rtt_ms)
@@ -32,7 +33,7 @@ function getBestLinkSummary(connected: boolean, status: GatewayStatusSnapshot | 
     const rttLabel = bestRtt != null ? `${Math.round(bestRtt)}ms` : "在线";
     return {
       tone: "ok",
-      text: `${activeNodes.length > 1 ? "双云443" : activeNodes[0].node_id} · ${rttLabel}`,
+      text: `${activeNodes.length > 1 ? `云阵列(${activeNodes.length}) 443` : activeNodes[0].node_id} · ${rttLabel}`,
     };
   }
   return connected

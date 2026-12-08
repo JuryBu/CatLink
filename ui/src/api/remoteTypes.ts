@@ -1,5 +1,7 @@
 export type RemoteDisplayMode = "primary" | "virtual_20_9" | "virtual_custom";
 export type DesktopRemoteWindowMode = "windowed" | "borderless" | "fullscreen";
+export type RemotePrivacyMode = "none" | "virtual_exclusive" | "capture_exempt_curtain";
+export type RemotePrivacyPrefMode = "none" | "auto" | "virtual_exclusive" | "capture_exempt_curtain";
 export type RemoteTouchMode = "direct" | "trackpad";
 export type RemoteSingleFingerDragMode = "pan_screen" | "move_cursor" | "left_drag";
 export type RemoteDoubleTapDragMode = "left_hold_drag" | "off";
@@ -46,6 +48,7 @@ export interface RemoteDeviceCard {
   machine_id: string;
   peer_id?: string;
   name: string;
+  display_name?: string;
   platform?: "windows" | "linux" | "macos" | string;
   online: boolean;
   /** False when host is online for messaging/transfer only (zero GPU / no remote streaming daemon) */
@@ -54,6 +57,11 @@ export interface RemoteDeviceCard {
   apollo_running?: boolean;
   uac_service_installed?: boolean;
   sudovda_installed?: boolean;
+  privacy_supported?: boolean;
+  privacy_modes?: RemotePrivacyMode[];
+  privacy_active?: boolean;
+  privacy_mode?: RemotePrivacyMode;
+  privacy_warning?: string | null;
   apollo_https_port?: number;
   apollo_http_port?: number;
   paired?: boolean;
@@ -83,6 +91,7 @@ export interface RemotePrepareRequest {
   pin?: string;
   transport?: RemoteTransportKind;
   auto_spawn_relay_tunnel?: boolean;
+  privacy_mode?: RemotePrivacyPrefMode;
 }
 
 export interface RemoteEndpointInfo {
@@ -117,6 +126,10 @@ export interface RemotePrepareResponse {
   fps: number;
   bitrate_kbps: number;
   clipboard_supported?: boolean;
+  privacy_active?: boolean;
+  privacy_mode?: RemotePrivacyMode;
+  privacy_warning?: string | null;
+  recommended_app_name?: string | null;
   lan_endpoints?: RemoteEndpointInfo[];
   relay_endpoints?: RemoteEndpointInfo[];
   relay_tunnel?: RemoteRelayTunnelInfo | null;
@@ -152,6 +165,27 @@ export interface RemoteSessionPrefs {
   transport_pref: RemoteTransportKind;
   idle_auto_disconnect_min: RemoteIdleAutoDisconnectMin;
   bg_auto_disconnect_sec: number;
+  privacy_mode: RemotePrivacyPrefMode;
+}
+
+export interface RemotePrivacyToggleResult {
+  ok: boolean;
+  supported: boolean;
+  device_id?: string;
+  privacy_active: boolean;
+  privacy_mode: RemotePrivacyMode;
+  privacy_warning?: string | null;
+  error?: string;
+}
+
+export interface RemotePrivacyStateEvent {
+  device_id: string;
+  privacy_active: boolean;
+  privacy_mode: RemotePrivacyMode;
+  privacy_lost?: boolean;
+  reason?: string;
+  warning?: string | null;
+  ts?: number;
 }
 
 export interface NativeRemoteGesturePrefs {
@@ -199,6 +233,11 @@ export interface RemoteLaunchPayload {
   relay_sni: string;
   relay_cert_sha256: string;
   relay_node_id: string;
+  privacy_supported?: boolean;
+  privacy_active?: boolean;
+  privacy_mode?: RemotePrivacyMode;
+  privacy_modes?: RemotePrivacyMode[];
+  recommended_app_name?: string | null;
 }
 
 export type AndroidRemoteLaunchSpec = RemoteLaunchPayload;
@@ -244,6 +283,11 @@ export interface DesktopRemoteLaunchSpec {
   gateway_token: string;
   mirror_prefix?: string;
   theme_mode?: "light" | "warm-dark" | "midnight-blue";
+  privacy_supported?: boolean;
+  privacy_active?: boolean;
+  privacy_mode?: RemotePrivacyMode;
+  privacy_warning?: string | null;
+  recommended_app_name?: string | null;
 }
 
 export interface DesktopRemoteToolbarState {
@@ -254,6 +298,10 @@ export interface DesktopRemoteToolbarState {
   maximized: boolean;
   fullscreen: boolean;
   pinned: boolean;
+  privacy_supported: boolean;
+  privacy_active: boolean;
+  privacy_mode: RemotePrivacyMode | string;
+  privacy_warning?: string | null;
 }
 
 export interface DesktopRemoteEvent {

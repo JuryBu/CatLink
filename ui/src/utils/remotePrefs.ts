@@ -4,6 +4,8 @@ import type {
   RemoteDeviceCard,
   RemoteDoubleTapDragMode,
   RemoteIdleAutoDisconnectMin,
+  RemotePrivacyMode,
+  RemotePrivacyPrefMode,
   RemoteQualityPreset,
   RemoteSessionPrefs,
   RemoteSingleFingerDragMode,
@@ -56,7 +58,132 @@ export const DEFAULT_REMOTE_PREFS: RemoteSessionPrefs = {
   transport_pref: "auto",
   idle_auto_disconnect_min: 15,
   bg_auto_disconnect_sec: REMOTE_BG_AUTO_DISCONNECT_DEFAULT_SEC,
+  privacy_mode: "none",
 };
+
+export function normalizeRemotePrivacyMode(raw: unknown): RemotePrivacyMode {
+  if (raw === "virtual_exclusive" || raw === "capture_exempt_curtain") {
+    return raw;
+  }
+  return "none";
+}
+
+export function normalizeRemotePrivacyPrefMode(raw: unknown): RemotePrivacyPrefMode {
+  if (
+    raw === "auto" ||
+    raw === "virtual_exclusive" ||
+    raw === "capture_exempt_curtain" ||
+    raw === "none"
+  ) {
+    return raw;
+  }
+  return "none";
+}
+
+export function formatRemotePrivacyModeLabel(mode: RemotePrivacyMode | RemotePrivacyPrefMode | string | undefined): string {
+  switch (mode) {
+    case "auto":
+      return "自动优选黑屏";
+    case "virtual_exclusive":
+      return "硬件真熄屏";
+    case "capture_exempt_curtain":
+      return "纯黑幕布";
+    default:
+      return "关闭";
+  }
+}
+
+export function deviceSupportsVirtualExclusivePrivacy(
+  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "sudovda_installed"> | null | undefined
+): boolean {
+  if (!device || device.privacy_supported === false) return false;
+  if (Array.isArray(device.privacy_modes) && device.privacy_modes.length > 0) {
+    return device.privacy_modes.includes("virtual_exclusive");
+  }
+  return Boolean(device.sudovda_installed);
+}
+
+export function deviceSupportsCurtainPrivacy(
+  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes"> | null | undefined
+): boolean {
+  if (!device || device.privacy_supported === false) return false;
+  if (Array.isArray(device.privacy_modes) && device.privacy_modes.length > 0) {
+    return device.privacy_modes.includes("capture_exempt_curtain");
+  }
+  return true;
+}
+
+/**
+ * Resolves the effective privacy preference mode for a specific target device so a global
+ * `virtual_exclusive` preference never triggers HTTP 409 on a host without SudoVDA.
+ */
+export function resolveEffectivePrivacyPrefMode(
+  prefMode: RemotePrivacyPrefMode | string | undefined,
+  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "sudovda_installed"> | null | undefined
+): RemotePrivacyPrefMode {
+  const norm = normalizeRemotePrivacyPrefMode(prefMode);
+  if (norm === "none") return "none";
+  if (!device || device.privacy_supported === false) return "none";
+  const hasVirtual = deviceSupportsVirtualExclusivePrivacy(device);
+  const hasCurtain = deviceSupportsCurtainPrivacy(device);
+  if (!hasVirtual && !hasCurtain) return "none";
+  if (norm === "virtual_exclusive" && !hasVirtual) {
+    return hasCurtain ? "capture_exempt_curtain" : "none";
+  }
+  if (norm === "capture_exempt_curtain" && !hasCurtain) {
+    return hasVirtual ? "virtual_exclusive" : "none";
+  }
+  return norm;
+}
+
+const PRIVACY_WARNING_CODE_MAP: Record<string, string> = {
+  physical_display_active: "目标电脑物理屏已意外复亮，请注意屏幕隐私（可点击重试或切至纯黑幕布）",
+  escaped_by_hotkey: "目标电脑已通过本地逃生热键退出隐私黑屏，实体屏幕已恢复显示",
+  watchdog_timeout: "目标电脑隐私黑屏守护进程心跳超时，已自动恢复实体屏幕显示",
+  curtain_exited: "目标电脑纯黑幕布进程已退出，实体屏幕已恢复显示",
+  curtain_failed: "目标电脑未能创建纯黑幕布窗口，当前屏幕仍可见",
+  sudovda_required: "目标电脑尚未安装虚拟显示器驱动（SudoVDA），无法启用硬件真熄屏",
+  privacy_lost: "目标电脑隐私黑屏已失效，实体屏幕可能已恢复显示",
+};
+
+export function formatRemotePrivacyWarning(
+  raw?: string | null,
+  privacyLost = false
+): string | null {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (clean) {
+    const low = clean.toLowerCase();
+    if (low in PRIVACY_WARNING_CODE_MAP) {
+      return PRIVACY_WARNING_CODE_MAP[low];
+    }
+    return clean;
+  }
+  if (privacyLost) {
+    return PRIVACY_WARNING_CODE_MAP.physical_display_active;
+  }
+  return null;
+}
+
+export function isCriticalPrivacyAlert(
+  raw?: string | null,
+  privacyLost = false
+): boolean {
+  if (privacyLost) return true;
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!clean) return false;
+  const low = clean.toLowerCase();
+  if (
+    low === "physical_display_active" ||
+    low === "escaped_by_hotkey" ||
+    low === "watchdog_timeout" ||
+    low === "curtain_exited" ||
+    low === "curtain_failed" ||
+    low === "privacy_lost"
+  ) {
+    return true;
+  }
+  return /复亮|失[效败]|中断|异常|意外|退出|热键|超时|仍可见/i.test(clean);
+}
 
 export function isValidIdleAutoDisconnectMin(raw: unknown): raw is RemoteIdleAutoDisconnectMin {
   return (
@@ -289,11 +416,15 @@ export function isUnsupportedWarmupStatus(
   return false;
 }
 
-export function formatRemoteMachineLabel(machineId?: string): string {
-  if (!machineId) return "未连接";
-  if (machineId === "development") return "开发机";
-  if (machineId === "training") return "训练机";
-  return machineId;
+export function formatRemoteMachineLabel(machineId?: string, displayName?: string): string {
+  const explicit = typeof displayName === "string" ? displayName.trim() : "";
+  if (explicit) return explicit;
+  const clean = typeof machineId === "string" ? machineId.trim() : "";
+  if (!clean) return "未连接";
+  const lower = clean.toLowerCase();
+  if (lower === "development") return "开发机";
+  if (lower === "training") return "训练机";
+  return clean;
 }
 
 export function resolveEffectiveRemoteDevices(
@@ -419,6 +550,7 @@ export function sanitizeRemotePrefs(raw: Partial<RemoteSessionPrefs> | null | un
         : "auto",
     idle_auto_disconnect_min: sanitizeIdleAutoDisconnectMin(src.idle_auto_disconnect_min),
     bg_auto_disconnect_sec: sanitizeBgAutoDisconnectSec(src.bg_auto_disconnect_sec),
+    privacy_mode: normalizeRemotePrivacyPrefMode(src.privacy_mode),
   };
 }
 
@@ -492,9 +624,17 @@ export function mapTransportForGateway(transport: RemoteTransportKind): "auto" |
   return "auto";
 }
 
-function defaultMachineDisplayName(machineId: string, hostname?: string): string {
-  const prefix = machineId === "development" ? "开发机" : machineId === "training" ? "训练机" : machineId;
+function defaultMachineDisplayName(machineId: string, hostname?: string, displayName?: string): string {
+  const explicitDisplay = (displayName || "").trim();
   const host = (hostname || "").trim();
+  if (explicitDisplay) {
+    if (!host || explicitDisplay.toLowerCase().includes(host.toLowerCase())) {
+      return explicitDisplay;
+    }
+    return `${explicitDisplay} · ${host}`;
+  }
+  const low = machineId.trim().toLowerCase();
+  const prefix = low === "development" ? "开发机" : low === "training" ? "训练机" : machineId.trim();
   if (!host) return prefix || "我的电脑";
   if (!prefix || host.toLowerCase() === prefix.toLowerCase()) return host;
   return `${prefix} · ${host}`;
@@ -504,6 +644,7 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
   const deviceId = String(raw.device_id || raw.machine_id || "dev_local").trim() || "dev_local";
   const machineId = String(raw.machine_id || deviceId).trim();
   const hostname = typeof raw.hostname === "string" ? raw.hostname.trim() : "";
+  const displayName = typeof raw.display_name === "string" ? raw.display_name.trim() : "";
   const explicitName = typeof raw.name === "string" ? raw.name.trim() : "";
   const gpus = Array.isArray(raw.gpus)
     ? raw.gpus
@@ -538,11 +679,35 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
         : true;
   const remoteReady = explicitRemoteReady !== undefined ? explicitRemoteReady : apolloInstalled;
 
+  const rawPrivacyModes: RemotePrivacyMode[] = Array.isArray(raw.privacy_modes)
+    ? Array.from(
+        new Set(
+          raw.privacy_modes
+            .map((m) => normalizeRemotePrivacyMode(m))
+            .filter((m): m is RemotePrivacyMode => m !== "none")
+        )
+      )
+    : [];
+  const privacySupported =
+    typeof raw.privacy_supported === "boolean"
+      ? raw.privacy_supported
+      : rawPrivacyModes.length > 0;
+  const privacyActive = Boolean(raw.privacy_active);
+  const privacyMode = normalizeRemotePrivacyMode(raw.privacy_mode);
+  const rawPrivacyWarn =
+    typeof raw.privacy_warning === "string" && raw.privacy_warning.trim()
+      ? raw.privacy_warning.trim()
+      : typeof raw.warning === "string" && raw.warning.trim()
+        ? raw.warning.trim()
+        : null;
+  const privacyWarning = formatRemotePrivacyWarning(rawPrivacyWarn);
+
   return {
     device_id: deviceId,
     machine_id: machineId,
     peer_id: typeof raw.peer_id === "string" && raw.peer_id.trim() ? raw.peer_id.trim() : undefined,
-    name: explicitName || defaultMachineDisplayName(machineId, hostname),
+    name: explicitName || defaultMachineDisplayName(machineId, hostname, displayName),
+    display_name: displayName || undefined,
     platform: typeof raw.platform === "string" ? raw.platform : typeof raw.os === "string" ? raw.os : "windows",
     online: raw.online !== false,
     remote_ready: remoteReady,
@@ -552,6 +717,11 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
       typeof raw.uac_service_installed === "boolean" ? raw.uac_service_installed : undefined,
     sudovda_installed:
       typeof raw.sudovda_installed === "boolean" ? raw.sudovda_installed : undefined,
+    privacy_supported: privacySupported,
+    privacy_modes: rawPrivacyModes,
+    privacy_active: privacyActive,
+    privacy_mode: privacyMode,
+    privacy_warning: privacyWarning,
     apollo_http_port:
       typeof raw.apollo_http_port === "number"
         ? raw.apollo_http_port
@@ -671,6 +841,20 @@ export function normalizeRemotePrepareResponse(raw: Record<string, unknown>): im
     fps: Number(raw.fps || 120),
     bitrate_kbps: Number(raw.bitrate_kbps || 30_000),
     clipboard_supported: raw.clipboard_supported !== false,
+    privacy_active: typeof raw.privacy_active === "boolean" ? raw.privacy_active : undefined,
+    privacy_mode:
+      typeof raw.privacy_mode === "string" ? normalizeRemotePrivacyMode(raw.privacy_mode) : undefined,
+    privacy_warning: formatRemotePrivacyWarning(
+      typeof raw.privacy_warning === "string"
+        ? raw.privacy_warning
+        : typeof raw.warning === "string"
+          ? raw.warning
+          : null
+    ),
+    recommended_app_name:
+      typeof raw.recommended_app_name === "string" && raw.recommended_app_name.trim()
+        ? raw.recommended_app_name.trim()
+        : null,
     lan_endpoints: lanEndpoints,
     relay_endpoints: relayEndpoints,
     relay_tunnel: rawRelayTunnel

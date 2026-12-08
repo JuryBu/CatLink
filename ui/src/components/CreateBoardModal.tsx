@@ -23,6 +23,7 @@ import {
   formatMachineName,
   formatRelativeTimeShort,
   getFriendlyDisplayTitle,
+  normalizeMachineIdKey,
   parseEntityCoordinates,
 } from "../utils/entityHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
@@ -50,14 +51,6 @@ const HOST_FILTER_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
 const QUICK_TOPIC_PRESETS = ["跨机协作", "临时排障", "联调验收", "方案评审", "日常同步"] as const;
 const MAX_BOARD_TITLE_LEN = 48;
 
-function normalizeMachineFilterKey(machineId?: string): string {
-  if (!machineId) return "";
-  const low = machineId.trim().toLowerCase();
-  if (low === "development" || low.includes("dev")) return "development";
-  if (low === "training" || low.includes("train")) return "training";
-  return machineId.trim();
-}
-
 function normalizeHostKey(host?: string): string {
   const clean = (host || "").trim().toLowerCase();
   if (clean === "ag" || clean === "antigravity") return "antigravity";
@@ -71,7 +64,7 @@ function normalizeHostKey(host?: string): string {
 function getEntityMatchSignature(entity: DirectoryEntity): string | null {
   const coords = parseEntityCoordinates(entity);
   if (!coords.conversation_id) return null;
-  return `${normalizeMachineFilterKey(coords.machine_id)}|${normalizeHostKey(coords.host)}|${coords.conversation_id}`;
+  return `${normalizeMachineIdKey(coords.machine_id)}|${normalizeHostKey(coords.host)}|${coords.conversation_id}`;
 }
 
 export function CreateBoardModal({
@@ -91,7 +84,9 @@ export function CreateBoardModal({
   const isCreate = mode === "create";
 
   const [titleInput, setTitleInput] = useState("");
-  const [targetMachine, setTargetMachine] = useState(boardMachineId?.trim() || "development");
+  const [targetMachine, setTargetMachine] = useState(
+    normalizeMachineIdKey(boardMachineId) || "development"
+  );
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [machineFilter, setMachineFilter] = useState<string>("all");
@@ -116,40 +111,52 @@ export function CreateBoardModal({
     };
   }, []);
 
-  // Available host machines extracted dynamically from directory entities + defaults
+  // Available host machines extracted dynamically from directory entities (with gentle fallback when empty)
   const hostMachineOptions = useMemo(() => {
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    const pushMachine = (raw?: string) => {
-      const clean = raw?.trim();
-      if (!clean || seen.has(clean)) return;
-      seen.add(clean);
-      ordered.push(clean);
+    const set = new Set<string>();
+    const addMachine = (raw?: string) => {
+      const key = normalizeMachineIdKey(raw);
+      if (key) set.add(key);
     };
-    pushMachine("development");
-    pushMachine("training");
-    if (boardMachineId) pushMachine(boardMachineId);
+    if (boardMachineId) addMachine(boardMachineId);
     for (const ent of entities) {
       const coords = parseEntityCoordinates(ent);
-      if (coords.machine_id) pushMachine(coords.machine_id);
+      if (coords.machine_id) addMachine(coords.machine_id);
     }
-    return ordered;
+    if (set.size === 0) {
+      return ["development"];
+    }
+    const machineOrder = (m: string) =>
+      m === "development" ? 0 : m === "training" ? 1 : 2;
+    return Array.from(set).sort(
+      (a, b) => machineOrder(a) - machineOrder(b) || a.localeCompare(b, "zh-CN")
+    );
   }, [boardMachineId, entities]);
 
   const filterMachineOptions = useMemo(() => {
-    const set = new Set<string>(["development", "training"]);
-    for (const m of hostMachineOptions) {
-      const key = normalizeMachineFilterKey(m);
+    const set = new Set<string>();
+    if (boardMachineId) {
+      const key = normalizeMachineIdKey(boardMachineId);
       if (key) set.add(key);
     }
-    return ["all", ...Array.from(set)];
-  }, [hostMachineOptions]);
+    for (const ent of entities) {
+      const coords = parseEntityCoordinates(ent);
+      const key = normalizeMachineIdKey(coords.machine_id);
+      if (key) set.add(key);
+    }
+    const machineOrder = (m: string) =>
+      m === "development" ? 0 : m === "training" ? 1 : 2;
+    const sorted = Array.from(set).sort(
+      (a, b) => machineOrder(a) - machineOrder(b) || a.localeCompare(b, "zh-CN")
+    );
+    return ["all", ...sorted];
+  }, [boardMachineId, entities]);
 
   // Reset form cleanly whenever opened or mode changes
   useEffect(() => {
     if (!open) return;
     setTitleInput("");
-    setTargetMachine(boardMachineId?.trim() || hostMachineOptions[0] || "development");
+    setTargetMachine(normalizeMachineIdKey(boardMachineId) || hostMachineOptions[0] || "development");
     setSelectedIds([]);
     setSearchQuery("");
     setMachineFilter("all");
@@ -166,6 +173,28 @@ export function CreateBoardModal({
     }, 45);
     return () => window.clearTimeout(timer);
   }, [open, mode, boardMachineId]);
+
+  // Self-correct host targetMachine if dynamic machine list updates while modal stays open
+  // without resetting user-entered title or selected members
+  useEffect(() => {
+    if (open && hostMachineOptions.length > 0 && !hostMachineOptions.includes(targetMachine)) {
+      setTargetMachine(hostMachineOptions[0]);
+    }
+  }, [open, hostMachineOptions, targetMachine]);
+
+  const effectiveTargetMachine = hostMachineOptions.includes(targetMachine)
+    ? targetMachine
+    : hostMachineOptions[0] || "development";
+
+  const effectiveMachineFilter = filterMachineOptions.includes(machineFilter)
+    ? machineFilter
+    : "all";
+
+  useEffect(() => {
+    if (machineFilter !== "all" && !filterMachineOptions.includes(machineFilter)) {
+      setMachineFilter("all");
+    }
+  }, [machineFilter, filterMachineOptions]);
 
   // Esc dismissal + Android back stack interception
   useEffect(() => {
@@ -200,7 +229,7 @@ export function CreateBoardModal({
       if (parsed?.entity_id) exactIds.add(parsed.entity_id);
       if (parsed?.conversation_id) {
         signatures.add(
-          `${normalizeMachineFilterKey(parsed.machine_id)}|${normalizeHostKey(parsed.host)}|${parsed.conversation_id}`
+          `${normalizeMachineIdKey(parsed.machine_id)}|${normalizeHostKey(parsed.host)}|${parsed.conversation_id}`
         );
       }
     }
@@ -269,8 +298,8 @@ export function CreateBoardModal({
     const q = searchQuery.trim().toLowerCase();
     const matched = candidateEntities.filter((ent) => {
       const coords = parseEntityCoordinates(ent);
-      const mKey = normalizeMachineFilterKey(coords.machine_id);
-      if (machineFilter !== "all" && mKey !== machineFilter) return false;
+      const mKey = normalizeMachineIdKey(coords.machine_id);
+      if (effectiveMachineFilter !== "all" && mKey !== effectiveMachineFilter) return false;
       if (hostFilter !== "all" && formatHostName(coords.host) !== hostFilter) return false;
       if (!q) return true;
 
@@ -330,7 +359,7 @@ export function CreateBoardModal({
     candidateEntities,
     hostFilter,
     isEntityAlreadyMember,
-    machineFilter,
+    effectiveMachineFilter,
     personalization,
     searchQuery,
   ]);
@@ -367,7 +396,7 @@ export function CreateBoardModal({
       try {
         await onSubmitCreate({
           title: cleanTitle,
-          machine_id: targetMachine || "development",
+          machine_id: effectiveTargetMachine,
           members: [...selectedIds],
         });
       } catch (err) {
@@ -674,7 +703,7 @@ export function CreateBoardModal({
                     setTitleInput(e.target.value);
                     if (localError) setLocalError(null);
                   }}
-                  placeholder="例如：双机联调作战室、前端重构同步..."
+                  placeholder="例如：跨机联调作战室、前端重构同步..."
                   className="flex-1 min-w-0 bg-transparent outline-none text-[13px] selectable-text placeholder:opacity-55"
                   style={{ color: "var(--text-primary)" }}
                 />
@@ -733,7 +762,7 @@ export function CreateBoardModal({
                 宿主机
               </span>
               {hostMachineOptions.map((machineId) => {
-                const active = targetMachine === machineId;
+                const active = effectiveTargetMachine === machineId;
                 return (
                   <button
                     key={machineId}
@@ -866,7 +895,7 @@ export function CreateBoardModal({
             <div className="flex items-center gap-1 overflow-x-auto catlink-scroll-x-custom min-w-0">
               <span className="text-[10.5px] opacity-60 shrink-0 pr-0.5">机器</span>
               {filterMachineOptions.map((m) => {
-                const active = machineFilter === m;
+                const active = effectiveMachineFilter === m;
                 return (
                   <button
                     key={m}
@@ -912,12 +941,12 @@ export function CreateBoardModal({
           {filteredCandidates.total === 0 ? (
             <div className="py-10 px-4 text-center space-y-1.5">
               <div className="text-[12.5px] font-semibold opacity-80">
-                {searchQuery || machineFilter !== "all" || hostFilter !== "all"
+                {searchQuery || effectiveMachineFilter !== "all" || hostFilter !== "all"
                   ? "没有找到符合筛选条件的对话"
                   : "暂无可邀请的在线或历史对话"}
               </div>
               <p className="text-[11px] opacity-60">
-                {searchQuery || machineFilter !== "all" || hostFilter !== "all"
+                {searchQuery || effectiveMachineFilter !== "all" || hostFilter !== "all"
                   ? "试试放宽机器、宿主筛选或更换关键词"
                   : isCreate
                     ? "也可以先直接创建交流板，后续再随时邀请新搭档加入"
@@ -929,7 +958,7 @@ export function CreateBoardModal({
               {filteredCandidates.sharedAvailable.length > 0 && (
                 <section className="space-y-1.5 min-w-0">
                   <div className="flex items-center justify-between px-1 text-[11px] font-semibold opacity-75">
-                    <span>双机共有维护</span>
+                    <span>跨机共有维护</span>
                     <span className="tabular-nums font-normal opacity-75">
                       {filteredCandidates.sharedAvailable.length}
                     </span>

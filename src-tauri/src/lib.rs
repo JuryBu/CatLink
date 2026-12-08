@@ -218,7 +218,7 @@ fn render_tray_rgba(status: &str, unread: u32, dnd: bool) -> (Vec<u8>, u32, u32)
 
 fn build_tray_tooltip(status: &str, unread: u32, dnd: bool) -> String {
     let status_cn = match status {
-        "online" => "双云在线",
+        "online" => "云阵列在线",
         "degraded" => "链路波动",
         "offline" => "未连接网关",
         _ => "连接中",
@@ -249,7 +249,7 @@ fn build_tray_menu<R: Runtime>(
     theme_mode: &str,
 ) -> tauri::Result<Menu<R>> {
     let status_cn = match status {
-        "online" => "● 双云在线",
+        "online" => "● 云阵列在线",
         "degraded" => "◐ 链路重连中",
         "offline" => "○ 未连接网关",
         _ => "◌ 正在连接",
@@ -2360,7 +2360,9 @@ pub fn run() {
             desktop_remote::desktop_remote_focus_main,
             desktop_remote::desktop_remote_set_toolbar_pinned,
             desktop_remote::desktop_remote_set_toolbar_expanded,
-            desktop_remote::desktop_remote_notify_clipboard
+            desktop_remote::desktop_remote_notify_clipboard,
+            desktop_remote::desktop_remote_toggle_privacy,
+            desktop_remote::desktop_remote_sync_privacy
         ])
         .build(tauri::generate_context!())
         .expect("error while building CatLink desktop application")
@@ -2397,7 +2399,7 @@ mod tests {
 
     #[test]
     fn tooltip_reflects_unread_dnd_and_status() {
-        assert!(build_tray_tooltip("online", 0, false).contains("双云在线"));
+        assert!(build_tray_tooltip("online", 0, false).contains("云阵列在线"));
         assert!(build_tray_tooltip("offline", 5, true).contains("勿扰中"));
         assert!(build_tray_tooltip("offline", 5, true).contains("5 条未读"));
     }

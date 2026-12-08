@@ -1,16 +1,19 @@
 import { useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Clock,
   Cpu,
   Eye,
+  EyeOff,
   FolderSync,
   Gauge,
   Hand,
   Loader2,
   Monitor,
   Play,
+  Shield,
   Sliders,
   Smartphone,
   Square,
@@ -26,6 +29,7 @@ import type {
   RemoteDisplayMode,
   RemoteDoubleTapDragMode,
   RemoteIdleAutoDisconnectMin,
+  RemotePrivacyPrefMode,
   RemoteQualityPreset,
   RemoteRailDockPref,
   RemoteSessionPrefs,
@@ -37,9 +41,15 @@ import type {
 import {
   QUALITY_PRESET_META,
   REMOTE_ALLOWED_FPS,
+  deviceSupportsCurtainPrivacy,
+  deviceSupportsVirtualExclusivePrivacy,
   estimateBandwidthMbPerMin,
   formatRemoteLaunchProgressLabel,
+  formatRemotePrivacyModeLabel,
+  formatRemotePrivacyWarning,
+  isCriticalPrivacyAlert,
   resolveEffectiveBitrateKbps,
+  resolveEffectivePrivacyPrefMode,
 } from "../utils/remotePrefs";
 import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
 
@@ -56,6 +66,8 @@ interface DeviceDetailPanelProps {
   desktopRemoteActiveDeviceId?: string | null;
   releasing?: boolean;
   releaseNotice?: string | null;
+  privacyToggling?: boolean;
+  privacyAlert?: string | null;
   error?: string | null;
   wallpaperSrc?: string | null;
   onBack: () => void;
@@ -63,6 +75,12 @@ interface DeviceDetailPanelProps {
   onLaunchDesktop: (device: RemoteDeviceCard, override?: { viewOnly?: boolean }) => Promise<void> | void;
   onCancelLaunch?: () => void;
   onStopSession?: (device: RemoteDeviceCard) => Promise<void> | void;
+  onTogglePrivacy?: (
+    device: RemoteDeviceCard,
+    enabled: boolean,
+    mode?: RemotePrivacyPrefMode
+  ) => Promise<void> | void;
+  onDismissPrivacyAlert?: () => void;
   onOpenTransferAssistant?: () => void;
 }
 
@@ -125,7 +143,7 @@ const DOUBLE_TAP_DRAG_OPTIONS: Array<{ id: RemoteDoubleTapDragMode; label: strin
 const TRANSPORT_PREF_OPTIONS: Array<{ id: RemoteTransportKind; label: string }> = [
   { id: "auto", label: "自动" },
   { id: "lan", label: "优先局域网" },
-  { id: "relay_443", label: "强制双云 443" },
+  { id: "relay_443", label: "强制云阵列 443" },
 ];
 
 const IDLE_AUTO_DISCONNECT_OPTIONS: Array<{
@@ -152,6 +170,8 @@ export function DeviceDetailPanel({
   desktopRemoteActiveDeviceId = null,
   releasing = false,
   releaseNotice = null,
+  privacyToggling = false,
+  privacyAlert = null,
   error = null,
   wallpaperSrc = null,
   onBack,
@@ -159,9 +179,12 @@ export function DeviceDetailPanel({
   onLaunchDesktop,
   onCancelLaunch,
   onStopSession,
+  onTogglePrivacy,
+  onDismissPrivacyAlert,
   onOpenTransferAssistant,
 }: DeviceDetailPanelProps) {
   const [showSettings, setShowSettings] = useState(false);
+  const [dismissedWarningKey, setDismissedWarningKey] = useState<string | null>(null);
 
   const isFallbackSyncing = Boolean(device.is_fallback && loadingDevices);
   const remoteDisabled = isDeviceRemoteExplicitlyDisabled(device, loadingDevices);
@@ -196,12 +219,98 @@ export function DeviceDetailPanel({
     device.gpu_encoders && device.gpu_encoders.length > 0
       ? device.gpu_encoders.join(" / ")
       : device.gpu_name || "硬件零拷贝编码就绪";
+  const activePrivacyShortLabel =
+    device.privacy_mode && device.privacy_mode !== "none"
+      ? formatRemotePrivacyModeLabel(device.privacy_mode)
+      : "已启用";
+  const formattedDeviceWarning = formatRemotePrivacyWarning(device.privacy_warning);
+  const deviceWarningKey = formattedDeviceWarning
+    ? `${device.device_id}:${formattedDeviceWarning}`
+    : null;
+  const visibleDeviceWarning =
+    formattedDeviceWarning && dismissedWarningKey !== deviceWarningKey
+      ? formattedDeviceWarning
+      : null;
+  const activeAlertSource =
+    (privacyAlert && privacyAlert.trim()) ||
+    (visibleDeviceWarning ? device.privacy_warning : null);
+  const activePrivacyAlert = formatRemotePrivacyWarning(activeAlertSource);
+  const criticalPrivacyAlert = isCriticalPrivacyAlert(activeAlertSource);
+  const privacyUnsupported = device.privacy_supported === false;
+  const supportsVirtualExclusive = deviceSupportsVirtualExclusivePrivacy(device);
+  const supportsCurtain = deviceSupportsCurtainPrivacy(device);
+  const effectivePrivacyMode = resolveEffectivePrivacyPrefMode(prefs.privacy_mode, device);
+  const isVirtualDowngradedToCurtain =
+    prefs.privacy_mode === "virtual_exclusive" &&
+    effectivePrivacyMode === "capture_exempt_curtain";
+  const canQuickTogglePrivacy =
+    Boolean(onTogglePrivacy) &&
+    device.online &&
+    !privacyUnsupported &&
+    Boolean(device.privacy_active || supportsCurtain) &&
+    Boolean(
+      device.privacy_active ||
+        device.apollo_running ||
+        device.active_session ||
+        isActiveDesktopThisDevice
+    );
+  const privacyOptions: Array<{
+    id: RemotePrivacyPrefMode;
+    label: string;
+    desc: string;
+    disabled: boolean;
+    title?: string;
+  }> = [
+    {
+      id: "none",
+      label: "关闭",
+      desc: "正常显示目标屏幕",
+      disabled: false,
+    },
+    {
+      id: "auto",
+      label: "自动优选",
+      desc: supportsVirtualExclusive ? "优先真熄屏，失败降幕布" : "不支持真熄屏时降幕布",
+      disabled: privacyUnsupported,
+      title: privacyUnsupported
+        ? "目标设备暂不支持隐私黑屏"
+        : "优先硬件真熄屏，不支持时自动降级纯黑幕布",
+    },
+    {
+      id: "virtual_exclusive",
+      label: "硬件真熄屏",
+      desc: supportsVirtualExclusive
+        ? "独占虚拟屏熄灭实体屏"
+        : isVirtualDowngradedToCurtain
+          ? "本机缺驱动，已自动降级为纯黑幕布"
+          : "需安装 SudoVDA 驱动",
+      disabled: privacyUnsupported || !supportsVirtualExclusive,
+      title: !supportsVirtualExclusive
+        ? isVirtualDowngradedToCurtain
+          ? "目标电脑未安装 SudoVDA 驱动，已针对本机自动降级为纯黑幕布"
+          : "需目标电脑安装 SudoVDA 虚拟显示器驱动后可用"
+        : "独占虚拟屏并真正熄灭实体显示器",
+    },
+    {
+      id: "capture_exempt_curtain",
+      label: "纯黑幕布",
+      desc: "0 闪秒切，不遮开始与 UAC",
+      disabled: privacyUnsupported || !supportsCurtain,
+      title: privacyUnsupported
+        ? "目标设备暂不支持隐私黑屏"
+        : "0 闪秒切纯黑幕布，不遮挡开始菜单与 UAC 弹窗",
+    },
+  ];
+  const showCurtainTransparencyHint =
+    effectivePrivacyMode === "capture_exempt_curtain" ||
+    effectivePrivacyMode === "auto" ||
+    device.privacy_mode === "capture_exempt_curtain";
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
       {/* Top Bar */}
-      <div className="glass-panel rounded-[24px] px-4 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="glass-panel rounded-[24px] px-4 py-3 flex items-center justify-between gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBack}
@@ -210,8 +319,8 @@ export function DeviceDetailPanel({
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <span
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
                 style={{
@@ -225,7 +334,21 @@ export function DeviceDetailPanel({
                 />
                 {device.online ? "在线" : "离线"}
               </span>
-              <h2 className="text-[15.5px] font-bold truncate">{device.name}</h2>
+              <h2 className="text-[15.5px] font-bold truncate max-w-full">{device.name}</h2>
+              {device.privacy_active ? (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(139, 92, 246, 0.16)",
+                    color: "#8b5cf6",
+                    border: "1px solid rgba(139, 92, 246, 0.35)",
+                  }}
+                  title={`目标电脑当前正处于隐私黑屏状态（${activePrivacyShortLabel}）`}
+                >
+                  <EyeOff className="w-2.5 h-2.5 shrink-0" />
+                  <span>黑屏中 · {activePrivacyShortLabel}</span>
+                </span>
+              ) : null}
               {device.uac_service_installed ? (
                 <span
                   className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
@@ -545,6 +668,46 @@ export function DeviceDetailPanel({
         </div>
       </section>
 
+      {activePrivacyAlert ? (
+        <div
+          className="rounded-2xl px-3.5 py-2.5 text-[12px] flex items-start justify-between gap-2.5"
+          style={{
+            background: criticalPrivacyAlert
+              ? "rgba(229, 72, 77, 0.15)"
+              : "rgba(245, 158, 11, 0.16)",
+            color: criticalPrivacyAlert ? "var(--danger)" : "var(--warn)",
+            border: criticalPrivacyAlert
+              ? "1px solid rgba(229, 72, 77, 0.36)"
+              : "1px solid rgba(245, 158, 11, 0.36)",
+          }}
+          role="alert"
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-semibold text-[12px]">
+                {criticalPrivacyAlert ? "隐私黑屏告警" : "隐私黑屏降级提示"}
+              </div>
+              <div className="text-[11.5px] leading-relaxed break-words opacity-95">
+                {activePrivacyAlert}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (deviceWarningKey) setDismissedWarningKey(deviceWarningKey);
+              onDismissPrivacyAlert?.();
+            }}
+            aria-label="关闭隐私黑屏告警"
+            title="关闭提示"
+            className="spring-btn p-1 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ) : null}
+
       {error ? (
         <div
           className="rounded-2xl px-4 py-2.5 text-[12px]"
@@ -561,9 +724,9 @@ export function DeviceDetailPanel({
       {/* Expandable Quality, Display & Anti-Misclick Preferences */}
       <section className="glass-panel rounded-[24px] p-4 space-y-4">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[13.5px] font-bold flex items-center gap-1.5">
-            <Gauge className="w-4 h-4" style={{ color: "var(--accent)" }} />
-            <span>帧率、原画码率与操控偏好（全免费解锁）</span>
+          <span className="text-[12.5px] sm:text-[13.5px] font-bold flex items-center gap-1.5">
+            <Gauge className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+            <span>帧率、原画码率与操控偏好（全解锁）</span>
           </span>
           <button
             type="button"
@@ -606,7 +769,7 @@ export function DeviceDetailPanel({
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-1 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
             <span className="shrink-0 whitespace-nowrap">画质与码率</span>
-            <span className="text-[11px]">5G 中继约 {estMbPerMin5g} MB/分（双云零额外费）</span>
+            <span className="text-[11px]">5G 中继约 {estMbPerMin5g} MB/分（多云阵列零额外费）</span>
           </div>
           <div className="grid grid-cols-5 gap-1.5">
             {(Object.keys(QUALITY_PRESET_META) as RemoteQualityPreset[]).map((preset) => {
@@ -650,6 +813,141 @@ export function DeviceDetailPanel({
               />
             </div>
           ) : null}
+        </div>
+
+        {/* Dual-track Privacy Curtain / Hardware Off Mode */}
+        <div
+          className="space-y-2 pt-2.5"
+          style={{ borderTop: "1px solid var(--border-subtle)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+              <Shield className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+              <span className="text-[12px] font-semibold">隐私黑屏模式</span>
+              {device.privacy_active ? (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(139, 92, 246, 0.16)",
+                    color: "#8b5cf6",
+                    border: "1px solid rgba(139, 92, 246, 0.34)",
+                  }}
+                >
+                  <EyeOff className="w-2.5 h-2.5 shrink-0" />
+                  <span>生效中 · {activePrivacyShortLabel}</span>
+                </span>
+              ) : privacyUnsupported ? (
+                <span
+                  className="px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.6)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  目标端未支持
+                </span>
+              ) : null}
+            </div>
+
+            {canQuickTogglePrivacy ? (
+              <button
+                type="button"
+                disabled={privacyToggling || busy}
+                title={
+                  device.privacy_active
+                    ? "立即关闭隐私黑屏并恢复目标电脑屏幕显示"
+                    : "运行中热切纯黑幕布（0 闪秒切，不中断当前串流）"
+                }
+                onClick={() =>
+                  void onTogglePrivacy?.(
+                    device,
+                    !device.privacy_active,
+                    device.privacy_active ? "none" : "capture_exempt_curtain"
+                  )
+                }
+                className="spring-btn px-3 py-1 rounded-full text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed"
+                style={
+                  device.privacy_active
+                    ? {
+                        background: "rgba(139, 92, 246, 0.18)",
+                        color: "#8b5cf6",
+                        border: "1px solid rgba(139, 92, 246, 0.4)",
+                      }
+                    : {
+                        background: "var(--accent)",
+                        color: "#ffffff",
+                      }
+                }
+              >
+                {privacyToggling ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {privacyToggling
+                    ? device.privacy_active
+                      ? "正在关闭黑屏…"
+                      : "正在开启黑屏…"
+                    : device.privacy_active
+                      ? "关闭隐私黑屏"
+                      : "立即开启隐私黑屏"}
+                </span>
+              </button>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {privacyOptions.map((opt) => {
+              const active = effectivePrivacyMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={opt.disabled}
+                  title={opt.title}
+                  onClick={() => onChangePrefs({ privacy_mode: opt.id })}
+                  className={`spring-btn p-2 rounded-xl text-left min-w-0 transition-colors ${
+                    opt.disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+                  }`}
+                  style={{
+                    background: active ? "var(--accent-soft)" : "rgba(var(--surface-rgb), 0.45)",
+                    border: active ? "1px solid var(--accent)" : "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-1 min-w-0">
+                    <span className="text-[11.5px] font-semibold truncate">{opt.label}</span>
+                    {active ? (
+                      <Check className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    ) : null}
+                  </div>
+                  <div
+                    className="text-[10px] leading-snug mt-0.5 break-words"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {opt.desc}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            className="text-[10.5px] leading-relaxed break-words"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {privacyUnsupported
+              ? "目标设备暂未上报隐私黑屏能力（仅 Windows 被控端支持）。"
+              : isVirtualDowngradedToCurtain
+                ? "当前偏好为硬件真熄屏，但本机未安装 SudoVDA 驱动，已自动降级为纯黑幕布（0 闪秒切，不遮挡开始菜单、任务栏弹出层与 UAC 弹窗）。"
+                : showCurtainTransparencyHint
+                  ? "纯黑幕布 0 闪秒切，但不遮挡开始菜单、任务栏弹出层与 UAC 弹窗。"
+                  : effectivePrivacyMode === "virtual_exclusive" && supportsVirtualExclusive
+                    ? "硬件真熄屏通过独占虚拟屏彻底熄灭实体显示器，开始菜单与 UAC 同样全程防护。"
+                    : "开启后可在远控期间保护目标电脑屏幕内容，断开远控自动恢复亮屏。"}
+          </div>
         </div>
 
         {showSettings ? (
@@ -822,7 +1120,7 @@ export function DeviceDetailPanel({
                 }}
               >
                 <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-                  传输通道优先（默认自动优先局域网，出门热点自动切双云 443 加密隧道）
+                  传输通道优先（默认自动优先局域网，出门热点自动切云阵列 443 加密隧道）
                 </div>
                 <div className="grid grid-cols-3 gap-1.5">
                   {TRANSPORT_PREF_OPTIONS.map((opt) => {
@@ -1172,7 +1470,7 @@ export function DeviceDetailPanel({
               </span>
               <span className="inline-flex items-center gap-1">
                 <Wifi className="w-3.5 h-3.5" />
-                在家局域网直连 · 出门 5G 零 VPN 穿透 + 双云 443 兜底
+                在家局域网直连 · 出门 5G 零 VPN 穿透 + 云阵列 443 兜底
               </span>
             </div>
           </div>

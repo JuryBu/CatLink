@@ -219,7 +219,7 @@ pub fn compute_top_handle_pill_exclusion(
 }
 
 /// Computes physical-pixel minimum `(min_width, min_height)` from logical `480x270` scaled by
-/// `scale`, ensuring the expanded 440px logical floating toolbar capsule is never clipped at
+/// `scale`, ensuring the expanded 480px logical floating toolbar capsule is never clipped at
 /// 125%/150%/200% DPI while remaining bounded by `work_rect` on compact displays.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn compute_scaled_min_size(scale: f64, work_rect: ScreenRect) -> (i32, i32) {

@@ -86,6 +86,15 @@ class RemoteSessionActivity : ComponentActivity() {
     private var lastActivityMarkMs = 0L
     private lateinit var idleGuard: RemoteIdleGuard
 
+    // Remote privacy screen state (synced via toggle RPC & realtime WS events)
+    @Volatile
+    private var privacyActive = false
+    private var privacyMode = RemoteSessionConfig.PrivacyMode.NONE
+    private var privacyToggling = false
+    private var pendingPrivacyTargetEnabled: Boolean? = null
+    private val privacyRequestSeq = AtomicLong(0L)
+    private var lastSteadyStatusBase: String? = null
+
     // Viewport & exact coordinate state
     private var stageWidthPx = 0f
     private var stageHeightPx = 0f
@@ -274,17 +283,75 @@ class RemoteSessionActivity : ComponentActivity() {
         }
     }
 
-    // Real-time host clipboard push listener directly from RelayPushService (LAN & 5G)
+    // Real-time host clipboard & privacy-state push listener directly from RelayPushService (LAN & 5G)
     private val realtimeEventListener: (String) -> Unit = { rawJson ->
-        if (!released.get() && spec.clipboardAutoSync) {
+        if (!released.get() && ::spec.isInitialized) {
             try {
                 val root = JSONObject(rawJson)
-                if (root.optString("type") == "remote_clipboard") {
-                    val data = root.optJSONObject("data")
-                    val text = data?.optString("text", "").orEmpty()
-                    val origin = data?.optString("origin_device_id", "").orEmpty()
-                    if (text.isNotEmpty() && clipboardBridge.applyRealtimeHostClipboard(text, origin)) {
-                        CatLinkDiagLogger.log("INFO", "RemoteClip", "Applied realtime host clipboard (${text.length} chars)")
+                when (root.optString("type")) {
+                    "remote_clipboard" -> {
+                        if (spec.clipboardAutoSync) {
+                            val data = root.optJSONObject("data")
+                            val text = data?.optString("text", "").orEmpty()
+                            val origin = data?.optString("origin_device_id", "").orEmpty()
+                            if (text.isNotEmpty() && clipboardBridge.applyRealtimeHostClipboard(text, origin)) {
+                                CatLinkDiagLogger.log("INFO", "RemoteClip", "Applied realtime host clipboard (${text.length} chars)")
+                            }
+                        }
+                    }
+
+                    "remote_privacy_state" -> {
+                        val event = RemoteClipboardBridge.parsePrivacyStateEvent(rawJson)
+                        if (event != null) {
+                            val seqAtEvent = privacyRequestSeq.get()
+                            mainHandler.post {
+                                if (released.get() || isFinishing || isDestroyed || !::spec.isInitialized) return@post
+                                if (event.deviceId.isNotEmpty() && !event.deviceId.equals(spec.deviceId, ignoreCase = true)) {
+                                    return@post
+                                }
+                                val hasNewerInFlightToggle = privacyToggling && privacyRequestSeq.get() != seqAtEvent
+                                if (!hasNewerInFlightToggle) {
+                                    privacyActive = event.privacyActive
+                                    privacyMode = if (event.privacyActive) {
+                                        event.privacyMode
+                                    } else {
+                                        RemoteSessionConfig.PrivacyMode.NONE
+                                    }
+                                    if (!privacyToggling ||
+                                        event.privacyLost ||
+                                        pendingPrivacyTargetEnabled == event.privacyActive
+                                    ) {
+                                        privacyToggling = false
+                                        pendingPrivacyTargetEnabled = null
+                                    }
+                                    spec = spec.copy(
+                                        privacySupported = true,
+                                        privacyActive = privacyActive,
+                                        privacyMode = privacyMode,
+                                    )
+                                    if (::antiMisclickRail.isInitialized) {
+                                        antiMisclickRail.setPrivacyState(privacyActive, toggling = privacyToggling)
+                                    }
+                                    refreshStatusPillPrivacyBadge()
+                                }
+                                val alertMsg = if (event.privacyLost || !event.warning.isNullOrBlank()) {
+                                    RemoteClipboardBridge.formatPrivacyWarning(
+                                        event.warning ?: event.reason,
+                                        privacyLost = event.privacyLost,
+                                    )
+                                } else {
+                                    null
+                                }
+                                CatLinkDiagLogger.log(
+                                    if (!alertMsg.isNullOrBlank()) "WARN" else "INFO",
+                                    "RemotePrivacy",
+                                    "Realtime state device=${event.deviceId.ifEmpty { spec.deviceId }} active=$privacyActive mode=${privacyMode.wireValue} lost=${event.privacyLost} reason=${event.reason.orEmpty()} warning=${alertMsg.orEmpty()}"
+                                )
+                                if (!alertMsg.isNullOrBlank()) {
+                                    showLongToast(alertMsg)
+                                }
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -305,6 +372,11 @@ class RemoteSessionActivity : ComponentActivity() {
         }
         gesturePrefs = RemoteGesturePrefs(this)
         spec = gesturePrefs.resolveAndPersistForLaunch(rawSpec, parsed)
+        privacyActive = spec.privacyActive
+        privacyMode = if (spec.privacyActive) spec.privacyMode else RemoteSessionConfig.PrivacyMode.NONE
+        privacyToggling = false
+        pendingPrivacyTargetEnabled = null
+        lastSteadyStatusBase = null
         lanAutoFallbackAttempted.set(false)
         streamWidth = spec.width
         streamHeight = spec.height
@@ -387,7 +459,25 @@ class RemoteSessionActivity : ComponentActivity() {
         val rawSpec = intent.getStringExtra(EXTRA_LAUNCH_SPEC_JSON).orEmpty()
         val parsed = RemoteSessionConfig.parseLaunchSpec(rawSpec) ?: return
         val prevSid = spec.sessionId
-        if (parsed.deviceId == spec.deviceId && parsed.sessionId == spec.sessionId && engine != null) {
+        privacyRequestSeq.incrementAndGet()
+        privacyToggling = false
+        pendingPrivacyTargetEnabled = null
+        if (parsed.deviceId.equals(spec.deviceId, ignoreCase = true) &&
+            parsed.sessionId == spec.sessionId &&
+            engine != null
+        ) {
+            privacyActive = parsed.privacyActive
+            privacyMode = if (parsed.privacyActive) parsed.privacyMode else RemoteSessionConfig.PrivacyMode.NONE
+            spec = spec.copy(
+                privacySupported = parsed.privacySupported || spec.privacySupported,
+                privacyActive = privacyActive,
+                privacyMode = privacyMode,
+                recommendedAppName = parsed.recommendedAppName.ifEmpty { spec.recommendedAppName },
+            )
+            if (::antiMisclickRail.isInitialized) {
+                antiMisclickRail.setPrivacyState(privacyActive, toggling = false)
+            }
+            refreshStatusPillPrivacyBadge()
             return
         }
         CatLinkDiagLogger.log("INFO", "RemoteActivity", "onNewIntent switching remote session -> device=${parsed.deviceId}")
@@ -409,6 +499,11 @@ class RemoteSessionActivity : ComponentActivity() {
         oneXPanHintShown = false
 
         spec = gesturePrefs.resolveAndPersistForLaunch(rawSpec, parsed)
+        privacyActive = spec.privacyActive
+        privacyMode = if (spec.privacyActive) spec.privacyMode else RemoteSessionConfig.PrivacyMode.NONE
+        privacyToggling = false
+        pendingPrivacyTargetEnabled = null
+        lastSteadyStatusBase = null
         lanAutoFallbackAttempted.set(false)
         val nowMs = SystemClock.elapsedRealtime()
         lastActivityMarkMs = nowMs
@@ -428,6 +523,7 @@ class RemoteSessionActivity : ComponentActivity() {
         updateZoomPillText()
         virtualMouseView.visibility = if (spec.virtualMouseEnabled && !spec.viewOnly) View.VISIBLE else View.GONE
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
+        antiMisclickRail.setPrivacyState(privacyActive, false)
         updateIdleWarningBannerLayout()
         applySurfaceGeometry()
         startOrRestartEngine()
@@ -718,6 +814,11 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
             }
 
+            override fun onTogglePrivacy() {
+                markUserActivity()
+                handleTogglePrivacy()
+            }
+
             override fun onDisconnect() {
                 disconnectAndFinish(releaseGpuImmediately = false)
             }
@@ -888,6 +989,7 @@ class RemoteSessionActivity : ComponentActivity() {
         }
         ViewCompat.requestApplyInsets(rootLayout)
         antiMisclickRail.updatePlacement(spec.railDock, navSide, effectiveDeadZonePx)
+        antiMisclickRail.setPrivacyState(privacyActive, privacyToggling)
         updateIdleWarningBannerLayout()
         updateEdgeGlowMargins()
         applyKeyboardBottomInset(keyboardBottomMarginPx)
@@ -1901,6 +2003,10 @@ class RemoteSessionActivity : ComponentActivity() {
                         relaySni = current.relaySni,
                         relayCertSha256 = current.relayCertSha256,
                         relayNodeId = current.relayNodeId,
+                        privacySupported = current.privacySupported,
+                        privacyActive = privacyActive,
+                        privacyMode = privacyMode,
+                        recommendedAppName = current.recommendedAppName,
                     )
                     gesturePrefs.saveFromSpec(spec)
                     streamWidth = spec.width
@@ -2056,6 +2162,10 @@ class RemoteSessionActivity : ComponentActivity() {
         relaySni = conn.relaySni,
         relayCertSha256 = conn.relayCertSha256,
         relayNodeId = conn.relayNodeId,
+        privacySupported = base.privacySupported || conn.privacySupported,
+        privacyActive = conn.privacyActive,
+        privacyMode = if (conn.privacyActive) conn.privacyMode else RemoteSessionConfig.PrivacyMode.NONE,
+        recommendedAppName = conn.recommendedAppName,
     )
 
     private fun releaseSupersededSessionIfNeeded(oldSid: String, newSid: String) {
@@ -2078,6 +2188,14 @@ class RemoteSessionActivity : ComponentActivity() {
             val prevSid = spec.sessionId
             val merged = mergeConnectionFields(spec, connSpec)
             spec = merged
+            if (!privacyToggling) {
+                privacyActive = merged.privacyActive
+                privacyMode = if (merged.privacyActive) merged.privacyMode else RemoteSessionConfig.PrivacyMode.NONE
+                if (::antiMisclickRail.isInitialized) {
+                    antiMisclickRail.setPrivacyState(privacyActive, toggling = false)
+                }
+                refreshStatusPillPrivacyBadge()
+            }
             if (prevSid != alreadyReleasedOldSid) {
                 releaseSupersededSessionIfNeeded(prevSid, merged.sessionId)
             }
@@ -2100,7 +2218,16 @@ class RemoteSessionActivity : ComponentActivity() {
         val surface = surfaceView.holder.surface
         if (surface == null || !surface.isValid) return
         val gen = sessionGeneration.incrementAndGet()
+        if (privacyToggling) {
+            privacyRequestSeq.incrementAndGet()
+            privacyToggling = false
+            pendingPrivacyTargetEnabled = null
+            if (::antiMisclickRail.isInitialized) {
+                antiMisclickRail.setPrivacyState(privacyActive, toggling = false)
+            }
+        }
         val launchSpec = spec
+        lastSteadyStatusBase = null
         stopRemoteHeartbeatLoop()
 
         submitLifecycleSafe {
@@ -2131,7 +2258,7 @@ class RemoteSessionActivity : ComponentActivity() {
                     )
                     mainHandler.post {
                         if (gen == sessionGeneration.get() && !released.get()) {
-                            statusPill.text = "局域网直连受阻，秒切双云 443 加密通道..."
+                            statusPill.text = "局域网直连受阻，秒切云阵列 443 加密通道..."
                             topHudRow.alpha = 0.96f
                         }
                     }
@@ -2163,7 +2290,7 @@ class RemoteSessionActivity : ComponentActivity() {
                         didFastLanFallback = true
                     } else {
                         lanAutoFallbackAttempted.set(false)
-                        val hint = "局域网直连受阻且双云 443 通道暂不可用（请放行电脑 ${effectiveLaunchSpec.httpPort} 局域网防火墙，或确认中继在线）"
+                        val hint = "局域网直连受阻且云阵列 443 通道暂不可用（请放行电脑 ${effectiveLaunchSpec.httpPort} 局域网防火墙，或确认中继在线）"
                         CatLinkDiagLogger.log("ERROR", "RemoteActivity", "LAN fast fallback prepareFreshRelaySession failed")
                         mainHandler.post {
                             if (gen == sessionGeneration.get() && !released.get()) {
@@ -2180,7 +2307,7 @@ class RemoteSessionActivity : ComponentActivity() {
             if (!didFastLanFallback && effectiveLaunchSpec.transport != RemoteSessionConfig.TransportKind.LAN) {
                 mainHandler.post {
                     if (gen == sessionGeneration.get() && !released.get()) {
-                        statusPill.text = "正在建立双云 443 加密隧道..."
+                        statusPill.text = "正在建立云阵列 443 加密隧道..."
                         topHudRow.alpha = 0.96f
                     }
                 }
@@ -2191,7 +2318,7 @@ class RemoteSessionActivity : ComponentActivity() {
                     clipboardBridge.prepareFreshRelaySession(oldSpec)
                 }
             } catch (t: Throwable) {
-                val msg = t.message?.takeIf { it.isNotBlank() } ?: "双云 443 远控隧道建立失败"
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: "云阵列 443 远控隧道建立失败"
                 CatLinkDiagLogger.log("ERROR", "RemoteTunnel", "resolveOrStart failed: $msg")
                 mainHandler.post {
                     if (gen == sessionGeneration.get() && !released.get()) {
@@ -2231,7 +2358,12 @@ class RemoteSessionActivity : ComponentActivity() {
                     override fun onStatusChanged(stageText: String, isConnected: Boolean) {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
-                            statusPill.text = stageText
+                            lastSteadyStatusBase = if (isConnected) stageText else null
+                            statusPill.text = if (isConnected) {
+                                formatStatusPillWithPrivacy(stageText)
+                            } else {
+                                stageText
+                            }
                             topHudRow.alpha = if (isConnected) 0.72f else 0.96f
                             if (isConnected) {
                                 startRemoteHeartbeatLoop()
@@ -2265,7 +2397,9 @@ class RemoteSessionActivity : ComponentActivity() {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             val displayRtt = if (rttMs >= 0) rttMs else tunnelProxy.lastTunnelRttMs()
                             val rttStr = if (displayRtt >= 0) "${displayRtt}ms" else "--"
-                            statusPill.text = "${resolved.effectiveTransport.label} · ${fps}fps · 延迟 $rttStr"
+                            val base = "${resolved.effectiveTransport.label} · ${fps}fps · 延迟 $rttStr"
+                            lastSteadyStatusBase = base
+                            statusPill.text = formatStatusPillWithPrivacy(base)
                             qualityDrawer?.updateLiveTelemetry(fps, decodeMs, displayRtt)
                         }
                     }
@@ -2284,9 +2418,10 @@ class RemoteSessionActivity : ComponentActivity() {
                             )
                             mainHandler.post {
                                 if (gen != sessionGeneration.get() || released.get()) return@post
+                                lastSteadyStatusBase = null
                                 statusPill.text = "局域网直连受阻，正在自动切换 443 加密通道..."
                                 topHudRow.alpha = 1.0f
-                                showShortToast("局域网端口受阻，正在自动切换双云 443 通道...")
+                                showShortToast("局域网端口受阻，正在自动切换云阵列 443 通道...")
                             }
                             submitBgSafe {
                                 val fallbackReq = resolved.effectiveSpec.copy(
@@ -2315,7 +2450,8 @@ class RemoteSessionActivity : ComponentActivity() {
                                             startOrRestartEngine()
                                         }
                                     } else {
-                                        val hint = "$message（请放行电脑 47989 局域网防火墙，或确认双云 443 中继在线）"
+                                        val hint = "$message（请放行电脑 47989 局域网防火墙，或确认云阵列 443 中继在线）"
+                                        lastSteadyStatusBase = null
                                         statusPill.text = hint
                                         topHudRow.alpha = 1.0f
                                         showShortToast(hint)
@@ -2329,6 +2465,7 @@ class RemoteSessionActivity : ComponentActivity() {
                             if (fatal) {
                                 stopRemoteHeartbeatLoop()
                             }
+                            lastSteadyStatusBase = null
                             statusPill.text = message
                             topHudRow.alpha = 1.0f
                             showShortToast(message)
@@ -2372,6 +2509,14 @@ class RemoteSessionActivity : ComponentActivity() {
     private fun stopEngineSerializedForSurfaceLoss() {
         stopEdgeAutoPan()
         sessionGeneration.incrementAndGet()
+        if (privacyToggling) {
+            privacyRequestSeq.incrementAndGet()
+            privacyToggling = false
+            pendingPrivacyTargetEnabled = null
+            if (::antiMisclickRail.isInitialized) {
+                antiMisclickRail.setPrivacyState(privacyActive, toggling = false)
+            }
+        }
         stopRemoteHeartbeatLoop()
         closeActiveLanProbeSocket()
         submitLifecycleSafe {
@@ -2625,8 +2770,112 @@ class RemoteSessionActivity : ComponentActivity() {
             message.contains("失败（错误码")
     }
 
+    private fun handleTogglePrivacy() {
+        if (privacyToggling) return
+        val activeDeviceId = spec.deviceId
+        if (!RemoteClipboardBridge.isValidTargetHostId(activeDeviceId)) {
+            showShortToast("当前设备暂不支持切换隐私黑屏")
+            return
+        }
+        val targetEnabled = !privacyActive
+        val targetMode = if (targetEnabled) {
+            RemoteSessionConfig.PrivacyMode.CAPTURE_EXEMPT_CURTAIN.wireValue
+        } else {
+            RemoteSessionConfig.PrivacyMode.NONE.wireValue
+        }
+        val reqGen = sessionGeneration.get()
+        val reqSeq = privacyRequestSeq.incrementAndGet()
+        privacyToggling = true
+        pendingPrivacyTargetEnabled = targetEnabled
+        antiMisclickRail.setPrivacyState(privacyActive, toggling = true)
+        clipboardBridge.toggleRemotePrivacy(
+            deviceId = activeDeviceId,
+            enabled = targetEnabled,
+            mode = targetMode,
+        ) { result ->
+            mainHandler.post {
+                if (released.get() || isFinishing || isDestroyed) return@post
+                if (reqSeq != privacyRequestSeq.get() ||
+                    reqGen != sessionGeneration.get() ||
+                    !spec.deviceId.equals(activeDeviceId, ignoreCase = true)
+                ) {
+                    return@post
+                }
+                privacyToggling = false
+                pendingPrivacyTargetEnabled = null
+                if (result.ok) {
+                    privacyActive = result.privacyActive
+                    privacyMode = if (result.privacyActive) {
+                        result.privacyMode
+                    } else {
+                        RemoteSessionConfig.PrivacyMode.NONE
+                    }
+                    spec = spec.copy(
+                        privacySupported = result.supported || spec.privacySupported,
+                        privacyActive = privacyActive,
+                        privacyMode = privacyMode,
+                    )
+                    antiMisclickRail.setPrivacyState(privacyActive, toggling = false)
+                    refreshStatusPillPrivacyBadge()
+                    val formattedWarn = RemoteClipboardBridge.formatPrivacyWarning(
+                        result.warning ?: if (targetEnabled && !privacyActive) result.reason else null,
+                    )
+                    val toastMsg = when {
+                        privacyActive && privacyMode == RemoteSessionConfig.PrivacyMode.CAPTURE_EXEMPT_CURTAIN ->
+                            "已开启纯黑幕布（不遮开始菜单/UAC）"
+                        privacyActive && privacyMode == RemoteSessionConfig.PrivacyMode.VIRTUAL_EXCLUSIVE ->
+                            "已开启硬件真熄屏"
+                        privacyActive ->
+                            "已开启隐私黑屏"
+                        targetEnabled && !privacyActive ->
+                            "未能开启隐私黑屏"
+                        else ->
+                            "已关闭隐私黑屏"
+                    }
+                    if (!formattedWarn.isNullOrBlank()) {
+                        CatLinkDiagLogger.log("WARN", "RemotePrivacy", "Toggle warning: $formattedWarn")
+                        showLongToast("$toastMsg · $formattedWarn")
+                    } else if (targetEnabled && !privacyActive) {
+                        CatLinkDiagLogger.log("WARN", "RemotePrivacy", "Toggle enable returned privacyActive=false")
+                        showLongToast(toastMsg)
+                    } else {
+                        showShortToast(toastMsg)
+                    }
+                } else {
+                    if (!result.supported) {
+                        spec = spec.copy(privacySupported = false)
+                    }
+                    antiMisclickRail.setPrivacyState(privacyActive, toggling = false)
+                    val rawErr = result.errorMessage?.takeIf { it.isNotBlank() }
+                    val errMsg = RemoteClipboardBridge.formatPrivacyWarning(rawErr)
+                        ?: if (!result.supported) {
+                            "目标电脑底座尚未升级至支持隐私黑屏的版本"
+                        } else {
+                            "切换隐私黑屏失败，请稍后重试"
+                        }
+                    showShortToast(errMsg)
+                }
+            }
+        }
+    }
+
+    private fun formatStatusPillWithPrivacy(baseText: String): String =
+        if (privacyActive) "$baseText · 黑屏中" else baseText
+
+    private fun refreshStatusPillPrivacyBadge() {
+        if (!::statusPill.isInitialized) return
+        val steady = lastSteadyStatusBase ?: return
+        if (engine?.isConnected() == true) {
+            statusPill.text = formatStatusPillWithPrivacy(steady)
+        }
+    }
+
     private fun showShortToast(msg: String) {
         Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showLongToast(msg: String) {
+        Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
     }
 
     companion object {

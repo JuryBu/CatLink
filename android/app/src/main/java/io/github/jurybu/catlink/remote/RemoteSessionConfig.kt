@@ -20,7 +20,7 @@ object RemoteSessionConfig {
     enum class TransportKind(val wireValue: String, val label: String) {
         LAN("lan", "局域网直连"),
         P2P("p2p", "5G P2P 打洞"),
-        RELAY_443("relay_443", "双云 443 加密中继");
+        RELAY_443("relay_443", "云阵列 443 加密中继");
 
         companion object {
             fun fromWire(raw: String?): TransportKind {
@@ -93,6 +93,20 @@ object RemoteSessionConfig {
         }
     }
 
+    enum class PrivacyMode(val wireValue: String, val label: String) {
+        NONE("none", "关闭"),
+        VIRTUAL_EXCLUSIVE("virtual_exclusive", "硬件真熄屏"),
+        CAPTURE_EXEMPT_CURTAIN("capture_exempt_curtain", "纯黑幕布");
+
+        companion object {
+            fun fromWire(raw: String?): PrivacyMode {
+                val norm = raw?.trim().orEmpty()
+                return values().firstOrNull { it.wireValue.equals(norm, ignoreCase = true) }
+                    ?: NONE
+            }
+        }
+    }
+
     data class SessionLaunchSpec(
         val deviceId: String,
         val deviceName: String,
@@ -128,6 +142,10 @@ object RemoteSessionConfig {
         val relaySni: String = "",
         val relayCertSha256: String = "",
         val relayNodeId: String = "",
+        val privacySupported: Boolean = false,
+        val privacyActive: Boolean = false,
+        val privacyMode: PrivacyMode = PrivacyMode.NONE,
+        val recommendedAppName: String = "",
     ) {
         fun effectiveBitrateKbps(): Int = clampBitrateForTransport(bitrateKbps, transport)
 
@@ -165,6 +183,10 @@ object RemoteSessionConfig {
             .put("relay_sni", relaySni)
             .put("relay_cert_sha256", relayCertSha256)
             .put("relay_node_id", relayNodeId)
+            .put("privacy_supported", privacySupported)
+            .put("privacy_active", privacyActive)
+            .put("privacy_mode", privacyMode.wireValue)
+            .put("recommended_app_name", recommendedAppName)
     }
 
     fun normalizeFps(rawFps: Int): Int =
@@ -240,6 +262,20 @@ object RemoteSessionConfig {
                 relaySni = obj.optString("relay_sni", "").trim(),
                 relayCertSha256 = obj.optString("relay_cert_sha256", "").trim().lowercase(),
                 relayNodeId = obj.optString("relay_node_id", "").trim(),
+                privacySupported = obj.optBoolean("privacy_supported", false),
+                privacyActive = obj.optBoolean("privacy_active", false),
+                privacyMode = PrivacyMode.fromWire(
+                    if (obj.has("privacy_mode") && !obj.isNull("privacy_mode")) {
+                        obj.optString("privacy_mode", "none")
+                    } else {
+                        "none"
+                    }
+                ),
+                recommendedAppName = if (obj.has("recommended_app_name") && !obj.isNull("recommended_app_name")) {
+                    obj.optString("recommended_app_name", "").trim()
+                } else {
+                    ""
+                },
             )
         } catch (_: Exception) {
             null

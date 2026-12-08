@@ -80,12 +80,21 @@ export function formatTransferSourceLabel(
     if (low === "training") return "训练机";
     return formatMachineName(machine);
   }
-  const peer = (item.source_peer || "").trim().toLowerCase();
+  const peerRaw = (item.source_peer || "").trim();
+  const peer = peerRaw.toLowerCase();
   if (peer.includes("android") || peer.includes("mobile") || peer.includes("phone")) {
     return "手机";
   }
-  if (peer.includes("training")) return "训练机";
-  if (peer.includes("dev")) return "开发机";
+  if (peer === "p_training" || peer === "p_train" || peer === "p_catlink_bridge_training") {
+    return "训练机";
+  }
+  if (peer === "p_development" || peer === "p_dev" || peer === "p_catlink_bridge_development") {
+    return "开发机";
+  }
+  const bridgePrefix = "p_catlink_bridge_";
+  if (peer.startsWith(bridgePrefix) && peerRaw.length > bridgePrefix.length) {
+    return formatMachineName(peerRaw.slice(bridgePrefix.length));
+  }
   return "";
 }
 

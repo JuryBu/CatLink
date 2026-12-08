@@ -122,7 +122,7 @@ class RemoteTunnelProxy : Closeable {
                     httpPort = spec.httpPort,
                     httpsPort = spec.httpsPort,
                     effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
-                    statusHint = "双云 443 加密隧道（复连）",
+                    statusHint = "云阵列 443 加密隧道（复连）",
                     effectiveSpec = spec,
                 )
             }
@@ -200,7 +200,7 @@ class RemoteTunnelProxy : Closeable {
             }
             session.close()
             if (t is IOException) throw t
-            throw IOException("建立双云 443 远控隧道失败：${t.message ?: t.javaClass.simpleName}", t)
+            throw IOException("建立云阵列 443 远控隧道失败：${t.message ?: t.javaClass.simpleName}", t)
         }
 
         val published = synchronized(stateLock) {
@@ -228,7 +228,7 @@ class RemoteTunnelProxy : Closeable {
             httpPort = effectiveSpec.httpPort,
             httpsPort = effectiveSpec.httpsPort,
             effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
-            statusHint = "双云 443 加密隧道",
+            statusHint = "云阵列 443 加密隧道",
             effectiveSpec = effectiveSpec,
         )
     }

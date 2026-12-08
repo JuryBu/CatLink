@@ -240,7 +240,7 @@ export function LivePreviewSandbox({
                   className="px-1.5 py-0.5 rounded-full text-[9.5px] font-medium shrink-0 hidden sm:inline-block"
                   style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                 >
-                  双云 443 在线
+                  云阵列 443 在线
                 </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">

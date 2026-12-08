@@ -4,12 +4,14 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -35,10 +37,17 @@ class RemoteAntiMisclickRail(
         fun onPastePhoneClipboard()
         fun onScreenshot()
         fun onShowDesktop()
+        fun onTogglePrivacy()
         fun onDisconnect()
         fun onExpandedStateChanged(expanded: Boolean, effectiveDock: RemoteAntiMisclickLayout.EffectiveRailDock)
         fun onRequestSafeBounds(widgetW: Float, widgetH: Float): RemoteAntiMisclickLayout.SafeBounds
     }
+
+    private data class RailAction(
+        val id: String,
+        val label: String,
+        val onClick: () -> Unit,
+    )
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -48,6 +57,8 @@ class RemoteAntiMisclickRail(
     private var navSide = RemoteAntiMisclickLayout.SystemNavSide.NONE
     private var deadZonePx = dp(RemoteAntiMisclickLayout.NAV_DEAD_ZONE_DP.toFloat())
     private var expanded = false
+    private var privacyActive = false
+    private var privacyToggling = false
     private var floatingX: Float? = null
     private var floatingY: Float? = null
 
@@ -76,24 +87,36 @@ class RemoteAntiMisclickRail(
         rebuild()
     }
 
+    fun setPrivacyState(active: Boolean, toggling: Boolean = false) {
+        if (privacyActive == active && privacyToggling == toggling) return
+        privacyActive = active
+        privacyToggling = toggling
+        rebuild()
+    }
+
     private fun rebuild() {
         removeAllViews()
         val decision = RemoteAntiMisclickLayout.resolveEffectiveRailDock(dockPref, navSide)
         val isTop = decision.dock == RemoteAntiMisclickLayout.EffectiveRailDock.TOP
         val isFloating = decision.dock == RemoteAntiMisclickLayout.EffectiveRailDock.FLOATING
         val isHorizontal = isTop || (isFloating && expanded)
+        val wrapInVerticalScroll = !isHorizontal && !isFloating && expanded
+
+        val railSurfaceBackground = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(18f)
+            setColor(Color.parseColor("#D60F172A"))
+            setStroke(dpInt(1.1f), Color.parseColor("#7794A3B8"))
+        }
 
         val container = LinearLayout(context).apply {
             orientation = if (isHorizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18f)
-                setColor(Color.parseColor("#D60F172A"))
-                setStroke(dpInt(1.1f), Color.parseColor("#7794A3B8"))
+            if (!wrapInVerticalScroll) {
+                background = railSurfaceBackground
+                elevation = dp(11f)
             }
-            elevation = dp(11f)
-            setPadding(dpInt(6f), dpInt(6f), dpInt(6f), dpInt(6f))
+            setPadding(dpInt(5f), dpInt(5f), dpInt(5f), dpInt(5f))
         }
 
         if (!expanded) {
@@ -103,7 +126,7 @@ class RemoteAntiMisclickRail(
                     isFloating -> "❖"
                     else -> "☰"
                 }
-                textSize = if (isFloating) 15f else 13f
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isFloating) 15f else 13f)
                 gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
                 setPadding(dpInt(9f), dpInt(8f), dpInt(9f), dpInt(8f))
@@ -121,44 +144,76 @@ class RemoteAntiMisclickRail(
             }
             container.addView(handle)
         } else {
+            val privacyLabel = when {
+                privacyToggling -> "黑屏…"
+                privacyActive -> "黑屏中"
+                else -> "黑屏"
+            }
             val actions = listOf(
-                "收起" to {
+                RailAction("collapse", "收起") {
                     expanded = false
                     rebuild()
                 },
-                "操控" to { listener.onOpenSettings() },
-                "键盘" to { listener.onToggleKeyboard() },
-                "鼠标" to { listener.onToggleVirtualMouse() },
-                "贴板" to { listener.onPastePhoneClipboard() },
-                "截图" to { listener.onScreenshot() },
-                "桌面" to { listener.onShowDesktop() },
-                "退出" to { listener.onDisconnect() },
+                RailAction("settings", "操控") { listener.onOpenSettings() },
+                RailAction("keyboard", "键盘") { listener.onToggleKeyboard() },
+                RailAction("mouse", "鼠标") { listener.onToggleVirtualMouse() },
+                RailAction("clipboard", "贴板") { listener.onPastePhoneClipboard() },
+                RailAction("screenshot", "截图") { listener.onScreenshot() },
+                RailAction("desktop", "桌面") { listener.onShowDesktop() },
+                RailAction("privacy", privacyLabel) {
+                    if (!privacyToggling) {
+                        listener.onTogglePrivacy()
+                    }
+                },
+                RailAction("disconnect", "退出") { listener.onDisconnect() },
             )
-            for ((idx, pair) in actions.withIndex()) {
-                val (label, act) = pair
+            for ((idx, action) in actions.withIndex()) {
+                val isDisconnect = action.id == "disconnect"
+                val isPrivacy = action.id == "privacy"
                 val btn = TextView(context).apply {
-                    text = label
-                    textSize = 11f
+                    text = action.label
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+                    maxLines = 1
                     gravity = Gravity.CENTER
-                    setTextColor(if (label == "退出") Color.parseColor("#FCA5A5") else Color.WHITE)
+                    setTextColor(
+                        when {
+                            isDisconnect -> Color.parseColor("#FCA5A5")
+                            isPrivacy && privacyToggling -> Color.parseColor("#CBD5E1")
+                            isPrivacy && privacyActive -> Color.parseColor("#FEF3C7")
+                            else -> Color.WHITE
+                        }
+                    )
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(10f)
-                        setColor(if (label == "退出") Color.parseColor("#44EF4444") else Color.parseColor("#44334155"))
+                        cornerRadius = dp(9f)
+                        when {
+                            isDisconnect -> setColor(Color.parseColor("#44EF4444"))
+                            isPrivacy && privacyToggling -> setColor(Color.parseColor("#66475569"))
+                            isPrivacy && privacyActive -> {
+                                setColor(Color.parseColor("#CCB45309"))
+                                setStroke(dpInt(1f), Color.parseColor("#FFFBBF24"))
+                            }
+                            else -> setColor(Color.parseColor("#44334155"))
+                        }
                     }
-                    setPadding(dpInt(8f), dpInt(7f), dpInt(8f), dpInt(7f))
-                    if (isFloating && idx == 0) {
-                        setOnTouchListener(createFloatingTouchListener(container) { act() })
+                    if (isHorizontal) {
+                        setPadding(dpInt(7f), dpInt(6f), dpInt(7f), dpInt(6f))
                     } else {
-                        setOnClickListener { act() }
+                        setPadding(dpInt(4f), dpInt(5.5f), dpInt(4f), dpInt(5.5f))
+                    }
+                    if (isFloating && idx == 0) {
+                        setOnTouchListener(createFloatingTouchListener(container) { action.onClick() })
+                    } else {
+                        isEnabled = !(isPrivacy && privacyToggling)
+                        setOnClickListener { action.onClick() }
                     }
                 }
                 val lp = LinearLayout.LayoutParams(
-                    if (isHorizontal) ViewGroup.LayoutParams.WRAP_CONTENT else dpInt(46f),
+                    if (isHorizontal) ViewGroup.LayoutParams.WRAP_CONTENT else dpInt(52f),
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply {
                     if (idx < actions.lastIndex) {
-                        if (isHorizontal) marginEnd = dpInt(5f) else bottomMargin = dpInt(5f)
+                        if (isHorizontal) marginEnd = dpInt(4f) else bottomMargin = dpInt(4f)
                     }
                 }
                 container.addView(btn, lp)
@@ -167,6 +222,48 @@ class RemoteAntiMisclickRail(
 
         val edgePad = dpInt(10f)
         val safeMargin = deadZonePx.roundToInt() + dpInt(6f)
+        val verticalTopSafeMargin = dpInt(12f)
+        val verticalBottomSafeMargin = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.BOTTOM) {
+            safeMargin
+        } else {
+            dpInt(12f)
+        }
+        val rootChild: View = if (wrapInVerticalScroll) {
+            object : ScrollView(context) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val parentSafeH = (resources.displayMetrics.heightPixels - verticalTopSafeMargin - verticalBottomSafeMargin)
+                        .coerceAtLeast(dpInt(120f))
+                    val specMode = MeasureSpec.getMode(heightMeasureSpec)
+                    val specSize = MeasureSpec.getSize(heightMeasureSpec)
+                    val cappedSize = if (specMode == MeasureSpec.UNSPECIFIED) {
+                        parentSafeH
+                    } else {
+                        minOf(specSize, parentSafeH)
+                    }
+                    super.onMeasure(
+                        widthMeasureSpec,
+                        MeasureSpec.makeMeasureSpec(cappedSize, MeasureSpec.AT_MOST),
+                    )
+                }
+            }.apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                isFillViewport = false
+                background = railSurfaceBackground
+                elevation = dp(11f)
+                clipToOutline = true
+                addView(
+                    container,
+                    LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+        } else {
+            container
+        }
+
         val lp = when (decision.dock) {
             RemoteAntiMisclickLayout.EffectiveRailDock.LEFT -> LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -174,6 +271,8 @@ class RemoteAntiMisclickRail(
                 Gravity.START or Gravity.CENTER_VERTICAL,
             ).apply {
                 leftMargin = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.LEFT) safeMargin else edgePad
+                topMargin = verticalTopSafeMargin
+                bottomMargin = verticalBottomSafeMargin
             }
             RemoteAntiMisclickLayout.EffectiveRailDock.RIGHT -> LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -181,6 +280,8 @@ class RemoteAntiMisclickRail(
                 Gravity.END or Gravity.CENTER_VERTICAL,
             ).apply {
                 rightMargin = if (navSide == RemoteAntiMisclickLayout.SystemNavSide.RIGHT) safeMargin else edgePad
+                topMargin = verticalTopSafeMargin
+                bottomMargin = verticalBottomSafeMargin
             }
             RemoteAntiMisclickLayout.EffectiveRailDock.TOP -> LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -198,7 +299,7 @@ class RemoteAntiMisclickRail(
                 Gravity.TOP or Gravity.START,
             )
         }
-        addView(container, lp)
+        addView(rootChild, lp)
 
         if (isFloating) {
             container.post {

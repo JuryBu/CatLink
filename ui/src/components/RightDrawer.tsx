@@ -135,7 +135,7 @@ function formatSourceKindLabel(sourceKind?: DirectorySourceKind, kind?: Director
   if (kind === "inbox" || sourceKind === "inbox") return "系统收件箱";
   switch (sourceKind) {
     case "shared_contact":
-      return "双机共有通讯录";
+      return "跨机共有通讯录";
     case "recent_live":
       return "机器最近活跃";
     case "binding":
@@ -1403,11 +1403,11 @@ export function RightDrawer({
                 </div>
               )}
 
-              {/* Dual-Cloud 443 Nodes + Hot-Swap Drain */}
+              {/* Multi-Cloud 443 Nodes + Hot-Swap Drain */}
               <div className="space-y-2">
                 {(status?.nodes || []).length === 0 ? (
                   <div className="text-[11.5px] opacity-65 py-4 text-center">
-                    连接网关后自动呈现双云 443 实时延迟与热插拔状态
+                    连接网关后自动呈现云阵列 443 实时延迟与热插拔状态
                   </div>
                 ) : (
                   (status?.nodes || []).map((node) => {

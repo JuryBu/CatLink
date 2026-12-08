@@ -63,6 +63,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_privacy_mode() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopRemoteLaunchSpec {
     #[serde(default)]
@@ -123,6 +127,16 @@ pub struct DesktopRemoteLaunchSpec {
     pub mirror_prefix: Option<String>,
     #[serde(default)]
     pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub privacy_supported: bool,
+    #[serde(default)]
+    pub privacy_active: bool,
+    #[serde(default = "default_privacy_mode")]
+    pub privacy_mode: String,
+    #[serde(default)]
+    pub privacy_warning: Option<String>,
+    #[serde(default)]
+    pub recommended_app_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,6 +294,34 @@ pub fn desktop_remote_notify_clipboard(
     state.notify_clipboard(device_id.as_deref())
 }
 
+#[tauri::command]
+pub async fn desktop_remote_toggle_privacy<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+    enabled: Option<bool>,
+    mode: Option<String>,
+) -> Result<DesktopRemoteToolbarState, String> {
+    state.toggle_privacy(&app, enabled, mode).await
+}
+
+#[tauri::command]
+pub fn desktop_remote_sync_privacy<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopRemoteState>,
+    device_id: Option<String>,
+    privacy_active: bool,
+    privacy_mode: String,
+    privacy_warning: Option<String>,
+) -> bool {
+    state.sync_privacy_state(
+        &app,
+        device_id.as_deref(),
+        privacy_active,
+        &privacy_mode,
+        privacy_warning,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,7 +373,12 @@ mod tests {
             "relay_cert_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "relay_node_id": "node-1",
             "gateway_base_url": "https://gw.example.com",
-            "gateway_token": "tok_demo_val"
+            "gateway_token": "tok_demo_val",
+            "privacy_supported": true,
+            "privacy_active": true,
+            "privacy_mode": "virtual_exclusive",
+            "privacy_warning": "physical_display_active",
+            "recommended_app_name": "Virtual Display"
         }"#;
         let spec: DesktopRemoteLaunchSpec =
             serde_json::from_str(raw_spec).expect("launch spec must deserialize");
@@ -340,8 +387,13 @@ mod tests {
         assert_eq!(spec.window_mode, "fullscreen");
         assert_eq!(spec.mirror_prefix, None);
         assert_eq!(spec.theme_mode, None);
+        assert!(spec.privacy_supported);
+        assert!(spec.privacy_active);
+        assert_eq!(spec.privacy_mode, "virtual_exclusive");
+        assert_eq!(spec.privacy_warning.as_deref(), Some("physical_display_active"));
+        assert_eq!(spec.recommended_app_name.as_deref(), Some("Virtual Display"));
 
-        // Omitting lan_hosts must default cleanly to an empty Vec
+        // Omitting lan_hosts and privacy fields must default cleanly
         let minimal_spec: DesktopRemoteLaunchSpec =
             serde_json::from_str(
                 r#"{"device_id":"dev-2","host_address":"198.51.100.10","theme_mode":"warm-dark"}"#,
@@ -350,6 +402,11 @@ mod tests {
         assert!(minimal_spec.lan_hosts.is_empty());
         assert!(!minimal_spec.view_only);
         assert_eq!(minimal_spec.theme_mode.as_deref(), Some("warm-dark"));
+        assert!(!minimal_spec.privacy_supported);
+        assert!(!minimal_spec.privacy_active);
+        assert_eq!(minimal_spec.privacy_mode, "none");
+        assert_eq!(minimal_spec.privacy_warning, None);
+        assert_eq!(minimal_spec.recommended_app_name, None);
 
         let tb_state = DesktopRemoteToolbarState {
             device_id: "dev-1".to_string(),
@@ -359,6 +416,10 @@ mod tests {
             maximized: false,
             fullscreen: true,
             pinned: true,
+            privacy_supported: true,
+            privacy_active: true,
+            privacy_mode: "capture_exempt_curtain".to_string(),
+            privacy_warning: Some("检测到本地显示器已点亮".to_string()),
         };
         let tb_json: serde_json::Value = serde_json::to_value(&tb_state).unwrap();
         assert_eq!(tb_json["device_id"], "dev-1");
@@ -368,6 +429,14 @@ mod tests {
         assert_eq!(tb_json["maximized"], false);
         assert_eq!(tb_json["fullscreen"], true);
         assert_eq!(tb_json["pinned"], true);
+        assert_eq!(tb_json["privacy_supported"], true);
+        assert_eq!(tb_json["privacy_active"], true);
+        assert_eq!(tb_json["privacy_mode"], "capture_exempt_curtain");
+        assert_eq!(tb_json["privacy_warning"], "检测到本地显示器已点亮");
+
+        let tb_roundtrip: DesktopRemoteToolbarState =
+            serde_json::from_value(tb_json).expect("toolbar state must roundtrip");
+        assert_eq!(tb_roundtrip, tb_state);
 
         let ev = DesktopRemoteEvent {
             phase: "exited".to_string(),

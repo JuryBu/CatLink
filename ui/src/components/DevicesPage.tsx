@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Cloud,
   Cpu,
+  EyeOff,
   Loader2,
   Monitor,
   RefreshCw,
@@ -13,6 +14,7 @@ import type { GatewayStatusSnapshot } from "../api/types";
 import type {
   DesktopRemoteEvent,
   RemoteDeviceCard,
+  RemotePrivacyPrefMode,
   RemoteSessionPrefs,
   RemoteWarmupState,
 } from "../api/remoteTypes";
@@ -45,6 +47,8 @@ interface DevicesPageProps {
   desktopRemoteActiveDeviceId?: string | null;
   remoteReleasingByDevice?: Record<string, boolean>;
   remoteReleaseNoticeByDevice?: Record<string, string>;
+  remotePrivacyTogglingByDevice?: Record<string, boolean>;
+  remotePrivacyAlertByDevice?: Record<string, string>;
   remoteError?: string | null;
   selectedDeviceId?: string | null;
   onSelectDevice?: (deviceId: string | null) => void;
@@ -58,6 +62,12 @@ interface DevicesPageProps {
   ) => Promise<void> | void;
   onCancelRemoteLaunch?: () => void;
   onStopRemoteSession?: (device: RemoteDeviceCard) => Promise<void> | void;
+  onToggleRemotePrivacy?: (
+    device: RemoteDeviceCard,
+    enabled: boolean,
+    mode?: RemotePrivacyPrefMode
+  ) => Promise<void> | void;
+  onDismissRemotePrivacyAlert?: (deviceId: string) => void;
   onOpenTransferAssistant?: () => void;
 }
 
@@ -93,6 +103,8 @@ export function DevicesPage({
   desktopRemoteActiveDeviceId = null,
   remoteReleasingByDevice = {},
   remoteReleaseNoticeByDevice = {},
+  remotePrivacyTogglingByDevice = {},
+  remotePrivacyAlertByDevice = {},
   remoteError = null,
   selectedDeviceId: controlledDeviceId,
   onSelectDevice,
@@ -102,6 +114,8 @@ export function DevicesPage({
   onLaunchRemoteDesktop,
   onCancelRemoteLaunch,
   onStopRemoteSession,
+  onToggleRemotePrivacy,
+  onDismissRemotePrivacyAlert,
   onOpenTransferAssistant,
 }: DevicesPageProps) {
   const [uncontrolledDeviceId, setUncontrolledDeviceId] = useState<string | null>(null);
@@ -178,6 +192,8 @@ export function DevicesPage({
           desktopRemoteActiveDeviceId={desktopRemoteActiveDeviceId}
           releasing={Boolean(remoteReleasingByDevice[selectedDevice.device_id])}
           releaseNotice={remoteReleaseNoticeByDevice[selectedDevice.device_id] ?? null}
+          privacyToggling={Boolean(remotePrivacyTogglingByDevice[selectedDevice.device_id])}
+          privacyAlert={remotePrivacyAlertByDevice[selectedDevice.device_id] ?? null}
           error={remoteError}
           wallpaperSrc={wpSrc}
           onBack={() => setSelectedDeviceId(null)}
@@ -187,6 +203,12 @@ export function DevicesPage({
           }
           onCancelLaunch={onCancelRemoteLaunch}
           onStopSession={onStopRemoteSession}
+          onTogglePrivacy={onToggleRemotePrivacy}
+          onDismissPrivacyAlert={
+            onDismissRemotePrivacyAlert
+              ? () => onDismissRemotePrivacyAlert(selectedDevice.device_id)
+              : undefined
+          }
           onOpenTransferAssistant={onOpenTransferAssistant}
         />
       </main>
@@ -236,8 +258,21 @@ export function DevicesPage({
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-[14.5px] truncate">{dev.name}</span>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-bold text-[14.5px] truncate max-w-full">{dev.name}</span>
+            {dev.privacy_active ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                style={{
+                  background: "rgba(139, 92, 246, 0.16)",
+                  color: "#8b5cf6",
+                  border: "1px solid rgba(139, 92, 246, 0.35)",
+                }}
+              >
+                <EyeOff className="w-2.5 h-2.5 shrink-0" />
+                <span>隐私黑屏中</span>
+              </span>
+            ) : null}
             {dev.is_fallback && remoteDevicesLoading ? (
               <span
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
@@ -319,7 +354,7 @@ export function DevicesPage({
               <span>可控设备与多云远控</span>
             </h1>
             <p className="text-[12px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-              高刷原画零会员墙 · 在家局域网直连满速，出门 5G 零 VPN 穿透与双云 443 兜底。
+              高刷原画零会员墙 · 在家局域网直连满速，出门 5G 零 VPN 穿透与云阵列 443 兜底。
             </p>
           </div>
           <button
@@ -398,6 +433,19 @@ export function DevicesPage({
                   }}
                 >
                   UAC 就绪
+                </span>
+              ) : null}
+              {localHost.privacy_active ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[10.5px] px-2 py-0.5 rounded-full font-semibold shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(139, 92, 246, 0.16)",
+                    color: "#8b5cf6",
+                    border: "1px solid rgba(139, 92, 246, 0.35)",
+                  }}
+                >
+                  <EyeOff className="w-2.5 h-2.5 shrink-0" />
+                  <span>隐私黑屏中</span>
                 </span>
               ) : null}
             </div>

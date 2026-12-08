@@ -11,7 +11,7 @@ pub const TOOLBAR_COLLAPSED_LOGICAL_W: f64 = 144.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TOOLBAR_COLLAPSED_LOGICAL_H: f64 = 20.0;
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const TOOLBAR_EXPANDED_LOGICAL_W: f64 = 440.0;
+pub const TOOLBAR_EXPANDED_LOGICAL_W: f64 = 480.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TOOLBAR_EXPANDED_LOGICAL_H: f64 = 50.0;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -62,6 +62,22 @@ pub const KEEP_CHROME_STYLE_BITS: u32 = WS_POPUP
     | WS_CLIPCHILDREN
     | WS_CLIPSIBLINGS;
 
+fn default_privacy_mode() -> String {
+    "none".to_string()
+}
+
+pub fn normalize_toolbar_privacy_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "virtual_exclusive" => "virtual_exclusive".to_string(),
+        "capture_exempt_curtain" => "capture_exempt_curtain".to_string(),
+        _ => "none".to_string(),
+    }
+}
+
+fn emit_toolbar_state<R: Runtime>(app: &AppHandle<R>, state: &DesktopRemoteToolbarState) {
+    let _ = app.emit(DESKTOP_REMOTE_TOOLBAR_STATE_EVENT, state);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopRemoteToolbarState {
     pub device_id: String,
@@ -71,6 +87,14 @@ pub struct DesktopRemoteToolbarState {
     pub maximized: bool,
     pub fullscreen: bool,
     pub pinned: bool,
+    #[serde(default)]
+    pub privacy_supported: bool,
+    #[serde(default)]
+    pub privacy_active: bool,
+    #[serde(default = "default_privacy_mode")]
+    pub privacy_mode: String,
+    #[serde(default)]
+    pub privacy_warning: Option<String>,
 }
 
 impl Default for DesktopRemoteToolbarState {
@@ -83,6 +107,10 @@ impl Default for DesktopRemoteToolbarState {
             maximized: false,
             fullscreen: false,
             pinned: false,
+            privacy_supported: false,
+            privacy_active: false,
+            privacy_mode: default_privacy_mode(),
+            privacy_warning: None,
         }
     }
 }
@@ -94,6 +122,40 @@ pub struct ToolbarSessionSeed {
     pub transport: String,
     pub theme_mode: Option<String>,
     pub initial_fullscreen: bool,
+    pub privacy_supported: bool,
+    pub privacy_active: bool,
+    pub privacy_mode: String,
+    pub privacy_warning: Option<String>,
+}
+
+pub(crate) fn build_initial_toolbar_state(seed: ToolbarSessionSeed) -> DesktopRemoteToolbarState {
+    let initial_privacy_mode = if seed.privacy_active {
+        let norm = normalize_toolbar_privacy_mode(&seed.privacy_mode);
+        if norm == "none" {
+            "capture_exempt_curtain".to_string()
+        } else {
+            norm
+        }
+    } else {
+        "none".to_string()
+    };
+    let initial_privacy_warning = seed
+        .privacy_warning
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty());
+    DesktopRemoteToolbarState {
+        device_id: seed.device_id,
+        device_name: seed.device_name,
+        transport: seed.transport,
+        theme_mode: normalize_theme_mode(seed.theme_mode.as_deref()).to_string(),
+        maximized: false,
+        fullscreen: seed.initial_fullscreen,
+        pinned: false,
+        privacy_supported: seed.privacy_supported || seed.privacy_active,
+        privacy_active: seed.privacy_active,
+        privacy_mode: initial_privacy_mode,
+        privacy_warning: initial_privacy_warning,
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -499,15 +561,7 @@ impl RemoteChromeManager {
         destroy_remote_toolbar(&app);
 
         let (stop_tx, stop_rx) = watch::channel(false);
-        let initial_state = DesktopRemoteToolbarState {
-            device_id: seed.device_id,
-            device_name: seed.device_name,
-            transport: seed.transport,
-            theme_mode: normalize_theme_mode(seed.theme_mode.as_deref()).to_string(),
-            maximized: false,
-            fullscreen: seed.initial_fullscreen,
-            pinned: false,
-        };
+        let initial_state = build_initial_toolbar_state(seed);
 
         let destroy_app = app.clone();
         {
@@ -542,7 +596,7 @@ impl RemoteChromeManager {
             }
         }
 
-        let _ = app.emit(DESKTOP_REMOTE_TOOLBAR_STATE_EVENT, &initial_state);
+        emit_toolbar_state(&app, &initial_state);
 
         #[cfg(windows)]
         {
@@ -705,7 +759,49 @@ impl RemoteChromeManager {
         #[cfg(not(windows))]
         let _ = active_hwnd_and_round;
 
-        let _ = app.emit(DESKTOP_REMOTE_TOOLBAR_STATE_EVENT, &updated_state);
+        emit_toolbar_state(app, &updated_state);
+    }
+
+    /// Atomically updates privacy screen state on the active floating toolbar and pushes
+    /// the updated snapshot immediately to the overlay WebView.
+    pub fn update_privacy_state<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        privacy_active: bool,
+        privacy_mode: &str,
+        privacy_warning: Option<String>,
+        privacy_supported: Option<bool>,
+    ) -> DesktopRemoteToolbarState {
+        let clean_warning = privacy_warning
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty());
+        let clean_mode = if privacy_active {
+            let normalized = normalize_toolbar_privacy_mode(privacy_mode);
+            if normalized == "none" {
+                "capture_exempt_curtain".to_string()
+            } else {
+                normalized
+            }
+        } else {
+            "none".to_string()
+        };
+        let next = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(supported) = privacy_supported {
+                guard.toolbar_state.privacy_supported = supported;
+            } else if privacy_active {
+                guard.toolbar_state.privacy_supported = true;
+            }
+            guard.toolbar_state.privacy_active = privacy_active;
+            guard.toolbar_state.privacy_mode = clean_mode;
+            guard.toolbar_state.privacy_warning = clean_warning;
+            guard.toolbar_state.clone()
+        };
+        emit_toolbar_state(app, &next);
+        next
     }
 
     pub fn move_window(&self, dx: i32, dy: i32) -> Result<bool, String> {
@@ -2742,10 +2838,10 @@ mod tests {
         assert_eq!(collapsed.left, 100 + (1600 - 144) / 2);
 
         let expanded = compute_toolbar_rect(win, true, 1.0);
-        assert_eq!(expanded.width(), 440);
+        assert_eq!(expanded.width(), 480);
         assert_eq!(expanded.height(), 50);
         assert_eq!(expanded.top, 60 + 6);
-        assert_eq!(expanded.left, 100 + (1600 - 440) / 2);
+        assert_eq!(expanded.left, 100 + (1600 - 480) / 2);
 
         // 150% DPI scaling
         let collapsed_hidpi = compute_toolbar_rect(win, false, 1.5);
@@ -2755,10 +2851,10 @@ mod tests {
         assert_eq!(collapsed_hidpi.left, 100 + (1600 - 216) / 2);
 
         let expanded_hidpi = compute_toolbar_rect(win, true, 1.5);
-        assert_eq!(expanded_hidpi.width(), 660);
+        assert_eq!(expanded_hidpi.width(), 720);
         assert_eq!(expanded_hidpi.height(), 75);
         assert_eq!(expanded_hidpi.top, 60 + 9);
-        assert_eq!(expanded_hidpi.left, 100 + (1600 - 660) / 2);
+        assert_eq!(expanded_hidpi.left, 100 + (1600 - 720) / 2);
 
         // Win10 round corner diameter scales cleanly with DPI
         assert_eq!(compute_win10_round_diameter(1.0), 20);
@@ -2914,5 +3010,78 @@ mod tests {
             resolve_tracked_fullscreen_and_maximized(monitor, monitor, work, false, false, false),
             (true, false)
         );
+    }
+
+    #[test]
+    fn toolbar_state_privacy_defaults_and_mode_normalization() {
+        let def = DesktopRemoteToolbarState::default();
+        assert!(!def.privacy_supported);
+        assert!(!def.privacy_active);
+        assert_eq!(def.privacy_mode, "none");
+        assert_eq!(def.privacy_warning, None);
+
+        // Legacy payloads lacking privacy fields deserialize cleanly via #[serde(default)]
+        let legacy: DesktopRemoteToolbarState = serde_json::from_str(
+            r#"{
+                "device_id": "dev-a",
+                "device_name": "Host A",
+                "transport": "lan",
+                "theme_mode": "midnight-blue",
+                "maximized": false,
+                "fullscreen": false,
+                "pinned": false
+            }"#,
+        )
+        .expect("legacy toolbar state must deserialize");
+        assert!(!legacy.privacy_supported);
+        assert!(!legacy.privacy_active);
+        assert_eq!(legacy.privacy_mode, "none");
+        assert_eq!(legacy.privacy_warning, None);
+
+        assert_eq!(
+            normalize_toolbar_privacy_mode("virtual_exclusive"),
+            "virtual_exclusive"
+        );
+        assert_eq!(
+            normalize_toolbar_privacy_mode("CAPTURE_EXEMPT_CURTAIN"),
+            "capture_exempt_curtain"
+        );
+        assert_eq!(normalize_toolbar_privacy_mode("unknown"), "none");
+        assert_eq!(normalize_toolbar_privacy_mode(""), "none");
+
+        let seeded = build_initial_toolbar_state(ToolbarSessionSeed {
+            device_id: "dev-seed".to_string(),
+            device_name: "Studio PC".to_string(),
+            transport: "relay_443".to_string(),
+            theme_mode: Some("warm-dark".to_string()),
+            initial_fullscreen: true,
+            privacy_supported: true,
+            privacy_active: true,
+            privacy_mode: "virtual_exclusive".to_string(),
+            privacy_warning: Some("  physical_display_active  ".to_string()),
+        });
+        assert_eq!(seeded.device_id, "dev-seed");
+        assert_eq!(seeded.theme_mode, "warm-dark");
+        assert!(seeded.fullscreen);
+        assert!(seeded.privacy_supported);
+        assert!(seeded.privacy_active);
+        assert_eq!(seeded.privacy_mode, "virtual_exclusive");
+        assert_eq!(
+            seeded.privacy_warning.as_deref(),
+            Some("physical_display_active")
+        );
+
+        let blank_warn = build_initial_toolbar_state(ToolbarSessionSeed {
+            device_id: "dev-seed-2".to_string(),
+            device_name: "Studio PC".to_string(),
+            transport: "lan".to_string(),
+            theme_mode: None,
+            initial_fullscreen: false,
+            privacy_supported: false,
+            privacy_active: false,
+            privacy_mode: "none".to_string(),
+            privacy_warning: Some("   ".to_string()),
+        });
+        assert_eq!(blank_warn.privacy_warning, None);
     }
 }

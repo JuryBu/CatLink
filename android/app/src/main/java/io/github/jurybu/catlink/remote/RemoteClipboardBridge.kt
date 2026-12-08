@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -44,6 +45,25 @@ class RemoteClipboardBridge(
         val cursorKind: String?,
         val pointerInFocusRect: Boolean? = null,
         val pointEditable: Boolean? = null,
+    )
+
+    data class PrivacyToggleResult(
+        val ok: Boolean,
+        val supported: Boolean,
+        val privacyActive: Boolean,
+        val privacyMode: RemoteSessionConfig.PrivacyMode,
+        val warning: String? = null,
+        val errorMessage: String? = null,
+        val reason: String? = null,
+    )
+
+    data class PrivacyStateEvent(
+        val deviceId: String,
+        val privacyActive: Boolean,
+        val privacyMode: RemoteSessionConfig.PrivacyMode,
+        val privacyLost: Boolean = false,
+        val warning: String? = null,
+        val reason: String? = null,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -215,7 +235,7 @@ class RemoteClipboardBridge(
         val token = authTokenProvider().trim()
         if (token.isEmpty()) return PinConfirmResult(false)
         return try {
-            val body = JSONObject()
+            val bodyObj = JSONObject()
                 .put("device_id", spec.deviceId)
                 .put("display_mode", spec.displayMode.wireValue)
                 .put("width", spec.width)
@@ -227,7 +247,8 @@ class RemoteClipboardBridge(
                 .put("pin", pin)
                 // Always pass transport="lan" for PIN submission so Bridge never spawns redundant 443 host tunnels
                 .put("transport", "lan")
-                .toString()
+            resolvePreparePrivacyModeWire(spec)?.let { bodyObj.put("privacy_mode", it) }
+            val body = bodyObj.toString()
             val req = Request.Builder()
                 .url("$base/api/v1/remote/session/prepare")
                 .header("Authorization", "Bearer $token")
@@ -279,6 +300,7 @@ class RemoteClipboardBridge(
                 .put("fps", spec.fps)
                 .put("bitrate_kbps", spec.effectiveBitrateKbps())
                 .put("transport", "relay")
+            resolvePreparePrivacyModeWire(spec)?.let { bodyObj.put("privacy_mode", it) }
             val req = Request.Builder()
                 .url("$base/api/v1/remote/session/prepare")
                 .header("Authorization", "Bearer $token")
@@ -355,7 +377,7 @@ class RemoteClipboardBridge(
                     }
                     return null
                 }
-                spec.copy(
+                applyPreparePrivacyFields(spec, data).copy(
                     sessionId = newSid.ifEmpty { spec.sessionId },
                     ticket = newTicket,
                     relayHost = chosenHost,
@@ -516,6 +538,94 @@ class RemoteClipboardBridge(
         }
     }
 
+    /**
+     * Asynchronously toggles remote privacy curtain / hardware blanking via `/api/v1/remote/privacy`
+     * over the local loopback proxy (transparently supporting both LAN and 5G 443 transports).
+     */
+    fun toggleRemotePrivacy(
+        deviceId: String,
+        enabled: Boolean,
+        mode: String = RemoteSessionConfig.PrivacyMode.CAPTURE_EXEMPT_CURTAIN.wireValue,
+        callback: (PrivacyToggleResult) -> Unit,
+    ) {
+        val base = localBaseUrl()
+        val token = authTokenProvider().trim()
+        if (base == null || token.isEmpty()) {
+            callback(
+                PrivacyToggleResult(
+                    ok = false,
+                    supported = true,
+                    privacyActive = false,
+                    privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                    errorMessage = "本地连线通道尚未就绪，请稍后重试",
+                )
+            )
+            return
+        }
+        val payload = buildPrivacyTogglePayload(deviceId, enabled, mode)
+        if (payload == null) {
+            callback(
+                PrivacyToggleResult(
+                    ok = false,
+                    supported = true,
+                    privacyActive = false,
+                    privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                    errorMessage = "目标设备标识无效",
+                )
+            )
+            return
+        }
+        try {
+            val req = Request.Builder()
+                .url("$base/api/v1/remote/privacy")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    CatLinkDiagLogger.log("WARN", "RemotePrivacy", "toggleRemotePrivacy failed: ${e.message}")
+                    callback(
+                        PrivacyToggleResult(
+                            ok = false,
+                            supported = true,
+                            privacyActive = false,
+                            privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                            errorMessage = "隐私黑屏请求失败：${e.message ?: "网络连接中断"}",
+                        )
+                    )
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val raw = try {
+                            resp.body?.string().orEmpty()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        val parsed = parsePrivacyToggleResponse(resp.code, raw)
+                        CatLinkDiagLogger.log(
+                            if (parsed.ok) "INFO" else "WARN",
+                            "RemotePrivacy",
+                            "toggleRemotePrivacy HTTP ${resp.code} ok=${parsed.ok} supported=${parsed.supported} active=${parsed.privacyActive} mode=${parsed.privacyMode.wireValue}"
+                        )
+                        callback(parsed)
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            CatLinkDiagLogger.log("WARN", "RemotePrivacy", "toggleRemotePrivacy enqueue error: ${e.message}")
+            callback(
+                PrivacyToggleResult(
+                    ok = false,
+                    supported = true,
+                    privacyActive = false,
+                    privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                    errorMessage = "隐私黑屏请求异常：${e.message ?: "未知错误"}",
+                )
+            )
+        }
+    }
+
     fun shutdown() {
         try {
             http.dispatcher.cancelAll()
@@ -598,6 +708,267 @@ class RemoteClipboardBridge(
                 .put("session_id", sessionId?.trim().orEmpty())
                 .put("action", "heartbeat")
                 .toString()
+        }
+
+        fun buildPrivacyTogglePayload(
+            deviceId: String?,
+            enabled: Boolean,
+            mode: String? = null,
+        ): String? {
+            val effectiveDeviceId = deviceId?.trim().orEmpty()
+            if (!isValidTargetHostId(effectiveDeviceId)) return null
+            val obj = JSONObject()
+                .put("device_id", effectiveDeviceId)
+                .put("enabled", enabled)
+            val cleanMode = mode?.trim().orEmpty()
+            if (cleanMode.isNotEmpty() && !cleanMode.equals("none", ignoreCase = true)) {
+                obj.put("mode", cleanMode)
+            }
+            return obj.toString()
+        }
+
+        private val PRIVACY_WARNING_CODE_MAP: Map<String, String> = mapOf(
+            "physical_display_active" to "目标电脑物理屏已意外复亮，请注意屏幕隐私（可点击重试或切至纯黑幕布）",
+            "escaped_by_hotkey" to "目标电脑已通过本地逃生热键退出隐私黑屏，实体屏幕已恢复显示",
+            "watchdog_timeout" to "目标电脑隐私黑屏守护进程心跳超时，已自动恢复实体屏幕显示",
+            "curtain_exited" to "目标电脑纯黑幕布进程已退出，实体屏幕已恢复显示",
+            "curtain_failed" to "目标电脑未能创建纯黑幕布窗口，当前屏幕仍可见",
+            "sudovda_required" to "目标电脑尚未安装虚拟显示器驱动（SudoVDA），无法启用硬件真熄屏",
+            "privacy_lost" to "目标电脑隐私黑屏已失效，实体屏幕可能已恢复显示",
+        )
+
+        fun formatPrivacyWarning(raw: String?, privacyLost: Boolean = false): String? {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isNotEmpty()) {
+                return PRIVACY_WARNING_CODE_MAP[clean.lowercase(Locale.ROOT)] ?: clean
+            }
+            if (privacyLost) {
+                return PRIVACY_WARNING_CODE_MAP["physical_display_active"]
+            }
+            return null
+        }
+
+        private fun isKnownPrivacyWarningCode(raw: String?): Boolean {
+            val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return clean.isNotEmpty() && PRIVACY_WARNING_CODE_MAP.containsKey(clean)
+        }
+
+        internal fun resolvePreparePrivacyModeWire(spec: RemoteSessionConfig.SessionLaunchSpec): String? {
+            if (!spec.privacyActive && spec.privacyMode == RemoteSessionConfig.PrivacyMode.NONE) {
+                return null
+            }
+            return if (spec.privacyMode != RemoteSessionConfig.PrivacyMode.NONE) {
+                spec.privacyMode.wireValue
+            } else {
+                RemoteSessionConfig.PrivacyMode.CAPTURE_EXEMPT_CURTAIN.wireValue
+            }
+        }
+
+        internal fun applyPreparePrivacyFields(
+            spec: RemoteSessionConfig.SessionLaunchSpec,
+            data: JSONObject,
+        ): RemoteSessionConfig.SessionLaunchSpec {
+            val parsedActive = extractOptionalBoolean(data, listOf("privacy_active", "privacyActive"))
+            val hasModeKey = data.has("privacy_mode") || data.has("privacyMode")
+            val parsedModeStr = extractOptionalString(data, listOf("privacy_mode", "privacyMode"))
+            val nextActive = parsedActive ?: spec.privacyActive
+            val nextMode = if (nextActive) {
+                when {
+                    parsedModeStr != null -> RemoteSessionConfig.PrivacyMode.fromWire(parsedModeStr)
+                    hasModeKey -> RemoteSessionConfig.PrivacyMode.NONE
+                    else -> spec.privacyMode
+                }
+            } else {
+                RemoteSessionConfig.PrivacyMode.NONE
+            }
+            val nextRecommendedAppName = when {
+                data.has("recommended_app_name") -> {
+                    if (!data.isNull("recommended_app_name")) {
+                        data.optString("recommended_app_name", "").trim()
+                    } else {
+                        ""
+                    }
+                }
+                data.has("recommendedAppName") -> {
+                    if (!data.isNull("recommendedAppName")) {
+                        data.optString("recommendedAppName", "").trim()
+                    } else {
+                        ""
+                    }
+                }
+                else -> spec.recommendedAppName
+            }
+            return spec.copy(
+                privacySupported = spec.privacySupported || nextActive || nextMode != RemoteSessionConfig.PrivacyMode.NONE,
+                privacyActive = nextActive,
+                privacyMode = nextMode,
+                recommendedAppName = nextRecommendedAppName,
+            )
+        }
+
+        private fun extractOptionalString(target: JSONObject, keys: List<String>): String? =
+            keys.firstNotNullOfOrNull { key ->
+                if (target.has(key) && !target.isNull(key)) {
+                    target.optString(key, "").trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            }
+
+        /**
+         * Pure parser for `/api/v1/remote/privacy` HTTP responses.
+         * Treats 404/405/501 (or explicit `supported=false` / NOT_FOUND codes) as `supported=false`
+         * and handles both `{ ok, data: { privacy_active, privacy_mode, privacy_warning } }` and flat JSON.
+         */
+        fun parsePrivacyToggleResponse(httpCode: Int, rawJson: String): PrivacyToggleResult {
+            if (httpCode == 404 || httpCode == 405 || httpCode == 501) {
+                return PrivacyToggleResult(
+                    ok = false,
+                    supported = false,
+                    privacyActive = false,
+                    privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                    errorMessage = "目标电脑底座尚未升级至支持隐私黑屏的版本",
+                )
+            }
+            if (rawJson.isBlank()) {
+                return PrivacyToggleResult(
+                    ok = false,
+                    supported = true,
+                    privacyActive = false,
+                    privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                    errorMessage = if (httpCode in 200..299) {
+                        "隐私黑屏响应为空"
+                    } else {
+                        "切换隐私黑屏失败 (HTTP $httpCode)"
+                    },
+                )
+            }
+            return try {
+                val root = JSONObject(rawJson)
+                val data = root.optJSONObject("data") ?: root
+                val errorCode = extractOptionalString(root, listOf("error_code", "code"))
+                    ?: extractOptionalString(data, listOf("error_code", "code"))
+                val errorMsg = extractOptionalString(root, listOf("error_message", "error", "message"))
+                    ?: extractOptionalString(data, listOf("error_message", "error", "message"))
+                val explicitSupported = extractOptionalBoolean(data, listOf("supported", "privacy_supported"))
+                    ?: extractOptionalBoolean(root, listOf("supported", "privacy_supported"))
+                val unsupportedCode = errorCode != null && (
+                    errorCode.equals("NOT_FOUND", ignoreCase = true) ||
+                        errorCode.equals("UNSUPPORTED", ignoreCase = true) ||
+                        errorCode.equals("NOT_IMPLEMENTED", ignoreCase = true) ||
+                        errorCode.equals("PRIVACY_UNSUPPORTED", ignoreCase = true)
+                    )
+                if (explicitSupported == false || unsupportedCode) {
+                    return PrivacyToggleResult(
+                        ok = false,
+                        supported = false,
+                        privacyActive = false,
+                        privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                        errorMessage = errorMsg ?: "目标电脑底座尚未升级至支持隐私黑屏的版本",
+                    )
+                }
+                val rootOk = if (root.has("ok") && !root.isNull("ok")) {
+                    root.optBoolean("ok", true)
+                } else {
+                    true
+                }
+                if (httpCode !in 200..299 || !rootOk) {
+                    return PrivacyToggleResult(
+                        ok = false,
+                        supported = true,
+                        privacyActive = false,
+                        privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                        errorMessage = formatPrivacyWarning(errorMsg) ?: "切换隐私黑屏失败 (HTTP $httpCode)",
+                    )
+                }
+                val active = extractOptionalBoolean(
+                    data,
+                    listOf("privacy_active", "privacyActive", "active", "enabled"),
+                ) ?: false
+                val parsedMode = RemoteSessionConfig.PrivacyMode.fromWire(
+                    extractOptionalString(data, listOf("privacy_mode", "privacyMode", "mode"))
+                )
+                val effectiveMode = if (active) parsedMode else RemoteSessionConfig.PrivacyMode.NONE
+                val rawWarning = extractOptionalString(
+                    data,
+                    listOf("privacy_warning", "privacyWarning", "warning"),
+                )
+                val rawReason = extractOptionalString(data, listOf("reason"))
+                val formattedWarning = when {
+                    rawWarning != null -> formatPrivacyWarning(rawWarning)
+                    rawReason != null && isKnownPrivacyWarningCode(rawReason) -> formatPrivacyWarning(rawReason)
+                    else -> null
+                }
+                PrivacyToggleResult(
+                    ok = true,
+                    supported = true,
+                    privacyActive = active,
+                    privacyMode = effectiveMode,
+                    warning = formattedWarning,
+                    reason = rawReason,
+                )
+            } catch (_: Exception) {
+                PrivacyToggleResult(
+                    ok = false,
+                    supported = true,
+                    privacyActive = false,
+                    privacyMode = RemoteSessionConfig.PrivacyMode.NONE,
+                    errorMessage = if (httpCode in 200..299) {
+                        "隐私黑屏响应解析失败"
+                    } else {
+                        "切换隐私黑屏失败 (HTTP $httpCode)"
+                    },
+                )
+            }
+        }
+
+        /**
+         * Pure parser for realtime `remote_privacy_state` WebSocket events.
+         * Returns null when the JSON is malformed or represents a different event type.
+         */
+        fun parsePrivacyStateEvent(rawJson: String): PrivacyStateEvent? {
+            if (rawJson.isBlank()) return null
+            return try {
+                val root = JSONObject(rawJson)
+                if (root.optString("type", "").trim() != "remote_privacy_state") {
+                    return null
+                }
+                val data = root.optJSONObject("data") ?: root
+                val devId = extractOptionalString(data, listOf("device_id", "deviceId")).orEmpty()
+                val active = extractOptionalBoolean(
+                    data,
+                    listOf("privacy_active", "privacyActive"),
+                ) ?: false
+                val parsedMode = RemoteSessionConfig.PrivacyMode.fromWire(
+                    extractOptionalString(data, listOf("privacy_mode", "privacyMode"))
+                )
+                val effectiveMode = if (active) parsedMode else RemoteSessionConfig.PrivacyMode.NONE
+                val lost = extractOptionalBoolean(
+                    data,
+                    listOf("privacy_lost", "privacyLost"),
+                ) ?: false
+                val rawWarning = extractOptionalString(
+                    data,
+                    listOf("warning", "privacy_warning", "privacyWarning"),
+                )
+                val reason = extractOptionalString(data, listOf("reason"))
+                val formattedWarning = when {
+                    rawWarning != null -> formatPrivacyWarning(rawWarning, privacyLost = lost)
+                    lost -> formatPrivacyWarning(reason, privacyLost = true)
+                    reason != null && isKnownPrivacyWarningCode(reason) -> formatPrivacyWarning(reason, privacyLost = false)
+                    else -> null
+                }
+                PrivacyStateEvent(
+                    deviceId = devId,
+                    privacyActive = active,
+                    privacyMode = effectiveMode,
+                    privacyLost = lost,
+                    warning = formattedWarning,
+                    reason = reason,
+                )
+            } catch (_: Exception) {
+                null
+            }
         }
 
         private fun extractOptionalBoolean(target: JSONObject, keys: List<String>): Boolean? =

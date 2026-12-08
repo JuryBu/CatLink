@@ -56,10 +56,10 @@ test("all frontend desktop_remote_* commands are registered in lib.rs generate_h
   const overlayCmds = extractFrontendDesktopRemoteCommands(overlayTsx);
   const allFrontendCmds = new Set<string>([...platformCmds, ...overlayCmds]);
 
-  assert.ok(platformCmds.size >= 5, `expected >= 5 desktop_remote_* commands in platform.ts, got ${platformCmds.size}`);
-  assert.ok(overlayCmds.size >= 9, `expected >= 9 desktop_remote_* commands in RemoteToolbarOverlay.tsx, got ${overlayCmds.size}`);
+  assert.ok(platformCmds.size >= 6, `expected >= 6 desktop_remote_* commands in platform.ts, got ${platformCmds.size}`);
+  assert.ok(overlayCmds.size >= 10, `expected >= 10 desktop_remote_* commands in RemoteToolbarOverlay.tsx, got ${overlayCmds.size}`);
 
-  // Core commands required by v0.5.0 desktop remote chrome & toolbar contract
+  // Core commands required by v0.5.0+ desktop remote chrome, toolbar & Stage 1 privacy contract
   const requiredCommands = [
     "desktop_remote_get_status",
     "desktop_remote_ensure_runtime",
@@ -78,6 +78,8 @@ test("all frontend desktop_remote_* commands are registered in lib.rs generate_h
     "desktop_remote_set_toolbar_pinned",
     "desktop_remote_set_toolbar_expanded",
     "desktop_remote_notify_clipboard",
+    "desktop_remote_toggle_privacy",
+    "desktop_remote_sync_privacy",
   ];
   for (const cmd of requiredCommands) {
     assert.ok(allFrontendCmds.has(cmd), `frontend must invoke ${cmd}`);
@@ -279,4 +281,283 @@ test("v0.5.1 desktop remote wires 8-edge transparent resize handles, bidirection
   assert.ok(appTsx.includes("remote_clipboard"), "App.tsx must forward WS remote_clipboard to desktop_remote_notify_clipboard");
   assert.ok(appTsx.includes("desktopRemoteRunningRef"), "App.tsx must guard warmup cancel against active desktop remote sessions");
   assert.ok(appTsx.includes("remoteLaunchingDeviceIdRef"), "App.tsx must scope active remote launch guard to target deviceId");
+});
+
+function snakeToCamel(name: string): string {
+  return name.replace(/_([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
+}
+
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let depthAngle = 0;
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "<") depthAngle += 1;
+    else if (ch === ">") depthAngle = Math.max(0, depthAngle - 1);
+    else if (ch === "(") depthParen += 1;
+    else if (ch === ")") depthParen = Math.max(0, depthParen - 1);
+    else if (ch === "{") depthBrace += 1;
+    else if (ch === "}") depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === "[") depthBracket += 1;
+    else if (ch === "]") depthBracket = Math.max(0, depthBracket - 1);
+    else if (
+      ch === "," &&
+      depthAngle === 0 &&
+      depthParen === 0 &&
+      depthBrace === 0 &&
+      depthBracket === 0
+    ) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  const tail = input.slice(start);
+  if (tail.trim()) parts.push(tail);
+  return parts;
+}
+
+function extractRustCommandJsArgNames(modRs: string, cmdName: string): string[] {
+  const re = new RegExp(
+    `#\\[tauri::command\\]\\s+pub\\s+(?:async\\s+)?fn\\s+${cmdName}(?:<[^>]*>)?\\s*\\(([\\s\\S]*?)\\)\\s*(?:->|\\{)`
+  );
+  const match = modRs.match(re);
+  assert.ok(match, `expected #[tauri::command] ${cmdName} in desktop_remote/mod.rs`);
+  const args: string[] = [];
+  for (const rawParam of splitTopLevelCommas(match[1])) {
+    const trimmed = rawParam.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    assert.ok(colonIdx > 0, `unexpected Rust param "${trimmed}" in ${cmdName}`);
+    const name = trimmed.slice(0, colonIdx).trim();
+    const ty = trimmed.slice(colonIdx + 1).trim();
+    if (/^(?:tauri::)?(?:AppHandle|State|Window|WebviewWindow)\b/.test(ty)) {
+      continue;
+    }
+    args.push(name);
+  }
+  return args;
+}
+
+function extractJsInvokeObjectKeys(source: string, cmdName: string): string[] {
+  const re = new RegExp(
+    `\\b(?:tauriInvoke|invokeToolbarCommand|invoke)\\s*(?:<[^>()]*>)?\\s*\\(\\s*["']${cmdName}["']\\s*,\\s*\\{`
+  );
+  const match = re.exec(source);
+  assert.ok(match, `expected JS invoke call with object payload for ${cmdName}`);
+  const braceStart = match.index + match[0].length - 1;
+  let depth = 0;
+  let braceEnd = -1;
+  for (let i = braceStart; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        braceEnd = i;
+        break;
+      }
+    }
+  }
+  assert.ok(braceEnd > braceStart, `unclosed JS invoke object literal for ${cmdName}`);
+  const body = source.slice(braceStart + 1, braceEnd);
+  const keys: string[] = [];
+  for (const entry of splitTopLevelCommas(body)) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const keyMatch = trimmed.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::|$)/);
+    assert.ok(keyMatch, `unable to parse JS invoke key from "${trimmed}" in ${cmdName}`);
+    keys.push(keyMatch[1]);
+  }
+  return keys;
+}
+
+function isTestSourcePath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  const base = path.posix.basename(normalized);
+  const lowerBase = base.toLowerCase();
+  if (
+    lowerBase.includes(".test.") ||
+    lowerBase.includes(".spec.") ||
+    lowerBase.endsWith("_test.rs") ||
+    base.endsWith("Test.java") ||
+    base.endsWith("Test.kt")
+  ) {
+    return true;
+  }
+  const segments = normalized.split("/");
+  return segments.some((seg) => seg === "__tests__" || seg === "test" || seg === "androidTest");
+}
+
+test("Stage 1 desktop privacy screen control contract and cloud-array wording cleanup", () => {
+  const libRs = readRepoFile("src-tauri/src/lib.rs");
+  const modRs = readRepoFile("src-tauri/src/desktop_remote/mod.rs");
+  const chromeRs = readRepoFile("src-tauri/src/desktop_remote/window_chrome.rs");
+  const launcherRs = readRepoFile("src-tauri/src/desktop_remote/launcher.rs");
+  const resizeRs = readRepoFile("src-tauri/src/desktop_remote/resize_handles.rs");
+  const platformTs = readRepoFile("ui/src/api/platform.ts");
+  const overlayTsx = readRepoFile("ui/src/components/RemoteToolbarOverlay.tsx");
+
+  const registered = extractRegisteredDesktopRemoteCommands(libRs);
+  const defined = extractDefinedRustCommands(modRs);
+
+  // Privacy toggle & sync commands must be defined in mod.rs and registered in lib.rs
+  for (const cmd of ["desktop_remote_toggle_privacy", "desktop_remote_sync_privacy"]) {
+    assert.ok(defined.has(cmd), `mod.rs must define #[tauri::command] ${cmd}`);
+    assert.ok(registered.has(cmd), `lib.rs generate_handler![] must register ${cmd}`);
+  }
+
+  // JS camelCase <-> Rust snake_case argument contract for privacy Tauri commands
+  const syncRustArgs = extractRustCommandJsArgNames(modRs, "desktop_remote_sync_privacy");
+  const syncJsKeys = extractJsInvokeObjectKeys(platformTs, "desktop_remote_sync_privacy");
+  assert.deepEqual(
+    [...syncJsKeys].sort(),
+    syncRustArgs.map(snakeToCamel).sort(),
+    "platform.ts desktop_remote_sync_privacy camelCase keys must match mod.rs snake_case params"
+  );
+
+  const toggleRustArgs = extractRustCommandJsArgNames(modRs, "desktop_remote_toggle_privacy");
+  const toggleJsKeys = extractJsInvokeObjectKeys(overlayTsx, "desktop_remote_toggle_privacy");
+  assert.deepEqual(
+    [...toggleJsKeys].sort(),
+    toggleRustArgs.map(snakeToCamel).sort(),
+    "RemoteToolbarOverlay.tsx desktop_remote_toggle_privacy keys must match mod.rs params"
+  );
+
+  // LaunchSpec & ToolbarState carry privacy metadata & recommended_app_name with serde defaults
+  assert.ok(modRs.includes("pub privacy_supported: bool"), "mod.rs LaunchSpec must include privacy_supported");
+  assert.ok(modRs.includes("pub privacy_active: bool"), "mod.rs LaunchSpec must include privacy_active");
+  assert.ok(modRs.includes("pub privacy_mode: String"), "mod.rs LaunchSpec must include privacy_mode");
+  assert.ok(modRs.includes("pub privacy_warning: Option<String>"), "mod.rs LaunchSpec must include privacy_warning");
+  assert.ok(
+    modRs.includes("pub recommended_app_name: Option<String>"),
+    "mod.rs LaunchSpec must include recommended_app_name"
+  );
+
+  assert.ok(
+    chromeRs.includes("pub const TOOLBAR_EXPANDED_LOGICAL_W: f64 = 480.0;"),
+    "window_chrome.rs must widen TOOLBAR_EXPANDED_LOGICAL_W to 480.0 for the privacy button"
+  );
+  assert.ok(
+    resizeRs.includes("480px logical floating toolbar capsule") && !resizeRs.includes("440px"),
+    "resize_handles.rs doc comment must match 480px expanded toolbar width"
+  );
+  assert.ok(chromeRs.includes("pub privacy_supported: bool"), "window_chrome.rs toolbar state must include privacy_supported");
+  assert.ok(chromeRs.includes("pub privacy_active: bool"), "window_chrome.rs toolbar state must include privacy_active");
+  assert.ok(chromeRs.includes("pub privacy_mode: String"), "window_chrome.rs toolbar state must include privacy_mode");
+  assert.ok(chromeRs.includes("pub privacy_warning: Option<String>"), "window_chrome.rs toolbar state must include privacy_warning");
+  assert.ok(chromeRs.includes("pub fn update_privacy_state"), "window_chrome.rs must expose update_privacy_state");
+  assert.ok(chromeRs.includes("emit_toolbar_state(app, &next)"), "update_privacy_state must push immediately via emit_toolbar_state");
+  const seedMatch = chromeRs.match(/pub struct ToolbarSessionSeed\s*\{[\s\S]*?\}/);
+  assert.ok(seedMatch && seedMatch[0].includes("pub privacy_warning: Option<String>"), "ToolbarSessionSeed must pass through privacy_warning");
+
+  // Launcher implements HTTP toggle, WS sync, error_message parsing, recommended_app_name, privacy_seq race guard, and zero false-green fallback
+  assert.ok(launcherRs.includes("pub async fn toggle_privacy"), "launcher.rs must implement toggle_privacy");
+  assert.ok(launcherRs.includes("pub fn sync_privacy_state"), "launcher.rs must implement sync_privacy_state");
+  assert.ok(launcherRs.includes("/api/v1/remote/privacy"), "launcher.rs toggle_privacy must call /api/v1/remote/privacy");
+  assert.ok(launcherRs.includes('"desktop-remote-privacy-changed"'), "launcher.rs must emit desktop-remote-privacy-changed to main window");
+  assert.ok(launcherRs.includes("目标电脑底座暂不支持隐私黑屏"), "launcher.rs must map 404/405/501 to friendly Chinese unsupported error");
+  assert.ok(launcherRs.includes("normalize_privacy_mode_wire"), "launcher.rs must provide normalize_privacy_mode_wire helper");
+  assert.ok(launcherRs.includes("parse_privacy_toggle_response"), "launcher.rs must provide parse_privacy_toggle_response helper");
+  assert.ok(launcherRs.includes("privacy_seq: Arc<AtomicU64>"), "launcher.rs DesktopRemoteState must guard privacy updates with atomic privacy_seq");
+  assert.ok(
+    launcherRs.includes("spec.recommended_app_name.as_deref()"),
+    "launcher.rs launch_desktop_remote must pass spec.recommended_app_name into select_moonlight_app_name"
+  );
+  assert.ok(
+    launcherRs.includes("privacy_warning: spec.privacy_warning.clone()"),
+    "launcher.rs launch_desktop_remote must seed ToolbarSessionSeed with spec.privacy_warning"
+  );
+  const extractErrBody = extractRustFnBody(launcherRs, "fn extract_gateway_error_message");
+  assert.ok(
+    extractErrBody.includes('"error_message"') && extractErrBody.includes('"error_code"'),
+    "launcher.rs extract_gateway_error_message must prioritize error_message and fall back to error_code"
+  );
+  const selectAppBody = extractRustFnBody(launcherRs, "pub fn select_moonlight_app_name");
+  assert.ok(
+    selectAppBody.includes("recommended_app_name") && selectAppBody.includes('"virtual_exclusive"'),
+    "launcher.rs select_moonlight_app_name must honor recommended_app_name and virtual_exclusive privacy mode"
+  );
+  const parseToggleBody = extractRustFnBody(launcherRs, "pub(crate) fn parse_privacy_toggle_response");
+  assert.ok(
+    !parseToggleBody.includes("unwrap_or(fallback_enabled)") &&
+      parseToggleBody.includes("隐私黑屏接口返回空响应") &&
+      parseToggleBody.includes("网关未返回有效的隐私黑屏状态"),
+    "launcher.rs parse_privacy_toggle_response must reject empty body or missing privacy_active without false-green fallback"
+  );
+  const togglePrivacyBody = extractRustFnBody(launcherRs, "pub async fn toggle_privacy");
+  assert.ok(
+    togglePrivacyBody.includes("is_device_not_found_error") &&
+      togglePrivacyBody.includes("update_privacy_state(app, false, \"none\", None, Some(false))"),
+    "launcher.rs toggle_privacy must exclude DEVICE_NOT_FOUND from unsupported and sync supported=false back to capsule"
+  );
+
+  // Floating capsule overlay integrates privacy button, Chinese warning translation, dismissible warning auto-collapse, and accurate tooltips
+  assert.ok(overlayTsx.includes('"desktop_remote_toggle_privacy"'), "RemoteToolbarOverlay must invoke desktop_remote_toggle_privacy");
+  assert.ok(overlayTsx.includes('"capture_exempt_curtain"'), "RemoteToolbarOverlay must pass capture_exempt_curtain mode");
+  assert.ok(overlayTsx.includes('params.get("privacy")'), "RemoteToolbarOverlay preview must support ?privacy= query param");
+  assert.ok(overlayTsx.includes('params.get("privacy_warning")'), "RemoteToolbarOverlay preview must support ?privacy_warning= query param");
+  assert.ok(overlayTsx.includes('maxWidth: "472px"'), "RemoteToolbarOverlay expanded capsule maxWidth must be widened to 472px");
+  assert.ok(overlayTsx.includes("零闪秒切 · 不遮开始菜单/UAC"), "RemoteToolbarOverlay tooltip must clarify curtain mode behavior");
+  assert.ok(overlayTsx.includes("EyeOff") && overlayTsx.includes("Eye"), "RemoteToolbarOverlay must render Eye/EyeOff privacy icon");
+  assert.ok(
+    overlayTsx.includes("formatRemotePrivacyWarning"),
+    "RemoteToolbarOverlay must translate raw privacy warning codes via formatRemotePrivacyWarning"
+  );
+  assert.ok(
+    overlayTsx.includes("dismissedWarningText"),
+    "RemoteToolbarOverlay must track locally dismissed warning text"
+  );
+  assert.ok(
+    overlayTsx.includes("点击关闭隐私黑屏") &&
+      overlayTsx.includes("点击开启隐私黑屏") &&
+      !overlayTsx.includes("点击重新开启隐私黑屏"),
+    "RemoteToolbarOverlay tooltip must distinguish active close vs inactive open actions"
+  );
+  const gripDownMatch = overlayTsx.match(/const handleGripPointerDown = useCallback\([\s\S]*?\n  \);/);
+  const collapsedDownMatch = overlayTsx.match(/const handleCollapsedPointerDown = useCallback\([\s\S]*?\n  \);/);
+  assert.ok(gripDownMatch && !gripDownMatch[0].includes("privacyErrorTimerRef"), "handleGripPointerDown must not clear privacyErrorTimerRef");
+  assert.ok(collapsedDownMatch && !collapsedDownMatch[0].includes("privacyErrorTimerRef"), "handleCollapsedPointerDown must not clear privacyErrorTimerRef");
+
+  // Batch 0 regression guard: zero remaining hardcoded "双云" strings across all 3 non-test source trees
+  const scanRoots: Array<{ relDir: string; exts: Set<string> }> = [
+    { relDir: "ui/src", exts: new Set([".ts", ".tsx", ".js", ".jsx", ".css"]) },
+    { relDir: "src-tauri/src", exts: new Set([".rs"]) },
+    { relDir: "android/app/src/main/java", exts: new Set([".java", ".kt"]) },
+  ];
+  const dualCloudHits: string[] = [];
+  for (const { relDir, exts } of scanRoots) {
+    const absRoot = path.join(REPO_ROOT, relDir);
+    assert.ok(fs.existsSync(absRoot), `expected source root ${relDir} to exist`);
+    let scannedCount = 0;
+    const stack = [absRoot];
+    while (stack.length > 0) {
+      const dir = stack.pop()!;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.isFile() && exts.has(path.extname(entry.name).toLowerCase())) {
+          const rel = path.relative(REPO_ROOT, full);
+          if (isTestSourcePath(rel)) continue;
+          scannedCount += 1;
+          const text = fs.readFileSync(full, "utf8");
+          if (text.includes("双云")) {
+            dualCloudHits.push(rel);
+          }
+        }
+      }
+    }
+    assert.ok(scannedCount >= 5, `expected >= 5 non-test source files under ${relDir}, scanned ${scannedCount}`);
+  }
+  assert.deepEqual(
+    dualCloudHits,
+    [],
+    `ui/src, src-tauri/src, and android/app/src/main/java non-test sources must have zero hardcoded "双云" strings, found: ${dualCloudHits.join(", ")}`
+  );
+  assert.ok(libRs.includes('"云阵列在线"') && libRs.includes('"● 云阵列在线"'), "lib.rs tray wording must use 云阵列在线");
+  assert.ok(launcherRs.includes("正在建立云阵列 443 TLS 1.3 加密远控隧道..."), "launcher.rs tunnel wording must use 云阵列");
 });

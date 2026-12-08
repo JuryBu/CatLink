@@ -599,7 +599,7 @@ class RelayPushService : Service() {
             c5gOk -> {
                 snapshotConnected = true
                 snapshotMode = "cloud_5g"
-                snapshotLabel = lastCloud5gLabel.ifBlank { "双云 5G 加密直连" }
+                snapshotLabel = lastCloud5gLabel.ifBlank { "云阵列 5G 加密直连" }
             }
             else -> {
                 snapshotConnected = false
@@ -711,7 +711,7 @@ class RelayPushService : Service() {
             }
         }
 
-        // Start 5G dual-cloud TCP 443 encrypted transport unless LAN WS is already stably online on Wi-Fi
+        // Start 5G cloud-array TCP 443 encrypted transport unless LAN WS is already stably online on Wi-Fi
         val cloudNodes = cfg.cloudRpcEndpoints()
         val hasCloud5gConfigured = cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank()
         if (hasCloud5gConfigured && !CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
@@ -723,11 +723,11 @@ class RelayPushService : Service() {
             mainHandler.removeCallbacks(pauseCloud5gRunnable)
             closeActiveWs()
             CatLinkDiagLogger.log("INFO", "PushSvc", "Pure cellular mode: skipping LAN WebSocket, using 5G transport")
-            syncStatusSnapshot(if (cloud5gConnected) null else "纯流量模式 · 正在连接双云 5G...")
+            syncStatusSnapshot(if (cloud5gConnected) null else "纯流量模式 · 正在连接云阵列 5G...")
             if (cloud5gConnected) {
-                updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "双云 5G 加密直连" }}")
+                updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "云阵列 5G 加密直连" }}")
             } else {
-                updateServiceStatus("纯流量模式 · 正在连接双云 5G...")
+                updateServiceStatus("纯流量模式 · 正在连接云阵列 5G...")
             }
             dispatchEventToUi(buildNativeStatusEventJson())
             return
@@ -765,7 +765,7 @@ class RelayPushService : Service() {
                     backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                     lastGoodLanUrl = ep.url
                     activeEndpointIndex = 0
-                    val label = ep.label.ifBlank { "双云阵列" }
+                    val label = ep.label.ifBlank { "云阵列" }
                     lastLanLabel = label
                     CatLinkDiagLogger.log("INFO", "LanWS", "Connected label=$label")
                     syncStatusSnapshot()
@@ -830,7 +830,7 @@ class RelayPushService : Service() {
         val hasCloud5gConfigured = cfg.cloudRpcEndpoints().isNotEmpty() && cfg.clusterSecret.isNotBlank()
         // Immediately revive paused 5G tunnel when LAN WS drops so messaging never stalls
         if (hasCloud5gConfigured && cloud5gTransport == null) {
-            CatLinkDiagLogger.log("INFO", "PushSvc", "LAN WS offline; reviving 5G dual-cloud transport immediately")
+            CatLinkDiagLogger.log("INFO", "PushSvc", "LAN WS offline; reviving 5G cloud-array transport immediately")
             ensureCloud5gStarted(cfg)
         }
         if (CatLinkNativeHelpers.shouldSkipLanWebSocket(hasWifiTransport, hasCellularTransport, hasCloud5gConfigured)) {
@@ -846,12 +846,12 @@ class RelayPushService : Service() {
             activeEndpointIndex = (activeEndpointIndex + 1) % httpList.size
         }
         syncStatusSnapshot(if (cloud5gConnected) null else statusText)
-        // Never overwrite an active 5G dual-cloud connection with offline status when away from home LAN
+        // Never overwrite an active 5G cloud-array connection with offline status when away from home LAN
         if (!cloud5gConnected) {
             updateServiceStatus(statusText)
             dispatchEventToUi(buildNativeStatusEventJson())
         } else {
-            updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "双云 5G 加密直连" }}")
+            updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "云阵列 5G 加密直连" }}")
             dispatchEventToUi(buildNativeStatusEventJson())
         }
         val delay = backoffMs

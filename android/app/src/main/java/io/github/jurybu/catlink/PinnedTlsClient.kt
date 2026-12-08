@@ -433,7 +433,7 @@ class LocalHttpProxyBridge(
                 }
             }
 
-            // 1. Primary 5G dual-cloud mode (cloud_rpc endpoint or no LAN HTTP endpoint)
+            // 1. Primary 5G cloud-array mode (cloud_rpc endpoint or no LAN HTTP endpoint)
             if (rpc5g != null && rpc5g.isConnected() && (endpoint == null || endpoint.mode == "cloud_rpc")) {
                 if (isUploadRoute) {
                     handle5gFileUpload(
@@ -491,7 +491,7 @@ class LocalHttpProxyBridge(
             }
             if (endpoint.mode == "cloud_rpc") {
                 CatLinkDiagLogger.log("WARN", "Proxy", "5G channel not ready (503) for $method $pathOnly")
-                writeJsonError(output, 503, "Service Unavailable", "CLOUD_5G_CONNECTING", "双云 5G 加密通道正在重连，请稍候")
+                writeJsonError(output, 503, "Service Unavailable", "CLOUD_5G_CONNECTING", "云阵列 5G 加密通道正在重连，请稍候")
                 return
             }
 

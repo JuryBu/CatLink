@@ -23,7 +23,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ConversationSearchHit,
   DirectoryEntity,
@@ -39,6 +39,7 @@ import {
   getFriendlyDisplayTitle,
   hostFilterToApiValue,
   isEntityInMyContacts,
+  normalizeMachineIdKey,
 } from "../utils/entityHelpers";
 import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
@@ -65,14 +66,6 @@ export interface ContactsViewProps {
 type ContactsSectionTab = "my" | "boards" | "shared" | "recent" | "history";
 
 const HOST_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
-
-function normalizeMachineKey(machineId?: string): string {
-  if (!machineId) return "";
-  const low = machineId.toLowerCase();
-  if (low === "development" || low.includes("dev")) return "development";
-  if (low === "training" || low.includes("train")) return "training";
-  return machineId;
-}
 
 function getReadableContactTitle(
   entity: DirectoryEntity,
@@ -131,11 +124,61 @@ export function ContactsView({
     [entities]
   );
 
+  const machineOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of entities) {
+      const k = normalizeMachineIdKey(e.machine_id);
+      if (k) set.add(k);
+    }
+    const machineOrder = (m: string) =>
+      m === "development" ? 0 : m === "training" ? 1 : 2;
+    const sorted = Array.from(set).sort(
+      (a, b) => machineOrder(a) - machineOrder(b) || a.localeCompare(b, "zh-CN")
+    );
+    return ["all", ...sorted];
+  }, [entities]);
+
+  const workspaceOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of chatableEntities) {
+      const ws = (e.workspace || e.group || "").trim();
+      if (ws) set.add(ws);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [chatableEntities]);
+
+  const effectiveMachineFilter = machineOptions.includes(machineFilter) ? machineFilter : "all";
+  const effectiveWorkspaceFilter =
+    workspaceFilter === "all" ||
+    workspaceFilter === "未分组工作区" ||
+    workspaceOptions.includes(workspaceFilter)
+      ? workspaceFilter
+      : "all";
+
+  useEffect(() => {
+    if (machineFilter !== "all" && !machineOptions.includes(machineFilter)) {
+      setMachineFilter("all");
+    }
+  }, [machineFilter, machineOptions]);
+
+  useEffect(() => {
+    if (
+      workspaceFilter !== "all" &&
+      workspaceFilter !== "未分组工作区" &&
+      !workspaceOptions.includes(workspaceFilter)
+    ) {
+      setWorkspaceFilter("all");
+    }
+  }, [workspaceFilter, workspaceOptions]);
+
   const boardEntities = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = entities.filter((e) => {
       if (e.kind !== "board") return false;
-      if (machineFilter !== "all" && normalizeMachineKey(e.machine_id) !== machineFilter) {
+      if (
+        effectiveMachineFilter !== "all" &&
+        normalizeMachineIdKey(e.machine_id) !== effectiveMachineFilter
+      ) {
         return false;
       }
       if (!q) return true;
@@ -164,7 +207,7 @@ export function ContactsView({
         "zh-CN"
       );
     });
-  }, [entities, query, machineFilter, personalization]);
+  }, [entities, query, effectiveMachineFilter, personalization]);
 
   const visibleRemoteHits = useMemo(
     () =>
@@ -191,36 +234,21 @@ export function ContactsView({
     onOpenConversation(TRANSFER_ENTITY_ID, fallbackEntity);
   };
 
-  const machineOptions = useMemo(() => {
-    const set = new Set<string>(["development", "training"]);
-    for (const e of chatableEntities) {
-      const k = normalizeMachineKey(e.machine_id);
-      if (k) set.add(k);
-    }
-    return ["all", ...Array.from(set)];
-  }, [chatableEntities]);
-
-  const workspaceOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of chatableEntities) {
-      const ws = (e.workspace || e.group || "").trim();
-      if (ws) set.add(ws);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
-  }, [chatableEntities]);
-
   const matchesFilters = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (e: DirectoryEntity) => {
-      if (machineFilter !== "all" && normalizeMachineKey(e.machine_id) !== machineFilter) {
+      if (
+        effectiveMachineFilter !== "all" &&
+        normalizeMachineIdKey(e.machine_id) !== effectiveMachineFilter
+      ) {
         return false;
       }
       if (hostFilter !== "all" && formatHostName(e.host) !== hostFilter) {
         return false;
       }
-      if (workspaceFilter !== "all") {
+      if (effectiveWorkspaceFilter !== "all") {
         const ws = (e.workspace || e.group || "").trim() || "未分组工作区";
-        if (ws !== workspaceFilter) return false;
+        if (ws !== effectiveWorkspaceFilter) return false;
       }
       if (!q) return true;
       const readable = getReadableContactTitle(e, personalization).toLowerCase();
@@ -236,7 +264,7 @@ export function ContactsView({
         formatHostName(e.host).toLowerCase().includes(q)
       );
     };
-  }, [query, machineFilter, hostFilter, workspaceFilter, personalization]);
+  }, [query, effectiveMachineFilter, hostFilter, effectiveWorkspaceFilter, personalization]);
 
   const sortByRecent = (list: DirectoryEntity[]) =>
     [...list].sort((a, b) => {
@@ -266,7 +294,7 @@ export function ContactsView({
     );
     const groups = new Map<string, DirectoryEntity[]>();
     for (const item of list) {
-      const key = (item.group || "双机共有维护分组").trim();
+      const key = (item.group || "跨机共有维护分组").trim();
       const arr = groups.get(key) || [];
       arr.push(item);
       groups.set(key, arr);
@@ -292,7 +320,7 @@ export function ContactsView({
 
     const byMachine = new Map<string, Map<string, DirectoryEntity[]>>();
     for (const item of sorted) {
-      const mKey = normalizeMachineKey(item.machine_id) || "other";
+      const mKey = normalizeMachineIdKey(item.machine_id) || "other";
       const wsKey = (item.workspace || item.group || "").trim() || "未分组工作区";
       let wsMap = byMachine.get(mKey);
       if (!wsMap) {
@@ -351,11 +379,11 @@ export function ContactsView({
     try {
       const res = await onSearchRemote({
         q: trimmed,
-        machine_id: machineFilter !== "all" ? machineFilter : undefined,
+        machine_id: effectiveMachineFilter !== "all" ? effectiveMachineFilter : undefined,
         host: hostFilterToApiValue(hostFilter),
         workspace:
-          workspaceFilter !== "all" && workspaceFilter !== "未分组工作区"
-            ? workspaceFilter
+          effectiveWorkspaceFilter !== "all" && effectiveWorkspaceFilter !== "未分组工作区"
+            ? effectiveWorkspaceFilter
             : undefined,
       });
       setRemoteSearchedQuery(trimmed || "(全机条件筛选)");
@@ -405,9 +433,9 @@ export function ContactsView({
 
   const hasActiveFilter =
     query.trim().length > 0 ||
-    machineFilter !== "all" ||
+    effectiveMachineFilter !== "all" ||
     hostFilter !== "all" ||
-    workspaceFilter !== "all" ||
+    effectiveWorkspaceFilter !== "all" ||
     remoteSearchedQuery !== null;
 
   const renderEntityCard = (
@@ -602,7 +630,7 @@ export function ContactsView({
   }> = [
     { id: "my", label: "我的通讯录", count: myContacts.length, Icon: BookUser },
     { id: "boards", label: "协作交流板", count: boardEntities.length, Icon: Hash },
-    { id: "shared", label: "双机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
+    { id: "shared", label: "跨机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
     { id: "recent", label: "各机器最近对话", count: recentLiveTree.total, Icon: Server },
     {
       id: "history",
@@ -816,12 +844,12 @@ export function ContactsView({
           </div>
 
           {/* 3-dimensional filters: Machine + Host + Workspace */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center">
             {/* Machine */}
-            <div className="md:col-span-4 flex items-center gap-1.5 flex-wrap">
+            <div className="lg:col-span-4 flex items-center gap-1.5 flex-wrap">
               <span className="text-[11px] font-medium opacity-65 shrink-0">机器</span>
               {machineOptions.map((m) => {
-                const active = machineFilter === m;
+                const active = effectiveMachineFilter === m;
                 return (
                   <button
                     key={m}
@@ -840,7 +868,7 @@ export function ContactsView({
             </div>
 
             {/* Host */}
-            <div className="md:col-span-5 flex items-center gap-1 flex-wrap">
+            <div className="lg:col-span-5 flex items-center gap-1 flex-wrap">
               <span className="text-[11px] font-medium opacity-65 shrink-0 mr-0.5">宿主</span>
               {HOST_OPTIONS.map((h) => {
                 const active = hostFilter === h;
@@ -862,10 +890,10 @@ export function ContactsView({
             </div>
 
             {/* Workspace dropdown */}
-            <div className="md:col-span-3 flex items-center gap-1.5 min-w-0">
+            <div className="lg:col-span-3 flex items-center gap-1.5 min-w-0">
               <Folder className="w-3.5 h-3.5 opacity-65 shrink-0" />
               <select
-                value={workspaceFilter}
+                value={effectiveWorkspaceFilter}
                 onChange={(e) => setWorkspaceFilter(e.target.value)}
                 className="flex-1 min-w-0 px-2.5 py-1 rounded-xl text-[11.5px] outline-none cursor-pointer"
                 style={{
@@ -943,7 +971,7 @@ export function ContactsView({
               <div>
                 <div className="text-[13.5px] font-semibold">我的通讯录</div>
                 <div className="text-[11px] opacity-70">
-                  自动收拢双机共有维护对话、与你聊过天的伙伴以及手动添加的常用会话。
+                  自动收拢跨机共有维护对话、与你聊过天的伙伴以及手动添加的常用会话。
                 </div>
               </div>
             </div>
@@ -952,7 +980,7 @@ export function ContactsView({
                 <BookUser className="w-6 h-6 mx-auto opacity-60" />
                 <div className="text-[13px] font-medium">暂无匹配的常用联系人</div>
                 <p className="text-[11.5px]">
-                  可切换至「双机共有通讯录」或「各机器最近对话」挑选并加入。
+                  可切换至「跨机共有通讯录」或「各机器最近对话」挑选并加入。
                 </p>
               </div>
             ) : (
@@ -990,7 +1018,7 @@ export function ContactsView({
               <div className="py-10 text-center space-y-2.5 opacity-80">
                 <Hash className="w-6 h-6 mx-auto opacity-60" />
                 <div className="text-[13px] font-medium">
-                  {query.trim() || machineFilter !== "all"
+                  {query.trim() || effectiveMachineFilter !== "all"
                     ? "当前筛选条件下未找到协作交流板"
                     : "暂无已发现的协作交流板"}
                 </div>
@@ -1139,11 +1167,11 @@ export function ContactsView({
           </section>
         )}
 
-        {/* Section 2: Dual-Machine Shared Contacts */}
+        {/* Section 2: Cross-Machine Shared Contacts */}
         {activeSection === "shared" && (
           <section className="glass-panel rounded-[24px] p-4 space-y-3">
             <div>
-              <div className="text-[13.5px] font-semibold">双机共有通讯录</div>
+              <div className="text-[13.5px] font-semibold">跨机共有通讯录</div>
               <div className="text-[11px] opacity-70">
                 来自跨机共有维护目录的长期主线，按业务分组整理；曾移出的会话可随时一键加回「我的通讯录」。
               </div>
@@ -1151,7 +1179,7 @@ export function ContactsView({
             {sharedContactsGrouped.groups.length === 0 ? (
               <div className="py-10 text-center space-y-2 opacity-75">
                 <Users className="w-6 h-6 mx-auto opacity-60" />
-                <div className="text-[13px] font-medium">当前筛选下暂无双机共有通讯录条目</div>
+                <div className="text-[13px] font-medium">当前筛选下暂无跨机共有通讯录条目</div>
               </div>
             ) : (
               <div className="space-y-3">

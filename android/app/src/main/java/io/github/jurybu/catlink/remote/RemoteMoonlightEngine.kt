@@ -147,7 +147,7 @@ class RemoteMoonlightEngine(
         }
 
         if (stopped.get()) return
-        val targetApp = selectTargetApp(appList, spec.displayMode)
+        val targetApp = selectTargetApp(appList, spec)
 
         val hevcMask = if (spec.preferHevc) {
             MoonBridge.VIDEO_FORMAT_H265 or MoonBridge.VIDEO_FORMAT_H264
@@ -342,19 +342,8 @@ class RemoteMoonlightEngine(
 
     private fun selectTargetApp(
         appList: List<NvApp>,
-        displayMode: RemoteSessionConfig.DisplayMode,
-    ): NvApp {
-        if (appList.isEmpty()) {
-            return NvApp("Desktop")
-        }
-        if (displayMode == RemoteSessionConfig.DisplayMode.VIRTUAL_20_9 ||
-            displayMode == RemoteSessionConfig.DisplayMode.VIRTUAL_CUSTOM
-        ) {
-            appList.firstOrNull { it.appName.contains("Virtual", ignoreCase = true) }?.let { return it }
-        }
-        appList.firstOrNull { it.appName.equals("Desktop", ignoreCase = true) }?.let { return it }
-        return appList.first()
-    }
+        spec: RemoteSessionConfig.SessionLaunchSpec,
+    ): NvApp = resolveTargetApp(appList, spec)
 
     fun queryEstimatedRttMs(): Int {
         return try {
@@ -579,5 +568,27 @@ class RemoteMoonlightEngine(
 
     companion object {
         private const val CANONICAL_MOONLIGHT_UID = "0123456789ABCDEF"
+
+        internal fun resolveTargetApp(
+            appList: List<NvApp>,
+            spec: RemoteSessionConfig.SessionLaunchSpec,
+        ): NvApp {
+            val wantedApp = spec.recommendedAppName.trim()
+            if (appList.isEmpty()) {
+                return NvApp(wantedApp.ifEmpty { "Desktop" })
+            }
+            if (wantedApp.isNotEmpty()) {
+                appList.firstOrNull { it.appName.trim().equals(wantedApp, ignoreCase = true) }?.let { return it }
+                appList.firstOrNull { it.appName.contains(wantedApp, ignoreCase = true) }?.let { return it }
+            }
+            if (spec.displayMode == RemoteSessionConfig.DisplayMode.VIRTUAL_20_9 ||
+                spec.displayMode == RemoteSessionConfig.DisplayMode.VIRTUAL_CUSTOM ||
+                spec.privacyMode == RemoteSessionConfig.PrivacyMode.VIRTUAL_EXCLUSIVE
+            ) {
+                appList.firstOrNull { it.appName.contains("virtual", ignoreCase = true) }?.let { return it }
+            }
+            appList.firstOrNull { it.appName.equals("Desktop", ignoreCase = true) }?.let { return it }
+            return appList.first()
+        }
     }
 }

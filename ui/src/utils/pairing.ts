@@ -292,7 +292,7 @@ export function parseCatLinkPairingInput(rawInput: string): ParsedPairingResult 
     }
   }
 
-  // 2. Cloud 443 dual-cloud RPC nodes (5G / off-LAN encrypted channel)
+  // 2. Cloud 443 multi-cloud RPC nodes (5G / off-LAN encrypted channel)
   if (Array.isArray(obj.cloud_nodes)) {
     for (const node of obj.cloud_nodes as Array<{
       node_id?: string;
@@ -305,7 +305,7 @@ export function parseCatLinkPairingInput(rawInput: string): ParsedPairingResult 
           url: `https://${firstEp.host}:${firstEp.port}`,
           sni: defaultSni,
           cert_sha256: String(node.cert_sha256 || "").toLowerCase(),
-          label: node.node_id || "双云443",
+          label: node.node_id || "云阵列443",
           node_id: node.node_id,
           mode: "cloud_rpc",
         });
