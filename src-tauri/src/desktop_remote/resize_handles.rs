@@ -590,10 +590,169 @@ pub fn compute_resized_window_rect_with_min(
     }
 }
 
+/// Returns whether dragging `edge` should preserve aspect ratio given `shift_held`.
+///
+/// Corners lock aspect ratio by default (so resizing a 16:9 stream avoids ugly black letterbox bars)
+/// and unlock freeform stretch when `Shift` is held. Single edges stretch freely by default and lock
+/// aspect ratio when `Shift` is held.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_lock_aspect_for_edge(edge: ResizeEdge, shift_held: bool) -> bool {
+    let is_corner = matches!(
+        edge,
+        ResizeEdge::TopLeft
+            | ResizeEdge::TopRight
+            | ResizeEdge::BottomLeft
+            | ResizeEdge::BottomRight
+    );
+    if is_corner {
+        !shift_held
+    } else {
+        shift_held
+    }
+}
+
+/// Computes 4 non-overlapping thin border strip rectangles forming a lightweight hollow preview
+/// outline around `rect` (Top, Bottom, Left, Right). Drawing 4 tiny solid strips avoids allocating
+/// a full-window layered surface and avoids touching the streaming D3D11 SwapChain mid-drag.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn compute_preview_outline_rects(rect: ScreenRect, thickness: i32) -> [ScreenRect; 4] {
+    let w = rect.width().max(2);
+    let h = rect.height().max(2);
+    let t_x = thickness.clamp(2, (w / 2).max(1));
+    let t_y = thickness.clamp(2, (h / 2).max(1));
+    let l = rect.left;
+    let top = rect.top;
+    let r = l.saturating_add(w);
+    let b = top.saturating_add(h);
+
+    let top_bar = ScreenRect {
+        left: l,
+        top,
+        right: r,
+        bottom: top.saturating_add(t_y),
+    };
+    let bottom_bar = ScreenRect {
+        left: l,
+        top: b.saturating_sub(t_y),
+        right: r,
+        bottom: b,
+    };
+    let mid_top = top_bar.bottom.min(bottom_bar.top);
+    let mid_bottom = top_bar.bottom.max(bottom_bar.top);
+    let left_bar = ScreenRect {
+        left: l,
+        top: mid_top,
+        right: l.saturating_add(t_x),
+        bottom: mid_bottom,
+    };
+    let right_bar = ScreenRect {
+        left: r.saturating_sub(t_x),
+        top: mid_top,
+        right: r,
+        bottom: mid_bottom,
+    };
+
+    [top_bar, bottom_bar, left_bar, right_bar]
+}
+
+/// Finalizes a user-dragged resize rectangle before the single commit `SetWindowPos` on mouse-up:
+/// 1. Aligns width and height to even physical pixels so hardware YUV/NV12 scalers never receive
+///    odd surface dimensions.
+/// 2. Ensures a free-resized windowed rect never matches full physical `mon_rect` (within 2px),
+///    preventing accidental DXGI borderless-fullscreen flip promotion black flashes (e.g. when the
+///    Windows taskbar is auto-hidden).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn finalize_committed_resize_rect(
+    rect: ScreenRect,
+    edge: ResizeEdge,
+    work_rect: ScreenRect,
+    mon_rect: ScreenRect,
+    min_w: i32,
+    min_h: i32,
+) -> ScreenRect {
+    let eff_min_w = if min_w % 2 == 0 {
+        min_w.max(2)
+    } else {
+        min_w.saturating_add(1).max(2)
+    };
+    let eff_min_h = if min_h % 2 == 0 {
+        min_h.max(2)
+    } else {
+        min_h.saturating_add(1).max(2)
+    };
+
+    let mut l = rect.left;
+    let mut t = rect.top;
+    let mut r = rect.right;
+    let mut b = rect.bottom;
+
+    let mut w = r.saturating_sub(l).max(eff_min_w);
+    let mut h = b.saturating_sub(t).max(eff_min_h);
+
+    if w % 2 != 0 {
+        if w > eff_min_w {
+            w -= 1;
+        } else {
+            w = w.saturating_add(1);
+        }
+    }
+    if h % 2 != 0 {
+        if h > eff_min_h {
+            h -= 1;
+        } else {
+            h = h.saturating_add(1);
+        }
+    }
+
+    if edge.moves_left() && !edge.moves_right() {
+        l = r.saturating_sub(w);
+    } else {
+        r = l.saturating_add(w);
+    }
+    if edge.moves_top() && !edge.moves_bottom() {
+        t = b.saturating_sub(h);
+    } else {
+        b = t.saturating_add(h);
+    }
+
+    // Prevent accidental DXGI full-monitor independent flip promotion during free windowed resize
+    if mon_rect.is_valid() {
+        let mon_w = mon_rect.width();
+        let mon_h = mon_rect.height();
+        let covers_mon = (l - mon_rect.left).abs() <= 2
+            && (t - mon_rect.top).abs() <= 2
+            && (r - mon_rect.right).abs() <= 2
+            && (b - mon_rect.bottom).abs() <= 2
+            && w >= mon_w.saturating_sub(2)
+            && h >= mon_h.saturating_sub(2);
+        if covers_mon && h.saturating_sub(2) >= eff_min_h {
+            if edge.moves_top() && !edge.moves_bottom() {
+                t = t.saturating_add(2);
+            } else {
+                b = b.saturating_sub(2);
+            }
+        }
+    }
+
+    // Clamp cleanly if work_rect is valid and single-px rounding nudged across an edge
+    if work_rect.is_valid() && r <= l {
+        r = l.saturating_add(eff_min_w);
+    }
+    if work_rect.is_valid() && b <= t {
+        b = t.saturating_add(eff_min_h);
+    }
+
+    ScreenRect {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
 #[cfg(windows)]
 pub(super) struct ResizeCallbacks {
     pub on_resize_start: std::sync::Arc<dyn Fn() + Send + Sync>,
-    pub on_resize_rect: std::sync::Arc<dyn Fn(ScreenRect) + Send + Sync>,
     pub on_resize_end: std::sync::Arc<dyn Fn(Option<ScreenRect>) + Send + Sync>,
 }
 
@@ -630,11 +789,15 @@ mod win32_impl {
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
     const LWA_ALPHA: u32 = 0x0000_0002;
+    const PREVIEW_ALPHA: BYTE = 220;
+    /// CatLink sky-cyan accent border color (`#5AC8FA`, COLORREF byte order `0x00BBGGRR`).
+    const PREVIEW_BORDER_COLORREF: COLORREF = 0x00FA_C85A;
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -675,6 +838,7 @@ mod win32_impl {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
     const CONTROL_TAG: isize = 0x100;
+    const PREVIEW_TAG: isize = 0x200;
 
     /// UTF-16 NUL-terminated window class name `CatLinkRemoteResizeHandleWnd`.
     const RESIZE_HANDLE_CLASS_W: [u16; 29] = [
@@ -894,6 +1058,7 @@ mod win32_impl {
     #[link(name = "gdi32")]
     unsafe extern "system" {
         fn GetStockObject(i: i32) -> HGDIOBJ;
+        fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
         fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
         fn CombineRgn(hrgn_dst: HRGN, hrgn_src1: HRGN, hrgn_src2: HRGN, i_mode: i32) -> i32;
         fn DeleteObject(ho: HGDIOBJ) -> BOOL;
@@ -951,7 +1116,9 @@ mod win32_impl {
         start_cursor: (i32, i32),
         start_rect: ScreenRect,
         work_rect: ScreenRect,
+        mon_rect: ScreenRect,
         last_applied_rect: ScreenRect,
+        has_moved: bool,
     }
 
     struct CursorSet {
@@ -986,8 +1153,10 @@ mod win32_impl {
     struct ResizeThreadCtx {
         control_hwnd: HWND,
         handles: [HWND; 8],
+        preview_bars: [HWND; 4],
         cursors: CursorSet,
         black_brush: HBRUSH,
+        preview_brush: HBRUSH,
         shared: Arc<StdMutex<SharedSyncState>>,
         callbacks: Arc<ResizeCallbacks>,
         currently_visible: bool,
@@ -1024,7 +1193,7 @@ mod win32_impl {
         }
     }
 
-    fn get_monitor_work_rect(hwnd: HWND) -> Option<ScreenRect> {
+    fn get_monitor_rects(hwnd: HWND) -> Option<(ScreenRect, ScreenRect)> {
         unsafe {
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             if mon == 0 {
@@ -1032,13 +1201,48 @@ mod win32_impl {
             }
             let mut info = MONITORINFO::default();
             if GetMonitorInfoW(mon, &mut info) != 0 {
+                let mr = ScreenRect::from(info.rc_monitor);
                 let wr = ScreenRect::from(info.rc_work);
-                if wr.is_valid() {
-                    return Some(wr);
+                if mr.is_valid() && wr.is_valid() {
+                    return Some((mr, wr));
                 }
             }
         }
         None
+    }
+
+    fn show_preview_outline(preview_bars: [HWND; 4], rect: ScreenRect, scale: f64) {
+        let thickness = (3.0 * normalize_scale(scale)).round().clamp(2.0, 6.0) as i32;
+        let bars = compute_preview_outline_rects(rect, thickness);
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        for (hwnd, bar_rect) in preview_bars.into_iter().zip(bars.into_iter()) {
+            if hwnd == 0 {
+                continue;
+            }
+            let w = bar_rect.width().max(1);
+            let h = bar_rect.height().max(1);
+            unsafe {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, bar_rect.left, bar_rect.top, w, h, flags);
+            }
+        }
+    }
+
+    fn hide_preview_outline(preview_bars: [HWND; 4]) {
+        for hwnd in preview_bars {
+            if hwnd != 0 {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                    );
+                }
+            }
+        }
     }
 
     fn get_window_scale_factor(hwnd: HWND) -> f64 {
@@ -1370,16 +1574,18 @@ mod win32_impl {
                 guard.desired.toolbar_hwnd,
                 Arc::clone(&ctx.callbacks),
                 ctx.handles,
+                ctx.preview_bars,
             ))
         });
 
-        let Some((moonlight_hwnd, toolbar_hwnd, callbacks, handles)) = prep else {
+        let Some((moonlight_hwnd, toolbar_hwnd, callbacks, handles, preview_bars)) = prep else {
             return;
         };
 
         if !is_window_valid(moonlight_hwnd)
             || unsafe { IsWindowVisible(moonlight_hwnd) == 0 || IsIconic(moonlight_hwnd) != 0 }
         {
+            hide_preview_outline(preview_bars);
             hide_all_handles_windows(handles);
             THREAD_CTX.with(|cell| {
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -1397,7 +1603,9 @@ mod win32_impl {
         let Some(start_rect) = get_window_rect(moonlight_hwnd) else {
             return;
         };
-        let work_rect = get_monitor_work_rect(moonlight_hwnd).unwrap_or(start_rect);
+        let (mon_rect, work_rect) =
+            get_monitor_rects(moonlight_hwnd).unwrap_or((start_rect, start_rect));
+        let scale = get_window_scale_factor(moonlight_hwnd);
 
         let installed = THREAD_CTX.with(|cell| {
             let Ok(mut borrow) = cell.try_borrow_mut() else {
@@ -1414,7 +1622,9 @@ mod win32_impl {
                 start_cursor,
                 start_rect,
                 work_rect,
+                mon_rect,
                 last_applied_rect: start_rect,
+                has_moved: false,
             });
             true
         });
@@ -1423,6 +1633,7 @@ mod win32_impl {
             return;
         }
 
+        show_preview_outline(preview_bars, start_rect, scale);
         unsafe {
             let _ = SetCapture(hwnd);
         }
@@ -1439,15 +1650,10 @@ mod win32_impl {
             if drag.handle_hwnd != hwnd {
                 return None;
             }
-            Some((
-                drag,
-                ctx.handles,
-                Arc::clone(&ctx.callbacks),
-                ctx.last_top_rgn_key,
-            ))
+            Some((drag, ctx.preview_bars))
         });
 
-        let Some((drag, handles, callbacks, mut rgn_key)) = snapshot else {
+        let Some((drag, preview_bars)) = snapshot else {
             return;
         };
 
@@ -1466,17 +1672,26 @@ mod win32_impl {
         };
         let dx = cur_x.saturating_sub(drag.start_cursor.0);
         let dy = cur_y.saturating_sub(drag.start_cursor.1);
-        let lock_aspect = unsafe { GetKeyState(VK_SHIFT) < 0 };
+        let shift_held = unsafe { GetKeyState(VK_SHIFT) < 0 };
+        let lock_aspect = should_lock_aspect_for_edge(drag.edge, shift_held);
         let scale = get_window_scale_factor(drag.moonlight_hwnd);
         let (min_w, min_h) = compute_scaled_min_size(scale, drag.work_rect);
 
-        let next_rect = compute_resized_window_rect_with_min(
+        let raw_next = compute_resized_window_rect_with_min(
             drag.start_rect,
             drag.edge,
             dx,
             dy,
             drag.work_rect,
             lock_aspect,
+            min_w,
+            min_h,
+        );
+        let next_rect = finalize_committed_resize_rect(
+            raw_next,
+            drag.edge,
+            drag.work_rect,
+            drag.mon_rect,
             min_w,
             min_h,
         );
@@ -1489,47 +1704,16 @@ mod win32_impl {
                 if let Some(ctx) = borrow.as_mut() {
                     if let Some(active) = ctx.active_drag.as_mut() {
                         active.last_applied_rect = next_rect;
+                        active.has_moved = true;
                     }
                 }
             }
         });
 
-        unsafe {
-            let _ = SetWindowPos(
-                drag.moonlight_hwnd,
-                0,
-                next_rect.left,
-                next_rect.top,
-                next_rect.width().max(1),
-                next_rect.height().max(1),
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-            );
-        }
-
-        position_all_handles_windows(
-            handles,
-            next_rect,
-            scale,
-            drag.toolbar_hwnd,
-            false,
-            &mut rgn_key,
-        );
-        let applied_target = HandleSyncTarget {
-            visible: true,
-            moonlight_hwnd: drag.moonlight_hwnd,
-            toolbar_hwnd: drag.toolbar_hwnd,
-            win_rect: next_rect,
-            scale_milli: (normalize_scale(scale) * 1000.0).round() as i32,
-        };
-        THREAD_CTX.with(|cell| {
-            if let Ok(mut borrow) = cell.try_borrow_mut() {
-                if let Some(ctx) = borrow.as_mut() {
-                    record_applied_visible(ctx, applied_target, rgn_key);
-                }
-            }
-        });
-
-        (callbacks.on_resize_rect)(next_rect);
+        // Rubber-band preview ONLY during drag: NEVER hammer Moonlight's live 120Hz D3D11
+        // SwapChain or Win10 SetWindowRgn mid-drag (which triggers GPU driver TDR 0x141 resets
+        // and subsequent D3D11 Access Violation crashes on hybrid AMD/NVIDIA laptops).
+        show_preview_outline(preview_bars, next_rect, scale);
     }
 
     fn finish_active_drag(release_capture: bool, restore_focus: bool) {
@@ -1542,14 +1726,17 @@ mod win32_impl {
             Some((
                 drag,
                 ctx.handles,
+                ctx.preview_bars,
                 Arc::clone(&ctx.callbacks),
                 ctx.last_top_rgn_key,
             ))
         });
 
-        let Some((drag, handles, callbacks, mut rgn_key)) = taken else {
+        let Some((drag, handles, preview_bars, callbacks, mut rgn_key)) = taken else {
             return;
         };
+
+        hide_preview_outline(preview_bars);
 
         if release_capture {
             unsafe {
@@ -1560,23 +1747,37 @@ mod win32_impl {
         if is_window_valid(drag.moonlight_hwnd)
             && unsafe { IsWindowVisible(drag.moonlight_hwnd) != 0 && IsIconic(drag.moonlight_hwnd) == 0 }
         {
-            // Commit the authoritative last-applied rect rather than reading cross-process
-            // GetWindowRect, which can lag behind in-flight SWP_ASYNCWINDOWPOS updates.
-            let final_rect = drag.last_applied_rect;
-            unsafe {
-                let _ = SetWindowPos(
-                    drag.moonlight_hwnd,
-                    0,
-                    final_rect.left,
-                    final_rect.top,
-                    final_rect.width().max(1),
-                    final_rect.height().max(1),
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-                );
-            }
-
             let scale = get_window_scale_factor(drag.moonlight_hwnd);
             let scale_milli = (normalize_scale(scale) * 1000.0).round() as i32;
+            let (min_w, min_h) = compute_scaled_min_size(scale, drag.work_rect);
+            let changed = drag.has_moved && drag.last_applied_rect != drag.start_rect;
+            let final_rect = if changed {
+                finalize_committed_resize_rect(
+                    drag.last_applied_rect,
+                    drag.edge,
+                    drag.work_rect,
+                    drag.mon_rect,
+                    min_w,
+                    min_h,
+                )
+            } else {
+                drag.start_rect
+            };
+
+            if changed {
+                // Single authoritative SetWindowPos commit on mouse-up -> 0 mid-drag SwapChain churn.
+                unsafe {
+                    let _ = SetWindowPos(
+                        drag.moonlight_hwnd,
+                        0,
+                        final_rect.left,
+                        final_rect.top,
+                        final_rect.width().max(2),
+                        final_rect.height().max(2),
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+            }
 
             // Update `shared.desired` with the finalized bounds only while visibility for this
             // window is still desired; preserve any pending `hide()` or shutdown request.
@@ -1603,7 +1804,7 @@ mod win32_impl {
                 }
             });
 
-            if keep_visible {
+            if keep_visible && changed {
                 position_all_handles_windows(
                     handles,
                     final_rect,
@@ -1628,7 +1829,7 @@ mod win32_impl {
                 });
             }
 
-            (callbacks.on_resize_end)(Some(final_rect));
+            (callbacks.on_resize_end)(if changed { Some(final_rect) } else { None });
 
             if !shutdown_requested && keep_visible {
                 if restore_focus {
@@ -1668,8 +1869,12 @@ mod win32_impl {
             let ctx = borrow.as_mut()?;
             let had_active_drag = ctx.active_drag.take().is_some();
             let handles = ctx.handles;
+            let preview_bars = ctx.preview_bars;
+            let preview_brush = ctx.preview_brush;
             let control = ctx.control_hwnd;
             ctx.handles = [0; 8];
+            ctx.preview_bars = [0; 4];
+            ctx.preview_brush = 0;
             ctx.control_hwnd = 0;
             ctx.currently_visible = false;
             ctx.last_applied = None;
@@ -1682,13 +1887,22 @@ mod win32_impl {
                 guard.applied = None;
                 guard.sync_posted = false;
             }
-            Some((had_active_drag, handles, control))
+            Some((had_active_drag, handles, preview_bars, preview_brush, control))
         });
 
-        if let Some((had_active_drag, handles, control)) = shutdown_state {
+        if let Some((had_active_drag, handles, preview_bars, preview_brush, control)) =
+            shutdown_state
+        {
             if had_active_drag {
                 unsafe {
                     let _ = ReleaseCapture();
+                }
+            }
+            for hwnd in preview_bars {
+                if hwnd != 0 && is_window_valid(hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
             for hwnd in handles {
@@ -1701,6 +1915,11 @@ mod win32_impl {
             if control != 0 && is_window_valid(control) {
                 unsafe {
                     let _ = DestroyWindow(control);
+                }
+            }
+            if preview_brush != 0 {
+                unsafe {
+                    let _ = DeleteObject(preview_brush);
                 }
             }
         }
@@ -1748,10 +1967,19 @@ mod win32_impl {
             }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
+                let tag = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
                 let brush = THREAD_CTX.with(|cell| {
                     cell.try_borrow()
                         .ok()
-                        .and_then(|b| b.as_ref().map(|c| c.black_brush))
+                        .and_then(|b| {
+                            b.as_ref().map(|c| {
+                                if tag == PREVIEW_TAG && c.preview_brush != 0 {
+                                    c.preview_brush
+                                } else {
+                                    c.black_brush
+                                }
+                            })
+                        })
                         .unwrap_or(0)
                 });
                 unsafe {
@@ -1873,7 +2101,51 @@ mod win32_impl {
                         handles[edge.index()] = hwnd;
                     }
 
+                    let preview_ex_style = WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST;
+                    let mut preview_bars = [0 as HWND; 4];
+                    if creation_ok {
+                        for bar in &mut preview_bars {
+                            let hwnd = unsafe {
+                                CreateWindowExW(
+                                    preview_ex_style,
+                                    RESIZE_HANDLE_CLASS_W.as_ptr(),
+                                    std::ptr::null(),
+                                    WS_POPUP,
+                                    0,
+                                    0,
+                                    1,
+                                    1,
+                                    0,
+                                    0,
+                                    h_instance,
+                                    std::ptr::null_mut(),
+                                )
+                            };
+                            if hwnd == 0 {
+                                creation_ok = false;
+                                break;
+                            }
+                            unsafe {
+                                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, PREVIEW_TAG);
+                                let _ =
+                                    SetLayeredWindowAttributes(hwnd, 0, PREVIEW_ALPHA, LWA_ALPHA);
+                            }
+                            *bar = hwnd;
+                        }
+                    }
+
                     if !creation_ok {
+                        for h in preview_bars {
+                            if h != 0 {
+                                unsafe {
+                                    let _ = DestroyWindow(h);
+                                }
+                            }
+                        }
                         for h in handles {
                             if h != 0 {
                                 unsafe {
@@ -1896,13 +2168,16 @@ mod win32_impl {
                     }
 
                     let black_brush = unsafe { GetStockObject(BLACK_BRUSH) };
+                    let preview_brush = unsafe { CreateSolidBrush(PREVIEW_BORDER_COLORREF) };
                     let cursors = CursorSet::load();
                     THREAD_CTX.with(|cell| {
                         *cell.borrow_mut() = Some(ResizeThreadCtx {
                             control_hwnd,
                             handles,
+                            preview_bars,
                             cursors,
                             black_brush,
+                            preview_brush,
                             shared: Arc::clone(&shared_thread),
                             callbacks,
                             currently_visible: false,
@@ -1935,6 +2210,13 @@ mod win32_impl {
                                 let _ = ReleaseCapture();
                             }
                         }
+                        for h in ctx.preview_bars {
+                            if h != 0 && is_window_valid(h) {
+                                unsafe {
+                                    let _ = DestroyWindow(h);
+                                }
+                            }
+                        }
                         for h in ctx.handles {
                             if h != 0 && is_window_valid(h) {
                                 unsafe {
@@ -1945,6 +2227,11 @@ mod win32_impl {
                         if ctx.control_hwnd != 0 && is_window_valid(ctx.control_hwnd) {
                             unsafe {
                                 let _ = DestroyWindow(ctx.control_hwnd);
+                            }
+                        }
+                        if ctx.preview_brush != 0 {
+                            unsafe {
+                                let _ = DeleteObject(ctx.preview_brush);
                             }
                         }
                         if let Ok(mut guard) = ctx.shared.lock() {
@@ -2274,7 +2561,7 @@ mod tests {
         // Exterior 3px strip stays intact; only the interior 4px below window top is excluded
         assert_eq!(ex.top, 3);
         assert_eq!(ex.bottom, 7);
-        assert_eq!(ex.width(), 88 + 8);
+        assert_eq!(ex.width(), 144 + 8);
         let ex_screen_center = top.left + (ex.left + ex.right) / 2;
         let win_center = win.left + win.width() / 2;
         assert!((ex_screen_center - win_center).abs() <= 1);
@@ -2574,5 +2861,99 @@ mod tests {
         assert_eq!(locked_right.left, straddling.left);
         assert_eq!(locked_right.top, -240);
         assert_eq!((locked_right.width(), locked_right.height()), (1120, 630));
+    }
+
+    #[test]
+    fn corner_edges_lock_aspect_by_default_while_shift_toggles_both_modes() {
+        for corner in [
+            ResizeEdge::TopLeft,
+            ResizeEdge::TopRight,
+            ResizeEdge::BottomLeft,
+            ResizeEdge::BottomRight,
+        ] {
+            assert!(should_lock_aspect_for_edge(corner, false));
+            assert!(!should_lock_aspect_for_edge(corner, true));
+        }
+        for side in [
+            ResizeEdge::Left,
+            ResizeEdge::Right,
+            ResizeEdge::Top,
+            ResizeEdge::Bottom,
+        ] {
+            assert!(!should_lock_aspect_for_edge(side, false));
+            assert!(should_lock_aspect_for_edge(side, true));
+        }
+    }
+
+    #[test]
+    fn preview_outline_rects_form_four_non_overlapping_hollow_border_strips() {
+        let target = ScreenRect {
+            left: 120,
+            top: 80,
+            right: 1720,
+            bottom: 980,
+        };
+        let bars = compute_preview_outline_rects(target, 3);
+        // Top, Bottom, Left, Right
+        assert_eq!(bars[0], ScreenRect { left: 120, top: 80, right: 1720, bottom: 83 });
+        assert_eq!(bars[1], ScreenRect { left: 120, top: 977, right: 1720, bottom: 980 });
+        assert_eq!(bars[2], ScreenRect { left: 120, top: 83, right: 123, bottom: 977 });
+        assert_eq!(bars[3], ScreenRect { left: 1717, top: 83, right: 1720, bottom: 977 });
+        for i in 0..4 {
+            assert!(bars[i].is_valid());
+            for j in (i + 1)..4 {
+                assert!(!rects_overlap(bars[i], bars[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn finalize_committed_resize_rect_aligns_even_pixels_and_guards_full_monitor_flip() {
+        let mon = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+        let work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1552,
+        };
+
+        // Odd dimensions align cleanly to even pixels while keeping opposite edge anchored
+        let odd_br = ScreenRect {
+            left: 100,
+            top: 100,
+            right: 1381, // width 1281 (odd)
+            bottom: 821, // height 721 (odd)
+        };
+        let committed_br = finalize_committed_resize_rect(
+            odd_br,
+            ResizeEdge::BottomRight,
+            work,
+            mon,
+            480,
+            270,
+        );
+        assert_eq!((committed_br.left, committed_br.top), (100, 100));
+        assert_eq!(committed_br.width() % 2, 0);
+        assert_eq!(committed_br.height() % 2, 0);
+        assert_eq!((committed_br.width(), committed_br.height()), (1280, 720));
+
+        // Free resize matching full monitor (e.g. auto-hidden taskbar) backs off 2px vertically
+        // to avoid triggering DXGI exclusive-fullscreen flip promotion flashes.
+        let full_mon_drag = finalize_committed_resize_rect(
+            mon,
+            ResizeEdge::BottomRight,
+            mon,
+            mon,
+            480,
+            270,
+        );
+        assert_eq!(full_mon_drag.width(), 2560);
+        assert_eq!(full_mon_drag.height(), 1598);
+        assert_eq!(full_mon_drag.height() % 2, 0);
     }
 }

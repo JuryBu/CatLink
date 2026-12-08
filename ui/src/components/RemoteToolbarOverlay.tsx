@@ -16,7 +16,8 @@ import type { DesktopRemoteToolbarState } from "../api/remoteTypes";
 const AUTO_COLLAPSE_INITIAL_MS = 3000;
 const AUTO_COLLAPSE_LEAVE_MS = 900;
 const COLLAPSE_WINDOW_SHRINK_DELAY_MS = 140;
-const HOVER_EXPAND_DEBOUNCE_MS = 120;
+const HOVER_EXPAND_DEBOUNCE_MS = 220;
+const COLLAPSED_DRAG_THRESHOLD_PX = 3;
 
 type ToolbarTheme = DesktopRemoteToolbarState["theme_mode"];
 
@@ -181,6 +182,12 @@ export function RemoteToolbarOverlay() {
   const dragTickInFlightRef = useRef<boolean>(false);
   const dragTickPendingRef = useRef<boolean>(false);
   const dragRafRef = useRef<number | null>(null);
+  const pendingCollapsedDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startedDrag: boolean;
+  } | null>(null);
 
   pinnedRef.current = toolbarState.pinned;
   expandedRef.current = expanded;
@@ -409,6 +416,95 @@ export function RemoteToolbarOverlay() {
     [scheduleAutoCollapse]
   );
 
+  const handleCollapsedPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      clearHoverExpandTimer();
+      clearCollapseTimers();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture fallback
+      }
+      pendingCollapsedDragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startedDrag: false,
+      };
+    },
+    [clearCollapseTimers, clearHoverExpandTimer]
+  );
+
+  const handleCollapsedPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      const pending = pendingCollapsedDragRef.current;
+      if (!pending || pending.pointerId !== e.pointerId) return;
+      if (!pending.startedDrag) {
+        if (!canDragWindow) return;
+        const dist = Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY);
+        if (dist < COLLAPSED_DRAG_THRESHOLD_PX) return;
+        pending.startedDrag = true;
+        clearHoverExpandTimer();
+        clearCollapseTimers();
+        isDraggingRef.current = true;
+        dragTickPendingRef.current = false;
+        setDragging(true);
+        const beginPromise = invokeToolbarCommand<boolean>("desktop_remote_begin_drag");
+        dragBeginPromiseRef.current = beginPromise;
+        void beginPromise.finally(() => {
+          if (dragBeginPromiseRef.current === beginPromise) {
+            dragBeginPromiseRef.current = null;
+          }
+        });
+      }
+      if (dragRafRef.current === null) {
+        dragRafRef.current = window.requestAnimationFrame(flushDragTick);
+      }
+    },
+    [canDragWindow, clearCollapseTimers, clearHoverExpandTimer, flushDragTick]
+  );
+
+  const finishCollapsedPointer = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+      const pending = pendingCollapsedDragRef.current;
+      if (!pending || pending.pointerId !== e.pointerId) return;
+      pendingCollapsedDragRef.current = null;
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      if (pending.startedDrag) {
+        isDraggingRef.current = false;
+        dragTickPendingRef.current = false;
+        setDragging(false);
+        if (dragRafRef.current !== null) {
+          window.cancelAnimationFrame(dragRafRef.current);
+          dragRafRef.current = null;
+        }
+        const beginWait = dragBeginPromiseRef.current;
+        dragBeginPromiseRef.current = null;
+        if (beginWait) {
+          void beginWait.finally(() => {
+            void invokeToolbarCommand<boolean>("desktop_remote_end_drag");
+          });
+        } else {
+          void invokeToolbarCommand<boolean>("desktop_remote_end_drag");
+        }
+        return;
+      }
+      if (!cancelled) {
+        expandToolbar();
+      }
+    },
+    [expandToolbar]
+  );
+
   // Prevent browser mousedown focus steal so Moonlight retains keyboard focus for --capture-system-keys always
   const preventFocusSteal = useCallback((e: ReactMouseEvent<HTMLElement>) => {
     e.preventDefault();
@@ -485,13 +581,18 @@ export function RemoteToolbarOverlay() {
   const handleRootMouseEnter = useCallback(() => {
     isHoveredRef.current = true;
     clearCollapseTimers();
-    if (expandedRef.current) {
+    if (expandedRef.current || isDraggingRef.current || pendingCollapsedDragRef.current) {
       return;
     }
     clearHoverExpandTimer();
     hoverExpandTimerRef.current = window.setTimeout(() => {
       hoverExpandTimerRef.current = null;
-      if (isHoveredRef.current && !expandedRef.current) {
+      if (
+        isHoveredRef.current &&
+        !expandedRef.current &&
+        !isDraggingRef.current &&
+        !pendingCollapsedDragRef.current
+      ) {
         expandToolbar();
       }
     }, HOVER_EXPAND_DEBOUNCE_MS);
@@ -550,32 +651,46 @@ export function RemoteToolbarOverlay() {
       `}</style>
 
       {!expanded ? (
-        <button
-          type="button"
-          onClick={expandToolbar}
+        <div
+          role="button"
+          tabIndex={0}
+          onPointerDown={handleCollapsedPointerDown}
+          onPointerMove={handleCollapsedPointerMove}
+          onPointerUp={(e) => finishCollapsedPointer(e, false)}
+          onPointerCancel={(e) => finishCollapsedPointer(e, true)}
+          onDoubleClick={handleToggleMaximize}
           onMouseDown={preventFocusSteal}
-          aria-label="展开猫猫连线远控悬浮胶囊"
-          title="移入或点击展开猫猫连线远控顶栏"
-          className="flex items-center justify-center w-full h-full cursor-pointer border-0 p-0"
-          style={{ background: "transparent", outline: "none" }}
+          aria-label="按住拖动远控窗口或点击展开顶栏"
+          title={
+            canDragWindow
+              ? "按住直接拖动窗口 · 单击/悬停展开顶栏 · 双击最大化"
+              : "单击/悬停展开猫猫连线远控顶栏 · 双击还原窗口"
+          }
+          className="flex items-center justify-center w-full h-full border-0 p-0"
+          style={{
+            background: "transparent",
+            outline: "none",
+            cursor: canDragWindow ? (dragging ? "grabbing" : "grab") : "pointer",
+            touchAction: "none",
+          }}
         >
           <span
-            className="flex items-center justify-center gap-1.5 rounded-full transition-all duration-150"
+            className="flex items-center justify-center gap-2 rounded-full transition-all duration-150 pointer-events-none"
             style={{
-              width: "68px",
-              height: "5px",
+              width: "124px",
+              height: "10px",
               background: surface.pillBarBg,
               border: surface.pillBarBorder,
-              backdropFilter: "blur(14px) saturate(1.5)",
-              WebkitBackdropFilter: "blur(14px) saturate(1.5)",
-              boxShadow: "0 2px 8px rgba(8, 16, 36, 0.28)",
+              backdropFilter: "blur(16px) saturate(1.55)",
+              WebkitBackdropFilter: "blur(16px) saturate(1.55)",
+              boxShadow: "0 3px 12px rgba(6, 14, 34, 0.36)",
             }}
           >
             <span
               className="rounded-full shrink-0"
               style={{
-                width: "3px",
-                height: "3px",
+                width: "4px",
+                height: "4px",
                 background: "var(--ok)",
                 boxShadow: "0 0 6px var(--ok)",
                 animation: "catlinkRemotePulse 2.4s ease-in-out infinite",
@@ -584,14 +699,22 @@ export function RemoteToolbarOverlay() {
             <span
               className="rounded-full"
               style={{
-                width: "24px",
-                height: "2px",
+                width: "42px",
+                height: "2.5px",
                 background: "var(--accent)",
-                opacity: 0.72,
+                opacity: 0.85,
               }}
             />
+            <span
+              className="flex items-center gap-[2px] shrink-0"
+              style={{ opacity: 0.65 }}
+            >
+              <span className="rounded-full" style={{ width: "2.5px", height: "2.5px", background: "var(--text-secondary)" }} />
+              <span className="rounded-full" style={{ width: "2.5px", height: "2.5px", background: "var(--text-secondary)" }} />
+              <span className="rounded-full" style={{ width: "2.5px", height: "2.5px", background: "var(--text-secondary)" }} />
+            </span>
           </span>
-        </button>
+        </div>
       ) : (
         <div
           className="anim-pop flex items-center gap-1.5 px-2 rounded-full"
@@ -606,7 +729,7 @@ export function RemoteToolbarOverlay() {
             WebkitBackdropFilter: "blur(20px) saturate(1.55)",
           }}
         >
-          {/* Left drag grip */}
+          {/* Wide left drag region: grip + status dot + device name + transport badge */}
           <div
             onPointerDown={handleGripPointerDown}
             onPointerMove={handleGripPointerMove}
@@ -616,62 +739,68 @@ export function RemoteToolbarOverlay() {
             onMouseDown={preventFocusSteal}
             title={
               canDragWindow
-                ? "按住拖动远控窗口 · 双击切换最大化"
+                ? "按住此处直接拖动远控窗口 · 双击切换最大化"
                 : "退出最大化/全屏后可拖动 · 双击还原窗口"
             }
-            className="flex items-center justify-center rounded-full shrink-0 transition-opacity"
+            className="flex items-center gap-1.5 min-w-0 pr-1 py-1 rounded-full transition-opacity"
             style={{
-              width: "22px",
-              height: "26px",
-              color: "var(--text-muted)",
               cursor: canDragWindow ? (dragging ? "grabbing" : "grab") : "default",
-              opacity: canDragWindow ? 0.9 : 0.45,
               touchAction: "none",
             }}
           >
-            <GripVertical className="w-3.5 h-3.5 pointer-events-none" />
-          </div>
-
-          {/* Live pulse dot + target device name */}
-          <div className="flex items-center gap-1.5 min-w-0 max-w-[116px] pr-0.5">
             <span
-              className="rounded-full shrink-0"
+              className="flex items-center justify-center rounded-full shrink-0"
               style={{
-                width: "7px",
-                height: "7px",
-                background: "var(--ok)",
-                boxShadow: "0 0 8px var(--ok)",
-                animation: "catlinkRemotePulse 2.4s ease-in-out infinite",
+                width: "20px",
+                height: "24px",
+                color: "var(--text-muted)",
+                opacity: canDragWindow ? 0.92 : 0.45,
               }}
-            />
-            <span
-              className="truncate text-[12px] font-semibold tracking-tight"
-              style={{ color: "var(--text-primary)" }}
-              title={displayDeviceName}
             >
-              {displayDeviceName}
+              <GripVertical className="w-3.5 h-3.5 pointer-events-none" />
+            </span>
+
+            {/* Live pulse dot + target device name */}
+            <div className="flex items-center gap-1.5 min-w-0 max-w-[116px] pr-0.5 pointer-events-none">
+              <span
+                className="rounded-full shrink-0"
+                style={{
+                  width: "7px",
+                  height: "7px",
+                  background: "var(--ok)",
+                  boxShadow: "0 0 8px var(--ok)",
+                  animation: "catlinkRemotePulse 2.4s ease-in-out infinite",
+                }}
+              />
+              <span
+                className="truncate text-[12px] font-semibold tracking-tight"
+                style={{ color: "var(--text-primary)" }}
+                title={displayDeviceName}
+              >
+                {displayDeviceName}
+              </span>
+            </div>
+
+            {/* Transport pill badge */}
+            <span
+              className="shrink-0 rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-none tracking-tight pointer-events-none"
+              style={
+                badge.isLan
+                  ? {
+                      background: "rgba(18, 184, 134, 0.16)",
+                      color: "var(--ok)",
+                      border: "1px solid rgba(18, 184, 134, 0.30)",
+                    }
+                  : {
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                      border: "1px solid rgba(90, 200, 250, 0.30)",
+                    }
+              }
+            >
+              {badge.label}
             </span>
           </div>
-
-          {/* Transport pill badge */}
-          <span
-            className="shrink-0 rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-none tracking-tight"
-            style={
-              badge.isLan
-                ? {
-                    background: "rgba(18, 184, 134, 0.16)",
-                    color: "var(--ok)",
-                    border: "1px solid rgba(18, 184, 134, 0.30)",
-                  }
-                : {
-                    background: "var(--accent-soft)",
-                    color: "var(--accent)",
-                    border: "1px solid rgba(90, 200, 250, 0.30)",
-                  }
-            }
-          >
-            {badge.label}
-          </span>
 
           {/* Subtle divider */}
           <span

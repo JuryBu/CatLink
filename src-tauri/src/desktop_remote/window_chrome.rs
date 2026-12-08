@@ -7,15 +7,15 @@ pub const REMOTE_TOOLBAR_LABEL: &str = "remote-toolbar";
 pub const DESKTOP_REMOTE_TOOLBAR_STATE_EVENT: &str = "desktop-remote-toolbar-state";
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const TOOLBAR_COLLAPSED_LOGICAL_W: f64 = 88.0;
+pub const TOOLBAR_COLLAPSED_LOGICAL_W: f64 = 144.0;
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const TOOLBAR_COLLAPSED_LOGICAL_H: f64 = 12.0;
+pub const TOOLBAR_COLLAPSED_LOGICAL_H: f64 = 20.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TOOLBAR_EXPANDED_LOGICAL_W: f64 = 440.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TOOLBAR_EXPANDED_LOGICAL_H: f64 = 50.0;
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const TOOLBAR_TOP_OFFSET_COLLAPSED_LOGICAL: f64 = 1.0;
+pub const TOOLBAR_TOP_OFFSET_COLLAPSED_LOGICAL: f64 = 2.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TOOLBAR_TOP_OFFSET_EXPANDED_LOGICAL: f64 = 6.0;
 
@@ -1448,6 +1448,7 @@ mod win32 {
         fn GetForegroundWindow() -> HWND;
         fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
         fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+        fn WindowFromPoint(point: POINT) -> HWND;
         fn MonitorFromWindow(h_wnd: HWND, dw_flags: u32) -> HMONITOR;
         fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
         fn GetSystemMetrics(n_index: i32) -> i32;
@@ -2013,6 +2014,29 @@ mod win32 {
         }
     }
 
+    /// Returns true when the cursor sits inside the top grab zone of an unobstructed Moonlight
+    /// window, so users can grab and move the remote window directly without first clicking
+    /// inside the remote desktop canvas.
+    fn is_cursor_hovering_unobstructed_top_strip(
+        cx: i32,
+        cy: i32,
+        win_rect: ScreenRect,
+        scale: f64,
+        moonlight_hwnd: HWND,
+        toolbar_hwnd: HWND,
+    ) -> bool {
+        let strip_h = (36.0 * scale.clamp(0.5, 4.0)).round() as i32;
+        let in_strip = cx >= win_rect.left
+            && cx <= win_rect.right
+            && cy >= win_rect.top.saturating_sub(4)
+            && cy <= win_rect.top.saturating_add(strip_h);
+        if !in_strip {
+            return false;
+        }
+        let hit = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+        hit == moonlight_hwnd || (toolbar_hwnd != 0 && hit == toolbar_hwnd)
+    }
+
     fn get_main_window_hwnd<R: Runtime>(app: &AppHandle<R>) -> Option<HWND> {
         app.get_webview_window("main")
             .and_then(|w| w.hwnd().ok())
@@ -2339,7 +2363,6 @@ mod win32 {
             // 4a. Lazily spawn the dedicated Win32 transparent 8-edge resize handles controller
             if resize_ctrl.is_none() && !resize_spawn_failed {
                 let shared_start = Arc::clone(&shared);
-                let shared_rect = Arc::clone(&shared);
                 let shared_end = Arc::clone(&shared);
                 let callbacks = crate::desktop_remote::resize_handles::ResizeCallbacks {
                     on_resize_start: Arc::new(move || {
@@ -2349,56 +2372,6 @@ mod win32 {
                         if guard.generation == generation {
                             guard.resizing = true;
                             guard.last_resize_instant = Some(std::time::Instant::now());
-                        }
-                    }),
-                    on_resize_rect: Arc::new(move |rect| {
-                        let snap = {
-                            let mut guard = shared_rect
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if guard.generation != generation {
-                                return;
-                            }
-                            guard.last_resize_instant = Some(std::time::Instant::now());
-                            (
-                                guard.moonlight_hwnd,
-                                guard.toolbar_hwnd,
-                                guard.expanded || guard.toolbar_state.pinned,
-                                guard.toolbar_state.theme_mode.clone(),
-                                guard.win11_dwm_supported,
-                                guard.last_rgn_size,
-                            )
-                        };
-                        let (hwnd, tb_hwnd, exp, theme, win11_opt, prev_rgn) = snap;
-                        if hwnd == 0 || !is_window_valid(hwnd) {
-                            return;
-                        }
-                        let s = get_window_scale_factor(hwnd);
-                        if win11_opt != Some(true) {
-                            let diam = compute_win10_round_diameter(s);
-                            let key = (rect.width(), rect.height(), diam);
-                            if prev_rgn != Some(key) {
-                                let is_win11 = apply_corner_style(
-                                    hwnd,
-                                    &theme,
-                                    true,
-                                    key.0,
-                                    key.1,
-                                    s,
-                                    win11_opt,
-                                );
-                                let mut guard = shared_rect
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if guard.generation == generation {
-                                    guard.win11_dwm_supported = Some(is_win11);
-                                    guard.last_rgn_size = if !is_win11 { Some(key) } else { None };
-                                }
-                            }
-                        }
-                        if tb_hwnd != 0 && is_window_valid(tb_hwnd) {
-                            let tb_rect = compute_toolbar_rect(rect, exp, s);
-                            position_toolbar_noactivate(tb_hwnd, tb_rect, false);
                         }
                     }),
                     on_resize_end: Arc::new(move |final_rect| {
@@ -2543,19 +2516,32 @@ mod win32 {
                 continue;
             }
 
-            // 5. Follow Moonlight foreground & cursor strictly so toolbar and handles never float over other apps
+            // 5. Follow Moonlight foreground & unobstructed top-strip cursor strictly so toolbar
+            //    and handles never float over occluding apps yet remain effortless to grab & move.
             let fg = unsafe { GetForegroundWindow() };
             let fg_is_resize_handle = resize_ctrl.as_ref().is_some_and(|c| c.owns_hwnd(fg));
             let tb_target_rect = compute_toolbar_rect(win_rect, expanded, scale);
-            let cursor_near_toolbar = get_cursor_point().is_some_and(|(cx, cy)| {
+            let cursor_pt = get_cursor_point();
+            let cursor_near_toolbar = cursor_pt.is_some_and(|(cx, cy)| {
                 let probe_rect = last_toolbar_rect.unwrap_or(tb_target_rect);
                 probe_rect.contains_point_with_margin(cx, cy, 8)
+            });
+            let cursor_hovering_top_strip = cursor_pt.is_some_and(|(cx, cy)| {
+                is_cursor_hovering_unobstructed_top_strip(
+                    cx,
+                    cy,
+                    win_rect,
+                    scale,
+                    active_hwnd,
+                    toolbar_hwnd,
+                )
             });
             let should_show = fg == active_hwnd
                 || fg == toolbar_hwnd
                 || fg_is_resize_handle
                 || recently_dragged
                 || recently_resized
+                || cursor_hovering_top_strip
                 || (toolbar_visible && cursor_near_toolbar);
             let ready_to_show = toolbar_ready
                 || toolbar_created_at
@@ -2750,10 +2736,10 @@ mod tests {
 
         // 100% DPI
         let collapsed = compute_toolbar_rect(win, false, 1.0);
-        assert_eq!(collapsed.width(), 88);
-        assert_eq!(collapsed.height(), 12);
-        assert_eq!(collapsed.top, 60 + 1);
-        assert_eq!(collapsed.left, 100 + (1600 - 88) / 2);
+        assert_eq!(collapsed.width(), 144);
+        assert_eq!(collapsed.height(), 20);
+        assert_eq!(collapsed.top, 60 + 2);
+        assert_eq!(collapsed.left, 100 + (1600 - 144) / 2);
 
         let expanded = compute_toolbar_rect(win, true, 1.0);
         assert_eq!(expanded.width(), 440);
@@ -2763,10 +2749,10 @@ mod tests {
 
         // 150% DPI scaling
         let collapsed_hidpi = compute_toolbar_rect(win, false, 1.5);
-        assert_eq!(collapsed_hidpi.width(), 132);
-        assert_eq!(collapsed_hidpi.height(), 18);
-        assert_eq!(collapsed_hidpi.top, 60 + 2);
-        assert_eq!(collapsed_hidpi.left, 100 + (1600 - 132) / 2);
+        assert_eq!(collapsed_hidpi.width(), 216);
+        assert_eq!(collapsed_hidpi.height(), 30);
+        assert_eq!(collapsed_hidpi.top, 60 + 3);
+        assert_eq!(collapsed_hidpi.left, 100 + (1600 - 216) / 2);
 
         let expanded_hidpi = compute_toolbar_rect(win, true, 1.5);
         assert_eq!(expanded_hidpi.width(), 660);

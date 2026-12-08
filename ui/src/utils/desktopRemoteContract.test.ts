@@ -239,6 +239,25 @@ test("v0.5.1 desktop remote wires 8-edge transparent resize handles, bidirection
     !shutdownBody.includes("finish_active_drag("),
     "perform_shutdown_on_thread must not invoke full finish_active_drag (prevents cross-thread join deadlock)"
   );
+  // Zero-TDR guard (v0.5.2): handle_mouse_move must ONLY update lightweight preview outline, NEVER call SetWindowPos on Moonlight mid-drag
+  const mouseMoveBody = extractRustFnBody(resizeRs, "fn handle_mouse_move");
+  assert.ok(
+    !mouseMoveBody.includes("SetWindowPos("),
+    "handle_mouse_move must NOT call SetWindowPos on Moonlight mid-drag (causes GPU driver TDR 0x141)"
+  );
+  assert.ok(
+    mouseMoveBody.includes("show_preview_outline("),
+    "handle_mouse_move must update the lightweight rubber-band preview outline"
+  );
+  assert.ok(
+    resizeRs.includes("finalize_committed_resize_rect") && resizeRs.includes("should_lock_aspect_for_edge"),
+    "resize_handles.rs must commit even-aligned DXGI-safe rect on mouse-up and default corners to aspect lock"
+  );
+  const overlayTsx = readRepoFile("ui/src/components/RemoteToolbarOverlay.tsx");
+  assert.ok(
+    overlayTsx.includes("handleCollapsedPointerDown") && overlayTsx.includes("COLLAPSED_DRAG_THRESHOLD_PX"),
+    "RemoteToolbarOverlay must support direct window drag right from the collapsed top capsule handle"
+  );
   assert.ok(chromeRs.includes("ResizeHandlesController::spawn"), "window_chrome.rs must spawn ResizeHandlesController");
   assert.ok(chromeRs.includes("ctrl.shutdown()"), "window_chrome.rs must deterministically shutdown resize handles");
   assert.ok(chromeRs.includes("resolve_tracked_fullscreen_and_maximized"), "window_chrome.rs must distinguish free resize to work area from explicit maximize");
