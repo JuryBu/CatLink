@@ -9,6 +9,7 @@ import {
   hostFilterToApiValue,
   isEntityInMyContacts,
   isGenericOrRawTitle,
+  isOwnerMessage,
   looksLikeRawConversationId,
   parseEntityCoordinates,
   resolveSafeMessageSenderTitle,
@@ -321,5 +322,35 @@ test("resolveSafeMessageSenderTitle replaces bare host/UUID sender titles with c
       "应用端联调主线"
     ),
     "CatLink"
+  );
+});
+
+test("isOwnerMessage never misclassifies bridge-relayed agent messages as owner", () => {
+  assert.equal(
+    isOwnerMessage({ origin_kind: "human_owner", from_peer: "P_owner" }, "P_owner"),
+    true
+  );
+  assert.equal(
+    isOwnerMessage({ origin_kind: "agent_peer", from_peer: "P_dev_catlink_bridge" }, "P_owner"),
+    false
+  );
+  assert.equal(
+    isOwnerMessage(
+      { origin_kind: "agent_peer", from_peer: "P_training_catlink_bridge" },
+      "P_owner"
+    ),
+    false
+  );
+  assert.equal(
+    isOwnerMessage({ origin_kind: "external_event", from_peer: "P_owner" }, "P_owner"),
+    false
+  );
+  assert.equal(
+    isOwnerMessage({ origin_kind: undefined, from_peer: "P_dev_catlink_bridge" }, "P_owner"),
+    false
+  );
+  assert.equal(
+    isOwnerMessage({ origin_kind: undefined, from_peer: "P_owner" }, "P_owner"),
+    true
   );
 });

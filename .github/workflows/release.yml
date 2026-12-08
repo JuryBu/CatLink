@@ -21,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -70,6 +73,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Download frontend dist
         uses: actions/download-artifact@v4
@@ -117,6 +123,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Download frontend dist
         uses: actions/download-artifact@v4
@@ -205,6 +214,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Download Windows EXE
         uses: actions/download-artifact@v4
@@ -223,6 +235,43 @@ jobs:
         with:
           name: release-web-bundle
           path: release-assets
+
+      - name: Verify release tag and manifest version consistency
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          RELEASE_TAG="$TAG" node -e '
+            const fs = require("node:fs");
+            const tag = String(process.env.RELEASE_TAG || "").trim();
+            const tagVer = tag.replace(/^v/, "");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const pkgVer = String(pkg.version || "").trim();
+            const rootCargo = fs.readFileSync("Cargo.toml", "utf8");
+            const wsSection = rootCargo.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/);
+            const wsVerMatch = wsSection && wsSection[1].match(/^\s*version\s*=\s*"([^"]+)"/m);
+            const cargoVer = wsVerMatch ? wsVerMatch[1].trim() : "";
+            const tauriCargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            const usesWorkspaceVer = /^\s*version\.workspace\s*=\s*true\b/m.test(tauriCargo);
+            const tauriVerMatch = tauriCargo.match(/^\s*version\s*=\s*"([^"]+)"/m);
+            const effectiveTauriVer = usesWorkspaceVer ? cargoVer : (tauriVerMatch ? tauriVerMatch[1].trim() : "");
+            if (!tagVer || pkgVer !== tagVer || cargoVer !== tagVer || effectiveTauriVer !== tagVer) {
+              console.error(
+                `ERROR: Version mismatch for tag ${tag}: expected=${tagVer}, package.json=${pkgVer || "<missing>"}, Cargo.toml=${cargoVer || "<missing>"}, src-tauri/Cargo.toml=${effectiveTauriVer || "<missing>"}`
+              );
+              process.exit(1);
+            }
+            console.log(`Verified release version consistency: tag=${tag}, package.json=${pkgVer}, Cargo.toml=${cargoVer}`);
+          '
 
       - name: Compute SHA256SUMS.txt and catlink-manifest.json
         shell: bash
@@ -280,6 +329,32 @@ jobs:
             echo "Invalid release tag: $TAG"
             exit 1
           fi
+          NOTES_FILE=""
+          if [[ -f "scripts/release-notes.md" && -s "scripts/release-notes.md" ]]; then
+            TAG_VER="${TAG#v}"
+            TAG_VER_ESCAPED="$(printf '%s' "$TAG_VER" | sed -e 's/[.[\*^$()+?{|\\]/\\&/g')"
+            if grep -Eq "(^|[^0-9A-Za-z._-])v?${TAG_VER_ESCAPED}([^0-9A-Za-z._-]|$)" "scripts/release-notes.md"; then
+              NOTES_FILE="scripts/release-notes.md"
+              echo "Using matched repository release notes from $NOTES_FILE"
+            else
+              echo "Skipping scripts/release-notes.md (does not mention ${TAG})"
+            fi
+          fi
+          if [[ -z "$NOTES_FILE" ]]; then
+            TAG_TYPE="$(git for-each-ref "refs/tags/${TAG}" --format='%(objecttype)' || true)"
+            if [[ "$TAG_TYPE" == "tag" ]]; then
+              TAG_BODY="$(git tag -l --format='%(contents)' "$TAG" | sed '/^[[:space:]]*$/d')"
+              if [[ -n "$TAG_BODY" ]]; then
+                git tag -l --format='%(contents)' "$TAG" > "${RUNNER_TEMP}/release-notes.md"
+                NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+                echo "Using annotated git tag body for release notes"
+              fi
+            fi
+          fi
+          HAS_CUSTOM_NOTES=0
+          if [[ -n "$NOTES_FILE" ]]; then
+            HAS_CUSTOM_NOTES=1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               release-assets/catlink-desktop.exe \
@@ -288,13 +363,27 @@ jobs:
               release-assets/catlink-manifest.json \
               release-assets/SHA256SUMS.txt \
               --clobber
+            if [[ "$HAS_CUSTOM_NOTES" == "1" ]]; then
+              gh release edit "$TAG" --title "CatLink ${TAG}" --notes-file "$NOTES_FILE"
+            fi
           else
-            gh release create "$TAG" \
-              release-assets/catlink-desktop.exe \
-              release-assets/catlink-android-arm64-v8a-release.apk \
-              release-assets/catlink-web-bundle.zip \
-              release-assets/catlink-manifest.json \
-              release-assets/SHA256SUMS.txt \
-              --title "CatLink ${TAG}" \
-              --generate-notes
+            if [[ "$HAS_CUSTOM_NOTES" == "1" ]]; then
+              gh release create "$TAG" \
+                release-assets/catlink-desktop.exe \
+                release-assets/catlink-android-arm64-v8a-release.apk \
+                release-assets/catlink-web-bundle.zip \
+                release-assets/catlink-manifest.json \
+                release-assets/SHA256SUMS.txt \
+                --title "CatLink ${TAG}" \
+                --notes-file "$NOTES_FILE"
+            else
+              gh release create "$TAG" \
+                release-assets/catlink-desktop.exe \
+                release-assets/catlink-android-arm64-v8a-release.apk \
+                release-assets/catlink-web-bundle.zip \
+                release-assets/catlink-manifest.json \
+                release-assets/SHA256SUMS.txt \
+                --title "CatLink ${TAG}" \
+                --generate-notes
+            fi
           fi

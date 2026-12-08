@@ -4,6 +4,7 @@ import {
   Download,
   Loader2,
   RotateCcw,
+  SmilePlus,
   Sparkles,
   X,
   ZoomIn,
@@ -21,7 +22,9 @@ export interface LightboxImageItem {
 export interface ImageLightboxModalProps {
   images: LightboxImageItem[];
   initialIndex: number;
+  hasOverlayAbove?: boolean;
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
+  onSaveAsSticker?: (item: LightboxImageItem) => void;
   onClose: () => void;
 }
 
@@ -49,7 +52,9 @@ function triggerDirectDownload(href: string, filename: string): void {
 export function ImageLightboxModal({
   images,
   initialIndex,
+  hasOverlayAbove = false,
   loadOriginalImageUrl,
+  onSaveAsSticker,
   onClose,
 }: ImageLightboxModalProps): JSX.Element {
   const safeCount = images.length;
@@ -198,9 +203,20 @@ export function ImageLightboxModal({
     [clampPan]
   );
 
-  // Keyboard navigation & zoom shortcuts
+  // Keyboard navigation & zoom shortcuts (yield when an overlay modal or text input is focused)
   useEffect(() => {
+    if (hasOverlayAbove) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable ||
+          Boolean(target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')))
+      ) {
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -223,7 +239,7 @@ export function ImageLightboxModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [adjustScale, goNext, goPrev, onClose, resetTransform]);
+  }, [adjustScale, goNext, goPrev, hasOverlayAbove, onClose, resetTransform]);
 
   // Smooth wheel zoom on image viewport
   useEffect(() => {
@@ -645,18 +661,36 @@ export function ImageLightboxModal({
           </button>
         </div>
 
-        {/* Download & close actions */}
+        {/* Sticker save, download & close actions */}
         <div
           className="pointer-events-auto flex items-center gap-1.5"
           onClick={(e) => e.stopPropagation()}
         >
+          {onSaveAsSticker && (
+            <button
+              type="button"
+              onClick={() =>
+                onSaveAsSticker({
+                  url: displayUrl || current.url,
+                  rawUrl: current.rawUrl,
+                  name: current.name,
+                })
+              }
+              title="将当前图片加入我的表情包（可自定义标记）"
+              aria-label="加入表情包"
+              className="spring-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/22 cursor-pointer shrink-0"
+            >
+              <SmilePlus className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">加入表情包</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={downloading}
             onClick={() => void handleDownload()}
             title={offlineOriginalHint ? "来源设备离线，尝试拉取或保存高清缩略图" : "下载保存原图"}
             aria-label={offlineOriginalHint ? "保存缩略图" : "下载原图"}
-            className="spring-btn flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/20 cursor-pointer disabled:opacity-50"
+            className="spring-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/20 cursor-pointer disabled:opacity-50 shrink-0"
           >
             <Download className="w-4 h-4" />
             <span className="hidden sm:inline">{downloading ? "保存中..." : "下载"}</span>

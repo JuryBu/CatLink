@@ -206,8 +206,8 @@ export function MarkdownMessage({
               border: "1px solid rgba(255, 255, 255, 0.12)",
             }}
           >
-            <div className="flex items-center justify-between gap-2 px-2.5 py-1 bg-white/5 text-[0.86em]">
-              <span className="opacity-70 font-mono truncate">{block.lang || "code"}</span>
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1 bg-white/5 text-[0.86em] select-none">
+              <span className="opacity-70 font-mono truncate select-none">{block.lang || "code"}</span>
               <div className="flex items-center gap-2.5 shrink-0 select-none">
                 <button
                   type="button"

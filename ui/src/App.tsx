@@ -7,7 +7,9 @@ import {
   getAndroidConnectionState,
   getAndroidDiagnosticReport,
   getAppRuntimeInfo,
+  getDesktopRemoteRuntimeStatus,
   launchAndroidRemoteSession,
+  launchDesktopRemoteSession,
   listenDesktopTrayActions,
   listenDesktopUpdateProgress,
   loadStoredState,
@@ -23,6 +25,8 @@ import {
   resumePendingAndroidInstall,
   saveStoredState,
   startNativeSelfUpdate,
+  stopDesktopRemoteSession,
+  subscribeDesktopRemoteEvents,
   syncAndroidNotificationSound,
   syncSystemStatusBar,
   syncTrayStatus,
@@ -49,6 +53,7 @@ import {
   type GatewayStatusSnapshot,
   type NotifyMode,
   type OwnerProfileSyncPayload,
+  type QuoteExcerptItem,
   type SafeAttachmentMeta,
   type StateTrackEntry,
   type ThemeMode,
@@ -56,6 +61,7 @@ import {
   type UiPersonalization,
 } from "./api/types";
 import type {
+  DesktopRemoteEvent,
   NativeRemoteGesturePrefs,
   RemoteDeviceCard,
   RemoteSessionPrefs,
@@ -120,10 +126,18 @@ import {
 } from "./utils/presence";
 import {
   BoundedObjectUrlCache,
+  MAX_CUSTOM_STICKERS,
   createBubbleThumbnailBlob,
   createPersistentThumbBlob,
   sanitizeRasterImageDataUrl,
 } from "./utils/storageBudget";
+import {
+  DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
+  addQuoteExcerptItem,
+  extractQuoteExcerptsFromMeta,
+  formatQuoteExcerptsPrefix,
+  stripMatchingQuotePrefixFromBody,
+} from "./utils/quoteExcerpt";
 import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
 import {
   extractDeletedTransferFileIds,
@@ -251,10 +265,14 @@ function sanitizeAvatarMap(raw: Record<string, string> | undefined): Record<stri
 function sanitizeStickers(raw: CustomSticker[] | undefined): CustomSticker[] {
   if (!Array.isArray(raw)) return [];
   const out: CustomSticker[] = [];
+  const seenUrls = new Set<string>();
   for (const s of raw) {
     if (!s || typeof s.id !== "string" || typeof s.label !== "string") continue;
     const safe = sanitizeRasterImageDataUrl(s.data_url);
-    if (safe) out.push({ ...s, data_url: safe });
+    if (!safe || seenUrls.has(safe)) continue;
+    seenUrls.add(safe);
+    out.push({ ...s, label: s.label.trim().slice(0, 32) || "表情", data_url: safe });
+    if (out.length >= MAX_CUSTOM_STICKERS) break;
   }
   return out;
 }
@@ -300,6 +318,9 @@ export function App() {
   const [contextRefsByEntity, setContextRefsByEntity] = useState<
     Record<string, ContextReference[]>
   >({});
+  const [quoteExcerptsByEntity, setQuoteExcerptsByEntity] = useState<
+    Record<string, QuoteExcerptItem[]>
+  >({});
   const [collapsedDoneBanners, setCollapsedDoneBanners] = useState<Record<string, string>>(() =>
     loadCollapsedDoneBanners()
   );
@@ -336,6 +357,12 @@ export function App() {
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [remoteLaunchElapsedSec, setRemoteLaunchElapsedSec] = useState(0);
   const [remoteWarmupState, setRemoteWarmupState] = useState<RemoteWarmupState>("idle");
+  const [desktopRemoteEvent, setDesktopRemoteEvent] = useState<DesktopRemoteEvent | null>(null);
+  const [desktopRemoteRunning, setDesktopRemoteRunning] = useState(false);
+  const [desktopRemoteActiveSession, setDesktopRemoteActiveSession] = useState<{
+    deviceId: string;
+    sessionId: string;
+  } | null>(null);
   const [remoteError, setRemoteError] = useState<string | null>(null);
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
@@ -377,6 +404,8 @@ export function App() {
   const remoteLaunchingRef = useRef(false);
   const remoteLaunchTimerRef = useRef<number | null>(null);
   const remoteLaunchSeqRef = useRef(0);
+  const desktopRemoteActiveSessionRef = useRef<{ deviceId: string; sessionId: string } | null>(null);
+  desktopRemoteActiveSessionRef.current = desktopRemoteActiveSession;
   const remoteWarmupUnsupportedRef = useRef(false);
   const remoteWarmupSessionRef = useRef<{
     deviceId: string;
@@ -465,33 +494,75 @@ export function App() {
     []
   );
 
+  const handleUpdateQuoteExcerpts = useCallback(
+    (targetEntityId: string, updater: (prev: QuoteExcerptItem[]) => QuoteExcerptItem[]) => {
+      if (!targetEntityId) return;
+      setQuoteExcerptsByEntity((prev) => {
+        const cur = prev[targetEntityId] || [];
+        const nextList = updater(cur);
+        if (nextList === cur) return prev;
+        if (nextList.length === 0) {
+          if (!(targetEntityId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetEntityId];
+          return copy;
+        }
+        return { ...prev, [targetEntityId]: nextList };
+      });
+    },
+    []
+  );
+
   const restoreBurstItemsToDraft = useCallback(
     (eid: string, items: QueuedBurstItem[]) => {
       if (!eid || items.length === 0) return;
-      const mergedText = items
-        .map((it) => it.body.trim())
-        .filter(Boolean)
-        .join("\n");
+      let restoredQuotes: QuoteExcerptItem[] = [];
+      const plainBodies: string[] = [];
+      for (const it of items) {
+        const itemQuotes = extractQuoteExcerptsFromMeta(it.meta);
+        for (const q of itemQuotes) {
+          restoredQuotes = addQuoteExcerptItem(restoredQuotes, q, DEFAULT_QUOTE_EXCERPT_MAX_ITEMS);
+        }
+        const cleaned =
+          itemQuotes.length > 0
+            ? stripMatchingQuotePrefixFromBody(it.body, itemQuotes).trim()
+            : it.body.trim();
+        if (cleaned) {
+          plainBodies.push(cleaned);
+        }
+      }
+      if (restoredQuotes.length > 0) {
+        handleUpdateQuoteExcerpts(eid, (prev) => {
+          let merged = [...prev];
+          for (const q of restoredQuotes) {
+            merged = addQuoteExcerptItem(merged, q, DEFAULT_QUOTE_EXCERPT_MAX_ITEMS);
+          }
+          return merged;
+        });
+      }
+      const mergedText = plainBodies.join("\n");
       if (mergedText) {
         handleUpdateDraft(eid, (existing) =>
           existing.trim() ? `${mergedText}\n${existing}` : mergedText
         );
       }
-      const firstReplyItem = items.find((it) => it.reply_target || it.in_reply_to);
-      if (firstReplyItem) {
-        const resolvedReplyTarget =
-          firstReplyItem.reply_target ||
-          (firstReplyItem.in_reply_to
-            ? (messagesByEntityRef.current[eid] || []).find(
-                (m) => m.msg_id === firstReplyItem.in_reply_to
-              ) || null
-            : null);
-        if (resolvedReplyTarget) {
-          handleSetReplyTarget(eid, (prev) => prev || resolvedReplyTarget);
-        }
+      const explicitReplyItem = items.find((it) => Boolean(it.reply_target));
+      const fallbackReplyItem =
+        !explicitReplyItem && restoredQuotes.length === 0
+          ? items.find((it) => Boolean(it.in_reply_to))
+          : undefined;
+      const resolvedReplyTarget =
+        explicitReplyItem?.reply_target ||
+        (fallbackReplyItem?.in_reply_to
+          ? (messagesByEntityRef.current[eid] || []).find(
+              (m) => m.msg_id === fallbackReplyItem.in_reply_to
+            ) || null
+          : null);
+      if (resolvedReplyTarget) {
+        handleSetReplyTarget(eid, (prev) => prev || resolvedReplyTarget);
       }
     },
-    [handleSetReplyTarget, handleUpdateDraft]
+    [handleSetReplyTarget, handleUpdateDraft, handleUpdateQuoteExcerpts]
   );
 
   const mergeNativeRemoteGesturePrefs = useCallback(
@@ -839,6 +910,12 @@ export function App() {
     } else {
       if (res.rejected409) {
         appendDiagLog("WARN", "PROFILE_SYNC", "Server rejected destructive profile overwrite (409); keeping cloud profile safe");
+      } else if (res.rejected413) {
+        appendDiagLog(
+          "WARN",
+          "PROFILE_SYNC",
+          `Server rejected oversized profile sync (413): ${res.errorMessage || "PROFILE_TOO_LARGE"}`
+        );
       }
       setProfileSyncStatus("error");
     }
@@ -1438,7 +1515,7 @@ export function App() {
           my_contact_ids: Array.from(new Set([...(remote.my_contact_ids || []), ...cur.my_contact_ids])),
           removed_contact_ids: Array.from(new Set([...(remote.removed_contact_ids || []), ...cur.removed_contact_ids])),
           hidden_from_messages: Array.from(new Set([...(remote.hidden_from_messages || []), ...cur.hidden_from_messages])),
-          custom_stickers: [...sanitizeStickers(cur.custom_stickers), ...safeRemoteStickers].slice(0, 60),
+          custom_stickers: sanitizeStickers([...cur.custom_stickers, ...safeRemoteStickers]),
           theme_auto_solar:
             typeof cur.theme_auto_solar === "boolean"
               ? cur.theme_auto_solar
@@ -2617,6 +2694,7 @@ export function App() {
   const selectedRemoteReady = isDeviceRemoteReady(selectedRemoteDevice);
 
   const handleCancelRemoteLaunch = useCallback(() => {
+    const wasLaunching = remoteLaunchingRef.current;
     remoteLaunchSeqRef.current += 1;
     remoteLaunchingRef.current = false;
     if (remoteLaunchTimerRef.current !== null) {
@@ -2626,6 +2704,12 @@ export function App() {
     setRemoteBusy(false);
     setRemoteLaunchElapsedSec(0);
     setRemoteError(null);
+    if (wasLaunching && detectPlatform() === "tauri") {
+      setDesktopRemoteRunning(false);
+      setDesktopRemoteActiveSession(null);
+      setDesktopRemoteEvent(null);
+      void stopDesktopRemoteSession();
+    }
   }, []);
 
   // Always cancel any in-flight remote launch UI wait when leaving or switching to another device detail page
@@ -2644,10 +2728,111 @@ export function App() {
     }
   }, [connected]);
 
-  // On-demand short-lived remote warmup: only on Android when entering an online device detail page.
+  // Subscribe to Tauri desktop remote lifecycle events (download progress, pairing, connected, exited)
+  useEffect(() => {
+    if (detectPlatform() !== "tauri") return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void getDesktopRemoteRuntimeStatus().then((st) => {
+      if (!disposed && st) {
+        const running = Boolean(st.running);
+        setDesktopRemoteRunning(running);
+        if (running && st.active_device_id && st.active_session_id) {
+          setDesktopRemoteActiveSession({
+            deviceId: st.active_device_id,
+            sessionId: st.active_session_id,
+          });
+        } else if (!running) {
+          setDesktopRemoteActiveSession(null);
+        }
+      }
+    });
+    void subscribeDesktopRemoteEvents((ev) => {
+      if (disposed) return;
+      const active = desktopRemoteActiveSessionRef.current;
+      const isStaleSessionEvent =
+        Boolean(active?.sessionId) &&
+        Boolean(ev.session_id) &&
+        ev.session_id !== active?.sessionId;
+      if (!isStaleSessionEvent) {
+        setDesktopRemoteEvent(ev);
+      }
+      if (ev.phase === "connected") {
+        setDesktopRemoteRunning(true);
+        if (ev.device_id && ev.session_id) {
+          setDesktopRemoteActiveSession({
+            deviceId: ev.device_id,
+            sessionId: ev.session_id,
+          });
+        }
+      } else if (ev.phase === "exited") {
+        if (!isStaleSessionEvent) {
+          setDesktopRemoteRunning(false);
+          setDesktopRemoteActiveSession(null);
+        }
+        const client = clientRef.current;
+        if (client && client.hasCredentials() && ev.device_id) {
+          void client
+            .stopRemoteSession({
+              device_id: ev.device_id,
+              session_id: ev.session_id,
+              immediate: false,
+              idle_shutdown_sec: 45,
+            })
+            .then(() => client.fetchRemoteDevices())
+            .then((r) => {
+              if (!disposed && r.supported && r.ok) setRemoteDevices(r.devices);
+            })
+            .catch(() => null);
+        }
+      } else if (ev.phase === "error") {
+        if (!isStaleSessionEvent) {
+          setDesktopRemoteRunning(false);
+          setDesktopRemoteActiveSession(null);
+          if (ev.message) {
+            setRemoteError(ev.message);
+          }
+        }
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Keep active desktop remote sessions alive with 45s heartbeats so Bridge never prunes them after 4 min idle
+  useEffect(() => {
+    if (detectPlatform() !== "tauri") return;
+    if (!desktopRemoteRunning || !desktopRemoteActiveSession) return;
+    const { deviceId, sessionId } = desktopRemoteActiveSession;
+    if (!deviceId || !sessionId) return;
+    let disposed = false;
+    const sendBeat = () => {
+      if (disposed) return;
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) return;
+      void client.sendRemoteHeartbeat({ device_id: deviceId, session_id: sessionId });
+    };
+    sendBeat();
+    const timer = window.setInterval(sendBeat, 45_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [desktopRemoteRunning, desktopRemoteActiveSession]);
+
+  // On-demand short-lived remote warmup: enabled on Android and Tauri desktop when entering an online device detail page.
   // Automatically cancels warmup when leaving the detail page, switching device, or backgrounding without launching.
   useEffect(() => {
-    if (!activeRemoteDetailDeviceId || !connected || !selectedRemoteOnline || detectPlatform() !== "android") {
+    const plat = detectPlatform();
+    if (!activeRemoteDetailDeviceId || !connected || !selectedRemoteOnline || (plat !== "android" && plat !== "tauri")) {
       setRemoteWarmupState("idle");
       return;
     }
@@ -2856,7 +3041,8 @@ export function App() {
 
   // Keep warmup badge in sync when remoteDevices refresh updates apollo_running while staying on detail page
   useEffect(() => {
-    if (!activeRemoteDetailDeviceId || !connected || detectPlatform() !== "android") return;
+    const plat = detectPlatform();
+    if (!activeRemoteDetailDeviceId || !connected || (plat !== "android" && plat !== "tauri")) return;
     if (remoteWarmupUnsupportedRef.current) return;
     if (!selectedRemoteDevice || !isDeviceRemoteReady(selectedRemoteDevice)) {
       setRemoteWarmupState("idle");
@@ -2887,8 +3073,9 @@ export function App() {
         );
         return;
       }
-      if (detectPlatform() !== "android") {
-        setRemoteError("当前电脑端仅支持作为被控主机与控制面板，请在安卓手机版 CatLink 内一键进入高刷远控桌面");
+      const platform = detectPlatform();
+      if (platform !== "android" && platform !== "tauri") {
+        setRemoteError("当前浏览器预览模式不支持拉流，请在电脑版或手机版 CatLink 内一键进入高刷远控桌面");
         return;
       }
       const client = clientRef.current;
@@ -2920,26 +3107,35 @@ export function App() {
       setRemoteBusy(true);
       setRemoteLaunchElapsedSec(0);
       setRemoteError(null);
+      if (platform === "tauri") {
+        setDesktopRemoteEvent(null);
+      }
       remoteLaunchTimerRef.current = window.setInterval(() => {
         if (remoteLaunchSeqRef.current !== launchSeq) return;
         setRemoteLaunchElapsedSec(Math.max(0, Math.floor((Date.now() - launchStartMs) / 1000)));
       }, 1000);
 
       try {
-        const androidConn = getAndroidConnectionState();
+        const androidConn = platform === "android" ? getAndroidConnectionState() : null;
         const preferRelay =
-          androidConn?.mode === "cloud_5g" ||
-          (!androidConn?.lan_connected &&
-            Boolean(androidConn?.cloud_5g_connected || androidConn?.has_wifi === false));
+          platform === "android" &&
+          (androidConn?.mode === "cloud_5g" ||
+            (!androidConn?.lan_connected &&
+              Boolean(androidConn?.cloud_5g_connected || androidConn?.has_wifi === false)));
         const effectiveTransport =
           prefs.transport_pref === "lan"
             ? "lan"
             : prefs.transport_pref === "relay_443" || prefs.transport_pref === "p2p"
               ? "relay_443"
-              : preferRelay
-                ? "relay_443"
-                : "lan";
-        const bitrateKbps = resolveEffectiveBitrateKbps(prefs, effectiveTransport);
+              : platform === "tauri"
+                ? "auto"
+                : preferRelay
+                  ? "relay_443"
+                  : "lan";
+        const bitrateKbps = resolveEffectiveBitrateKbps(
+          prefs,
+          effectiveTransport === "relay_443" ? "relay_443" : "lan"
+        );
         const primaryDisp = device.displays?.find((d) => d.primary) || device.displays?.[0];
         const reqWidth =
           prefs.display_mode === "virtual_20_9"
@@ -2964,6 +3160,7 @@ export function App() {
           fps: prefs.fps,
           bitrate_kbps: bitrateKbps,
           transport: effectiveTransport,
+          auto_spawn_relay_tunnel: platform === "tauri" && effectiveTransport === "auto",
         });
         preparedSessionId = prepared.session_id || "";
 
@@ -2993,14 +3190,33 @@ export function App() {
           relayNodes.find((n) => Boolean(n.cert_sha256 && n.cert_sha256.length === 64)) ||
           relayNodes[0];
 
+        const relayHostStr = (relayEp?.host || "").trim();
+        const lanHosts = Array.from(
+          new Set(
+            [
+              ...(lanEp?.host ? [lanEp.host] : []),
+              ...lanEndpoints.map((e) => e.host),
+              ...(device.lan_hosts || []),
+            ]
+              .map((h) => (h || "").trim())
+              .filter((h) => Boolean(h) && h !== relayHostStr)
+          )
+        );
+        const primaryLanHost = lanHosts[0] || "";
+
         const hostAddress =
           effectiveTransport === "relay_443"
-            ? relayEp?.host || lanEp?.host || device.lan_hosts?.[0] || ""
-            : lanEp?.host || device.lan_hosts?.[0] || relayEp?.host || "";
+            ? relayHostStr || primaryLanHost
+            : primaryLanHost || relayHostStr;
 
         if (!hostAddress) {
           cleanupOrphanSession(preparedSessionId);
           setRemoteError("未获取到可用远控地址，请先点击「立即对账」并确认目标电脑在线");
+          return;
+        }
+        if (effectiveTransport === "lan" && !primaryLanHost) {
+          cleanupOrphanSession(preparedSessionId);
+          setRemoteError("未获取到目标电脑的局域网直连地址，请切回「自动择优」或点击「立即对账」重试");
           return;
         }
         if (effectiveTransport === "relay_443") {
@@ -3061,6 +3277,68 @@ export function App() {
 
         if (remoteLaunchSeqRef.current !== launchSeq) {
           cleanupOrphanSession(preparedSessionId);
+          return;
+        }
+
+        if (platform === "tauri") {
+          setDesktopRemoteEvent({
+            phase: "launching",
+            message: "正在启动高刷远控引擎…",
+            device_id: device.device_id,
+            session_id: prepared.session_id,
+          });
+          const desktopStatus = await launchDesktopRemoteSession({
+            device_id: device.device_id,
+            device_name: prepared.host_name || device.name,
+            host_address: primaryLanHost,
+            lan_hosts: lanHosts,
+            https_port: prepared.apollo_https_port || lanEp?.https_port || 47984,
+            http_port: prepared.apollo_http_port || lanEp?.http_port || 47989,
+            session_id: prepared.session_id,
+            ticket: prepared.ticket || "",
+            transport: effectiveTransport,
+            display_mode: prepared.display_mode || launchPrefs.display_mode,
+            window_mode: launchPrefs.desktop_window_mode || "windowed",
+            width: prepared.width || reqWidth,
+            height: prepared.height || reqHeight,
+            fps: prepared.fps || launchPrefs.fps,
+            bitrate_kbps: prepared.bitrate_kbps || bitrateKbps,
+            prefer_hevc: launchPrefs.prefer_hevc,
+            audio_enabled: launchPrefs.audio_enabled,
+            view_only: override?.viewOnly ?? launchPrefs.view_only,
+            relay_host: relayEp?.host || "",
+            relay_port: relayEp?.https_port || 443,
+            relay_sni: relayEp?.sni || "catremote-v1.internal",
+            relay_cert_sha256: relayEp?.cert_sha256 || "",
+            relay_node_id: relayEp?.node_id || "",
+            gateway_base_url: client.getEffectiveBaseUrl() || "",
+            gateway_token: client.getAuthToken(),
+            mirror_prefix: personalizationRef.current.update_mirror_prefix || "",
+          });
+          if (remoteLaunchSeqRef.current !== launchSeq) {
+            void stopDesktopRemoteSession();
+            cleanupOrphanSession(preparedSessionId);
+            return;
+          }
+          if (desktopStatus?.running) {
+            launchedSuccessfully = true;
+            setDesktopRemoteRunning(true);
+            setDesktopRemoteActiveSession({
+              deviceId: device.device_id,
+              sessionId: prepared.session_id,
+            });
+            if (remoteWarmupSessionRef.current?.deviceId === device.device_id) {
+              remoteWarmupSessionRef.current.launched = true;
+            }
+            setRemoteWarmupState((prev) => (prev === "unsupported" ? prev : "ready"));
+          } else {
+            setDesktopRemoteRunning(false);
+            setDesktopRemoteActiveSession(null);
+            cleanupOrphanSession(preparedSessionId);
+            setRemoteError("启动电脑远控窗口失败，请检查网络连接后重试");
+          }
+          const refreshedDesktop = await client.fetchRemoteDevices();
+          if (refreshedDesktop.supported && refreshedDesktop.ok) setRemoteDevices(refreshedDesktop.devices);
           return;
         }
 
@@ -3149,6 +3427,15 @@ export function App() {
     setRemoteBusy(true);
     setRemoteError(null);
     try {
+      if (
+        detectPlatform() === "tauri" &&
+        desktopRemoteActiveSessionRef.current?.deviceId === device.device_id
+      ) {
+        await stopDesktopRemoteSession();
+        setDesktopRemoteRunning(false);
+        setDesktopRemoteActiveSession(null);
+        setDesktopRemoteEvent(null);
+      }
       // Omit session_id so Bridge clears all active/orphaned remote sessions on target device and releases GPU immediately
       await client.stopRemoteSession({
         device_id: device.device_id,
@@ -3347,10 +3634,42 @@ export function App() {
     async (entityId: string, items: QueuedBurstItem[], recoverOnError = false) => {
       const client = clientRef.current;
       if (!client || items.length === 0) return;
-      const mergedBody = items
-        .map((i) => i.body.trim())
-        .filter(Boolean)
-        .join("\n");
+      const mergedMeta: Record<string, unknown> = {};
+      let mergedQuoteExcerpts: QuoteExcerptItem[] = [];
+      for (const it of items) {
+        if (!it.meta) continue;
+        Object.assign(mergedMeta, it.meta);
+        const itemQuotes = extractQuoteExcerptsFromMeta(it.meta);
+        for (const q of itemQuotes) {
+          mergedQuoteExcerpts = addQuoteExcerptItem(
+            mergedQuoteExcerpts,
+            q,
+            DEFAULT_QUOTE_EXCERPT_MAX_ITEMS
+          );
+        }
+      }
+      if (mergedQuoteExcerpts.length > 0) {
+        mergedMeta.quote_excerpts = mergedQuoteExcerpts;
+      }
+      let mergedBody: string;
+      if (items.length > 1 && mergedQuoteExcerpts.length > 0) {
+        const plainParts = items
+          .map((it) => {
+            const itemQuotes = extractQuoteExcerptsFromMeta(it.meta);
+            return itemQuotes.length > 0
+              ? stripMatchingQuotePrefixFromBody(it.body, itemQuotes).trim()
+              : it.body.trim();
+          })
+          .filter(Boolean);
+        const unifiedPrefix = formatQuoteExcerptsPrefix(mergedQuoteExcerpts);
+        const joinedPlain = plainParts.join("\n");
+        mergedBody = joinedPlain ? `${unifiedPrefix}\n\n${joinedPlain}` : unifiedPrefix;
+      } else {
+        mergedBody = items
+          .map((i) => i.body.trim())
+          .filter(Boolean)
+          .join("\n");
+      }
       setSendingCountByEntity((prev) => ({ ...prev, [entityId]: (prev[entityId] || 0) + 1 }));
       setSendErrorByEntity((prev) => ({ ...prev, [entityId]: null }));
       try {
@@ -3360,10 +3679,6 @@ export function App() {
         const mergedMentions = Array.from(new Set(items.flatMap((i) => i.mentions || [])));
         const firstReply = items.find((i) => i.in_reply_to)?.in_reply_to ?? null;
         const firstBundleRef = items.find((i) => i.bundle_ref)?.bundle_ref ?? null;
-        const mergedMeta: Record<string, unknown> = {};
-        for (const it of items) {
-          if (it.meta) Object.assign(mergedMeta, it.meta);
-        }
         if (mergedContextRefs.length > 0) {
           mergedMeta.context_refs = mergedContextRefs;
         }
@@ -4208,12 +4523,14 @@ export function App() {
                   replyTargetByEntity={replyTargetByEntity}
                   mentionsByEntity={mentionsByEntity}
                   contextRefsByEntity={contextRefsByEntity}
+                  quoteExcerptsByEntity={quoteExcerptsByEntity}
                   onQueueUploadFiles={handleQueueUploadFiles}
                   onRemovePendingUpload={handleRemovePendingUpload}
                   onConsumePendingUploads={handleConsumePendingUploads}
                   onSetReplyTarget={handleSetReplyTarget}
                   onUpdateMentions={handleUpdateMentions}
                   onUpdateContextRefs={handleUpdateContextRefs}
+                  onUpdateQuoteExcerpts={handleUpdateQuoteExcerpts}
                   presence={selectedEntityId ? presenceByEntity[selectedEntityId] || null : null}
                   customStickers={personalization.custom_stickers || []}
                   loadingMore={loadingMore}
@@ -4254,18 +4571,38 @@ export function App() {
                   onAddCustomSticker={(sticker: CustomSticker) => {
                     const safe = sanitizeRasterImageDataUrl(sticker.data_url);
                     if (!safe) return;
+                    const current = personalizationRef.current.custom_stickers || [];
+                    const cleanLabel = sticker.label.trim().slice(0, 32) || "表情";
+                    const existingIdx = current.findIndex((s) => s.data_url === safe);
+                    if (existingIdx >= 0) {
+                      const updated = current.map((s, idx) =>
+                        idx === existingIdx ? { ...s, label: cleanLabel } : s
+                      );
+                      updatePersonalization({ custom_stickers: updated });
+                      return;
+                    }
+                    if (current.length >= MAX_CUSTOM_STICKERS) return;
                     updatePersonalization({
                       custom_stickers: [
-                        { ...sticker, data_url: safe },
-                        ...(personalization.custom_stickers || []),
-                      ].slice(0, 60),
+                        { ...sticker, label: cleanLabel, data_url: safe },
+                        ...current,
+                      ].slice(0, MAX_CUSTOM_STICKERS),
+                    });
+                  }}
+                  onRenameCustomSticker={(stickerId: string, newLabel: string) => {
+                    const trimmed = newLabel.trim().slice(0, 32);
+                    if (!trimmed) return;
+                    const current = personalizationRef.current.custom_stickers || [];
+                    updatePersonalization({
+                      custom_stickers: current.map((s) =>
+                        s.id === stickerId ? { ...s, label: trimmed } : s
+                      ),
                     });
                   }}
                   onRemoveCustomSticker={(stickerId: string) => {
+                    const current = personalizationRef.current.custom_stickers || [];
                     updatePersonalization({
-                      custom_stickers: (personalization.custom_stickers || []).filter(
-                        (s) => s.id !== stickerId
-                      ),
+                      custom_stickers: current.filter((s) => s.id !== stickerId),
                     });
                   }}
                   onBackMobile={() => setMobileInChat(false)}
@@ -4392,6 +4729,9 @@ export function App() {
               remoteBusy={remoteBusy}
               remoteLaunchElapsedSec={remoteLaunchElapsedSec}
               remoteWarmupState={remoteWarmupState}
+              desktopRemoteEvent={desktopRemoteEvent}
+              desktopRemoteRunning={desktopRemoteRunning}
+              desktopRemoteActiveDeviceId={desktopRemoteActiveSession?.deviceId ?? null}
               remoteError={remoteError}
               selectedDeviceId={selectedRemoteDeviceId}
               remotePrefs={remotePrefs}

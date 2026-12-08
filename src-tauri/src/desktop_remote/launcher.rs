@@ -1,0 +1,2013 @@
+use super::runtime::{self, MOONLIGHT_VERSION, MOONLIGHT_ZIP_SHA256};
+use super::tunnel::{RelayTunnelConfig, RelayTunnelHandle};
+use super::{
+    DesktopRemoteEvent, DesktopRemoteLaunchSpec, DesktopRemoteRuntimeStatus,
+    emit_desktop_remote_event,
+};
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Runtime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+
+const DEFAULT_APOLLO_HTTP_PORT: u16 = 47989;
+const DEFAULT_APOLLO_HTTPS_PORT: u16 = 47984;
+const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
+const MOONLIGHT_LIST_TIMEOUT: Duration = Duration::from_secs(6);
+const MOONLIGHT_PAIR_TIMEOUT: Duration = Duration::from_secs(20);
+const GATEWAY_CURL_TIMEOUT: Duration = Duration::from_secs(14);
+const PAIR_SUBMIT_BACKOFF_MS: [u64; 6] = [600, 1000, 1400, 1800, 2200, 2600];
+const PAIR_CONFIRM_INITIAL_DELAY: Duration = Duration::from_millis(300);
+const PAIR_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const PAIR_CONFIRM_MAX_ATTEMPTS: usize = 6;
+const RELAY_443_MAX_BITRATE_KBPS: u32 = 20_000;
+const RELAY_443_DEFAULT_CAP_KBPS: u32 = 18_000;
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static PIN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveRemoteSession {
+    generation: u64,
+    session_id: String,
+    device_id: String,
+    device_name: String,
+    transport: String,
+    child_pid: Option<u32>,
+    kill_tx: Option<oneshot::Sender<()>>,
+    done_rx: Option<oneshot::Receiver<()>>,
+    tunnel: Option<Arc<RelayTunnelHandle>>,
+}
+
+struct InflightLaunchCancel {
+    generation: u64,
+    tx: watch::Sender<bool>,
+}
+
+/// Shared Tauri-managed state for the desktop Moonlight remote-control engine.
+pub struct DesktopRemoteState {
+    active: Arc<StdMutex<Option<ActiveRemoteSession>>>,
+    launch_cancel: Arc<StdMutex<Option<InflightLaunchCancel>>>,
+    launch_mutex: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) ensure_lock: Arc<tokio::sync::Mutex<()>>,
+    current_generation: Arc<AtomicU64>,
+}
+
+impl Default for DesktopRemoteState {
+    fn default() -> Self {
+        Self {
+            active: Arc::new(StdMutex::new(None)),
+            launch_cancel: Arc::new(StdMutex::new(None)),
+            launch_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
+            current_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl DesktopRemoteState {
+    pub fn cancel_inflight_launch(&self) {
+        let mut guard = self
+            .launch_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(inflight) = guard.take() {
+            let _ = inflight.tx.send(true);
+        }
+    }
+
+    pub fn runtime_status(&self) -> DesktopRemoteRuntimeStatus {
+        let paths = runtime::inspect_runtime();
+        let active_snapshot = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        match active_snapshot.as_ref() {
+            Some(sess) => DesktopRemoteRuntimeStatus {
+                installed: paths.installed,
+                version: MOONLIGHT_VERSION.to_string(),
+                install_dir: paths.install_dir.to_string_lossy().into_owned(),
+                exe_path: paths.exe_path.to_string_lossy().into_owned(),
+                expected_sha256: MOONLIGHT_ZIP_SHA256.to_string(),
+                active_session_id: Some(sess.session_id.clone()),
+                active_device_id: Some(sess.device_id.clone()),
+                active_device_name: Some(sess.device_name.clone()),
+                active_transport: Some(sess.transport.clone()),
+                running: true,
+            },
+            None => DesktopRemoteRuntimeStatus {
+                installed: paths.installed,
+                version: MOONLIGHT_VERSION.to_string(),
+                install_dir: paths.install_dir.to_string_lossy().into_owned(),
+                exe_path: paths.exe_path.to_string_lossy().into_owned(),
+                expected_sha256: MOONLIGHT_ZIP_SHA256.to_string(),
+                active_session_id: None,
+                active_device_id: None,
+                active_device_name: None,
+                active_transport: None,
+                running: false,
+            },
+        }
+    }
+
+    /// Synchronous best-effort teardown invoked on application exit to prevent orphaned
+    /// Moonlight processes or leaked loopback relay ports.
+    pub fn cleanup_sync(&self) {
+        self.current_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_inflight_launch();
+        let taken = {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(mut sess) = taken {
+            if let Some(kill_tx) = sess.kill_tx.take() {
+                let _ = kill_tx.send(());
+            }
+            if let Some(tunnel) = sess.tunnel.take() {
+                tunnel.shutdown();
+            }
+            if let Some(pid) = sess.child_pid {
+                terminate_pid_sync(pid);
+            }
+        }
+    }
+
+    async fn stop_active_session_only(&self) {
+        let taken = {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(mut sess) = taken {
+            if let Some(kill_tx) = sess.kill_tx.take() {
+                let _ = kill_tx.send(());
+            }
+            if let Some(tunnel) = sess.tunnel.take() {
+                tunnel.shutdown();
+            }
+            let exited_cleanly = match sess.done_rx.take() {
+                Some(rx) => tokio::time::timeout(STOP_WAIT_TIMEOUT, rx).await.is_ok(),
+                None => false,
+            };
+            if !exited_cleanly {
+                if let Some(pid) = sess.child_pid {
+                    let _ = tokio::task::spawn_blocking(move || terminate_pid_sync(pid)).await;
+                }
+            }
+        }
+    }
+
+    pub async fn stop_active(&self) {
+        self.current_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_inflight_launch();
+        self.stop_active_session_only().await;
+        // Wait briefly for any cancelled in-flight launch to finish unwinding its lock
+        if let Ok(_guard) =
+            tokio::time::timeout(STOP_WAIT_TIMEOUT, self.launch_mutex.lock()).await
+        {
+            self.stop_active_session_only().await;
+        }
+    }
+}
+
+struct LaunchCancelGuard {
+    slot: Arc<StdMutex<Option<InflightLaunchCancel>>>,
+    generation: u64,
+}
+
+impl Drop for LaunchCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|item| item.generation == self.generation)
+        {
+            let _ = guard.take();
+        }
+    }
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn kill_and_reap_child(child: &mut tokio::process::Child) {
+    let pid = child.id();
+    let _ = child.kill().await;
+    let reaped = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_ok();
+    if !reaped {
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || terminate_pid_sync(pid)).await;
+        }
+    }
+}
+
+fn terminate_pid_sync(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Generates a random zero-padded 4-digit pairing PIN (`"0000"`..=`"9999"`) using stdlib entropy + SHA-256.
+pub fn generate_four_digit_pin() -> String {
+    let seq = PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    let rs1 = RandomState::new();
+    let mut h1 = rs1.build_hasher();
+    h1.write_u64(seq);
+    let r1 = h1.finish();
+
+    let rs2 = RandomState::new();
+    let mut h2 = rs2.build_hasher();
+    h2.write_u64(r1 ^ 0x9e37_79b9_7f4a_7c15);
+    let r2 = h2.finish();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"catlink-desktop-pin-v1:");
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(r1.to_le_bytes());
+    hasher.update(r2.to_le_bytes());
+    let digest = hasher.finalize();
+
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let pin_num = raw % 10_000;
+    format!("{pin_num:04}")
+}
+
+pub fn format_moonlight_target(host: &str, http_port: u16) -> String {
+    let clean = host.trim();
+    if http_port == 0 || http_port == DEFAULT_APOLLO_HTTP_PORT {
+        return clean.to_string();
+    }
+    if clean.contains(':') && !clean.starts_with('[') {
+        format!("[{clean}]:{http_port}")
+    } else {
+        format!("{clean}:{http_port}")
+    }
+}
+
+pub fn parse_moonlight_list_output(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn select_moonlight_app_name(apps: &[String], display_mode: &str) -> String {
+    let mode = display_mode.trim().to_ascii_lowercase();
+    if mode != "primary" && !mode.is_empty() {
+        if let Some(virtual_app) = apps
+            .iter()
+            .find(|name| name.to_ascii_lowercase().contains("virtual"))
+        {
+            return virtual_app.clone();
+        }
+    }
+    if let Some(desktop_app) = apps
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case("Desktop"))
+    {
+        return desktop_app.clone();
+    }
+    "Desktop".to_string()
+}
+
+pub fn normalize_window_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fullscreen" => "fullscreen",
+        "borderless" => "borderless",
+        _ => "windowed",
+    }
+}
+
+pub fn resolve_effective_bitrate_kbps(
+    requested_bitrate_kbps: u32,
+    relay_cap_kbps: Option<u32>,
+) -> u32 {
+    let base = if requested_bitrate_kbps == 0 {
+        20_000
+    } else {
+        requested_bitrate_kbps.clamp(500, 150_000)
+    };
+    match relay_cap_kbps {
+        Some(cap_raw) => {
+            let cap = if cap_raw > 0 {
+                cap_raw.min(RELAY_443_MAX_BITRATE_KBPS)
+            } else {
+                RELAY_443_DEFAULT_CAP_KBPS
+            };
+            base.min(cap).max(500)
+        }
+        None => base,
+    }
+}
+
+pub fn collect_lan_probe_candidates(spec: &DesktopRemoteLaunchSpec) -> Vec<String> {
+    let relay_trimmed = spec.relay_host.trim();
+    let mut out: Vec<String> = Vec::new();
+    let mut push_candidate = |raw: &str| {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if !relay_trimmed.is_empty() && clean.eq_ignore_ascii_case(relay_trimmed) {
+            return;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(clean))
+        {
+            out.push(clean.to_string());
+        }
+    };
+
+    for h in &spec.lan_hosts {
+        push_candidate(h);
+    }
+    push_candidate(&spec.host_address);
+    out
+}
+
+pub fn build_moonlight_stream_args(
+    target_host: &str,
+    app_name: &str,
+    spec: &DesktopRemoteLaunchSpec,
+    relay_cap_kbps: Option<u32>,
+) -> Vec<String> {
+    let fps = if spec.fps == 0 {
+        60
+    } else {
+        spec.fps.clamp(15, 240)
+    };
+    let bitrate = resolve_effective_bitrate_kbps(spec.bitrate_kbps, relay_cap_kbps);
+    let display_mode_flag = normalize_window_mode(&spec.window_mode);
+    let codec = if spec.prefer_hevc { "HEVC" } else { "H.264" };
+
+    let mut args = Vec::with_capacity(22);
+    args.push("stream".to_string());
+    args.push(target_host.to_string());
+    args.push(app_name.to_string());
+
+    if spec.width > 0 && spec.height > 0 {
+        args.push("--resolution".to_string());
+        args.push(format!("{}x{}", spec.width, spec.height));
+    }
+
+    args.push("--fps".to_string());
+    args.push(fps.to_string());
+
+    args.push("--bitrate".to_string());
+    args.push(bitrate.to_string());
+
+    args.push("--display-mode".to_string());
+    args.push(display_mode_flag.to_string());
+
+    args.push("--video-decoder".to_string());
+    args.push("hardware".to_string());
+
+    args.push("--video-codec".to_string());
+    args.push(codec.to_string());
+
+    args.push("--absolute-mouse".to_string());
+
+    args.push("--capture-system-keys".to_string());
+    args.push("fullscreen".to_string());
+
+    args.push("--quit-after".to_string());
+    args.push("--no-audio-on-host".to_string());
+    args.push("--keep-awake".to_string());
+
+    if !spec.audio_enabled {
+        args.push("--mute-on-focus-loss".to_string());
+    }
+
+    args
+}
+
+async fn probe_first_reachable_lan_host(
+    candidates: &[String],
+    port: u16,
+    timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<String>, String> {
+    if *cancel_rx.borrow() {
+        return Err("远控连接已取消".to_string());
+    }
+    if candidates.is_empty() || port == 0 {
+        return Ok(None);
+    }
+
+    let (tx, mut rx) = mpsc::channel::<Option<String>>(candidates.len());
+    let mut handles = Vec::with_capacity(candidates.len());
+    for host in candidates {
+        let candidate = host.clone();
+        let tx_clone = tx.clone();
+        let jh = tokio::spawn(async move {
+            let reachable = matches!(
+                tokio::time::timeout(timeout, TcpStream::connect((candidate.as_str(), port))).await,
+                Ok(Ok(_))
+            );
+            let _ = tx_clone
+                .send(if reachable { Some(candidate) } else { None })
+                .await;
+        });
+        handles.push(jh.abort_handle());
+    }
+    drop(tx);
+
+    let mut remaining = candidates.len();
+    let mut winner: Option<String> = None;
+    let mut cancelled = false;
+    while remaining > 0 {
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(cancel_rx) => {
+                cancelled = true;
+                break;
+            }
+            maybe_res = rx.recv() => {
+                match maybe_res {
+                    Some(Some(host)) => {
+                        winner = Some(host);
+                        break;
+                    }
+                    Some(None) => {
+                        remaining -= 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    for h in handles {
+        h.abort();
+    }
+    if cancelled {
+        return Err("远控连接已取消".to_string());
+    }
+    Ok(winner)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MoonlightListError {
+    NotPaired(String),
+    Cancelled,
+    Fatal(String),
+}
+
+fn classify_moonlight_list_failure(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> MoonlightListError {
+    let stderr_trim = stderr.trim();
+    let stdout_trim = stdout.trim();
+    let detail = if !stderr_trim.is_empty() {
+        stderr_trim.to_string()
+    } else if !stdout_trim.is_empty() {
+        stdout_trim.to_string()
+    } else {
+        format!("Moonlight list 退出码 {:?}", exit_code)
+    };
+
+    let lower = format!("{stderr_trim}\n{stdout_trim}").to_ascii_lowercase();
+    let is_not_paired = lower.contains("has not been paired")
+        || lower.contains("not paired")
+        || lower.contains("not yet paired")
+        || lower.contains("unpaired");
+
+    if is_not_paired {
+        MoonlightListError::NotPaired(detail)
+    } else {
+        MoonlightListError::Fatal(format!("Moonlight 检测主机状态失败：{detail}"))
+    }
+}
+
+async fn run_moonlight_list(
+    exe_path: &Path,
+    install_dir: &Path,
+    target_host: &str,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Vec<String>, MoonlightListError> {
+    if *cancel_rx.borrow() {
+        return Err(MoonlightListError::Cancelled);
+    }
+
+    let mut cmd = tokio::process::Command::new(exe_path);
+    cmd.args(["list", target_host])
+        .current_dir(install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| MoonlightListError::Fatal(format!("启动 Moonlight list 失败：{e}")))?;
+
+    let output = tokio::select! {
+        biased;
+        _ = wait_watch_true(&mut cancel_rx) => {
+            return Err(MoonlightListError::Cancelled);
+        }
+        res = tokio::time::timeout(MOONLIGHT_LIST_TIMEOUT, child.wait_with_output()) => {
+            res.map_err(|_| MoonlightListError::Fatal("Moonlight list 检测超时（6s）".to_string()))?
+                .map_err(|e| MoonlightListError::Fatal(format!("等待 Moonlight list 异常：{e}")))?
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(classify_moonlight_list_failure(
+            &stdout,
+            &stderr,
+            output.status.code(),
+        ));
+    }
+
+    Ok(parse_moonlight_list_output(&stdout))
+}
+
+async fn read_pipe_bounded(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+    let Some(mut reader) = pipe else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        let mut chunk = [0u8; 1024];
+        while buf.len() < 4096 {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+fn is_rfc1918_or_cgnat_or_loopback_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_private() {
+        return true;
+    }
+    let o = ip.octets();
+    // RFC 6598 CGNAT / private mesh range (100.64.0.0/10)
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+fn is_link_local_ipv6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_valid_gateway_domain(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    if host
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err("网关地址为空或超出长度限制".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\\' | '?' | '#' | '@')
+    }) {
+        return Err("网关地址包含非法字符（不允许空白、查询串、片段或 @ 用户信息）".to_string());
+    }
+
+    let (is_https, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("网关地址仅支持 http://（本机/局域网）或 https://".to_string());
+    };
+
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("网关地址缺少主机名".to_string());
+    }
+
+    let (host, is_bracketed_ipv6) = if authority.starts_with('[') {
+        let Some(close_idx) = authority.find(']') else {
+            return Err("网关地址 IPv6 主机格式无效".to_string());
+        };
+        let inner = &authority[1..close_idx];
+        let rest = &authority[close_idx + 1..];
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return Err("网关地址端口格式无效".to_string());
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                return Err("网关地址端口超出范围".to_string());
+            };
+            if port == 0 {
+                return Err("网关地址端口不能为 0".to_string());
+            }
+        }
+        (inner, true)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("网关地址主机格式无效".to_string());
+        }
+        match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if h.contains(':') {
+                    return Err("网关地址 IPv6 主机需使用方括号包裹".to_string());
+                }
+                let Ok(port) = port_str.parse::<u16>() else {
+                    return Err("网关地址端口格式无效".to_string());
+                };
+                if port == 0 {
+                    return Err("网关地址端口不能为 0".to_string());
+                }
+                (h, false)
+            }
+            None => (authority, false),
+        }
+    };
+
+    if host.is_empty() {
+        return Err("网关地址缺少主机名".to_string());
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    if is_bracketed_ipv6 {
+        let ipv6: Ipv6Addr = host_lower
+            .parse()
+            .map_err(|_| "网关地址 IPv6 格式无效".to_string())?;
+        if let Some(mapped_v4) = ipv6.to_ipv4_mapped() {
+            if mapped_v4.is_link_local()
+                || mapped_v4.is_unspecified()
+                || mapped_v4.is_broadcast()
+                || mapped_v4.is_multicast()
+            {
+                return Err("拒绝连接链路本地或无效保留 IP 网关地址".to_string());
+            }
+            if !is_https && !is_rfc1918_or_cgnat_or_loopback_ipv4(mapped_v4) {
+                return Err("公网网关地址必须使用 https:// 加密连接".to_string());
+            }
+        } else {
+            if is_link_local_ipv6(ipv6) || ipv6.is_unspecified() || ipv6.is_multicast() {
+                return Err("拒绝连接链路本地或无效 IPv6 网关地址".to_string());
+            }
+            if !is_https && !ipv6.is_loopback() {
+                return Err("明文 http:// 网关仅允许 localhost、回环或 RFC1918/RFC6598 私网地址".to_string());
+            }
+        }
+    } else if let Ok(ipv4) = host_lower.parse::<Ipv4Addr>() {
+        if ipv4.is_link_local()
+            || ipv4.is_unspecified()
+            || ipv4.is_broadcast()
+            || ipv4.is_multicast()
+        {
+            return Err("拒绝连接链路本地（169.254/16）或无效保留 IP 网关地址".to_string());
+        }
+        if !is_https && !is_rfc1918_or_cgnat_or_loopback_ipv4(ipv4) {
+            return Err("公网网关地址必须使用 https:// 加密连接".to_string());
+        }
+    } else if is_https {
+        if host_lower != "localhost" && !is_valid_gateway_domain(&host_lower) {
+            return Err("网关 HTTPS 域名格式无效".to_string());
+        }
+    } else if host_lower != "localhost" {
+        return Err("公网或外部域名网关必须使用 https:// 加密连接".to_string());
+    }
+
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_bearer_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b > 0x20 && b < 0x7f && b != b'"' && b != b'\\')
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+struct CurlJsonResponse {
+    status: u16,
+    body: String,
+}
+
+async fn curl_post_gateway_json(
+    base_url: &str,
+    path: &str,
+    bearer_token: &str,
+    json_payload: &serde_json::Value,
+) -> Result<CurlJsonResponse, String> {
+    let clean_base = validate_gateway_base_url(base_url)?;
+    let full_url = format!("{clean_base}{path}");
+    let body_str = serde_json::to_string(json_payload)
+        .map_err(|e| format!("序列化网关请求 JSON 失败：{e}"))?;
+
+    #[cfg(windows)]
+    let curl_bin = "curl.exe";
+    #[cfg(not(windows))]
+    let curl_bin = "curl";
+
+    let mut cmd = tokio::process::Command::new(curl_bin);
+    cmd.args([
+        "-sS",
+        "--connect-timeout",
+        "6",
+        "--max-time",
+        "12",
+        "--proto",
+        "=http,https",
+        "--noproxy",
+        "127.0.0.1,localhost,::1",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json",
+        "-w",
+        "\n%{http_code}",
+        "-d",
+        &body_str,
+    ]);
+
+    let safe_tok = sanitize_bearer_token(bearer_token);
+    if safe_tok.is_some() {
+        cmd.arg("--config").arg("-").stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    cmd.arg("--")
+        .arg(&full_url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {curl_bin} 调用网关失败：{e}"))?;
+
+    if let Some(tok) = safe_tok {
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg = format!("header = \"Authorization: Bearer {tok}\"\n");
+            let _ = stdin.write_all(cfg.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("等待网关响应异常：{e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("网关请求失败（curl 退出码 {:?}）", output.status.code())
+        } else {
+            format!("网关请求失败：{stderr}")
+        });
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (body_part, code_part) = match raw.rsplit_once('\n') {
+        Some((b, c)) => (b.trim().to_string(), c.trim()),
+        None => (String::new(), raw.trim()),
+    };
+    let status = code_part
+        .parse::<u16>()
+        .map_err(|_| format!("无法解析网关 HTTP 状态码：{code_part:?}"))?;
+
+    Ok(CurlJsonResponse {
+        status,
+        body: body_part,
+    })
+}
+
+pub(crate) fn parse_gateway_pair_confirmed(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if v.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        return false;
+    }
+    v.pointer("/data/paired")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || v.pointer("/data/auto_paired")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        || v.get("paired").and_then(serde_json::Value::as_bool) == Some(true)
+        || v.get("auto_paired").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+pub(crate) fn parse_prepare_fallback_result(body: &str) -> (Option<String>, bool) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (None, false);
+    };
+    let temp_sid = v
+        .pointer("/data/session_id")
+        .or_else(|| v.get("session_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let ok_not_false = v.get("ok").and_then(serde_json::Value::as_bool) != Some(false);
+    let confirmed = ok_not_false
+        && (v
+            .pointer("/data/pairing/paired")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || v.pointer("/data/pairing/auto_paired")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            || v.pointer("/pairing/paired")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            || v.pointer("/pairing/auto_paired")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true));
+
+    (temp_sid, confirmed)
+}
+
+enum GatewayPostOutcome {
+    Response(CurlJsonResponse),
+    Aborted,
+}
+
+async fn curl_post_gateway_json_cancellable(
+    base_url: &str,
+    path: &str,
+    bearer_token: &str,
+    json_payload: &serde_json::Value,
+    pair_done_rx: &mut watch::Receiver<bool>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<GatewayPostOutcome, String> {
+    if *pair_done_rx.borrow() || *cancel_rx.borrow() {
+        return Ok(GatewayPostOutcome::Aborted);
+    }
+
+    tokio::select! {
+        biased;
+        _ = wait_watch_true(cancel_rx) => Ok(GatewayPostOutcome::Aborted),
+        _ = wait_watch_true(pair_done_rx) => Ok(GatewayPostOutcome::Aborted),
+        res = tokio::time::timeout(
+            GATEWAY_CURL_TIMEOUT,
+            curl_post_gateway_json(base_url, path, bearer_token, json_payload),
+        ) => {
+            match res {
+                Ok(Ok(resp)) => Ok(GatewayPostOutcome::Response(resp)),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("调用网关配对接口超时（14s）".to_string()),
+            }
+        }
+    }
+}
+
+async fn submit_pair_pin_with_backoff(
+    gateway_base_url: &str,
+    gateway_token: &str,
+    device_id: &str,
+    pin: &str,
+    mut pair_done_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    if gateway_base_url.trim().is_empty() {
+        return Err("缺少网关地址，无法自动提交配对 PIN".to_string());
+    }
+
+    let mut last_err = String::from("自动提交配对 PIN 未获得主机确认");
+
+    for delay_ms in PAIR_SUBMIT_BACKOFF_MS {
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut cancel_rx) => {
+                return Err("远控配对已取消".to_string());
+            }
+            _ = wait_watch_true(&mut pair_done_rx) => {
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+        }
+        if *cancel_rx.borrow() {
+            return Err("远控配对已取消".to_string());
+        }
+        if *pair_done_rx.borrow() {
+            return Ok(());
+        }
+
+        let pair_payload = serde_json::json!({
+            "device_id": device_id,
+            "pin": pin,
+            "client_name": "CatLink Desktop",
+        });
+
+        match curl_post_gateway_json_cancellable(
+            gateway_base_url,
+            "/api/v1/remote/pair",
+            gateway_token,
+            &pair_payload,
+            &mut pair_done_rx,
+            &mut cancel_rx,
+        )
+        .await
+        {
+            Ok(GatewayPostOutcome::Aborted) => {
+                return if *cancel_rx.borrow() {
+                    Err("远控配对已取消".to_string())
+                } else {
+                    Ok(())
+                };
+            }
+            Ok(GatewayPostOutcome::Response(resp)) if (200..300).contains(&resp.status) => {
+                if parse_gateway_pair_confirmed(&resp.body) {
+                    return Ok(());
+                }
+                last_err = format!("网关尚未确认配对完成：{}", resp.body);
+            }
+            Ok(GatewayPostOutcome::Response(resp)) if resp.status == 404 => {
+                // Backward compatibility fallback for older gateways without /api/v1/remote/pair
+                let prepare_payload = serde_json::json!({
+                    "device_id": device_id,
+                    "pin": pin,
+                    "transport": "lan",
+                    "display_mode": "primary",
+                    "fps": 60,
+                    "bitrate_kbps": 8000,
+                    "client_name": "CatLink Desktop",
+                });
+                match curl_post_gateway_json_cancellable(
+                    gateway_base_url,
+                    "/api/v1/remote/session/prepare",
+                    gateway_token,
+                    &prepare_payload,
+                    &mut pair_done_rx,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    Ok(GatewayPostOutcome::Aborted) => {
+                        return if *cancel_rx.borrow() {
+                            Err("远控配对已取消".to_string())
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    Ok(GatewayPostOutcome::Response(prep)) if (200..300).contains(&prep.status) => {
+                        let (temp_sid, pairing_confirmed) =
+                            parse_prepare_fallback_result(&prep.body);
+                        // NEVER issue /stop without an explicit temp session_id, otherwise the gateway
+                        // clears the active main session and tears down the 443 tunnel.
+                        if let Some(sid) = temp_sid {
+                            let stop_body = serde_json::json!({
+                                "device_id": device_id,
+                                "session_id": sid,
+                                "immediate": false,
+                            });
+                            let _ = curl_post_gateway_json_cancellable(
+                                gateway_base_url,
+                                "/api/v1/remote/session/stop",
+                                gateway_token,
+                                &stop_body,
+                                &mut pair_done_rx,
+                                &mut cancel_rx,
+                            )
+                            .await;
+                        }
+                        if pairing_confirmed {
+                            return Ok(());
+                        }
+                        last_err = format!("回退 prepare 尚未确认配对完成：{}", prep.body);
+                    }
+                    Ok(GatewayPostOutcome::Response(prep)) => {
+                        last_err = format!(
+                            "回退 /api/v1/remote/session/prepare 失败（HTTP {}）",
+                            prep.status
+                        );
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            Ok(GatewayPostOutcome::Response(resp)) => {
+                last_err = format!("网关 /api/v1/remote/pair 返回 HTTP {}", resp.status);
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+enum AutoPairError {
+    Cancelled,
+    Failed(String),
+}
+
+async fn execute_auto_pair_flow(
+    exe_path: &Path,
+    install_dir: &Path,
+    target_host: &str,
+    spec: &DesktopRemoteLaunchSpec,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Vec<String>, AutoPairError> {
+    if *cancel_rx.borrow() {
+        return Err(AutoPairError::Cancelled);
+    }
+
+    let pin = generate_four_digit_pin();
+    let mut cmd = tokio::process::Command::new(exe_path);
+    cmd.args(["pair", target_host, "--pin", &pin])
+        .current_dir(install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut pair_child = cmd
+        .spawn()
+        .map_err(|e| AutoPairError::Failed(format!("启动 Moonlight pair 失败：{e}")))?;
+
+    let stdout_pipe = pair_child.stdout.take();
+    let stderr_pipe = pair_child.stderr.take();
+
+    let (pair_done_tx, pair_done_rx) = watch::channel(false);
+    let deadline = tokio::time::Instant::now() + MOONLIGHT_PAIR_TIMEOUT;
+
+    // Phase A: Run `Moonlight.exe pair` concurrently with gateway PIN submission.
+    // Upstream Moonlight Qt displays a modal `CliPair.qml` confirmation dialog after pairing
+    // and never auto-exits, so once the gateway confirms `paired/auto_paired == true`, we proceed
+    // to Phase B to verify persisted pairing via `Moonlight.exe list` and then kill the modal process.
+    let gateway_confirmed = {
+        let submit_fut = submit_pair_pin_with_backoff(
+            &spec.gateway_base_url,
+            &spec.gateway_token,
+            &spec.device_id,
+            &pin,
+            pair_done_rx,
+            cancel_rx.clone(),
+        );
+        tokio::pin!(submit_fut);
+
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut cancel_rx) => {
+                let _ = pair_done_tx.send(true);
+                kill_and_reap_child(&mut pair_child).await;
+                return Err(AutoPairError::Cancelled);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = pair_done_tx.send(true);
+                kill_and_reap_child(&mut pair_child).await;
+                return Err(AutoPairError::Failed("Moonlight 自动配对超时（20s）".to_string()));
+            }
+            wait_res = pair_child.wait() => {
+                let _ = pair_done_tx.send(true);
+                match wait_res {
+                    Ok(status) if status.success() => return Ok(Vec::new()),
+                    Ok(status) => {
+                        let stderr = read_pipe_bounded(stderr_pipe).await;
+                        let stdout = read_pipe_bounded(stdout_pipe).await;
+                        let detail = if !stderr.is_empty() {
+                            stderr
+                        } else if !stdout.is_empty() {
+                            stdout
+                        } else {
+                            format!("退出码 {:?}", status.code())
+                        };
+                        return Err(AutoPairError::Failed(format!("Moonlight 自动配对失败：{detail}")));
+                    }
+                    Err(e) => {
+                        return Err(AutoPairError::Failed(format!("等待 Moonlight pair 进程异常：{e}")));
+                    }
+                }
+            }
+            sub_res = &mut submit_fut => {
+                match sub_res {
+                    Ok(()) => true,
+                    Err(sub_err) => {
+                        let _ = pair_done_tx.send(true);
+                        kill_and_reap_child(&mut pair_child).await;
+                        if *cancel_rx.borrow() {
+                            return Err(AutoPairError::Cancelled);
+                        }
+                        return Err(AutoPairError::Failed(format!(
+                            "Moonlight 自动配对失败（网关提交 PIN：{sub_err}）"
+                        )));
+                    }
+                }
+            }
+        }
+    };
+
+    let _ = pair_done_tx.send(true);
+    if !gateway_confirmed {
+        kill_and_reap_child(&mut pair_child).await;
+        return Err(AutoPairError::Failed("网关未确认配对结果".to_string()));
+    }
+
+    // Phase B: Gateway confirmed pairing; wait 300ms then poll `Moonlight.exe list` up to 6 times
+    // (400ms interval) to confirm `Moonlight.ini` persisted the paired host, then kill the modal.
+    let mut pair_child_exited = false;
+    tokio::select! {
+        biased;
+        _ = wait_watch_true(&mut cancel_rx) => {
+            kill_and_reap_child(&mut pair_child).await;
+            return Err(AutoPairError::Cancelled);
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            kill_and_reap_child(&mut pair_child).await;
+            return Err(AutoPairError::Failed("Moonlight 自动配对超时（20s）".to_string()));
+        }
+        wait_res = pair_child.wait() => {
+            pair_child_exited = true;
+            if let Ok(status) = wait_res {
+                if status.success() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        _ = tokio::time::sleep(PAIR_CONFIRM_INITIAL_DELAY) => {}
+    }
+
+    let mut last_list_err = String::from("Moonlight.ini 配对状态尚未落盘");
+    for attempt in 0..PAIR_CONFIRM_MAX_ATTEMPTS {
+        if attempt > 0 {
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut cancel_rx) => {
+                    if !pair_child_exited {
+                        kill_and_reap_child(&mut pair_child).await;
+                    }
+                    return Err(AutoPairError::Cancelled);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    if !pair_child_exited {
+                        kill_and_reap_child(&mut pair_child).await;
+                    }
+                    return Err(AutoPairError::Failed("Moonlight 自动配对超时（20s）".to_string()));
+                }
+                wait_res = pair_child.wait(), if !pair_child_exited => {
+                    pair_child_exited = true;
+                    if let Ok(status) = wait_res {
+                        if status.success() {
+                            return Ok(Vec::new());
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(PAIR_CONFIRM_POLL_INTERVAL) => {}
+            }
+        }
+
+        if *cancel_rx.borrow() {
+            if !pair_child_exited {
+                kill_and_reap_child(&mut pair_child).await;
+            }
+            return Err(AutoPairError::Cancelled);
+        }
+
+        let list_cancel_rx = cancel_rx.clone();
+        let list_res = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut cancel_rx) => {
+                if !pair_child_exited {
+                    kill_and_reap_child(&mut pair_child).await;
+                }
+                return Err(AutoPairError::Cancelled);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if !pair_child_exited {
+                    kill_and_reap_child(&mut pair_child).await;
+                }
+                return Err(AutoPairError::Failed("Moonlight 自动配对超时（20s）".to_string()));
+            }
+            res = run_moonlight_list(exe_path, install_dir, target_host, list_cancel_rx) => res,
+        };
+
+        match list_res {
+            Ok(apps) => {
+                if !pair_child_exited {
+                    kill_and_reap_child(&mut pair_child).await;
+                }
+                return Ok(apps);
+            }
+            Err(MoonlightListError::Cancelled) => {
+                if !pair_child_exited {
+                    kill_and_reap_child(&mut pair_child).await;
+                }
+                return Err(AutoPairError::Cancelled);
+            }
+            Err(MoonlightListError::NotPaired(detail))
+            | Err(MoonlightListError::Fatal(detail)) => {
+                last_list_err = detail;
+            }
+        }
+    }
+
+    if !pair_child_exited {
+        kill_and_reap_child(&mut pair_child).await;
+    }
+    Err(AutoPairError::Failed(format!(
+        "网关已确认配对 PIN，但 Moonlight 配对状态校验未通过：{last_list_err}"
+    )))
+}
+
+struct TunnelRollbackGuard(Option<Arc<RelayTunnelHandle>>);
+
+impl TunnelRollbackGuard {
+    fn take(&mut self) -> Option<Arc<RelayTunnelHandle>> {
+        self.0.take()
+    }
+}
+
+impl Drop for TunnelRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(tunnel) = self.0.take() {
+            tunnel.shutdown();
+        }
+    }
+}
+
+pub async fn launch_desktop_remote<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &DesktopRemoteState,
+    spec: DesktopRemoteLaunchSpec,
+) -> Result<DesktopRemoteRuntimeStatus, String> {
+    // 0. Preempt any in-flight launch and serialize concurrent launches deterministically
+    let my_gen = state.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.cancel_inflight_launch();
+    let _launch_guard = state.launch_mutex.lock().await;
+
+    if state.current_generation.load(Ordering::SeqCst) != my_gen {
+        return Err("远控连接已被新操作取代".to_string());
+    }
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    {
+        let mut guard = state
+            .launch_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(InflightLaunchCancel {
+            generation: my_gen,
+            tx: cancel_tx,
+        });
+    }
+    let _cancel_slot_guard = LaunchCancelGuard {
+        slot: Arc::clone(&state.launch_cancel),
+        generation: my_gen,
+    };
+
+    let check_cancelled = |rx: &watch::Receiver<bool>| -> bool {
+        *rx.borrow() || state.current_generation.load(Ordering::SeqCst) != my_gen
+    };
+
+    // 1. Deterministically stop any lingering previous active session
+    state.stop_active_session_only().await;
+    if check_cancelled(&cancel_rx) {
+        return Err("远控连接已取消".to_string());
+    }
+
+    // 2. Ensure Moonlight Portable 6.2.0 runtime is installed and verified
+    let runtime_paths = runtime::ensure_runtime(
+        app,
+        &state.ensure_lock,
+        spec.mirror_prefix.as_deref(),
+        Some(cancel_rx.clone()),
+    )
+    .await?;
+    if check_cancelled(&cancel_rx) {
+        return Err("远控连接已取消".to_string());
+    }
+
+    let http_port = if spec.http_port == 0 {
+        DEFAULT_APOLLO_HTTP_PORT
+    } else {
+        spec.http_port
+    };
+    let https_port = if spec.https_port == 0 {
+        DEFAULT_APOLLO_HTTPS_PORT
+    } else {
+        spec.https_port
+    };
+
+    // 3. Transport resolution (lan / relay_443 / auto with concurrent 450ms multi-LAN TCP probe)
+    let requested = spec.transport.trim().to_ascii_lowercase();
+    let lan_candidates = collect_lan_probe_candidates(&spec);
+    let has_relay = !spec.relay_host.trim().is_empty() && !spec.ticket.trim().is_empty();
+
+    let (use_relay, chosen_lan_host) = match requested.as_str() {
+        "lan" => {
+            if lan_candidates.is_empty() {
+                return Err("局域网直连模式缺少主机地址（host_address / lan_hosts）".to_string());
+            }
+            let selected = if lan_candidates.len() == 1 {
+                lan_candidates[0].clone()
+            } else {
+                probe_first_reachable_lan_host(
+                    &lan_candidates,
+                    http_port,
+                    LAN_PROBE_TIMEOUT,
+                    &mut cancel_rx,
+                )
+                .await?
+                .unwrap_or_else(|| lan_candidates[0].clone())
+            };
+            (false, Some(selected))
+        }
+        "relay_443" => {
+            if !has_relay {
+                return Err("443 中继模式缺少中继服务器或会话票据".to_string());
+            }
+            (true, None)
+        }
+        _ => {
+            // auto (or p2p fallback): concurrently probe all deduplicated LAN candidates (never relay_host)
+            let probed = probe_first_reachable_lan_host(
+                &lan_candidates,
+                http_port,
+                LAN_PROBE_TIMEOUT,
+                &mut cancel_rx,
+            )
+            .await?;
+            if let Some(lan_ip) = probed {
+                (false, Some(lan_ip))
+            } else if has_relay {
+                (true, None)
+            } else if let Some(fallback_lan) = lan_candidates.first().cloned() {
+                (false, Some(fallback_lan))
+            } else {
+                return Err("局域网目标不可达且缺少 443 中继连接参数".to_string());
+            }
+        }
+    };
+
+    if check_cancelled(&cancel_rx) {
+        return Err("远控连接已取消".to_string());
+    }
+
+    let mut tunnel_guard = TunnelRollbackGuard(None);
+    let (raw_target_host, effective_transport, relay_cap_kbps) = if use_relay {
+        emit_desktop_remote_event(
+            app,
+            DesktopRemoteEvent {
+                phase: "tunnel_connecting".to_string(),
+                percent: None,
+                message: Some("正在建立双云 443 TLS 1.3 加密远控隧道...".to_string()),
+                device_id: Some(spec.device_id.clone()),
+                session_id: Some(spec.session_id.clone()),
+                transport: Some("relay_443".to_string()),
+                exit_code: None,
+            },
+        );
+
+        let relay_cfg = RelayTunnelConfig {
+            relay_host: spec.relay_host.clone(),
+            relay_port: if spec.relay_port == 0 {
+                443
+            } else {
+                spec.relay_port
+            },
+            relay_sni: spec.relay_sni.clone(),
+            relay_cert_sha256: spec.relay_cert_sha256.clone(),
+            ticket: spec.ticket.clone(),
+            http_port,
+            https_port,
+        };
+        let tunnel = match RelayTunnelHandle::start(relay_cfg, cancel_rx.clone()).await {
+            Ok(t) => Arc::new(t),
+            Err(err) => {
+                if !check_cancelled(&cancel_rx) {
+                    emit_desktop_remote_event(
+                        app,
+                        DesktopRemoteEvent {
+                            phase: "error".to_string(),
+                            percent: None,
+                            message: Some(err.clone()),
+                            device_id: Some(spec.device_id.clone()),
+                            session_id: Some(spec.session_id.clone()),
+                            transport: Some("relay_443".to_string()),
+                            exit_code: None,
+                        },
+                    );
+                }
+                return Err(err);
+            }
+        };
+        let bind_ip = tunnel.bind_ip().to_string();
+        let cap_kbps = tunnel.cap_kbps();
+        tunnel_guard.0 = Some(tunnel);
+        (bind_ip, "relay_443".to_string(), Some(cap_kbps))
+    } else {
+        (
+            chosen_lan_host.unwrap_or_else(|| spec.host_address.trim().to_string()),
+            "lan".to_string(),
+            None,
+        )
+    };
+
+    if check_cancelled(&cancel_rx) {
+        return Err("远控连接已取消".to_string());
+    }
+
+    let moonlight_target = format_moonlight_target(&raw_target_host, http_port);
+
+    // 4. Zero-PIN auto-pairing check via `Moonlight.exe list`
+    let mut apps = match run_moonlight_list(
+        &runtime_paths.exe_path,
+        &runtime_paths.install_dir,
+        &moonlight_target,
+        cancel_rx.clone(),
+    )
+    .await
+    {
+        Ok(list) if !list.is_empty() => list,
+        Err(MoonlightListError::Cancelled) => {
+            return Err("远控连接已取消".to_string());
+        }
+        Err(MoonlightListError::Fatal(err)) => {
+            if !check_cancelled(&cancel_rx) {
+                emit_desktop_remote_event(
+                    app,
+                    DesktopRemoteEvent {
+                        phase: "error".to_string(),
+                        percent: None,
+                        message: Some(err.clone()),
+                        device_id: Some(spec.device_id.clone()),
+                        session_id: Some(spec.session_id.clone()),
+                        transport: Some(effective_transport.clone()),
+                        exit_code: None,
+                    },
+                );
+            }
+            return Err(err);
+        }
+        Ok(_) | Err(MoonlightListError::NotPaired(_)) => {
+            emit_desktop_remote_event(
+                app,
+                DesktopRemoteEvent {
+                    phase: "pairing".to_string(),
+                    percent: None,
+                    message: Some("首次连接该主机，正在自动完成安全免 PIN 配对...".to_string()),
+                    device_id: Some(spec.device_id.clone()),
+                    session_id: Some(spec.session_id.clone()),
+                    transport: Some(effective_transport.clone()),
+                    exit_code: None,
+                },
+            );
+
+            let paired_apps = match execute_auto_pair_flow(
+                &runtime_paths.exe_path,
+                &runtime_paths.install_dir,
+                &moonlight_target,
+                &spec,
+                cancel_rx.clone(),
+            )
+            .await
+            {
+                Ok(list) => list,
+                Err(AutoPairError::Cancelled) => {
+                    return Err("远控配对已取消".to_string());
+                }
+                Err(AutoPairError::Failed(err)) => {
+                    if !check_cancelled(&cancel_rx) {
+                        emit_desktop_remote_event(
+                            app,
+                            DesktopRemoteEvent {
+                                phase: "error".to_string(),
+                                percent: None,
+                                message: Some(err.clone()),
+                                device_id: Some(spec.device_id.clone()),
+                                session_id: Some(spec.session_id.clone()),
+                                transport: Some(effective_transport.clone()),
+                                exit_code: None,
+                            },
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+
+            if !paired_apps.is_empty() {
+                paired_apps
+            } else {
+                // Re-run list after pairing to confirm available apps (e.g. Virtual Display)
+                run_moonlight_list(
+                    &runtime_paths.exe_path,
+                    &runtime_paths.install_dir,
+                    &moonlight_target,
+                    cancel_rx.clone(),
+                )
+                .await
+                .unwrap_or_default()
+            }
+        }
+    };
+
+    if check_cancelled(&cancel_rx) {
+        return Err("远控连接已取消".to_string());
+    }
+
+    if apps.is_empty() {
+        apps.push("Desktop".to_string());
+    }
+    let app_name = select_moonlight_app_name(&apps, &spec.display_mode);
+
+    // 5. Launch visible Moonlight streaming window (NEVER pass CREATE_NO_WINDOW to stream!)
+    emit_desktop_remote_event(
+        app,
+        DesktopRemoteEvent {
+            phase: "launching".to_string(),
+            percent: None,
+            message: Some(format!("正在启动远控桌面窗口（{app_name}）...")),
+            device_id: Some(spec.device_id.clone()),
+            session_id: Some(spec.session_id.clone()),
+            transport: Some(effective_transport.clone()),
+            exit_code: None,
+        },
+    );
+
+    let stream_args =
+        build_moonlight_stream_args(&moonlight_target, &app_name, &spec, relay_cap_kbps);
+    let mut stream_cmd = tokio::process::Command::new(&runtime_paths.exe_path);
+    stream_cmd
+        .args(&stream_args)
+        .current_dir(&runtime_paths.install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = match stream_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let err = format!("启动 Moonlight 串流进程失败：{e}");
+            if !check_cancelled(&cancel_rx) {
+                emit_desktop_remote_event(
+                    app,
+                    DesktopRemoteEvent {
+                        phase: "error".to_string(),
+                        percent: None,
+                        message: Some(err.clone()),
+                        device_id: Some(spec.device_id.clone()),
+                        session_id: Some(spec.session_id.clone()),
+                        transport: Some(effective_transport.clone()),
+                        exit_code: None,
+                    },
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    if check_cancelled(&cancel_rx) {
+        kill_and_reap_child(&mut child).await;
+        return Err("远控连接已取消".to_string());
+    }
+
+    let child_pid = child.id();
+    let active_tunnel = tunnel_guard.take();
+    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+
+    {
+        let mut guard = state
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(ActiveRemoteSession {
+            generation: my_gen,
+            session_id: spec.session_id.clone(),
+            device_id: spec.device_id.clone(),
+            device_name: spec.device_name.clone(),
+            transport: effective_transport.clone(),
+            child_pid,
+            kill_tx: Some(kill_tx),
+            done_rx: Some(done_rx),
+            tunnel: active_tunnel.clone(),
+        });
+    }
+
+    emit_desktop_remote_event(
+        app,
+        DesktopRemoteEvent {
+            phase: "connected".to_string(),
+            percent: Some(100),
+            message: Some(format!("已连接 {} 远控桌面", spec.device_name)),
+            device_id: Some(spec.device_id.clone()),
+            session_id: Some(spec.session_id.clone()),
+            transport: Some(effective_transport.clone()),
+            exit_code: None,
+        },
+    );
+
+    // 6. Spawn background exit watcher: tears down tunnel, clears state, emits exited event
+    // ONLY when this session's generation is still the active generation.
+    let watch_app = app.clone();
+    let watch_active = Arc::clone(&state.active);
+    let watch_current_gen = Arc::clone(&state.current_generation);
+    let watch_device_id = spec.device_id.clone();
+    let watch_session_id = spec.session_id.clone();
+    let watch_transport = effective_transport.clone();
+
+    tokio::spawn(async move {
+        let exit_code: Option<i32> = tokio::select! {
+            wait_res = child.wait() => {
+                wait_res.ok().and_then(|s| s.code())
+            }
+            _ = kill_rx => {
+                let _ = child.kill().await;
+                child.wait().await.ok().and_then(|s| s.code())
+            }
+        };
+
+        if let Some(tunnel) = active_tunnel {
+            tunnel.shutdown();
+        }
+
+        let was_current_active = {
+            let mut guard = watch_active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matched = guard
+                .as_ref()
+                .is_some_and(|sess| sess.generation == my_gen);
+            if matched {
+                let _ = guard.take();
+            }
+            matched
+        };
+
+        let _ = done_tx.send(());
+
+        if was_current_active && watch_current_gen.load(Ordering::SeqCst) == my_gen {
+            emit_desktop_remote_event(
+                &watch_app,
+                DesktopRemoteEvent {
+                    phase: "exited".to_string(),
+                    percent: None,
+                    message: Some("远控桌面会话已结束".to_string()),
+                    device_id: Some(watch_device_id),
+                    session_id: Some(watch_session_id),
+                    transport: Some(watch_transport),
+                    exit_code,
+                },
+            );
+        }
+    });
+
+    Ok(state.runtime_status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> DesktopRemoteLaunchSpec {
+        DesktopRemoteLaunchSpec {
+            device_id: "dev-win-01".to_string(),
+            device_name: "Studio PC".to_string(),
+            host_address: "198.51.100.12".to_string(),
+            lan_hosts: vec!["198.51.100.12".to_string(), "198.51.100.13".to_string()],
+            https_port: 47984,
+            http_port: 47989,
+            session_id: "sess-1".to_string(),
+            ticket: "tok-1".to_string(),
+            transport: "auto".to_string(),
+            display_mode: "primary".to_string(),
+            window_mode: "borderless".to_string(),
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 35_000,
+            prefer_hevc: true,
+            audio_enabled: true,
+            view_only: false,
+            relay_host: "relay.example.com".to_string(),
+            relay_port: 443,
+            relay_sni: "catremote-v1.internal".to_string(),
+            relay_cert_sha256: "a".repeat(64),
+            relay_node_id: "node-a".to_string(),
+            gateway_base_url: "https://gateway.example.com".to_string(),
+            gateway_token: "test_token_short".to_string(),
+            mirror_prefix: None,
+        }
+    }
+
+    #[test]
+    fn four_digit_pin_format_and_entropy() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let pin = generate_four_digit_pin();
+            assert_eq!(pin.len(), 4);
+            assert!(pin.bytes().all(|b| b.is_ascii_digit()));
+            seen.insert(pin);
+        }
+        assert!(seen.len() > 1, "PIN generator must not return a constant");
+    }
+
+    #[test]
+    fn moonlight_cli_stream_args_match_spec_and_clamp_relay_bitrate() {
+        let spec = sample_spec();
+        let args = build_moonlight_stream_args("198.51.100.12", "Desktop", &spec, None);
+        assert_eq!(args[0], "stream");
+        assert_eq!(args[1], "198.51.100.12");
+        assert_eq!(args[2], "Desktop");
+        assert!(args.windows(2).any(|w| w == ["--resolution", "2560x1440"]));
+        assert!(args.windows(2).any(|w| w == ["--fps", "120"]));
+        assert!(args.windows(2).any(|w| w == ["--bitrate", "35000"]));
+        assert!(args.windows(2).any(|w| w == ["--display-mode", "borderless"]));
+        assert!(args.windows(2).any(|w| w == ["--video-decoder", "hardware"]));
+        assert!(args.windows(2).any(|w| w == ["--video-codec", "HEVC"]));
+        assert!(args.iter().any(|a| a == "--absolute-mouse"));
+        assert!(args.windows(2).any(|w| w == ["--capture-system-keys", "fullscreen"]));
+        assert!(args.iter().any(|a| a == "--quit-after"));
+        assert!(args.iter().any(|a| a == "--no-audio-on-host"));
+        assert!(args.iter().any(|a| a == "--keep-awake"));
+        assert!(!args.iter().any(|a| a == "--mute-on-focus-loss"));
+
+        // Relay 443 clamping: high relay cap clamps to 20_000, lower cap respects cap, zero cap defaults to 18_000
+        let relay_high_cap = build_moonlight_stream_args("127.0.0.2", "Desktop", &spec, Some(45_000));
+        assert!(relay_high_cap.windows(2).any(|w| w == ["--bitrate", "20000"]));
+
+        let relay_low_cap = build_moonlight_stream_args("127.0.0.2", "Desktop", &spec, Some(12_000));
+        assert!(relay_low_cap.windows(2).any(|w| w == ["--bitrate", "12000"]));
+
+        let relay_zero_cap = build_moonlight_stream_args("127.0.0.2", "Desktop", &spec, Some(0));
+        assert!(relay_zero_cap.windows(2).any(|w| w == ["--bitrate", "18000"]));
+
+        assert_eq!(resolve_effective_bitrate_kbps(10_000, Some(0)), 10_000);
+        assert_eq!(resolve_effective_bitrate_kbps(35_000, None), 35_000);
+
+        // Zero resolution omits --resolution; audio_enabled=false adds --mute-on-focus-loss; H.264 codec
+        let mut muted_spec = sample_spec();
+        muted_spec.width = 0;
+        muted_spec.height = 0;
+        muted_spec.prefer_hevc = false;
+        muted_spec.audio_enabled = false;
+        muted_spec.window_mode = "unknown_mode".to_string();
+        let args2 =
+            build_moonlight_stream_args("198.51.100.12", "Virtual Display", &muted_spec, None);
+        assert!(!args2.iter().any(|a| a == "--resolution"));
+        assert!(args2.windows(2).any(|w| w == ["--video-codec", "H.264"]));
+        assert!(args2.windows(2).any(|w| w == ["--display-mode", "windowed"]));
+        assert!(args2.iter().any(|a| a == "--mute-on-focus-loss"));
+    }
+
+    #[test]
+    fn lan_probe_candidates_dedup_and_exclude_relay_host() {
+        let mut spec = sample_spec();
+        spec.lan_hosts = vec![
+            " 198.51.100.12 ".to_string(),
+            "relay.example.com".to_string(),
+            "198.51.100.13".to_string(),
+            "198.51.100.12".to_string(),
+        ];
+        spec.host_address = "RELAY.EXAMPLE.COM".to_string();
+        assert_eq!(
+            collect_lan_probe_candidates(&spec),
+            vec!["198.51.100.12", "198.51.100.13"]
+        );
+    }
+
+    #[test]
+    fn gateway_base_url_blocks_public_http_userinfo_and_link_local() {
+        let lan_a = Ipv4Addr::new(10, 0, 0, 8);
+        let lan_b = Ipv4Addr::new(172, 16, 5, 2);
+        let lan_c = Ipv4Addr::new(192, 168, 1, 25);
+        let cgnat = Ipv4Addr::new(100, 64, 1, 10);
+        let link_local = Ipv4Addr::new(169, 254, 169, 254);
+
+        // Allowed HTTPS and local/private HTTP
+        assert_eq!(
+            validate_gateway_base_url("https://gw.example.com/").unwrap(),
+            "https://gw.example.com"
+        );
+        assert!(validate_gateway_base_url("http://localhost:19800").is_ok());
+        assert!(validate_gateway_base_url("http://127.0.0.1:19800").is_ok());
+        assert!(validate_gateway_base_url("http://[::1]:19800").is_ok());
+        assert!(validate_gateway_base_url(&format!("http://{lan_a}:19800")).is_ok());
+        assert!(validate_gateway_base_url(&format!("http://{lan_b}:19800")).is_ok());
+        assert!(validate_gateway_base_url(&format!("http://{lan_c}:19800")).is_ok());
+        assert!(validate_gateway_base_url(&format!("http://{cgnat}:19800")).is_ok());
+
+        // Rejected public HTTP, userinfo '@', query/fragment, and 169.254/16 link-local
+        assert!(validate_gateway_base_url("http://gw.example.com").is_err());
+        assert!(validate_gateway_base_url("http://198.51.100.20:19800").is_err());
+        assert!(validate_gateway_base_url("http://127.0.0.1@evil.example.com").is_err());
+        assert!(validate_gateway_base_url("https://user:pass@gw.example.com").is_err());
+        assert!(validate_gateway_base_url("https://gw.example.com?x=1").is_err());
+        assert!(validate_gateway_base_url("https://gw.example.com#frag").is_err());
+        assert!(validate_gateway_base_url(&format!("http://{link_local}")).is_err());
+        assert!(validate_gateway_base_url(&format!("https://{link_local}")).is_err());
+        assert!(validate_gateway_base_url("http://[fe80::1]:19800").is_err());
+        assert!(validate_gateway_base_url("https://[fe80::1]").is_err());
+        assert!(validate_gateway_base_url("ftp://gw.example.com").is_err());
+    }
+
+    #[test]
+    fn gateway_pair_and_prepare_fallback_json_contracts() {
+        // /api/v1/remote/pair responses
+        assert!(parse_gateway_pair_confirmed(
+            r#"{"ok":true,"data":{"paired":true}}"#
+        ));
+        assert!(parse_gateway_pair_confirmed(
+            r#"{"ok":true,"data":{"auto_paired":true}}"#
+        ));
+        assert!(parse_gateway_pair_confirmed(r#"{"paired":true}"#));
+        assert!(parse_gateway_pair_confirmed(r#"{"auto_paired":true}"#));
+        assert!(!parse_gateway_pair_confirmed(
+            r#"{"ok":true,"data":{"paired":false,"auto_paired":false}}"#
+        ));
+        assert!(!parse_gateway_pair_confirmed(r#"{"ok":true}"#));
+        assert!(!parse_gateway_pair_confirmed(
+            r#"{"ok":false,"data":{"paired":true}}"#
+        ));
+        assert!(!parse_gateway_pair_confirmed("not-json"));
+
+        // 404 fallback /api/v1/remote/session/prepare responses
+        assert_eq!(
+            parse_prepare_fallback_result(
+                r#"{"ok":true,"data":{"session_id":"temp-9","pairing":{"paired":true}}}"#
+            ),
+            (Some("temp-9".to_string()), true)
+        );
+        assert_eq!(
+            parse_prepare_fallback_result(
+                r#"{"ok":true,"data":{"session_id":"temp-10","pairing":{"auto_paired":true}}}"#
+            ),
+            (Some("temp-10".to_string()), true)
+        );
+        assert_eq!(
+            parse_prepare_fallback_result(
+                r#"{"ok":true,"session_id":"temp-11","pairing":{"paired":false}}"#
+            ),
+            (Some("temp-11".to_string()), false)
+        );
+        // Empty or missing session_id yields None so caller never sends an unscoped /stop
+        assert_eq!(
+            parse_prepare_fallback_result(
+                r#"{"ok":true,"data":{"session_id":"  ","pairing":{"paired":true}}}"#
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            parse_prepare_fallback_result(r#"{"ok":true,"data":{}}"#),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn moonlight_list_failure_classification_distinguishes_not_paired_from_fatal() {
+        assert!(matches!(
+            classify_moonlight_list_failure("", "Host 127.0.0.2 has not been paired", Some(1)),
+            MoonlightListError::NotPaired(_)
+        ));
+        assert!(matches!(
+            classify_moonlight_list_failure("Computer is not paired with this client", "", Some(1)),
+            MoonlightListError::NotPaired(_)
+        ));
+        assert!(matches!(
+            classify_moonlight_list_failure("", "Failed to connect to host: Connection refused", Some(1)),
+            MoonlightListError::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_moonlight_list_failure("", "Operation timed out", Some(1)),
+            MoonlightListError::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn app_selection_and_target_host_formatting() {
+        let apps = parse_moonlight_list_output("Desktop\r\n  Virtual Display \nSteam\n");
+        assert_eq!(apps, vec!["Desktop", "Virtual Display", "Steam"]);
+
+        assert_eq!(select_moonlight_app_name(&apps, "primary"), "Desktop");
+        assert_eq!(
+            select_moonlight_app_name(&apps, "virtual_20_9"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&apps, "virtual_custom"),
+            "Virtual Display"
+        );
+        assert_eq!(
+            select_moonlight_app_name(&["Desktop".to_string()], "virtual_20_9"),
+            "Desktop"
+        );
+
+        assert_eq!(format_moonlight_target("127.0.0.2", 47989), "127.0.0.2");
+        assert_eq!(
+            format_moonlight_target("127.0.0.2", 48989),
+            "127.0.0.2:48989"
+        );
+        assert_eq!(format_moonlight_target("::1", 48989), "[::1]:48989");
+    }
+}

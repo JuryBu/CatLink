@@ -34,6 +34,7 @@ import {
   formatMachineName,
   formatRelativeTimeShort,
   getFriendlyDisplayTitle,
+  isOwnerMessage,
   parseEntityCoordinates,
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
@@ -47,6 +48,7 @@ export interface MentionContextPickerProps {
   query: string;
   isBoard: boolean;
   activeEntityId?: string | null;
+  ownerPeerId?: string;
   boardMembers?: BoardMemberInfo[];
   loadingBoardMembers?: boolean;
   allEntities?: DirectoryEntity[];
@@ -95,6 +97,7 @@ export function MentionContextPicker({
   query,
   isBoard,
   activeEntityId = null,
+  ownerPeerId,
   boardMembers = [],
   loadingBoardMembers = false,
   allEntities = [],
@@ -1160,16 +1163,13 @@ export function MentionContextPicker({
                                       const picked = selectedConvMsgIds.includes(m.msg_id);
                                       const disabled =
                                         !picked && selectedConvMsgIds.length >= MAX_PICKED_MESSAGES;
-                                      const who =
-                                        m.origin_kind === "human_owner" ||
-                                        (m.sender_display?.title || "").includes("catlink_bridge") ||
-                                        m.from_peer.includes("catlink_bridge")
-                                          ? "主人"
-                                          : resolveSafeMessageSenderTitle(
-                                              m,
-                                              friendlyTitle,
-                                              ent.conversation_id
-                                            );
+                                      const who = isOwnerMessage(m, ownerPeerId)
+                                        ? "主人"
+                                        : resolveSafeMessageSenderTitle(
+                                            m,
+                                            friendlyTitle,
+                                            ent.conversation_id
+                                          );
                                       const snippet =
                                         (m.body || "").replace(/\s+/g, " ").trim() || "[附件消息]";
                                       return (

@@ -17,7 +17,9 @@ import {
   Loader2,
   Mic,
   Paperclip,
+  Pencil,
   Plus,
+  Quote,
   Send,
   SlidersHorizontal,
   Smile,
@@ -36,6 +38,7 @@ import type {
   DirectoryEntity,
   EntityPresenceState,
   NotifyMode,
+  QuoteExcerptItem,
   SafeAttachmentMeta,
   TransferItem,
   UiPersonalization,
@@ -56,18 +59,26 @@ import {
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
-  isGenericOrRawTitle,
+  isOwnerMessage,
+  resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
 import {
   stripAuthTokenFromUrl,
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
 import {
+  MAX_CUSTOM_STICKERS,
   compressStickerFileToDataUrl,
   sanitizeRasterImageDataUrl,
 } from "../utils/storageBudget";
 import { updateDraftMapEntry } from "../utils/drafts";
 import { deriveTrailingDoneBanner } from "../utils/presence";
+import {
+  DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
+  addQuoteExcerptItem,
+  formatQuoteExcerptPreview,
+  formatQuoteExcerptsPrefix,
+} from "../utils/quoteExcerpt";
 import { formatBytes } from "../utils/themeSchedule";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { FileActionSheet } from "./FileActionSheet";
@@ -75,6 +86,12 @@ import { FileAttachmentModal } from "./FileAttachmentModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
 import { MentionContextPicker } from "./MentionContextPicker";
 import { MessageBubble } from "./MessageBubble";
+import {
+  SelectionQuoteBar,
+  resolveCurrentQuoteSelection,
+  type SelectionQuoteCandidate,
+} from "./SelectionQuoteBar";
+import { StickerSaveModal } from "./StickerSaveModal";
 
 export interface ChatViewProps {
   entity: DirectoryEntity | null;
@@ -109,6 +126,7 @@ export interface ChatViewProps {
   replyTargetByEntity?: Record<string, CleanMessageView>;
   mentionsByEntity?: Record<string, SelectedMention[]>;
   contextRefsByEntity?: Record<string, ContextReference[]>;
+  quoteExcerptsByEntity?: Record<string, QuoteExcerptItem[]>;
   onQueueUploadFiles?: (
     entityId: string,
     files: File[],
@@ -127,6 +145,10 @@ export interface ChatViewProps {
   onUpdateContextRefs?: (
     entityId: string,
     updater: (prev: ContextReference[]) => ContextReference[]
+  ) => void;
+  onUpdateQuoteExcerpts?: (
+    entityId: string,
+    updater: (prev: QuoteExcerptItem[]) => QuoteExcerptItem[]
   ) => void;
   presence: EntityPresenceState | null;
   customStickers: CustomSticker[];
@@ -151,6 +173,7 @@ export interface ChatViewProps {
   onChangeNotifyMode: (entityId: string, mode: NotifyMode) => void;
   onAddCustomSticker: (sticker: CustomSticker) => void;
   onRemoveCustomSticker: (stickerId: string) => void;
+  onRenameCustomSticker?: (stickerId: string, newLabel: string) => void;
   onBackMobile: () => void;
   onToggleRightDrawer: () => void;
   onLoadMore: () => void;
@@ -477,12 +500,14 @@ export function ChatView({
   replyTargetByEntity: controlledReplyTargetByEntity,
   mentionsByEntity: controlledMentionsByEntity,
   contextRefsByEntity: controlledContextRefsByEntity,
+  quoteExcerptsByEntity: controlledQuoteExcerptsByEntity,
   onQueueUploadFiles,
   onRemovePendingUpload,
   onConsumePendingUploads,
   onSetReplyTarget,
   onUpdateMentions,
   onUpdateContextRefs,
+  onUpdateQuoteExcerpts,
   presence,
   customStickers,
   loadingMore,
@@ -506,6 +531,7 @@ export function ChatView({
   onChangeNotifyMode,
   onAddCustomSticker,
   onRemoveCustomSticker,
+  onRenameCustomSticker,
   onBackMobile,
   onToggleRightDrawer,
   onLoadMore,
@@ -526,6 +552,7 @@ export function ChatView({
   const [localReplyTargetByEntity, setLocalReplyTargetByEntity] = useState<Record<string, CleanMessageView>>({});
   const [localMentionsByEntity, setLocalMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
   const [localContextRefsByEntity, setLocalContextRefsByEntity] = useState<Record<string, ContextReference[]>>({});
+  const [localQuoteExcerptsByEntity, setLocalQuoteExcerptsByEntity] = useState<Record<string, QuoteExcerptItem[]>>({});
 
   const isUploadsControlled = controlledUploadsByEntity !== undefined;
   const uploadsByEntity = controlledUploadsByEntity ?? localUploadsByEntity;
@@ -533,6 +560,7 @@ export function ChatView({
   const replyTargetByEntity = controlledReplyTargetByEntity ?? localReplyTargetByEntity;
   const mentionsByEntity = controlledMentionsByEntity ?? localMentionsByEntity;
   const contextRefsByEntity = controlledContextRefsByEntity ?? localContextRefsByEntity;
+  const quoteExcerptsByEntity = controlledQuoteExcerptsByEntity ?? localQuoteExcerptsByEntity;
 
   const draft = activeEntityId ? draftByEntity[activeEntityId] || "" : "";
   const uploads = activeEntityId ? uploadsByEntity[activeEntityId] || [] : [];
@@ -540,6 +568,7 @@ export function ChatView({
   const replyTarget = activeEntityId ? replyTargetByEntity[activeEntityId] || null : null;
   const activeMentions = activeEntityId ? mentionsByEntity[activeEntityId] || [] : [];
   const activeContextRefs = activeEntityId ? contextRefsByEntity[activeEntityId] || [] : [];
+  const activeQuoteExcerpts = activeEntityId ? quoteExcerptsByEntity[activeEntityId] || [] : [];
 
   // Mention / context picker state
   const [mentionTrigger, setMentionTrigger] = useState<ActiveMentionTrigger | null>(null);
@@ -583,6 +612,19 @@ export function ChatView({
   const [stickerTab, setStickerTab] = useState<"emoji" | "stickers">("emoji");
   const [draftSticker, setDraftSticker] = useState<DraftStickerState | null>(null);
   const [compressingSticker, setCompressingSticker] = useState(false);
+  const [stickerSaveModalState, setStickerSaveModalState] = useState<
+    | { mode: "add"; sourceUrl: string; rawUrl?: string; defaultLabel?: string }
+    | { mode: "rename"; sticker: CustomSticker }
+    | null
+  >(null);
+  const [isMobileSelectionMode, setIsMobileSelectionMode] = useState<boolean>(() => {
+    if (typeof window === "undefined") return detectPlatform() === "android";
+    return (
+      detectPlatform() === "android" ||
+      window.innerWidth < 768 ||
+      Boolean(window.matchMedia?.("(pointer: coarse)")?.matches)
+    );
+  });
 
   // Voice recording & per-entity async send state
   const [recording, setRecording] = useState(false);
@@ -643,6 +685,8 @@ export function ChatView({
   mentionsByEntityRef.current = mentionsByEntity;
   const contextRefsByEntityRef = useRef<Record<string, ContextReference[]>>(contextRefsByEntity);
   contextRefsByEntityRef.current = contextRefsByEntity;
+  const quoteExcerptsByEntityRef = useRef<Record<string, QuoteExcerptItem[]>>(quoteExcerptsByEntity);
+  quoteExcerptsByEntityRef.current = quoteExcerptsByEntity;
 
   const prevScrollAnchorRef = useRef<{
     entityId: string | null;
@@ -801,6 +845,29 @@ export function ChatView({
     [onUpdateContextRefs]
   );
 
+  const updateQuoteExcerptsForEntity = useCallback(
+    (targetId: string, updater: (prev: QuoteExcerptItem[]) => QuoteExcerptItem[]) => {
+      if (!targetId) return;
+      if (onUpdateQuoteExcerpts) {
+        onUpdateQuoteExcerpts(targetId, updater);
+        return;
+      }
+      setLocalQuoteExcerptsByEntity((prev) => {
+        const cur = prev[targetId] || [];
+        const nextList = updater(cur);
+        if (nextList === cur) return prev;
+        if (nextList.length === 0) {
+          if (!(targetId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetId];
+          return copy;
+        }
+        return { ...prev, [targetId]: nextList };
+      });
+    },
+    []
+  );
+
   const setEntityErrorTip = useCallback(
     (targetEid: string | null | undefined, msg: string | null) => {
       const eid = targetEid || activeEntityIdRef.current;
@@ -852,6 +919,7 @@ export function ChatView({
   // Dismiss popovers on outside pointer down or Esc
   useEffect(() => {
     if (!notifyMenuOpen && !stickerPanelOpen && !composerMoreOpen) return;
+    if (stickerSaveModalState) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (notifyMenuOpen && notifyMenuRef.current && target && !notifyMenuRef.current.contains(target)) {
@@ -890,7 +958,7 @@ export function ChatView({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [notifyMenuOpen, stickerPanelOpen, composerMoreOpen]);
+  }, [notifyMenuOpen, stickerPanelOpen, composerMoreOpen, stickerSaveModalState]);
 
   const stopRecordingResources = useCallback(() => {
     if (recordTimerRef.current !== null) {
@@ -1096,6 +1164,7 @@ export function ChatView({
     setPreviewFile(null);
     setLightboxState(null);
     setDraftSticker(null);
+    setStickerSaveModalState(null);
     setMentionTrigger(null);
     dismissedTriggerKeyRef.current = null;
     isComposingRef.current = false;
@@ -1113,6 +1182,7 @@ export function ChatView({
       setStickerPanelOpen(false);
       setComposerMoreOpen(false);
       setPendingAvatarCrop(null);
+      setStickerSaveModalState(null);
     }
   }, [isActiveChatVisible]);
 
@@ -1446,11 +1516,13 @@ export function ChatView({
     const submittedUploads = [...(uploadsByEntityRef.current[targetEntityId] || [])];
     const submittedMentions = [...(mentionsByEntityRef.current[targetEntityId] || [])];
     const submittedContextRefs = [...(contextRefsByEntityRef.current[targetEntityId] || [])];
+    const submittedQuoteExcerpts = [...(quoteExcerptsByEntityRef.current[targetEntityId] || [])];
     if (
       !text &&
       submittedUploads.length === 0 &&
       submittedContextRefs.length === 0 &&
-      submittedMentions.length === 0
+      submittedMentions.length === 0 &&
+      submittedQuoteExcerpts.length === 0
     ) {
       return;
     }
@@ -1461,11 +1533,38 @@ export function ChatView({
     );
     const submittedReplyTarget = replyTargetByEntityRef.current[targetEntityId] ?? null;
     const submittedReplyId = submittedReplyTarget?.msg_id ?? null;
+    const effectiveReplyId = submittedReplyId ?? submittedQuoteExcerpts[0]?.msg_id ?? null;
     const submittedUploadIds = new Set(submittedUploads.map((u) => u.id));
     const submittedMentionAliases = new Set(submittedMentions.map((m) => m.alias));
     const submittedRefIds = new Set(submittedContextRefs.map((r, i) => r.id || String(i)));
+    const submittedQuoteExcerptIds = new Set(submittedQuoteExcerpts.map((q) => q.id));
     const fileIds = submittedUploads.map((u) => u.file_id).filter(Boolean);
     const mentionAliases = submittedMentions.map((m) => m.alias);
+
+    const quotePrefix = formatQuoteExcerptsPrefix(submittedQuoteExcerpts);
+    // When both a full-message replyTarget and partial excerpts from another message are attached,
+    // prepend the full-message summary explicitly because backend skips auto-prepending when body starts with "> ".
+    let fullReplyPrefix = "";
+    if (
+      submittedReplyTarget &&
+      submittedQuoteExcerpts.length > 0 &&
+      !submittedQuoteExcerpts.some((q) => q.msg_id === submittedReplyTarget.msg_id)
+    ) {
+      const replySender = isOwnerMessage(submittedReplyTarget, ownerPeerId)
+        ? ownerDisplayName
+        : resolveSafeMessageSenderTitle(submittedReplyTarget, resolvedTitle, entity.conversation_id);
+      const replySnippet = (submittedReplyTarget.body || "[附件]")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 140);
+      fullReplyPrefix = `> 回复 ${replySender}：${replySnippet}`;
+    }
+    const combinedPrefix = [fullReplyPrefix, quotePrefix].filter(Boolean).join("\n");
+    const finalBody = combinedPrefix
+      ? text
+        ? `${combinedPrefix}\n\n${text}`
+        : combinedPrefix
+      : text;
 
     const payloadMeta: Record<string, unknown> = {};
     if (submittedContextRefs.length > 0) {
@@ -1473,6 +1572,9 @@ export function ChatView({
     }
     if (mentionAliases.length > 0) {
       payloadMeta.mentions = mentionAliases;
+    }
+    if (submittedQuoteExcerpts.length > 0) {
+      payloadMeta.quote_excerpts = submittedQuoteExcerpts;
     }
 
     setEntityErrorTip(targetEntityId, null);
@@ -1482,8 +1584,8 @@ export function ChatView({
     try {
       await onSendMessage({
         target_entity_id: targetEntityId,
-        body: text,
-        in_reply_to: submittedReplyId,
+        body: finalBody,
+        in_reply_to: effectiveReplyId,
         reply_target: submittedReplyTarget,
         file_ids: fileIds,
         bundle_ref: null,
@@ -1498,6 +1600,11 @@ export function ChatView({
       if (submittedReplyId) {
         setReplyTargetForEntity(targetEntityId, (prev) =>
           prev && prev.msg_id === submittedReplyId ? null : prev
+        );
+      }
+      if (submittedQuoteExcerptIds.size > 0) {
+        updateQuoteExcerptsForEntity(targetEntityId, (list) =>
+          list.filter((q) => !submittedQuoteExcerptIds.has(q.id))
         );
       }
       if (submittedMentionAliases.size > 0) {
@@ -1575,8 +1682,11 @@ export function ChatView({
     setCompressingSticker(true);
     setEntityErrorTip(targetEntityId, null);
     try {
+      if (customStickers.length >= MAX_CUSTOM_STICKERS) {
+        throw new Error(`我的表情包已达 ${MAX_CUSTOM_STICKERS} 个同步上限，请先删除旧表情再添加`);
+      }
       const compressed = await compressStickerFileToDataUrl(file, 180, 0.82);
-      const baseName = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 16) || "我的表情";
+      const baseName = Array.from(file.name.replace(/\.[^.]+$/, "").trim()).slice(0, 32).join("") || "我的表情";
       setDraftSticker({
         dataUrl: compressed.dataUrl,
         approxBytes: compressed.approxBytes,
@@ -1591,7 +1701,19 @@ export function ChatView({
 
   const handleSaveCustomSticker = () => {
     if (!draftSticker) return;
-    const cleanLabel = draftSticker.label.trim().slice(0, 20) || "自定义表情";
+    if (customStickers.length >= MAX_CUSTOM_STICKERS) {
+      setEntityErrorTip(
+        activeEntityIdRef.current,
+        `我的表情包已达 ${MAX_CUSTOM_STICKERS} 个同步上限，请先删除旧表情再添加`
+      );
+      return;
+    }
+    if (customStickers.some((s) => s.data_url === draftSticker.dataUrl)) {
+      setEntityErrorTip(activeEntityIdRef.current, "这张图片已经在我的表情包里啦");
+      setDraftSticker(null);
+      return;
+    }
+    const cleanLabel = Array.from(draftSticker.label.trim()).slice(0, 32).join("").trim() || "自定义表情";
     onAddCustomSticker({
       id: `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       label: cleanLabel,
@@ -1886,6 +2008,160 @@ export function ChatView({
       }, 3000);
     },
     []
+  );
+
+  // Keep desktop vs mobile selection quote UI mode aligned with viewport & pointer changes
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const widthMq = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 767px)") : null;
+    const coarseMq = typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
+    const sync = () => {
+      const plat = detectPlatform();
+      if (plat === "android") {
+        setIsMobileSelectionMode(true);
+        return;
+      }
+      if (plat === "tauri") {
+        setIsMobileSelectionMode(Boolean(coarseMq?.matches));
+        return;
+      }
+      setIsMobileSelectionMode(
+        Boolean(widthMq?.matches) ||
+          window.innerWidth < 768 ||
+          Boolean(coarseMq?.matches)
+      );
+    };
+    sync();
+    widthMq?.addEventListener?.("change", sync);
+    coarseMq?.addEventListener?.("change", sync);
+    window.addEventListener("resize", sync);
+    return () => {
+      widthMq?.removeEventListener?.("change", sync);
+      coarseMq?.removeEventListener?.("change", sync);
+      window.removeEventListener("resize", sync);
+    };
+  }, []);
+
+  const handleAddQuoteExcerpt = useCallback(
+    (candidate: SelectionQuoteCandidate): boolean => {
+      const targetId = activeEntityIdRef.current;
+      if (!targetId) return false;
+      const existingList = quoteExcerptsByEntityRef.current[targetId] || [];
+      const nextList = addQuoteExcerptItem(
+        existingList,
+        candidate,
+        DEFAULT_QUOTE_EXCERPT_MAX_ITEMS
+      );
+      if (nextList === existingList) {
+        if (existingList.length >= DEFAULT_QUOTE_EXCERPT_MAX_ITEMS) {
+          showFileToast(
+            `单条消息最多同时引用 ${DEFAULT_QUOTE_EXCERPT_MAX_ITEMS} 个文字片段`,
+            "info"
+          );
+          return false;
+        }
+        return true;
+      }
+      updateQuoteExcerptsForEntity(targetId, (prev) =>
+        addQuoteExcerptItem(prev, candidate, DEFAULT_QUOTE_EXCERPT_MAX_ITEMS)
+      );
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      return true;
+    },
+    [showFileToast, updateQuoteExcerptsForEntity]
+  );
+
+  const removeQuoteExcerpt = useCallback(
+    (targetEntityId: string, excerptId: string) => {
+      updateQuoteExcerptsForEntity(targetEntityId, (list) =>
+        list.filter((item) => item.id !== excerptId)
+      );
+    },
+    [updateQuoteExcerptsForEntity]
+  );
+
+  const clearQuoteExcerpts = useCallback(
+    (targetEntityId: string) => {
+      updateQuoteExcerptsForEntity(targetEntityId, () => []);
+    },
+    [updateQuoteExcerptsForEntity]
+  );
+
+  const hasBlockingOverlay = Boolean(
+    lightboxState || previewFile || activeFileMenu || stickerSaveModalState || pendingAvatarCrop
+  );
+
+  // Global Ctrl+L / Cmd+L shortcut: quote currently selected message excerpt and focus composer
+  useEffect(() => {
+    if (!isActiveChatVisible || !activeEntityId || hasBlockingOverlay) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "l") {
+        const resolved = resolveCurrentQuoteSelection(scrollContainerRef.current);
+        if (!resolved) return;
+        e.preventDefault();
+        const accepted = handleAddQuoteExcerpt(resolved.candidate);
+        if (accepted) {
+          try {
+            window.getSelection()?.removeAllRanges();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeEntityId, handleAddQuoteExcerpt, hasBlockingOverlay, isActiveChatVisible]);
+
+  const handleSaveImageToDevice = useCallback(
+    async (source: { url: string; rawUrl?: string; name?: string }) => {
+      const targetUrl = (source.rawUrl || source.url || "").trim();
+      if (!targetUrl) return;
+      const baseName = (source.name || "image").trim() || "image";
+      let inferredExt = "png";
+      const mimeMatch = /^data:image\/([a-z0-9+.-]+);/i.exec(targetUrl);
+      if (mimeMatch) {
+        const sub = mimeMatch[1].toLowerCase();
+        inferredExt = sub === "jpeg" ? "jpg" : sub;
+      }
+      const fileName = /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(baseName)
+        ? baseName
+        : `${baseName}.${inferredExt}`;
+
+      if (targetUrl.startsWith("data:") || targetUrl.startsWith("blob:")) {
+        if (detectPlatform() === "android") {
+          showFileToast("内联表情图可直接「加入我的表情包」随账号同步", "info");
+          return;
+        }
+        try {
+          const a = document.createElement("a");
+          a.href = targetUrl;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showFileToast(`已开始保存图片：${fileName}`, "success");
+        } catch {
+          showFileToast("保存图片失败", "error");
+        }
+        return;
+      }
+
+      const res = await saveAttachmentToDevice({
+        url: targetUrl,
+        fileName,
+        revealInFolder: false,
+      });
+      if (res.ok) {
+        showFileToast(
+          res.message || `已保存图片：${fileName}`,
+          detectPlatform() === "android" ? "info" : "success"
+        );
+      } else {
+        showFileToast(res.error || "保存图片失败", "error");
+      }
+    },
+    [showFileToast]
   );
 
   const messageFileItems = useMemo(
@@ -2615,11 +2891,7 @@ export function ChatView({
           )
         ) : (
           messages.map((msg) => {
-            const isOut =
-              msg.origin_kind === "human_owner" ||
-              (msg.origin_kind !== "agent_peer" &&
-                msg.origin_kind !== "external_event" &&
-                msg.from_peer === ownerPeerId);
+            const isOut = isOwnerMessage(msg, ownerPeerId);
             const replied = msg.in_reply_to ? msgMap.get(msg.in_reply_to) : undefined;
             const expanded = expandedTrackMsgId === msg.msg_id;
 
@@ -2630,6 +2902,8 @@ export function ChatView({
                 isOut={isOut}
                 repliedMessage={replied}
                 entityTitle={resolvedTitle}
+                entityConversationId={entity.conversation_id}
+                ownerPeerId={ownerPeerId}
                 ownerDisplayName={ownerDisplayName}
                 compactBubbles={compactBubbles}
                 autoDownloadMedia={autoDownloadMedia}
@@ -2652,6 +2926,16 @@ export function ChatView({
                 onOpenLightbox={(imgs, idx) =>
                   setLightboxState({ images: imgs, initialIndex: idx })
                 }
+                onSaveImageAsSticker={(src) =>
+                  setStickerSaveModalState({
+                    mode: "add",
+                    sourceUrl: src.url,
+                    rawUrl: src.rawUrl,
+                    defaultLabel: src.name,
+                  })
+                }
+                onSaveImageToDevice={(src) => void handleSaveImageToDevice(src)}
+                onImageActionToast={showFileToast}
                 onJumpToEntity={onJumpToEntity}
                 onOpenFile={(file) => void handleOpenFileInApp(file)}
                 onOpenFileMenu={(file) => setActiveFileMenu(file)}
@@ -2774,6 +3058,7 @@ export function ChatView({
             query={mentionTrigger?.query || ""}
             isBoard={isBoardEntity}
             activeEntityId={activeEntityId}
+            ownerPeerId={ownerPeerId}
             boardMembers={activeBoardMembers}
             loadingBoardMembers={loadingBoardMembers}
             allEntities={allEntities}
@@ -2990,11 +3275,23 @@ export function ChatView({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              setStickerSaveModalState({ mode: "rename", sticker: stk });
+                            }}
+                            title="修改表情包标记名"
+                            aria-label={`修改表情包 ${stk.label} 标记名`}
+                            className="spring-btn absolute -top-1 -left-1 w-5 h-5 rounded-full bg-black/65 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover/stk:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                          >
+                            <Pencil className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               onRemoveCustomSticker(stk.id);
                             }}
                             title="删除该表情包"
                             aria-label={`删除表情包 ${stk.label}`}
-                            className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-black/65 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover/stk:opacity-100 transition-opacity cursor-pointer"
+                            className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-black/65 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover/stk:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                           >
                             <Trash2 className="w-2.5 h-2.5" />
                           </button>
@@ -3079,21 +3376,24 @@ export function ChatView({
             </div>
           )}
 
+          {/* Selection quote pill (desktop renders floating portal near selection; mobile renders docked here above composer) */}
+          <SelectionQuoteBar
+            containerRef={scrollContainerRef}
+            isMobile={isMobileSelectionMode}
+            active={isActiveChatVisible && Boolean(entity) && !hasBlockingOverlay}
+            onQuote={handleAddQuoteExcerpt}
+            onCopied={() => showFileToast("已复制选中片段", "success")}
+          />
+
           {/* Active reply quote banner */}
           {replyTarget && (
             <div className="anim-pop glass-nav-pill px-3.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]">
               <div className="min-w-0 truncate">
                 <span className="font-semibold mr-1.5" style={{ color: "var(--accent-strong)" }}>
                   回复{" "}
-                  {replyTarget.origin_kind === "human_owner" ||
-                  replyTarget.from_peer === ownerPeerId ||
-                  (replyTarget.sender_display?.title || "").includes("catlink_bridge") ||
-                  replyTarget.from_peer.includes("catlink_bridge")
+                  {isOwnerMessage(replyTarget, ownerPeerId)
                     ? ownerDisplayName
-                    : replyTarget.sender_display?.title &&
-                        !isGenericOrRawTitle(replyTarget.sender_display.title, entity.conversation_id)
-                      ? replyTarget.sender_display.title
-                      : resolvedTitle}
+                    : resolveSafeMessageSenderTitle(replyTarget, resolvedTitle, entity.conversation_id)}
                   :
                 </span>
                 <span className="opacity-85">{replyTarget.body || "[附件]"}</span>
@@ -3107,6 +3407,72 @@ export function ChatView({
               >
                 <X className="w-3.5 h-3.5" />
               </button>
+            </div>
+          )}
+
+          {/* Selected partial text quote excerpt chips (per-entity isolated, individually removable) */}
+          {activeQuoteExcerpts.length > 0 && (
+            <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl space-y-1 max-w-full min-w-0">
+              {activeQuoteExcerpts.length > 1 && (
+                <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px] opacity-75">
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    <Quote className="w-3 h-3" style={{ color: "var(--accent-strong)" }} />
+                    <span>
+                      已引用 {activeQuoteExcerpts.length}/{DEFAULT_QUOTE_EXCERPT_MAX_ITEMS} 条文字片段
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => clearQuoteExcerpts(entity.entity_id)}
+                    className="px-1.5 py-0.5 rounded-full hover:bg-black/10 cursor-pointer"
+                  >
+                    全部清空
+                  </button>
+                </div>
+              )}
+              <div className="space-y-1 max-h-[124px] overflow-y-auto pr-0.5">
+                {activeQuoteExcerpts.map((item) => {
+                  const previewLine = formatQuoteExcerptPreview(item.text, 64);
+                  return (
+                    <div
+                      key={item.id}
+                      title={`${item.sender_title}：\n${item.text}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl border-l-2 min-w-0 text-[11.5px]"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.56)",
+                        borderColor: "var(--accent)",
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <span
+                          className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                          style={{
+                            background: "var(--accent-soft)",
+                            color: "var(--accent-strong)",
+                          }}
+                        >
+                          片段
+                        </span>
+                        <span
+                          className="font-semibold shrink-0 max-w-[92px] truncate"
+                          style={{ color: "var(--accent-strong)" }}
+                        >
+                          {item.sender_title}
+                        </span>
+                        <span className="opacity-85 truncate min-w-0">{previewLine}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeQuoteExcerpt(entity.entity_id, item.id)}
+                        aria-label={`移除片段引用：${previewLine}`}
+                        className="p-0.5 rounded-full hover:bg-black/10 opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -3641,7 +4007,8 @@ export function ChatView({
                   (!draft.trim() &&
                     uploads.length === 0 &&
                     activeContextRefs.length === 0 &&
-                    activeMentions.length === 0)
+                    activeMentions.length === 0 &&
+                    activeQuoteExcerpts.length === 0)
                 }
                 onClick={() => void handleSubmit()}
                 aria-label="发送"
@@ -3667,9 +4034,11 @@ export function ChatView({
           aria-live="polite"
           className="anim-pop pointer-events-none fixed left-1/2 -translate-x-1/2 z-[85] max-w-[min(90vw,380px)] px-3.5 py-2 rounded-full glass-header-pill shadow-lg text-[12px] font-medium flex items-center gap-2"
           style={{
-            bottom: previewFile
-              ? "calc(24px + var(--safe-bottom))"
-              : "calc(var(--composer-h, 104px) + 16px)",
+            bottom: lightboxState
+              ? "calc(68px + var(--safe-bottom))"
+              : previewFile
+                ? "calc(24px + var(--safe-bottom))"
+                : "calc(var(--composer-h, 104px) + 16px)",
             color:
               fileToast.tone === "error"
                 ? "var(--danger)"
@@ -3731,10 +4100,49 @@ export function ChatView({
         <ImageLightboxModal
           images={lightboxState.images}
           initialIndex={lightboxState.initialIndex}
+          hasOverlayAbove={Boolean(stickerSaveModalState)}
           loadOriginalImageUrl={loadOriginalImageUrl}
+          onSaveAsSticker={(item) =>
+            setStickerSaveModalState({
+              mode: "add",
+              sourceUrl: item.url,
+              rawUrl: item.rawUrl,
+              defaultLabel: item.name,
+            })
+          }
           onClose={() => setLightboxState(null)}
         />
       )}
+
+      {/* Quick Save-as-Sticker & Sticker Label Rename Modal */}
+      {stickerSaveModalState &&
+        (stickerSaveModalState.mode === "add" ? (
+          <StickerSaveModal
+            mode="add"
+            sourceUrl={stickerSaveModalState.sourceUrl}
+            rawUrl={stickerSaveModalState.rawUrl}
+            defaultLabel={stickerSaveModalState.defaultLabel}
+            existingStickers={customStickers}
+            loadOriginalImageUrl={loadOriginalImageUrl}
+            onSaveNew={(sticker) => {
+              onAddCustomSticker(sticker);
+              setStickerSaveModalState(null);
+              showFileToast("已加入我的表情包（正在同步云端）", "success");
+            }}
+            onClose={() => setStickerSaveModalState(null)}
+          />
+        ) : (
+          <StickerSaveModal
+            mode="rename"
+            sticker={stickerSaveModalState.sticker}
+            onRename={(stickerId, newLabel) => {
+              onRenameCustomSticker?.(stickerId, newLabel);
+              setStickerSaveModalState(null);
+              showFileToast("已更新表情包标记", "success");
+            }}
+            onClose={() => setStickerSaveModalState(null)}
+          />
+        ))}
     </main>
   );
 }

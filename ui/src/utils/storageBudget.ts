@@ -192,6 +192,14 @@ export async function compressImageFileToAvatarDataUrl(
   }
 }
 
+/** Must stay aligned with backend MAX_PROFILE_STICKERS & MAX_PROFILE_AVATAR_BYTES (32 KiB) to prevent HTTP 413 sync failures. */
+export const MAX_CUSTOM_STICKERS = 60;
+export const MAX_STICKER_DATA_URL_BYTES = 32 * 1024;
+
+function utf8ByteLength(str: string): number {
+  return typeof TextEncoder !== "undefined" ? new TextEncoder().encode(str).length : str.length;
+}
+
 export async function compressStickerFileToDataUrl(
   file: File | Blob,
   maxDimension = 180,
@@ -208,26 +216,43 @@ export async function compressStickerFileToDataUrl(
 
     const nw = Math.max(1, img.naturalWidth || 1);
     const nh = Math.max(1, img.naturalHeight || 1);
-    const scale = Math.min(1, maxDimension / Math.max(nw, nh));
-    const width = Math.max(1, Math.round(nw * scale));
-    const height = Math.max(1, Math.round(nh * scale));
-
     const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("浏览器不支持 Canvas");
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.clearRect(0, 0, width, height);
-    ctx.drawImage(img, 0, 0, width, height);
 
-    let dataUrl = canvas.toDataURL("image/webp", quality);
-    if (!dataUrl.startsWith("data:image/webp")) {
-      dataUrl = canvas.toDataURL("image/png");
+    const dimCandidates = Array.from(
+      new Set([maxDimension, 160, 136, 112, 96].map((d) => Math.min(maxDimension, d)))
+    ).sort((a, b) => b - a);
+    const qualityCandidates = Array.from(
+      new Set([quality, 0.72, 0.58, 0.44, 0.34].map((q) => Math.min(quality, q)))
+    ).sort((a, b) => b - a);
+
+    for (const dim of dimCandidates) {
+      const scale = Math.min(1, dim / Math.max(nw, nh));
+      const width = Math.max(1, Math.round(nw * scale));
+      const height = Math.max(1, Math.round(nh * scale));
+      canvas.width = width;
+      canvas.height = height;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+
+      for (const q of qualityCandidates) {
+        let dataUrl = canvas.toDataURL("image/webp", q);
+        if (!dataUrl.startsWith("data:image/webp")) {
+          // Fallback to JPEG for opaque/size-capped safety if WebP encoding is unavailable
+          const pngUrl = canvas.toDataURL("image/png");
+          dataUrl = utf8ByteLength(pngUrl) <= MAX_STICKER_DATA_URL_BYTES ? pngUrl : canvas.toDataURL("image/jpeg", q);
+        }
+        const rawBytes = utf8ByteLength(dataUrl);
+        if (rawBytes <= MAX_STICKER_DATA_URL_BYTES) {
+          return { dataUrl, approxBytes: Math.round((dataUrl.length * 3) / 4) };
+        }
+      }
     }
-    const approxBytes = Math.round((dataUrl.length * 3) / 4);
-    return { dataUrl, approxBytes };
+
+    throw new Error("图片压缩后仍超出 32 KB 同步上限，请换一张更简洁的表情图片");
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

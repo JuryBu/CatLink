@@ -9,6 +9,9 @@ import {
 } from "./types";
 import type {
   AndroidRemoteLaunchSpec,
+  DesktopRemoteEvent,
+  DesktopRemoteLaunchSpec,
+  DesktopRemoteRuntimeStatus,
   NativeRemoteGesturePrefs,
 } from "./remoteTypes";
 import {
@@ -17,7 +20,13 @@ import {
 } from "../utils/remotePrefs";
 import { parseFileFetchErrorHint } from "../utils/multiMachineSync";
 
-export type { AndroidRemoteLaunchSpec, NativeRemoteGesturePrefs };
+export type {
+  AndroidRemoteLaunchSpec,
+  DesktopRemoteEvent,
+  DesktopRemoteLaunchSpec,
+  DesktopRemoteRuntimeStatus,
+  NativeRemoteGesturePrefs,
+};
 import {
   playNotificationSound,
   type NotificationSoundPreset,
@@ -925,6 +934,55 @@ export function writeNativeRemoteGesturePrefs(
   }
 }
 
+export async function getDesktopRemoteRuntimeStatus(): Promise<DesktopRemoteRuntimeStatus | null> {
+  if (detectPlatform() !== "tauri") return null;
+  try {
+    return await tauriInvoke<DesktopRemoteRuntimeStatus>("desktop_remote_get_status");
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureDesktopRemoteRuntime(
+  mirrorPrefix?: string
+): Promise<DesktopRemoteRuntimeStatus> {
+  return tauriInvoke<DesktopRemoteRuntimeStatus>("desktop_remote_ensure_runtime", {
+    mirrorPrefix: mirrorPrefix?.trim() || null,
+  });
+}
+
+export async function launchDesktopRemoteSession(
+  spec: DesktopRemoteLaunchSpec
+): Promise<DesktopRemoteRuntimeStatus> {
+  return tauriInvoke<DesktopRemoteRuntimeStatus>("desktop_remote_launch", { spec });
+}
+
+export async function stopDesktopRemoteSession(): Promise<boolean> {
+  if (detectPlatform() !== "tauri") return false;
+  try {
+    return await tauriInvoke<boolean>("desktop_remote_stop");
+  } catch {
+    return false;
+  }
+}
+
+export async function subscribeDesktopRemoteEvents(
+  handler: (event: DesktopRemoteEvent) => void
+): Promise<() => void> {
+  if (detectPlatform() !== "tauri") return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<DesktopRemoteEvent>("desktop-remote-event", (ev) => {
+      if (ev.payload && typeof ev.payload === "object") {
+        handler(ev.payload);
+      }
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
+}
+
 export function launchAndroidRemoteSession(
   spec: AndroidRemoteLaunchSpec | Record<string, unknown>
 ): {
@@ -934,7 +992,7 @@ export function launchAndroidRemoteSession(
   if (detectPlatform() !== "android") {
     return {
       ok: false,
-      error: "当前电脑端仅支持作为被控主机与控制面板，请在安卓手机版 CatLink 内一键进入高刷远控桌面",
+      error: "当前浏览器预览模式不支持直接启动原生远控，请在电脑版或手机版 CatLink 内一键进入高刷远控桌面",
     };
   }
   if (typeof window.CatLinkAndroid?.launchRemoteSession !== "function") {

@@ -1,4 +1,5 @@
 export type RemoteDisplayMode = "primary" | "virtual_20_9" | "virtual_custom";
+export type DesktopRemoteWindowMode = "windowed" | "borderless" | "fullscreen";
 export type RemoteTouchMode = "direct" | "trackpad";
 export type RemoteSingleFingerDragMode = "pan_screen" | "move_cursor" | "left_drag";
 export type RemoteDoubleTapDragMode = "left_hold_drag" | "off";
@@ -51,6 +52,8 @@ export interface RemoteDeviceCard {
   remote_ready?: boolean;
   apollo_installed?: boolean;
   apollo_running?: boolean;
+  uac_service_installed?: boolean;
+  sudovda_installed?: boolean;
   apollo_https_port?: number;
   apollo_http_port?: number;
   paired?: boolean;
@@ -79,6 +82,7 @@ export interface RemotePrepareRequest {
   client_name?: string;
   pin?: string;
   transport?: RemoteTransportKind;
+  auto_spawn_relay_tunnel?: boolean;
 }
 
 export interface RemoteEndpointInfo {
@@ -131,6 +135,7 @@ export interface RemoteSessionPrefs {
   quality_preset: RemoteQualityPreset;
   custom_bitrate_kbps: number;
   display_mode: RemoteDisplayMode;
+  desktop_window_mode?: DesktopRemoteWindowMode;
   custom_width: number;
   custom_height: number;
   touch_mode: RemoteTouchMode;
@@ -197,3 +202,64 @@ export interface RemoteLaunchPayload {
 }
 
 export type AndroidRemoteLaunchSpec = RemoteLaunchPayload;
+
+export interface DesktopRemoteRuntimeStatus {
+  installed: boolean;
+  version: string;
+  install_dir: string;
+  exe_path: string;
+  expected_sha256: string;
+  active_session_id?: string | null;
+  active_device_id?: string | null;
+  active_device_name?: string | null;
+  active_transport?: string | null;
+  running: boolean;
+}
+
+export interface DesktopRemoteLaunchSpec {
+  device_id: string;
+  device_name: string;
+  host_address: string;
+  lan_hosts?: string[];
+  https_port: number;
+  http_port: number;
+  session_id: string;
+  ticket: string;
+  transport: RemoteTransportKind;
+  display_mode: RemoteDisplayMode;
+  window_mode: DesktopRemoteWindowMode;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  prefer_hevc: boolean;
+  audio_enabled: boolean;
+  view_only: boolean;
+  relay_host: string;
+  relay_port: number;
+  relay_sni: string;
+  relay_cert_sha256: string;
+  relay_node_id: string;
+  gateway_base_url: string;
+  gateway_token: string;
+  mirror_prefix?: string;
+}
+
+export interface DesktopRemoteEvent {
+  phase:
+    | "downloading"
+    | "verifying"
+    | "extracting"
+    | "tunnel_connecting"
+    | "pairing"
+    | "launching"
+    | "connected"
+    | "exited"
+    | "error";
+  percent?: number;
+  message?: string;
+  device_id?: string;
+  session_id?: string;
+  transport?: string;
+  exit_code?: number | null;
+}

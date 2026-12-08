@@ -161,6 +161,14 @@ export interface SafeAttachmentMeta {
   kind?: "image" | "voice" | "sticker" | "file";
 }
 
+export interface QuoteExcerptItem {
+  id: string;
+  msg_id: string;
+  sender_title: string;
+  text: string;
+  is_owner?: boolean;
+}
+
 export interface CustomSticker {
   id: string;
   label: string;

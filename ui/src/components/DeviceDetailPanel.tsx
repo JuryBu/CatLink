@@ -20,6 +20,8 @@ import {
   X,
 } from "lucide-react";
 import type {
+  DesktopRemoteEvent,
+  DesktopRemoteWindowMode,
   RemoteDeviceCard,
   RemoteDisplayMode,
   RemoteDoubleTapDragMode,
@@ -49,6 +51,9 @@ interface DeviceDetailPanelProps {
   loadingDevices?: boolean;
   launchElapsedSec?: number;
   warmupState?: RemoteWarmupState;
+  desktopRemoteEvent?: DesktopRemoteEvent | null;
+  desktopRemoteRunning?: boolean;
+  desktopRemoteActiveDeviceId?: string | null;
   error?: string | null;
   wallpaperSrc?: string | null;
   onBack: () => void;
@@ -68,9 +73,19 @@ const RAIL_DOCK_LABELS: Array<{ id: RemoteRailDockPref; label: string }> = [
 ];
 
 const DISPLAY_MODE_OPTIONS: Array<{ id: RemoteDisplayMode; title: string; desc: string }> = [
-  { id: "primary", title: "跟随电脑主屏", desc: "与电脑所见一致，支持双指放大" },
+  { id: "primary", title: "跟随电脑主屏", desc: "与目标电脑屏幕一致，原画清晰" },
   { id: "virtual_20_9", title: "20:9 无黑边虚拟屏", desc: "贴合手机宽屏比例，退出自动回收" },
   { id: "virtual_custom", title: "自定义分辨率", desc: "按设定宽高创建独立画面" },
+];
+
+const DESKTOP_WINDOW_MODE_OPTIONS: Array<{
+  id: DesktopRemoteWindowMode;
+  title: string;
+  desc: string;
+}> = [
+  { id: "windowed", title: "独立窗口", desc: "自由缩放移动，切窗最顺手" },
+  { id: "borderless", title: "无边框全屏", desc: "沉浸大屏且随时 Alt+Tab 秒切" },
+  { id: "fullscreen", title: "独占全屏", desc: "极致低延迟高刷原画" },
 ];
 
 const TOUCH_MODE_OPTIONS: Array<{ id: RemoteTouchMode; label: string; desc: string }> = [
@@ -130,6 +145,9 @@ export function DeviceDetailPanel({
   loadingDevices = false,
   launchElapsedSec = 0,
   warmupState = "idle",
+  desktopRemoteEvent = null,
+  desktopRemoteRunning = false,
+  desktopRemoteActiveDeviceId = null,
   error = null,
   wallpaperSrc = null,
   onBack,
@@ -144,7 +162,28 @@ export function DeviceDetailPanel({
   const isFallbackSyncing = Boolean(device.is_fallback && loadingDevices);
   const remoteDisabled = isDeviceRemoteExplicitlyDisabled(device, loadingDevices);
   const remoteReady = isDeviceRemoteReady(device);
-  const isDesktopPanelOnly = platform === "tauri";
+  const isDesktopClient = platform === "tauri";
+  const isWebPreviewOnly = platform === "web";
+  const isActiveDesktopThisDevice =
+    isDesktopClient &&
+    desktopRemoteRunning &&
+    Boolean(desktopRemoteActiveDeviceId && desktopRemoteActiveDeviceId === device.device_id);
+  const desktopStatusText =
+    isDesktopClient &&
+    desktopRemoteEvent?.message &&
+    (!desktopRemoteEvent.device_id || desktopRemoteEvent.device_id === device.device_id)
+      ? desktopRemoteEvent.message
+      : null;
+  const desktopProgressPercent =
+    isDesktopClient &&
+    busy &&
+    typeof desktopRemoteEvent?.percent === "number" &&
+    Number.isFinite(desktopRemoteEvent.percent)
+      ? Math.max(0, Math.min(100, Math.round(desktopRemoteEvent.percent)))
+      : null;
+  const visibleDisplayOptions = isDesktopClient
+    ? DISPLAY_MODE_OPTIONS.filter((opt) => opt.id !== "virtual_20_9")
+    : DISPLAY_MODE_OPTIONS;
   const primaryDisplay = device.displays?.find((d) => d.primary) || device.displays?.[0];
   const effectiveLanKbps = resolveEffectiveBitrateKbps(prefs, "lan");
   const effective5gKbps = resolveEffectiveBitrateKbps(prefs, "relay_443");
@@ -183,6 +222,19 @@ export function DeviceDetailPanel({
                 {device.online ? "在线" : "离线"}
               </span>
               <h2 className="text-[15.5px] font-bold truncate">{device.name}</h2>
+              {device.uac_service_installed ? (
+                <span
+                  className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                  style={{
+                    background: "rgba(56, 189, 248, 0.16)",
+                    color: "var(--accent-strong)",
+                    border: "1px solid rgba(56, 189, 248, 0.3)",
+                  }}
+                  title="被控端已安装按需提权服务，支持直接操作 Windows 管理员弹窗"
+                >
+                  UAC 就绪
+                </span>
+              ) : null}
             </div>
             <p className="text-[11.5px] truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
               {isFallbackSyncing
@@ -200,7 +252,7 @@ export function DeviceDetailPanel({
           </div>
         </div>
 
-        {(device.apollo_running || device.active_session) && onStopSession ? (
+        {(device.apollo_running || device.active_session || isActiveDesktopThisDevice) && onStopSession ? (
           <button
             type="button"
             disabled={busy}
@@ -210,7 +262,7 @@ export function DeviceDetailPanel({
             title="结束当前远控并回收显卡与虚拟屏"
           >
             <Square className="w-3 h-3 fill-current" />
-            <span>停止并释显存</span>
+            <span>{isActiveDesktopThisDevice ? "结束远控并释显存" : "停止并释显存"}</span>
           </button>
         ) : null}
       </div>
@@ -240,32 +292,36 @@ export function DeviceDetailPanel({
             <div className="flex items-center justify-center gap-2 flex-wrap">
               <button
                 type="button"
-                disabled={!remoteReady || busy || isDesktopPanelOnly}
+                disabled={!remoteReady || busy || isWebPreviewOnly}
                 onClick={() => void onLaunchDesktop(device, { viewOnly: false })}
                 className="spring-btn px-6 py-2.5 rounded-full text-[14px] font-bold flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-75 disabled:cursor-not-allowed"
                 style={{
-                  background: remoteDisabled || isDesktopPanelOnly ? "rgba(15, 23, 42, 0.72)" : "var(--accent)",
+                  background: remoteDisabled || isWebPreviewOnly ? "rgba(15, 23, 42, 0.72)" : "var(--accent)",
                   color: "#ffffff",
-                  border: remoteDisabled || isDesktopPanelOnly ? "1px solid rgba(255, 255, 255, 0.22)" : undefined,
+                  border: remoteDisabled || isWebPreviewOnly ? "1px solid rgba(255, 255, 255, 0.22)" : undefined,
                 }}
               >
                 {busy ? (
                   <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                 ) : remoteDisabled ? (
                   <Monitor className="w-4 h-4 shrink-0 opacity-85" />
-                ) : isDesktopPanelOnly ? (
+                ) : isWebPreviewOnly ? (
                   <Smartphone className="w-4 h-4 shrink-0 opacity-90" />
                 ) : (
                   <Play className="w-4 h-4 fill-current shrink-0" />
                 )}
                 <span>
                   {busy
-                    ? formatRemoteLaunchProgressLabel(launchElapsedSec)
+                    ? isDesktopClient
+                      ? "正在连接远控…"
+                      : formatRemoteLaunchProgressLabel(launchElapsedSec)
                     : remoteDisabled
                       ? "未启用远控"
-                      : isDesktopPanelOnly
-                        ? "手机端一键直连"
-                        : "进入桌面"}
+                      : isWebPreviewOnly
+                        ? "客户端一键直连"
+                        : isActiveDesktopThisDevice
+                          ? "远控窗口运行中 · 重连"
+                          : "进入桌面"}
                 </span>
               </button>
               {busy && onCancelLaunch ? (
@@ -285,6 +341,34 @@ export function DeviceDetailPanel({
                 </button>
               ) : null}
             </div>
+            {isDesktopClient && busy && (desktopStatusText || desktopProgressPercent !== null) ? (
+              <div
+                className="w-full max-w-[300px] px-3 py-2 rounded-2xl backdrop-blur-md space-y-1.5"
+                style={{
+                  background: "rgba(15, 23, 42, 0.72)",
+                  border: "1px solid rgba(255, 255, 255, 0.16)",
+                  color: "#f8fafc",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate">{desktopStatusText || "正在准备电脑高刷拉流引擎…"}</span>
+                  {desktopProgressPercent !== null ? (
+                    <span className="font-mono shrink-0">{desktopProgressPercent}%</span>
+                  ) : null}
+                </div>
+                {desktopProgressPercent !== null ? (
+                  <div className="w-full h-1.5 rounded-full overflow-hidden bg-white/15">
+                    <div
+                      className="h-full rounded-full transition-all duration-200"
+                      style={{
+                        width: `${desktopProgressPercent}%`,
+                        background: "var(--accent)",
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             <div
               className="max-w-full px-3 py-1 rounded-2xl text-[11px] font-medium backdrop-blur-md leading-snug"
               style={{
@@ -294,13 +378,19 @@ export function DeviceDetailPanel({
             >
               {remoteDisabled
                 ? "消息与多机文件同步在线 · 零占 GPU 显存"
-                : isDesktopPanelOnly
-                  ? "高刷被控已就绪 · 请在手机版 CatLink 一键直连，电脑端支持文件传输与释显存"
-                  : `${prefs.fps} 帧 · ${
-                      prefs.quality_preset === "custom"
-                        ? `${Math.round(effectiveLanKbps / 1000)}M`
-                        : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
-                    } · 全解锁零会员墙`}
+                : isWebPreviewOnly
+                  ? "高刷被控已就绪 · 请在电脑版或手机版 CatLink 一键直连"
+                  : isDesktopClient
+                    ? `${prefs.fps} 帧 · ${
+                        prefs.quality_preset === "custom"
+                          ? `${Math.round(effectiveLanKbps / 1000)}M`
+                          : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
+                      } · 电脑原生硬件解码（免 PIN · 关窗即释内存）`
+                    : `${prefs.fps} 帧 · ${
+                        prefs.quality_preset === "custom"
+                          ? `${Math.round(effectiveLanKbps / 1000)}M`
+                          : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
+                      } · 全解锁零会员墙`}
             </div>
             {!remoteDisabled &&
             device.online &&
@@ -343,9 +433,9 @@ export function DeviceDetailPanel({
           </div>
         </div>
 
-        {/* 4 Quick Action Tiles (inspired by clean desktop card, tailored to CatLink) */}
+        {/* Quick Action Tiles (3-col on desktop without unsupported view-only; 4-col on mobile) */}
         <div
-          className="grid grid-cols-4 gap-1 p-3"
+          className={`grid ${isDesktopClient ? "grid-cols-3" : "grid-cols-4"} gap-1 p-3`}
           style={{ borderTop: "1px solid var(--border-subtle)" }}
         >
           <button
@@ -357,20 +447,29 @@ export function DeviceDetailPanel({
             <span className="text-[11.5px] font-medium">文件传输</span>
           </button>
 
-          <button
-            type="button"
-            disabled={!remoteReady || busy}
-            onClick={() => void onLaunchDesktop(device, { viewOnly: true })}
-            className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
-          >
-            <Eye className="w-4.5 h-4.5" style={{ color: "var(--ok)" }} />
-            <span className="text-[11.5px] font-medium">仅观看</span>
-          </button>
+          {!isDesktopClient ? (
+            <button
+              type="button"
+              disabled={!remoteReady || busy}
+              onClick={() => void onLaunchDesktop(device, { viewOnly: true })}
+              className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <Eye className="w-4.5 h-4.5" style={{ color: "var(--ok)" }} />
+              <span className="text-[11.5px] font-medium">仅观看</span>
+            </button>
+          ) : null}
 
           <button
             type="button"
             onClick={() => onChangePrefs({ audio_enabled: !prefs.audio_enabled })}
             className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors"
+            title={
+              isDesktopClient
+                ? prefs.audio_enabled
+                  ? "远控窗口后台保持播放声音，点击切换为失焦自动静音"
+                  : "远控窗口切走时自动静音，点击恢复后台常开声音"
+                : undefined
+            }
           >
             {prefs.audio_enabled ? (
               <Volume2 className="w-4.5 h-4.5" style={{ color: "var(--accent)" }} />
@@ -378,7 +477,13 @@ export function DeviceDetailPanel({
               <VolumeX className="w-4.5 h-4.5 opacity-60" />
             )}
             <span className="text-[11.5px] font-medium">
-              {prefs.audio_enabled ? "声音已开" : "声音已关"}
+              {isDesktopClient
+                ? prefs.audio_enabled
+                  ? "声音常开"
+                  : "失焦静音"
+                : prefs.audio_enabled
+                  ? "声音已开"
+                  : "声音已关"}
             </span>
           </button>
 
@@ -511,8 +616,8 @@ export function DeviceDetailPanel({
                 <Monitor className="w-3.5 h-3.5" />
                 <span>画面比例模式</span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {DISPLAY_MODE_OPTIONS.map((opt) => {
+              <div className={`grid grid-cols-1 ${isDesktopClient ? "sm:grid-cols-2" : "sm:grid-cols-3"} gap-2`}>
+                {visibleDisplayOptions.map((opt) => {
                   const active = prefs.display_mode === opt.id;
                   return (
                     <button
@@ -614,9 +719,91 @@ export function DeviceDetailPanel({
                   </div>
                 </div>
               ) : null}
+
+              {prefs.display_mode !== "primary" && device.sudovda_installed === false ? (
+                <div
+                  className="mt-1.5 px-2.5 py-1.5 rounded-xl text-[11px]"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.14)",
+                    color: "var(--warn)",
+                    border: "1px solid rgba(245, 158, 11, 0.3)",
+                  }}
+                >
+                  目标电脑尚未安装虚拟显示器驱动（SudoVDA），将自动回落主屏画面；运行一次三合一配置脚本后即可生效。
+                </div>
+              ) : null}
+              {/* Desktop window presentation mode */}
+              {isDesktopClient ? (
+                <div className="space-y-1.5 pt-1">
+                  <div className="text-[11.5px] flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
+                    <Monitor className="w-3.5 h-3.5" />
+                    <span>电脑远控窗口形态</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {DESKTOP_WINDOW_MODE_OPTIONS.map((opt) => {
+                      const active = (prefs.desktop_window_mode || "windowed") === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onChangePrefs({ desktop_window_mode: opt.id })}
+                          className="spring-btn p-2.5 rounded-2xl text-left cursor-pointer"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "rgba(var(--surface-rgb), 0.42)",
+                            border: active ? "1px solid var(--accent)" : "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div className="text-[12px] font-semibold flex items-center justify-between">
+                            <span>{opt.title}</span>
+                            {active ? <Check className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} /> : null}
+                          </div>
+                          <div className="text-[10.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                            {opt.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
             </div>
 
-            {/* Gesture & control habits */}
+            {/* Gesture & control habits (mobile touch controls vs desktop concise transport selector) */}
+            {isDesktopClient ? (
+              <div
+                className="p-3 rounded-2xl space-y-2"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.32)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                  传输通道优先（默认自动优先局域网，出门热点自动切双云 443 加密隧道）
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {TRANSPORT_PREF_OPTIONS.map((opt) => {
+                    const active =
+                      prefs.transport_pref === opt.id ||
+                      (opt.id === "relay_443" && prefs.transport_pref === "p2p");
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangePrefs({ transport_pref: opt.id })}
+                        className="spring-btn py-1.5 px-2 rounded-xl text-[11.5px] font-medium cursor-pointer text-center"
+                        style={{
+                          background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.48)",
+                          color: active ? "#ffffff" : "var(--text-primary)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
             <div
               className="p-3 rounded-2xl space-y-3"
               style={{
@@ -807,8 +994,11 @@ export function DeviceDetailPanel({
                 </div>
               </div>
             </div>
+            )}
 
-            {/* Anti-misclick rail dock */}
+            {/* Anti-misclick rail dock (Android mobile only) */}
+            {!isDesktopClient ? (
+            <>
             <div className="space-y-1.5">
               <div className="text-[11.5px] flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
                 <Smartphone className="w-3.5 h-3.5" />
@@ -880,8 +1070,11 @@ export function DeviceDetailPanel({
                 />
               </label>
             </div>
+            </>
+            ) : null}
 
-            {/* Idle & background auto-disconnect to release host GPU/RAM */}
+            {/* Idle & background auto-disconnect (Android mobile only; desktop releases automatically on Moonlight window close) */}
+            {!isDesktopClient ? (
             <div
               className="p-3 rounded-2xl space-y-2"
               style={{
@@ -919,6 +1112,7 @@ export function DeviceDetailPanel({
                 })}
               </div>
             </div>
+            ) : null}
 
             {/* Hardware & Network quick summary */}
             <div

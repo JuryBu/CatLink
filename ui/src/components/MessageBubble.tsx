@@ -8,20 +8,27 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Download,
   FileCode2,
   FileText,
   FolderSync,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
   MessageSquare,
   MoreHorizontal,
   Pause,
   Play,
   Reply,
+  SmilePlus,
   Volume2,
+  X,
   Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { createPortal } from "react-dom";
+import { registerCatLinkBackHandler } from "../api/platform";
 import type {
   CleanMessageView,
   ContextReference,
@@ -34,6 +41,7 @@ import {
   formatHostName,
   formatMachineName,
   isGenericOrRawTitle,
+  isOwnerMessage,
   parseEntityCoordinates,
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
@@ -42,6 +50,10 @@ import {
   type FileAttachmentClassification,
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
+import {
+  extractQuoteExcerptsFromMeta,
+  stripMatchingQuotePrefixFromBody,
+} from "../utils/quoteExcerpt";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import {
   STAGE_LABELS,
@@ -59,6 +71,8 @@ export interface MessageBubbleProps {
   isOut: boolean;
   repliedMessage?: CleanMessageView;
   entityTitle: string;
+  entityConversationId?: string;
+  ownerPeerId?: string;
   ownerDisplayName: string;
   compactBubbles: boolean;
   autoDownloadMedia?: boolean;
@@ -75,6 +89,9 @@ export interface MessageBubbleProps {
   onToggleExpandTrack: (msgId: string) => void;
   onCopyCode: (key: string, text: string) => void;
   onOpenLightbox: (images: LightboxImageItem[], initialIndex: number) => void;
+  onSaveImageAsSticker?: (source: { url: string; rawUrl?: string; name?: string }) => void;
+  onSaveImageToDevice?: (source: { url: string; rawUrl?: string; name?: string }) => void;
+  onImageActionToast?: (text: string, tone?: "info" | "success" | "error") => void;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
   onOpenFile?: (file: FileAttachmentDescriptor) => void;
   onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
@@ -252,11 +269,108 @@ function formatVoiceDuration(ms?: number): string {
   return `${min}'${String(sec).padStart(2, "0")}"`;
 }
 
+interface ImageContextMenuState {
+  mode: "desktop" | "mobile";
+  x: number;
+  y: number;
+  url: string;
+  rawUrl?: string;
+  name: string;
+  onViewLarge: () => void;
+}
+
+function clampMenuCoord(v: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.min(max, Math.max(min, v));
+}
+
+function triggerFallbackImageDownload(url: string, filename: string): void {
+  if (!url || typeof document === "undefined") return;
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || "image.png";
+  a.target = "_blank";
+  a.rel = "noreferrer";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function copyImageSourceToClipboard(url: string, rawUrl?: string): Promise<boolean> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    return false;
+  }
+
+  const candidates = [url, rawUrl].filter((u, idx, arr): u is string => Boolean(u && arr.indexOf(u) === idx));
+  let blob: Blob | null = null;
+  for (const candidate of candidates) {
+    try {
+      const resp = await fetch(candidate);
+      if (resp.ok) {
+        const b = await resp.blob();
+        if (b.size > 0) {
+          blob = b;
+          break;
+        }
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  if (!blob) return false;
+
+  // Convert non-PNG images to PNG via canvas because ClipboardItem broadly supports image/png
+  let pngBlob: Blob = blob;
+  if (blob.type.toLowerCase() !== "image/png") {
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("decode_failed"));
+        el.src = objUrl;
+      });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, img.naturalWidth || 1);
+      canvas.height = Math.max(1, img.naturalHeight || 1);
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, 0, 0);
+        const converted = await new Promise<Blob | null>((resolve) => {
+          canvas.toBlob((res) => resolve(res), "image/png");
+        });
+        if (converted && converted.size > 0) {
+          pngBlob = converted;
+        }
+      }
+    } catch {
+      // fallback to original blob below
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  try {
+    await navigator.clipboard.write([
+      new ClipboardItem({ [pngBlob.type || "image/png"]: pngBlob }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function MessageBubble({
   message,
   isOut,
   repliedMessage,
   entityTitle,
+  entityConversationId,
+  ownerPeerId,
   ownerDisplayName,
   compactBubbles,
   autoDownloadMedia = true,
@@ -273,6 +387,9 @@ export function MessageBubble({
   onToggleExpandTrack,
   onCopyCode,
   onOpenLightbox,
+  onSaveImageAsSticker,
+  onSaveImageToDevice,
+  onImageActionToast,
   onJumpToEntity,
   onOpenFile,
   onOpenFileMenu,
@@ -281,10 +398,26 @@ export function MessageBubble({
 }: MessageBubbleProps): JSX.Element {
   const stageSummary = useMemo(() => summarizeMessageStage(message), [message]);
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const [imageMenu, setImageMenu] = useState<ImageContextMenuState | null>(null);
+  const stickerLongPressTimerRef = useRef<number | null>(null);
+  const stickerLongPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const stickerLongPressTriggeredRef = useRef<boolean>(false);
+
   const sticker = useMemo(() => extractStickerMeta(message.meta), [message.meta]);
   const voiceMeta = useMemo(() => extractVoiceMeta(message.meta), [message.meta]);
   const mentions = useMemo(() => extractMentions(message.meta), [message.meta]);
   const contextRefs = useMemo(() => extractContextRefs(message.meta), [message.meta]);
+  const quoteExcerpts = useMemo(() => extractQuoteExcerptsFromMeta(message.meta), [message.meta]);
+
+  const clearStickerLongPress = useCallback(() => {
+    if (stickerLongPressTimerRef.current !== null) {
+      window.clearTimeout(stickerLongPressTimerRef.current);
+      stickerLongPressTimerRef.current = null;
+    }
+    stickerLongPressStartRef.current = null;
+  }, []);
+
+  useEffect(() => () => clearStickerLongPress(), [clearStickerLongPress]);
 
   const isTransferMessage =
     message.target_entity === TRANSFER_ENTITY_ID ||
@@ -428,12 +561,16 @@ export function MessageBubble({
     return { images: imgList, voices: voiceList, files: fileList };
   }, [buildEntryUrl, buildFileUrl, message.bundle_ref, message.meta, voiceMeta]);
 
-  // Strip standalone placeholder lines for sticker / voice messages (including burst-merged multi-line bodies)
+  // Strip auto-prepended quote-excerpt prefix (when structured quote cards are present) and sticker/voice placeholders
   const effectiveBody = useMemo(() => {
     const raw = message.body || "";
     if (!raw.trim()) return "";
 
-    const lines = raw.split(/\r?\n/);
+    const bodyWithoutQuotePrefix =
+      quoteExcerpts.length > 0 ? stripMatchingQuotePrefixFromBody(raw, quoteExcerpts) : raw;
+    if (!bodyWithoutQuotePrefix.trim()) return "";
+
+    const lines = bodyWithoutQuotePrefix.split(/\r?\n/);
     const filtered = lines.filter((line) => {
       const trimmedLine = line.trim();
       if (sticker) {
@@ -453,7 +590,7 @@ export function MessageBubble({
     });
 
     return filtered.join("\n").trim();
-  }, [message.body, sticker, voices.length]);
+  }, [message.body, quoteExcerpts, sticker, voices.length]);
 
   const hasEffectiveBody = effectiveBody.length > 0;
 
@@ -461,6 +598,7 @@ export function MessageBubble({
   const isPureSticker =
     Boolean(sticker) &&
     !repliedMessage &&
+    quoteExcerpts.length === 0 &&
     !effectiveBody &&
     images.length === 0 &&
     voices.length === 0 &&
@@ -472,6 +610,7 @@ export function MessageBubble({
   const isPureFileCard =
     !sticker &&
     !repliedMessage &&
+    quoteExcerpts.length === 0 &&
     !effectiveBody &&
     images.length === 0 &&
     voices.length === 0 &&
@@ -513,8 +652,12 @@ export function MessageBubble({
     return lines.join("\n");
   }, [displayElapsedLabel, stageSummary, stateByStage]);
 
-  const senderTitle = resolveSafeMessageSenderTitle(message, entityTitle);
+  const senderTitle = resolveSafeMessageSenderTitle(message, entityTitle, entityConversationId);
+  const quoteSenderTitle = isOut ? ownerDisplayName || "主人" : senderTitle;
   const ownerInitial = (ownerDisplayName || "我").trim().slice(0, 1).toUpperCase();
+  const showWholeReplyCard = Boolean(
+    repliedMessage && !quoteExcerpts.some((q) => q.msg_id === repliedMessage.msg_id)
+  );
 
   return (
     <div
@@ -598,8 +741,8 @@ export function MessageBubble({
                 }`
           }`}
         >
-          {/* Quote / Reply reference block */}
-          {repliedMessage && (
+          {/* Quote / Reply reference block (omitted when superseded by structured excerpt quote of the same message) */}
+          {showWholeReplyCard && repliedMessage && (
             <div
               className="mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
               style={{
@@ -608,13 +751,62 @@ export function MessageBubble({
               }}
             >
               <div className="font-semibold text-[0.92em] truncate" style={{ color: "var(--accent-strong)" }}>
-                {repliedMessage.origin_kind === "human_owner" ||
-                (repliedMessage.sender_display?.title || "").includes("catlink_bridge") ||
-                repliedMessage.from_peer.includes("catlink_bridge")
+                {isOwnerMessage(repliedMessage, ownerPeerId)
                   ? ownerDisplayName
-                  : resolveSafeMessageSenderTitle(repliedMessage, entityTitle)}
+                  : resolveSafeMessageSenderTitle(repliedMessage, entityTitle, entityConversationId)}
               </div>
               <div className="truncate opacity-80">{repliedMessage.body || "[附件]"}</div>
+            </div>
+          )}
+
+          {/* Structured partial text quote excerpt cards */}
+          {quoteExcerpts.length > 0 && (
+            <div className="mb-1.5 space-y-1 max-w-full min-w-0">
+              {quoteExcerpts.map((excerpt) => {
+                const resolvedExcerptSender =
+                  excerpt.is_owner === true
+                    ? ownerDisplayName || excerpt.sender_title || "主人"
+                    : repliedMessage && repliedMessage.msg_id === excerpt.msg_id
+                      ? isOwnerMessage(repliedMessage, ownerPeerId)
+                        ? ownerDisplayName
+                        : resolveSafeMessageSenderTitle(
+                            repliedMessage,
+                            entityTitle,
+                            entityConversationId
+                          )
+                      : excerpt.sender_title;
+                return (
+                  <div
+                    key={excerpt.id}
+                    className="px-2.5 py-1.5 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.40)",
+                      borderColor: "var(--accent)",
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-strong)",
+                        }}
+                      >
+                        片段
+                      </span>
+                      <span
+                        className="font-semibold text-[0.92em] truncate"
+                        style={{ color: "var(--accent-strong)" }}
+                      >
+                        {resolvedExcerptSender}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 whitespace-pre-wrap break-words line-clamp-4 opacity-85 leading-snug">
+                      {excerpt.text}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -812,20 +1004,94 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Custom Sticker rendering (clean borderless image <= 120px + floating hover label) */}
+          {/* Custom Sticker rendering (clean borderless image <= 120px + right-click/long-press menu + floating hover label) */}
           {sticker && (
             <div
               className={`group/sticker relative inline-flex flex-col ${
                 isPureSticker && isOut ? "items-end" : "items-start"
               } ${isPureSticker ? "" : "mb-1.5"}`}
             >
-              <img
-                src={sticker.dataUrl}
-                alt={sticker.label}
-                title={`表情包：${sticker.label}`}
-                loading="lazy"
-                className="block max-w-[120px] max-h-[120px] w-auto h-auto object-contain rounded-xl select-none drop-shadow-sm"
-              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (stickerLongPressTriggeredRef.current) {
+                    stickerLongPressTriggeredRef.current = false;
+                    return;
+                  }
+                  onOpenLightbox(
+                    [{ url: sticker.dataUrl, rawUrl: sticker.dataUrl, name: sticker.label }],
+                    0
+                  );
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (
+                    stickerLongPressTriggeredRef.current ||
+                    (typeof window !== "undefined" && Boolean(window.CatLinkAndroid))
+                  ) {
+                    return;
+                  }
+                  setImageMenu({
+                    mode: "desktop",
+                    x: e.clientX,
+                    y: e.clientY,
+                    url: sticker.dataUrl,
+                    rawUrl: sticker.dataUrl,
+                    name: sticker.label,
+                    onViewLarge: () =>
+                      onOpenLightbox(
+                        [{ url: sticker.dataUrl, rawUrl: sticker.dataUrl, name: sticker.label }],
+                        0
+                      ),
+                  });
+                }}
+                onTouchStart={(e) => {
+                  const touch = e.touches[0];
+                  if (!touch) return;
+                  stickerLongPressTriggeredRef.current = false;
+                  clearStickerLongPress();
+                  stickerLongPressStartRef.current = { x: touch.clientX, y: touch.clientY };
+                  stickerLongPressTimerRef.current = window.setTimeout(() => {
+                    stickerLongPressTriggeredRef.current = true;
+                    stickerLongPressTimerRef.current = null;
+                    setImageMenu({
+                      mode: "mobile",
+                      x: touch.clientX,
+                      y: touch.clientY,
+                      url: sticker.dataUrl,
+                      rawUrl: sticker.dataUrl,
+                      name: sticker.label,
+                      onViewLarge: () =>
+                        onOpenLightbox(
+                          [{ url: sticker.dataUrl, rawUrl: sticker.dataUrl, name: sticker.label }],
+                          0
+                        ),
+                    });
+                  }, 420);
+                }}
+                onTouchMove={(e) => {
+                  const start = stickerLongPressStartRef.current;
+                  const touch = e.touches[0];
+                  if (!start || !touch) return;
+                  if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
+                    clearStickerLongPress();
+                  }
+                }}
+                onTouchEnd={clearStickerLongPress}
+                onTouchCancel={clearStickerLongPress}
+                className="block rounded-xl cursor-pointer focus:outline-none"
+                title={`表情包：${sticker.label}（点击查看大图，右键/长按更多操作）`}
+              >
+                <img
+                  src={sticker.dataUrl}
+                  alt={sticker.label}
+                  loading="lazy"
+                  draggable={false}
+                  style={{ WebkitTouchCallout: "none" }}
+                  className="block max-w-[120px] max-h-[120px] w-auto h-auto object-contain rounded-xl select-none drop-shadow-sm"
+                />
+              </button>
               {sticker.label ? (
                 <span
                   className={`pointer-events-none opacity-0 group-hover/sticker:opacity-100 transition-opacity absolute z-20 bottom-full ${
@@ -839,14 +1105,22 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Clean Safe Markdown body */}
+          {/* Clean Safe Markdown body (annotated as single-message partial quote root) */}
           {hasEffectiveBody && (
-            <MarkdownMessage
-              content={effectiveBody}
-              compact={compactBubbles}
-              className="catlink-scaled-msg"
-              onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
-            />
+            <div
+              data-msg-quote-root="1"
+              data-msg-id={message.msg_id}
+              data-msg-sender={quoteSenderTitle}
+              data-msg-is-owner={isOut ? "1" : "0"}
+              className="selectable-text min-w-0 max-w-full"
+            >
+              <MarkdownMessage
+                content={effectiveBody}
+                compact={compactBubbles}
+                className="catlink-scaled-msg"
+                onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
+              />
+            </div>
           )}
 
           {/* Adaptive Multi-Image Grid (1: natural aspect max-h-300px, 2: 2-col, 3+: compact 2/3-col grid) */}
@@ -857,6 +1131,7 @@ export function MessageBubble({
               autoDownloadMedia={autoDownloadMedia}
               loadCachedImageUrl={loadCachedImageUrl}
               onOpenLightbox={onOpenLightbox}
+              onOpenImageMenu={setImageMenu}
             />
           )}
 
@@ -866,6 +1141,8 @@ export function MessageBubble({
               {voices.map((v) => (
                 <VoiceMessageBar
                   key={v.key}
+                  msgId={message.msg_id}
+                  senderTitle={quoteSenderTitle}
                   url={v.url}
                   durationMs={v.durationMs}
                   transcript={v.transcript}
@@ -1089,8 +1366,277 @@ export function MessageBubble({
           )}
         </div>
       )}
+
+      {/* Image / Sticker Right-Click & Mobile Long-Press Action Menu */}
+      {imageMenu && (
+        <ImageActionMenu
+          menu={imageMenu}
+          onClose={() => setImageMenu(null)}
+          onSaveAsSticker={
+            onSaveImageAsSticker
+              ? () => {
+                  const target = imageMenu;
+                  setImageMenu(null);
+                  onSaveImageAsSticker({
+                    url: target.url,
+                    rawUrl: target.rawUrl,
+                    name: target.name,
+                  });
+                }
+              : undefined
+          }
+          onSaveToDevice={() => {
+            const target = imageMenu;
+            setImageMenu(null);
+            if (onSaveImageToDevice) {
+              onSaveImageToDevice({
+                url: target.url,
+                rawUrl: target.rawUrl,
+                name: target.name,
+              });
+            } else {
+              triggerFallbackImageDownload(target.rawUrl || target.url, target.name);
+            }
+          }}
+          onCopyImage={async () => {
+            const target = imageMenu;
+            setImageMenu(null);
+            const ok = await copyImageSourceToClipboard(target.url, target.rawUrl);
+            if (ok) {
+              onImageActionToast?.("已复制图片到剪贴板", "success");
+            } else {
+              onImageActionToast?.("当前环境不支持直接复制图片，请点击「另存图片」", "info");
+            }
+          }}
+        />
+      )}
     </div>
   );
+}
+
+function ImageActionMenu({
+  menu,
+  onClose,
+  onSaveAsSticker,
+  onSaveToDevice,
+  onCopyImage,
+}: {
+  menu: ImageContextMenuState;
+  onClose: () => void;
+  onSaveAsSticker?: () => void;
+  onSaveToDevice: () => void;
+  onCopyImage: () => Promise<void>;
+}): JSX.Element {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (menu.mode !== "desktop") return;
+      const target = e.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) return;
+      onCloseRef.current();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    const onScroll = () => {
+      if (menu.mode === "desktop") {
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      onCloseRef.current();
+      return true;
+    }, 60);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      unregisterBack();
+    };
+  }, [menu.mode]);
+
+  if (menu.mode === "mobile") {
+    const mobileSheet = (
+      <div
+        className="fixed inset-0 z-[72] flex items-end justify-center"
+        style={{ background: "rgba(9, 13, 24, 0.50)", backdropFilter: "blur(6px)" }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="图片快捷操作"
+        onClick={onClose}
+      >
+        <div
+          ref={menuRef}
+          onClick={(e) => e.stopPropagation()}
+          className="anim-pop w-full max-w-[440px] rounded-t-[26px] shadow-2xl overflow-hidden box-border px-3.5 pt-2.5"
+          style={{
+            background: "rgba(var(--surface-elevated-rgb), 0.96)",
+            backdropFilter: "blur(24px) saturate(1.45)",
+            WebkitBackdropFilter: "blur(24px) saturate(1.45)",
+            borderTop: "1px solid var(--border-color)",
+            color: "var(--text-primary)",
+            paddingBottom: "calc(14px + var(--safe-bottom))",
+          }}
+        >
+          <div className="flex justify-center pb-2.5">
+            <span
+              className="w-10 h-1 rounded-full"
+              style={{ background: "rgba(128, 148, 178, 0.38)" }}
+            />
+          </div>
+
+          <div
+            className="flex items-center justify-between gap-2 pb-2.5 mb-2"
+            style={{ borderBottom: "1px solid var(--border-subtle)" }}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <img
+                src={menu.url}
+                alt={menu.name}
+                className="w-10 h-10 rounded-xl object-cover shrink-0 bg-black/10"
+              />
+              <span className="text-[13px] font-semibold truncate">{menu.name || "图片"}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭图片菜单"
+              className="spring-btn w-7 h-7 rounded-full flex items-center justify-center opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+              style={{ background: "rgba(var(--surface-muted-rgb), 0.72)" }}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            {onSaveAsSticker && (
+              <button
+                type="button"
+                onClick={onSaveAsSticker}
+                className="spring-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-left text-[13.5px] font-semibold cursor-pointer"
+                style={{
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-strong)",
+                }}
+              >
+                <SmilePlus className="w-4 h-4 shrink-0" />
+                <span>加入我的表情包（带标记）</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                menu.onViewLarge();
+              }}
+              className="spring-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-left text-[13.5px] font-medium hover:bg-black/6 dark:hover:bg-white/8 cursor-pointer"
+              style={{ background: "rgba(var(--surface-muted-rgb), 0.55)" }}
+            >
+              <Maximize2 className="w-4 h-4 shrink-0 opacity-80" />
+              <span>查看大图</span>
+            </button>
+            {!(
+              typeof window !== "undefined" &&
+              Boolean(window.CatLinkAndroid) &&
+              (menu.rawUrl || menu.url || "").startsWith("data:")
+            ) && (
+              <button
+                type="button"
+                onClick={onSaveToDevice}
+                className="spring-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-left text-[13.5px] font-medium hover:bg-black/6 dark:hover:bg-white/8 cursor-pointer"
+                style={{ background: "rgba(var(--surface-muted-rgb), 0.55)" }}
+              >
+                <Download className="w-4 h-4 shrink-0 opacity-80" />
+                <span>另存图片</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+    return typeof document !== "undefined" ? createPortal(mobileSheet, document.body) : mobileSheet;
+  }
+
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const estW = 216;
+  const estH = onSaveAsSticker ? 176 : 136;
+  const left = clampMenuCoord(menu.x, 12, vw - estW - 12);
+  const top = clampMenuCoord(menu.y, 12, vh - estH - 12);
+
+  const desktopMenu = (
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label="图片右键操作菜单"
+      onContextMenu={(e) => e.preventDefault()}
+      className="anim-pop glass-panel fixed z-[72] w-[216px] rounded-[18px] p-1.5 shadow-2xl space-y-0.5 select-none"
+      style={{
+        left: `${left}px`,
+        top: `${top}px`,
+        background: "rgba(var(--surface-elevated-rgb), 0.95)",
+        color: "var(--text-primary)",
+      }}
+    >
+      {onSaveAsSticker && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={onSaveAsSticker}
+          className="spring-btn w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[12px] text-left text-[12.5px] font-semibold cursor-pointer hover:brightness-95"
+          style={{
+            background: "var(--accent-soft)",
+            color: "var(--accent-strong)",
+          }}
+        >
+          <SmilePlus className="w-4 h-4 shrink-0" />
+          <span className="truncate">加入我的表情包（带标记）</span>
+        </button>
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          onClose();
+          menu.onViewLarge();
+        }}
+        className="spring-btn w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[12px] text-left text-[12.5px] font-medium hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+      >
+        <Maximize2 className="w-4 h-4 shrink-0 opacity-75" />
+        <span>查看大图</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => void onCopyImage()}
+        className="spring-btn w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[12px] text-left text-[12.5px] font-medium hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+      >
+        <Copy className="w-4 h-4 shrink-0 opacity-75" />
+        <span>复制图片</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={onSaveToDevice}
+        className="spring-btn w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[12px] text-left text-[12.5px] font-medium hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+      >
+        <Download className="w-4 h-4 shrink-0 opacity-75" />
+        <span>另存图片</span>
+      </button>
+    </div>
+  );
+
+  return typeof document !== "undefined" ? createPortal(desktopMenu, document.body) : desktopMenu;
 }
 
 function AdaptiveImageGrid({
@@ -1099,12 +1645,14 @@ function AdaptiveImageGrid({
   autoDownloadMedia,
   loadCachedImageUrl,
   onOpenLightbox,
+  onOpenImageMenu,
 }: {
   images: UnifiedAttachment[];
   hasTopGap: boolean;
   autoDownloadMedia: boolean;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   onOpenLightbox: (items: LightboxImageItem[], initialIndex: number) => void;
+  onOpenImageMenu: (menu: ImageContextMenuState) => void;
 }): JSX.Element {
   const [resolvedMap, setResolvedMap] = useState<Record<string, string>>({});
   const [manualLoadedMap, setManualLoadedMap] = useState<Record<string, boolean>>({});
@@ -1113,13 +1661,25 @@ function AdaptiveImageGrid({
   const mountedRef = useRef<boolean>(true);
   const requestedKeysRef = useRef<Set<string>>(new Set());
   const thumbRetryCountRef = useRef<Record<string, number>>({});
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef<boolean>(false);
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearLongPress();
     };
-  }, []);
+  }, [clearLongPress]);
 
   useEffect(() => {
     for (const img of images) {
@@ -1266,6 +1826,55 @@ function AdaptiveImageGrid({
     onOpenLightbox(items, nextIdx);
   };
 
+  const openMenuForImage = (
+    item: UnifiedAttachment,
+    idx: number,
+    src: string,
+    mode: "desktop" | "mobile",
+    x: number,
+    y: number
+  ) => {
+    const rawUrl = (item.rawUrl || item.url || "").trim();
+    onOpenImageMenu({
+      mode,
+      x,
+      y,
+      url: src,
+      rawUrl: rawUrl || undefined,
+      name: item.name,
+      onViewLarge: () => handleOpen(idx),
+    });
+  };
+
+  const handleImageTouchStart = (
+    e: React.TouchEvent<HTMLButtonElement>,
+    item: UnifiedAttachment,
+    idx: number,
+    src: string
+  ) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    longPressTriggeredRef.current = false;
+    clearLongPress();
+    longPressStartRef.current = { x: touch.clientX, y: touch.clientY };
+    const startX = touch.clientX;
+    const startY = touch.clientY;
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      longPressTimerRef.current = null;
+      openMenuForImage(item, idx, src, "mobile", startX, startY);
+    }, 420);
+  };
+
+  const handleImageTouchMove = (e: React.TouchEvent<HTMLButtonElement>) => {
+    const start = longPressStartRef.current;
+    const touch = e.touches[0];
+    if (!start || !touch) return;
+    if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
+      clearLongPress();
+    }
+  };
+
   // 1 image: natural aspect ratio with clean max height
   if (images.length === 1) {
     const item = images[0];
@@ -1382,16 +1991,39 @@ function AdaptiveImageGrid({
       <div className={hasTopGap ? "mt-2" : ""}>
         <button
           type="button"
-          onClick={() => handleOpen(0)}
-          className="block rounded-2xl overflow-hidden max-w-full cursor-pointer shadow-sm bg-black/5"
-          title={`查看大图：${item.name}`}
+          onClick={() => {
+            if (longPressTriggeredRef.current) {
+              longPressTriggeredRef.current = false;
+              return;
+            }
+            handleOpen(0);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (
+              longPressTriggeredRef.current ||
+              (typeof window !== "undefined" && Boolean(window.CatLinkAndroid))
+            ) {
+              return;
+            }
+            openMenuForImage(item, 0, src, "desktop", e.clientX, e.clientY);
+          }}
+          onTouchStart={(e) => handleImageTouchStart(e, item, 0, src)}
+          onTouchMove={handleImageTouchMove}
+          onTouchEnd={clearLongPress}
+          onTouchCancel={clearLongPress}
+          className="block rounded-2xl overflow-hidden max-w-full cursor-pointer shadow-sm bg-black/5 select-none"
+          title={`查看大图：${item.name}（右键或长按可加入表情包）`}
         >
           <img
             src={src}
             alt={item.name}
             loading="lazy"
+            draggable={false}
+            style={{ WebkitTouchCallout: "none" }}
             onError={() => handleImgError(item)}
-            className="max-h-[300px] max-w-[260px] sm:max-w-[320px] w-auto h-auto object-contain rounded-2xl"
+            className="max-h-[300px] max-w-[260px] sm:max-w-[320px] w-auto h-auto object-contain rounded-2xl select-none"
           />
         </button>
       </div>
@@ -1489,16 +2121,39 @@ function AdaptiveImageGrid({
           <button
             key={item.key}
             type="button"
-            onClick={() => handleOpen(idx)}
-            title={`查看大图 (${idx + 1}/${images.length})：${item.name}`}
-            className="relative aspect-square rounded-xl overflow-hidden cursor-pointer bg-black/10 group/img"
+            onClick={() => {
+              if (longPressTriggeredRef.current) {
+                longPressTriggeredRef.current = false;
+                return;
+              }
+              handleOpen(idx);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (
+                longPressTriggeredRef.current ||
+                (typeof window !== "undefined" && Boolean(window.CatLinkAndroid))
+              ) {
+                return;
+              }
+              openMenuForImage(item, idx, src, "desktop", e.clientX, e.clientY);
+            }}
+            onTouchStart={(e) => handleImageTouchStart(e, item, idx, src)}
+            onTouchMove={handleImageTouchMove}
+            onTouchEnd={clearLongPress}
+            onTouchCancel={clearLongPress}
+            title={`查看大图 (${idx + 1}/${images.length})：${item.name}（右键或长按可加入表情包）`}
+            className="relative aspect-square rounded-xl overflow-hidden cursor-pointer bg-black/10 group/img select-none"
           >
             <img
               src={src}
               alt={item.name}
               loading="lazy"
+              draggable={false}
+              style={{ WebkitTouchCallout: "none" }}
               onError={() => handleImgError(item)}
-              className="w-full h-full object-cover transition-transform duration-200 group-hover/img:scale-[1.04]"
+              className="w-full h-full object-cover transition-transform duration-200 group-hover/img:scale-[1.04] select-none"
             />
           </button>
         );
@@ -1508,12 +2163,16 @@ function AdaptiveImageGrid({
 }
 
 function VoiceMessageBar({
+  msgId,
+  senderTitle,
   url,
   durationMs,
   transcript,
   voiceToTextEnabled,
   isOut,
 }: {
+  msgId: string;
+  senderTitle: string;
   url: string;
   durationMs?: number;
   transcript?: string;
@@ -1709,6 +2368,10 @@ function VoiceMessageBar({
           </button>
           {showTranscript && (
             <div
+              data-msg-quote-root="1"
+              data-msg-id={msgId}
+              data-msg-sender={senderTitle}
+              data-msg-is-owner={isOut ? "1" : "0"}
               className="anim-pop mt-1 px-2.5 py-1.5 rounded-xl catlink-scaled-preview leading-relaxed selectable-text break-words"
               style={{
                 background: "rgba(var(--surface-rgb), 0.42)",

@@ -10,7 +10,12 @@ import {
   Wifi,
 } from "lucide-react";
 import type { GatewayStatusSnapshot } from "../api/types";
-import type { RemoteDeviceCard, RemoteSessionPrefs, RemoteWarmupState } from "../api/remoteTypes";
+import type {
+  DesktopRemoteEvent,
+  RemoteDeviceCard,
+  RemoteSessionPrefs,
+  RemoteWarmupState,
+} from "../api/remoteTypes";
 import { formatBytes } from "../utils/themeSchedule";
 import {
   findEffectiveRemoteDevice,
@@ -35,6 +40,9 @@ interface DevicesPageProps {
   remoteBusy?: boolean;
   remoteLaunchElapsedSec?: number;
   remoteWarmupState?: RemoteWarmupState;
+  desktopRemoteEvent?: DesktopRemoteEvent | null;
+  desktopRemoteRunning?: boolean;
+  desktopRemoteActiveDeviceId?: string | null;
   remoteError?: string | null;
   selectedDeviceId?: string | null;
   onSelectDevice?: (deviceId: string | null) => void;
@@ -78,6 +86,9 @@ export function DevicesPage({
   remoteBusy = false,
   remoteLaunchElapsedSec = 0,
   remoteWarmupState = "idle",
+  desktopRemoteEvent = null,
+  desktopRemoteRunning = false,
+  desktopRemoteActiveDeviceId = null,
   remoteError = null,
   selectedDeviceId: controlledDeviceId,
   onSelectDevice,
@@ -158,6 +169,9 @@ export function DevicesPage({
           loadingDevices={remoteDevicesLoading}
           launchElapsedSec={remoteLaunchElapsedSec}
           warmupState={remoteWarmupState}
+          desktopRemoteEvent={desktopRemoteEvent}
+          desktopRemoteRunning={desktopRemoteRunning}
+          desktopRemoteActiveDeviceId={desktopRemoteActiveDeviceId}
           error={remoteError}
           wallpaperSrc={wpSrc}
           onBack={() => setSelectedDeviceId(null)}
@@ -249,6 +263,18 @@ export function DevicesPage({
                 高刷待命
               </span>
             ) : null}
+            {dev.uac_service_installed && remoteReady ? (
+              <span
+                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
+                style={{
+                  background: "rgba(56, 189, 248, 0.14)",
+                  color: "var(--accent-strong)",
+                  border: "1px solid rgba(56, 189, 248, 0.28)",
+                }}
+              >
+                UAC 就绪
+              </span>
+            ) : null}
           </div>
           <div className="text-[11.5px] mt-1 truncate" style={{ color: "var(--text-secondary)" }}>
             {dev.is_fallback && remoteDevicesLoading
@@ -324,9 +350,21 @@ export function DevicesPage({
                 {isDeviceRemoteReady(localHost)
                   ? localHost.apollo_running
                     ? "被控高刷运行中"
-                    : "被控端待命 · 手机可直连"
+                    : "被控端待命 · 手机/电脑可直连"
                   : "仅消息与文件同步"}
               </span>
+              {localHost.uac_service_installed ? (
+                <span
+                  className="text-[10.5px] px-2 py-0.5 rounded-full shrink-0"
+                  style={{
+                    background: "rgba(56, 189, 248, 0.14)",
+                    color: "var(--accent-strong)",
+                    border: "1px solid rgba(56, 189, 248, 0.28)",
+                  }}
+                >
+                  UAC 就绪
+                </span>
+              ) : null}
             </div>
             {(localHost.apollo_running || localHost.active_session) && onStopRemoteSession ? (
               <button

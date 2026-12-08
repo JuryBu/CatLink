@@ -28,3 +28,6 @@ sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
 image.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+zip.workspace = true

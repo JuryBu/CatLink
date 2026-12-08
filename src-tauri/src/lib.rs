@@ -1,3 +1,4 @@
+mod desktop_remote;
 mod html_preview;
 mod solar_geo;
 
@@ -15,7 +16,7 @@ use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 const TRAY_ID: &str = "catlink-main-tray";
@@ -2188,6 +2189,9 @@ async fn install_desktop_update<R: Runtime>(
             let app_for_exit = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(320));
+                app_for_exit
+                    .state::<desktop_remote::DesktopRemoteState>()
+                    .cleanup_sync();
                 if let Some(tray) = app_for_exit.remove_tray_by_id(TRAY_ID) {
                     let _ = tray.set_visible(false);
                 }
@@ -2223,6 +2227,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(TrayRuntimeState::default())
         .manage(html_preview::HtmlPreviewStore::default())
+        .manage(desktop_remote::DesktopRemoteState::default())
         .register_uri_scheme_protocol(
             html_preview::PREVIEW_PROTOCOL_SCHEME,
             |ctx, request| {
@@ -2288,6 +2293,8 @@ pub fn run() {
                         let _ = app.emit("catlink://tray-action", "clear_cache");
                     }
                     "quit" => {
+                        app.state::<desktop_remote::DesktopRemoteState>()
+                            .cleanup_sync();
                         // Explicitly remove tray icon before exit to avoid stale ghost icons
                         if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
                             let _ = tray.set_visible(false);
@@ -2332,10 +2339,21 @@ pub fn run() {
             fetch_ip_geo_location,
             install_desktop_update,
             html_preview::register_html_preview,
-            html_preview::revoke_html_preview
+            html_preview::revoke_html_preview,
+            desktop_remote::desktop_remote_get_status,
+            desktop_remote::desktop_remote_ensure_runtime,
+            desktop_remote::desktop_remote_launch,
+            desktop_remote::desktop_remote_stop
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CatLink desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building CatLink desktop application")
+        .run(|app_handle, event| {
+            if let RunEvent::Exit = event {
+                app_handle
+                    .state::<desktop_remote::DesktopRemoteState>()
+                    .cleanup_sync();
+            }
+        });
 }
 
 #[cfg(test)]

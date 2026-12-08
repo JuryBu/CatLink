@@ -860,7 +860,13 @@ export class CatLinkGatewayClient {
 
   async pushOwnerProfileSync(
     payload: OwnerProfileSyncPayload
-  ): Promise<{ supported: boolean; synced: boolean; rejected409?: boolean }> {
+  ): Promise<{
+    supported: boolean;
+    synced: boolean;
+    rejected409?: boolean;
+    rejected413?: boolean;
+    errorMessage?: string;
+  }> {
     try {
       await this.requestJson("/api/v1/profile/sync", {
         method: "PUT",
@@ -869,11 +875,18 @@ export class CatLinkGatewayClient {
       });
       return { supported: true, synced: true };
     } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
       const msg = err instanceof Error ? err.message : String(err || "");
-      if (msg.includes("409") || msg.includes("PROFILE_DESTRUCTIVE_WIPE_REJECTED")) {
-        return { supported: true, synced: false, rejected409: true };
+      if (status === 409 || msg.includes("409") || msg.includes("PROFILE_DESTRUCTIVE_WIPE_REJECTED")) {
+        return { supported: true, synced: false, rejected409: true, errorMessage: msg };
       }
-      return { supported: false, synced: false };
+      if (status === 413 || msg.includes("413") || msg.includes("PROFILE_TOO_LARGE")) {
+        return { supported: true, synced: false, rejected413: true, errorMessage: msg };
+      }
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, synced: false, errorMessage: msg };
+      }
+      return { supported: true, synced: false, errorMessage: msg };
     }
   }
 
@@ -1306,6 +1319,57 @@ export class CatLinkGatewayClient {
       signal: options?.signal,
     });
     return normalizeRemotePrepareResponse(raw);
+  }
+
+  getAuthToken(): string {
+    return this.profile.auth_token.trim();
+  }
+
+  async pairRemoteHost(payload: {
+    device_id?: string;
+    pin: string;
+    client_name?: string;
+  }): Promise<{ ok: boolean; supported: boolean; paired?: boolean; auto_paired?: boolean }> {
+    try {
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/remote/pair", {
+        method: "POST",
+        body: payload,
+        timeoutMs: 12_000,
+      });
+      return {
+        ok: true,
+        supported: true,
+        paired: Boolean(data?.paired || data?.auto_paired),
+        auto_paired: Boolean(data?.auto_paired),
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 404 || /404|NOT_FOUND/i.test(msg)) {
+        return { ok: false, supported: false };
+      }
+      return { ok: false, supported: true };
+    }
+  }
+
+  async sendRemoteHeartbeat(params: {
+    device_id?: string;
+    session_id?: string;
+  }): Promise<boolean> {
+    try {
+      await this.requestJson("/api/v1/remote/signal", {
+        method: "POST",
+        body: {
+          action: "heartbeat",
+          device_id: params.device_id,
+          session_id: params.session_id,
+        },
+        timeoutMs: 8_000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async stopRemoteSession(params: {

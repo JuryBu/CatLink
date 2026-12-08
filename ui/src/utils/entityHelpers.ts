@@ -1,4 +1,4 @@
-import type { DirectoryEntity, NotifyMode, UiPersonalization } from "../api/types.ts";
+import type { CleanMessageView, DirectoryEntity, NotifyMode, UiPersonalization } from "../api/types.ts";
 
 export const TRANSFER_ENTITY_ID = "owner:transfer";
 export const INBOX_ENTITY_ID = "owner:inbox";
@@ -264,6 +264,19 @@ export function resolveSafeMessageSenderTitle(
   }
 
   return isBoardMsg ? "协作板成员" : "对话成员";
+}
+
+export function isOwnerMessage(
+  msg: Pick<CleanMessageView, "origin_kind" | "from_peer"> | null | undefined,
+  ownerPeerId?: string | null
+): boolean {
+  if (!msg) return false;
+  if (msg.origin_kind === "human_owner") return true;
+  if (msg.origin_kind === "agent_peer" || msg.origin_kind === "external_event") {
+    return false;
+  }
+  const normalizedOwner = ownerPeerId?.trim() || "P_owner";
+  return Boolean(msg.from_peer && msg.from_peer === normalizedOwner);
 }
 
 export function formatMachineName(machineId?: string): string {

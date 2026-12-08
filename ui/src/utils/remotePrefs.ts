@@ -1,4 +1,5 @@
 import type {
+  DesktopRemoteWindowMode,
   NativeRemoteGesturePrefs,
   RemoteDeviceCard,
   RemoteDoubleTapDragMode,
@@ -38,6 +39,7 @@ export const DEFAULT_REMOTE_PREFS: RemoteSessionPrefs = {
   quality_preset: "raw_30m",
   custom_bitrate_kbps: 45_000,
   display_mode: "primary",
+  desktop_window_mode: "windowed",
   custom_width: 2480,
   custom_height: 1116,
   touch_mode: "direct",
@@ -371,6 +373,13 @@ export function sanitizeRemotePrefs(raw: Partial<RemoteSessionPrefs> | null | un
       src.display_mode === "virtual_custom"
         ? src.display_mode
         : DEFAULT_REMOTE_PREFS.display_mode,
+    desktop_window_mode: (
+      src.desktop_window_mode === "windowed" ||
+      src.desktop_window_mode === "borderless" ||
+      src.desktop_window_mode === "fullscreen"
+        ? src.desktop_window_mode
+        : DEFAULT_REMOTE_PREFS.desktop_window_mode
+    ) as DesktopRemoteWindowMode,
     custom_width: customW,
     custom_height: customH,
     touch_mode: src.touch_mode === "trackpad" ? "trackpad" : "direct",
@@ -539,6 +548,10 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
     remote_ready: remoteReady,
     apollo_installed: apolloInstalled,
     apollo_running: Boolean(raw.apollo_running),
+    uac_service_installed:
+      typeof raw.uac_service_installed === "boolean" ? raw.uac_service_installed : undefined,
+    sudovda_installed:
+      typeof raw.sudovda_installed === "boolean" ? raw.sudovda_installed : undefined,
     apollo_http_port:
       typeof raw.apollo_http_port === "number"
         ? raw.apollo_http_port
