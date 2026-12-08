@@ -43,6 +43,10 @@ import {
   normalizeRemoteWarmupResponse,
 } from "../utils/remotePrefs";
 import { normalizeTransferItem } from "../utils/multiMachineSync";
+import {
+  isTerminalSessionClosedError,
+  isTerminalUnsupportedError,
+} from "../utils/remoteTerminal";
 import type {
   RemoteClipboardPayload,
   RemoteDeviceCard,
@@ -50,6 +54,10 @@ import type {
   RemotePrepareResponse,
   RemotePrivacyPrefMode,
   RemotePrivacyToggleResult,
+  RemoteTerminalOpenRequest,
+  RemoteTerminalOpenResponse,
+  RemoteTerminalOutputChunk,
+  RemoteTerminalPollResponse,
   RemoteWarmupResult,
 } from "./remoteTypes";
 
@@ -1663,6 +1671,267 @@ export class CatLinkGatewayClient {
       });
     } catch {
       return null;
+    }
+  }
+
+  buildRemoteTerminalWsUrl(sessionId: string, wsPath?: string | null): string | null {
+    const base = this.getEffectiveBaseUrl();
+    if (!base || !sessionId.trim()) return null;
+    const rawPath =
+      typeof wsPath === "string" && wsPath.trim()
+        ? wsPath.trim()
+        : `/ws/terminal?session_id=${encodeURIComponent(sessionId.trim())}`;
+    let fullHttp: string;
+    if (/^wss?:\/\//i.test(rawPath)) {
+      fullHttp = rawPath;
+    } else if (/^https?:\/\//i.test(rawPath)) {
+      fullHttp = rawPath.replace(/^http/i, "ws");
+    } else {
+      const wsBase = base.replace(/^http/i, "ws");
+      fullHttp = `${wsBase}${rawPath.startsWith("/") ? "" : "/"}${rawPath}`;
+    }
+    const tok = this.profile.auth_token.trim();
+    if (!tok || /[?&]token=/.test(fullHttp)) {
+      return fullHttp;
+    }
+    const sep = fullHttp.includes("?") ? "&" : "?";
+    return `${fullHttp}${sep}token=${encodeURIComponent(tok)}`;
+  }
+
+  async openRemoteTerminal(
+    req: RemoteTerminalOpenRequest,
+    options?: { signal?: AbortSignal }
+  ): Promise<RemoteTerminalOpenResponse> {
+    try {
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/terminal/open", {
+        method: "POST",
+        body: req,
+        timeoutMs: 25_000,
+        signal: options?.signal,
+      });
+      if (data?.supported === false || data?.terminal_supported === false) {
+        return {
+          ok: false,
+          supported: false,
+          session_id: "",
+          device_id: req.device_id,
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          transport: "poll",
+          error:
+            (typeof data?.error_message === "string" && data.error_message.trim()) ||
+            "目标电脑尚未启用远程终端服务",
+        };
+      }
+      const sessionId = typeof data?.session_id === "string" ? data.session_id.trim() : "";
+      if (!sessionId) {
+        return {
+          ok: false,
+          supported: true,
+          session_id: "",
+          device_id: req.device_id,
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          transport: "poll",
+          error: "未能创建远程终端会话（缺少 session_id）",
+        };
+      }
+      return {
+        ok: true,
+        supported: true,
+        session_id: sessionId,
+        device_id: typeof data?.device_id === "string" && data.device_id.trim() ? data.device_id.trim() : req.device_id,
+        cols: typeof data?.cols === "number" && Number.isFinite(data.cols) ? data.cols : req.cols ?? 80,
+        rows: typeof data?.rows === "number" && Number.isFinite(data.rows) ? data.rows : req.rows ?? 24,
+        transport: data?.transport === "poll" ? "poll" : "ws",
+        ws_path: typeof data?.ws_path === "string" && data.ws_path.trim() ? data.ws_path.trim() : null,
+        os_shell: typeof data?.os_shell === "string" && data.os_shell.trim() ? data.os_shell.trim() : null,
+        created_at_ms: typeof data?.created_at_ms === "number" ? data.created_at_ms : Date.now(),
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const errorCode = err instanceof GatewayHttpError ? err.code : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "打开远程终端失败");
+      if (isTerminalUnsupportedError(status, msg, errorCode)) {
+        return {
+          ok: false,
+          supported: false,
+          session_id: "",
+          device_id: req.device_id,
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          transport: "poll",
+          error:
+            errorCode?.toUpperCase() === "TERMINAL_DISABLED"
+              ? "目标电脑已禁用远程终端服务"
+              : "目标电脑底座尚未升级至 v1.9.0+ 远程终端服务",
+        };
+      }
+      return {
+        ok: false,
+        supported: true,
+        session_id: "",
+        device_id: req.device_id,
+        cols: req.cols ?? 80,
+        rows: req.rows ?? 24,
+        transport: "poll",
+        error: msg,
+      };
+    }
+  }
+
+  async sendRemoteTerminalInput(params: {
+    session_id: string;
+    device_id?: string;
+    data: string;
+  }): Promise<{ ok: boolean; closed?: boolean; error?: string }> {
+    try {
+      const res = await this.requestJson<Record<string, unknown>>("/api/v1/terminal/input", {
+        method: "POST",
+        body: params,
+        timeoutMs: 12_000,
+      });
+      return {
+        ok: res?.ok !== false,
+        closed: Boolean(res?.closed),
+        error: typeof res?.error_message === "string" ? res.error_message : undefined,
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const errorCode = err instanceof GatewayHttpError ? err.code : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "发送终端输入失败");
+      return {
+        ok: false,
+        closed: isTerminalSessionClosedError(status, msg, errorCode),
+        error: msg,
+      };
+    }
+  }
+
+  async resizeRemoteTerminal(params: {
+    session_id: string;
+    device_id?: string;
+    cols: number;
+    rows: number;
+  }): Promise<boolean> {
+    try {
+      await this.requestJson("/api/v1/terminal/resize", {
+        method: "POST",
+        body: params,
+        timeoutMs: 8_000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async pollRemoteTerminalOutput(params: {
+    session_id: string;
+    device_id?: string;
+    after_seq: number;
+    wait_ms?: number;
+    signal?: AbortSignal;
+  }): Promise<RemoteTerminalPollResponse> {
+    try {
+      const qs = new URLSearchParams({
+        session_id: params.session_id,
+        after_seq: String(Math.max(0, Math.floor(params.after_seq))),
+      });
+      if (params.device_id) qs.set("device_id", params.device_id);
+      if (typeof params.wait_ms === "number" && Number.isFinite(params.wait_ms)) {
+        qs.set("wait_ms", String(Math.max(0, Math.min(8_000, Math.round(params.wait_ms)))));
+      }
+      const raw = await this.requestJson<Record<string, unknown>>(
+        `/api/v1/terminal/poll?${qs.toString()}`,
+        {
+          timeoutMs: 25_000,
+          signal: params.signal,
+        }
+      );
+      const chunksRaw = Array.isArray(raw?.chunks) ? raw.chunks : [];
+      const chunks: RemoteTerminalOutputChunk[] = [];
+      for (const item of chunksRaw) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const dataStr = typeof rec.data === "string" ? rec.data : "";
+        const seqNum = typeof rec.seq === "number" && Number.isFinite(rec.seq) ? rec.seq : 0;
+        if (dataStr || seqNum > 0) {
+          chunks.push({
+            seq: seqNum,
+            data: dataStr,
+            ts_ms: typeof rec.ts_ms === "number" ? rec.ts_ms : undefined,
+          });
+        }
+      }
+      const nextSeq =
+        typeof raw?.next_seq === "number" && Number.isFinite(raw.next_seq)
+          ? raw.next_seq
+          : chunks.length > 0
+            ? chunks[chunks.length - 1].seq
+            : params.after_seq;
+      return {
+        ok: true,
+        supported: true,
+        session_id: params.session_id,
+        chunks,
+        next_seq: nextSeq,
+        closed: Boolean(raw?.closed),
+        exit_code: typeof raw?.exit_code === "number" ? raw.exit_code : null,
+        reason: typeof raw?.reason === "string" ? raw.reason : null,
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const errorCode = err instanceof GatewayHttpError ? err.code : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "拉取终端输出失败");
+      if (isTerminalSessionClosedError(status, msg, errorCode)) {
+        return {
+          ok: false,
+          supported: true,
+          session_id: params.session_id,
+          chunks: [],
+          next_seq: params.after_seq,
+          closed: true,
+          reason: errorCode || msg,
+          error: msg,
+        };
+      }
+      if (isTerminalUnsupportedError(status, msg, errorCode)) {
+        return {
+          ok: false,
+          supported: false,
+          session_id: params.session_id,
+          chunks: [],
+          next_seq: params.after_seq,
+          closed: true,
+          error: "网关不支持终端轮询接口",
+        };
+      }
+      return {
+        ok: false,
+        supported: true,
+        session_id: params.session_id,
+        chunks: [],
+        next_seq: params.after_seq,
+        closed: false,
+        error: msg,
+      };
+    }
+  }
+
+  async closeRemoteTerminal(params: {
+    session_id: string;
+    device_id?: string;
+  }): Promise<boolean> {
+    try {
+      await this.requestJson("/api/v1/terminal/close", {
+        method: "POST",
+        body: params,
+        timeoutMs: 8_000,
+      });
+      return true;
+    } catch {
+      return false;
     }
   }
 }

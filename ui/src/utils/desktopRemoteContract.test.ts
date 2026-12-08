@@ -561,3 +561,93 @@ test("Stage 1 desktop privacy screen control contract and cloud-array wording cl
   assert.ok(libRs.includes('"云阵列在线"') && libRs.includes('"● 云阵列在线"'), "lib.rs tray wording must use 云阵列在线");
   assert.ok(launcherRs.includes("正在建立云阵列 443 TLS 1.3 加密远控隧道..."), "launcher.rs tunnel wording must use 云阵列");
 });
+
+test("Stage 2 zero-GPU remote terminal lazy chunking, lifecycle guards, version alignment, and zero-WakeLock contract", () => {
+  const appTsx = readRepoFile("ui/src/App.tsx");
+  const viteConfigTs = readRepoFile("ui/vite.config.ts");
+  const termViewTsx = readRepoFile("ui/src/components/RemoteTerminalView.tsx");
+  const pkgJson = JSON.parse(readRepoFile("package.json")) as { version: string };
+  const tauriConf = JSON.parse(readRepoFile("src-tauri/tauri.conf.json")) as { version: string };
+  const otaCompat = JSON.parse(readRepoFile("scripts/ota-compat.json")) as {
+    min_android_version_code: number;
+    min_desktop_version: string;
+  };
+  const cargoToml = readRepoFile("Cargo.toml");
+  const gradleKts = readRepoFile("android/app/build.gradle.kts");
+  const updaterTs = readRepoFile("ui/src/utils/updater.ts");
+
+  // 1. Lazy loading & dedicated vendor-xterm chunk (main bundle stays zero-xterm)
+  assert.ok(
+    appTsx.includes('lazy(() => import("./components/RemoteTerminalView"))'),
+    "App.tsx must lazily import RemoteTerminalView"
+  );
+  assert.ok(
+    !appTsx.includes("@xterm/xterm"),
+    "App.tsx must never statically import @xterm/xterm"
+  );
+  assert.ok(
+    viteConfigTs.includes('return "vendor-xterm"'),
+    "ui/vite.config.ts must split @xterm/* into vendor-xterm chunk"
+  );
+
+  // 2. App.tsx prevents localHost ghost warmup and clears activeTerminalDeviceId on any tab switch
+  assert.ok(
+    appTsx.includes("partitionDevicesForPlatform") &&
+      appTsx.includes("findEffectiveRemoteDevice(remoteSelectableDevices, selectedRemoteDeviceId)"),
+    "App.tsx must restrict selectedRemoteDevice to remoteSelectableDevices so desktop localHost never triggers GPU warmup"
+  );
+  assert.ok(
+    appTsx.includes('if (activeTab !== "devices" && activeTerminalDeviceId !== null)'),
+    "App.tsx must clear activeTerminalDeviceId whenever leaving the devices tab via any route"
+  );
+
+  // 3. RemoteTerminalView R1 hardening guards
+  assert.ok(termViewTsx.includes("wsPongTimerRef"), "RemoteTerminalView must enforce WS pong timeout watchdog");
+  assert.ok(termViewTsx.includes("mergeOrderedTerminalChunks"), "RemoteTerminalView must deduplicate seq across WS/poll failover");
+  assert.ok(termViewTsx.includes("term.paste("), "RemoteTerminalView must use xterm.paste() for Bracketed Paste protection");
+  assert.ok(
+    termViewTsx.includes("effectivePlatform !== \"android\""),
+    "RemoteTerminalView must skip guaranteed-401 local bridge WS handshake on Android"
+  );
+  assert.ok(
+    termViewTsx.includes("isFatalTerminalWsErrorCode"),
+    "RemoteTerminalView must terminate fatal WS error frames without blind poll fallback"
+  );
+
+  // 4. Unified version alignment across all manifests + mobile lightweight OTA preservation (min_android_version_code === 24)
+  const expectedVer = pkgJson.version;
+  assert.equal(tauriConf.version, expectedVer, "tauri.conf.json version must match package.json");
+  assert.equal(otaCompat.min_desktop_version, expectedVer, "ota-compat.json min_desktop_version must match package.json");
+  assert.ok(cargoToml.includes(`version = "${expectedVer}"`), "Cargo.toml workspace version must match package.json");
+  assert.ok(gradleKts.includes(`versionName = "${expectedVer}"`), "build.gradle.kts versionName must match package.json");
+  assert.ok(
+    updaterTs.includes(`APP_FALLBACK_VERSION = "${expectedVer}"`),
+    "updater.ts APP_FALLBACK_VERSION must match package.json"
+  );
+  assert.equal(
+    otaCompat.min_android_version_code,
+    24,
+    "Stage 2 keeps zero Android native changes so min_android_version_code must stay 24 for lightweight Web OTA"
+  );
+
+  // 5. Strict 0 WAKE_LOCK across Android main source & manifest
+  const androidMainRoot = path.join(REPO_ROOT, "android/app/src/main");
+  const wakeLockHits: string[] = [];
+  const walk = [androidMainRoot];
+  while (walk.length > 0) {
+    const dir = walk.pop()!;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "assets" || entry.name === "moonlight") continue;
+        walk.push(full);
+      } else if (entry.isFile() && /\.(kt|java|xml)$/i.test(entry.name)) {
+        const content = fs.readFileSync(full, "utf8");
+        if (/WAKE_LOCK|newWakeLock|PowerManager\.WakeLock/i.test(content)) {
+          wakeLockHits.push(path.relative(REPO_ROOT, full));
+        }
+      }
+    }
+  }
+  assert.deepEqual(wakeLockHits, [], `Android main sources must contain 0 WakeLock references, found: ${wakeLockHits.join(", ")}`);
+});

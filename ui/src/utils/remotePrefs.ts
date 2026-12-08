@@ -722,6 +722,20 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
     privacy_active: privacyActive,
     privacy_mode: privacyMode,
     privacy_warning: privacyWarning,
+    terminal_supported:
+      typeof raw.terminal_supported === "boolean" ? raw.terminal_supported : undefined,
+    exec_supported:
+      typeof raw.exec_supported === "boolean" ? raw.exec_supported : undefined,
+    ssh_supported:
+      typeof raw.ssh_supported === "boolean" ? raw.ssh_supported : undefined,
+    ssh_port:
+      typeof raw.ssh_port === "number" && Number.isFinite(raw.ssh_port)
+        ? raw.ssh_port
+        : undefined,
+    ssh_user:
+      typeof raw.ssh_user === "string" && raw.ssh_user.trim() ? raw.ssh_user.trim() : undefined,
+    os_shell:
+      typeof raw.os_shell === "string" && raw.os_shell.trim() ? raw.os_shell.trim() : undefined,
     apollo_http_port:
       typeof raw.apollo_http_port === "number"
         ? raw.apollo_http_port

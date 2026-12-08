@@ -17,6 +17,7 @@ import {
   Sliders,
   Smartphone,
   Square,
+  Terminal,
   Volume2,
   VolumeX,
   Wifi,
@@ -52,6 +53,7 @@ import {
   resolveEffectivePrivacyPrefMode,
 } from "../utils/remotePrefs";
 import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
+import { canDeviceOpenTerminal } from "../utils/remoteTerminal";
 
 interface DeviceDetailPanelProps {
   device: RemoteDeviceCard;
@@ -81,6 +83,7 @@ interface DeviceDetailPanelProps {
     mode?: RemotePrivacyPrefMode
   ) => Promise<void> | void;
   onDismissPrivacyAlert?: () => void;
+  onOpenRemoteTerminal?: (device: RemoteDeviceCard) => void;
   onOpenTransferAssistant?: () => void;
 }
 
@@ -181,6 +184,7 @@ export function DeviceDetailPanel({
   onStopSession,
   onTogglePrivacy,
   onDismissPrivacyAlert,
+  onOpenRemoteTerminal,
   onOpenTransferAssistant,
 }: DeviceDetailPanelProps) {
   const [showSettings, setShowSettings] = useState(false);
@@ -191,6 +195,7 @@ export function DeviceDetailPanel({
   const remoteReady = isDeviceRemoteReady(device);
   const isDesktopClient = platform === "tauri";
   const isWebPreviewOnly = platform === "web";
+  const canOpenTerminal = Boolean(onOpenRemoteTerminal && canDeviceOpenTerminal(device));
   const isActiveDesktopThisDevice =
     isDesktopClient &&
     desktopRemoteRunning &&
@@ -464,6 +469,22 @@ export function DeviceDetailPanel({
                           : "进入桌面"}
                 </span>
               </button>
+              {!busy && canOpenTerminal ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenRemoteTerminal?.(device)}
+                  className="spring-btn px-4 py-2.5 rounded-full text-[14px] font-semibold flex items-center gap-1.5 cursor-pointer shadow-lg backdrop-blur-md whitespace-nowrap"
+                  style={{
+                    background: "rgba(15, 23, 42, 0.72)",
+                    color: "#f8fafc",
+                    border: "1px solid rgba(255, 255, 255, 0.24)",
+                  }}
+                  title="零显存真终端（秒进命令行，不唤醒显卡与桌面串流）"
+                >
+                  <Terminal className="w-4 h-4 shrink-0" style={{ color: "#38bdf8" }} />
+                  <span>远程终端</span>
+                </button>
+              ) : null}
               {busy && onCancelLaunch ? (
                 <button
                   type="button"
@@ -600,9 +621,9 @@ export function DeviceDetailPanel({
           </div>
         </div>
 
-        {/* Quick Action Tiles (3-col on desktop without unsupported view-only; 4-col on mobile) */}
+        {/* Quick Action Tiles (4-col on desktop with Remote Terminal; 4-col on mobile) */}
         <div
-          className={`grid ${isDesktopClient ? "grid-cols-3" : "grid-cols-4"} gap-1 p-3`}
+          className="grid grid-cols-4 gap-1 p-3"
           style={{ borderTop: "1px solid var(--border-subtle)" }}
         >
           <button
@@ -614,7 +635,18 @@ export function DeviceDetailPanel({
             <span className="text-[11.5px] font-medium">文件传输</span>
           </button>
 
-          {!isDesktopClient ? (
+          {isDesktopClient ? (
+            <button
+              type="button"
+              disabled={!canOpenTerminal}
+              onClick={() => onOpenRemoteTerminal?.(device)}
+              className="spring-btn rounded-2xl py-2.5 px-1 flex flex-col items-center gap-1.5 cursor-pointer hover:bg-white/10 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+              title="零显存真终端（不唤醒远控与显卡）"
+            >
+              <Terminal className="w-4.5 h-4.5" style={{ color: "var(--ok)" }} />
+              <span className="text-[11.5px] font-medium">远程终端</span>
+            </button>
+          ) : (
             <button
               type="button"
               disabled={!remoteReady || busy}
@@ -624,7 +656,7 @@ export function DeviceDetailPanel({
               <Eye className="w-4.5 h-4.5" style={{ color: "var(--ok)" }} />
               <span className="text-[11.5px] font-medium">仅观看</span>
             </button>
-          ) : null}
+          )}
 
           <button
             type="button"
@@ -1472,6 +1504,14 @@ export function DeviceDetailPanel({
                 <Wifi className="w-3.5 h-3.5" />
                 在家局域网直连 · 出门 5G 零 VPN 穿透 + 云阵列 443 兜底
               </span>
+              {device.terminal_supported || device.ssh_supported ? (
+                <span className="inline-flex items-center gap-1">
+                  <Terminal className="w-3.5 h-3.5" />
+                  零显存终端就绪
+                  {device.os_shell ? ` (${device.os_shell})` : ""}
+                  {device.ssh_supported && device.ssh_port ? ` · SSH :${device.ssh_port}` : ""}
+                </span>
+              ) : null}
             </div>
           </div>
         ) : null}

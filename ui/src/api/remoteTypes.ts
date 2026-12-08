@@ -62,6 +62,12 @@ export interface RemoteDeviceCard {
   privacy_active?: boolean;
   privacy_mode?: RemotePrivacyMode;
   privacy_warning?: string | null;
+  terminal_supported?: boolean;
+  exec_supported?: boolean;
+  ssh_supported?: boolean;
+  ssh_port?: number;
+  ssh_user?: string;
+  os_shell?: string;
   apollo_https_port?: number;
   apollo_http_port?: number;
   paired?: boolean;
@@ -321,4 +327,45 @@ export interface DesktopRemoteEvent {
   session_id?: string;
   transport?: string;
   exit_code?: number | null;
+}
+
+export type RemoteTerminalTransportMode = "ws" | "poll";
+
+export interface RemoteTerminalOpenRequest {
+  device_id: string;
+  cols?: number;
+  rows?: number;
+  shell?: string;
+}
+
+export interface RemoteTerminalOpenResponse {
+  ok: boolean;
+  supported: boolean;
+  session_id: string;
+  device_id: string;
+  cols: number;
+  rows: number;
+  transport: RemoteTerminalTransportMode;
+  ws_path?: string | null;
+  os_shell?: string | null;
+  created_at_ms?: number;
+  error?: string;
+}
+
+export interface RemoteTerminalOutputChunk {
+  seq: number;
+  data: string;
+  ts_ms?: number;
+}
+
+export interface RemoteTerminalPollResponse {
+  ok: boolean;
+  supported: boolean;
+  session_id: string;
+  chunks: RemoteTerminalOutputChunk[];
+  next_seq: number;
+  closed: boolean;
+  exit_code?: number | null;
+  reason?: string | null;
+  error?: string;
 }

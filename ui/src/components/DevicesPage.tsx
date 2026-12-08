@@ -8,6 +8,7 @@ import {
   Loader2,
   Monitor,
   RefreshCw,
+  Terminal,
   Wifi,
 } from "lucide-react";
 import type { GatewayStatusSnapshot } from "../api/types";
@@ -29,6 +30,7 @@ import {
   saveRemotePrefs,
 } from "../utils/remotePrefs";
 import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
+import { canDeviceOpenTerminal } from "../utils/remoteTerminal";
 import { partitionDevicesForPlatform } from "../utils/profileSyncGuard";
 import { DeviceDetailPanel } from "./DeviceDetailPanel";
 
@@ -68,6 +70,7 @@ interface DevicesPageProps {
     mode?: RemotePrivacyPrefMode
   ) => Promise<void> | void;
   onDismissRemotePrivacyAlert?: (deviceId: string) => void;
+  onOpenRemoteTerminal?: (device: RemoteDeviceCard) => void;
   onOpenTransferAssistant?: () => void;
 }
 
@@ -116,6 +119,7 @@ export function DevicesPage({
   onStopRemoteSession,
   onToggleRemotePrivacy,
   onDismissRemotePrivacyAlert,
+  onOpenRemoteTerminal,
   onOpenTransferAssistant,
 }: DevicesPageProps) {
   const [uncontrolledDeviceId, setUncontrolledDeviceId] = useState<string | null>(null);
@@ -209,6 +213,7 @@ export function DevicesPage({
               ? () => onDismissRemotePrivacyAlert(selectedDevice.device_id)
               : undefined
           }
+          onOpenRemoteTerminal={onOpenRemoteTerminal}
           onOpenTransferAssistant={onOpenTransferAssistant}
         />
       </main>
@@ -225,118 +230,140 @@ export function DevicesPage({
     const fallbackBg = dev.online
       ? "linear-gradient(135deg, rgba(56,189,248,0.48), rgba(129,140,248,0.52))"
       : "linear-gradient(135deg, rgba(100,116,139,0.35), rgba(71,85,105,0.42))";
+    const canOpenTerminal = Boolean(onOpenRemoteTerminal && canDeviceOpenTerminal(dev));
     return (
-      <button
+      <div
         key={dev.device_id}
-        type="button"
-        onClick={() => setSelectedDeviceId(dev.device_id)}
-        className="glass-panel spring-btn w-full rounded-[22px] p-3 flex items-center gap-3 text-left cursor-pointer"
+        className="glass-panel w-full rounded-[22px] p-3 flex items-center gap-2.5"
       >
-        <div
-          className="relative w-[96px] sm:w-[112px] h-[62px] sm:h-[66px] rounded-2xl overflow-hidden shrink-0"
-          style={{
-            background: wpSrc ? `url("${wpSrc}") center/cover no-repeat, ${fallbackBg}` : fallbackBg,
-            border: "1px solid var(--border-subtle)",
-          }}
+        <button
+          type="button"
+          onClick={() => setSelectedDeviceId(dev.device_id)}
+          className="spring-btn flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer rounded-2xl"
         >
-          {!wpSrc ? (
-            <Monitor className="w-5 h-5 absolute bottom-2 right-2.5 text-white/75 pointer-events-none" />
-          ) : null}
-          <span
-            className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 backdrop-blur-md"
+          <div
+            className="relative w-[96px] sm:w-[112px] h-[62px] sm:h-[66px] rounded-2xl overflow-hidden shrink-0"
             style={{
-              background: dev.online ? "rgba(15, 23, 42, 0.62)" : "rgba(15, 23, 42, 0.55)",
-              color: dev.online ? "#4ade80" : "#cbd5e1",
+              background: wpSrc ? `url("${wpSrc}") center/cover no-repeat, ${fallbackBg}` : fallbackBg,
+              border: "1px solid var(--border-subtle)",
             }}
           >
+            {!wpSrc ? (
+              <Monitor className="w-5 h-5 absolute bottom-2 right-2.5 text-white/75 pointer-events-none" />
+            ) : null}
             <span
-              className="w-1.5 h-1.5 rounded-full"
-              style={{ background: dev.online ? "#4ade80" : "#94a3b8" }}
-            />
-            {dev.online ? "在线" : "离线"}
-          </span>
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="font-bold text-[14.5px] truncate max-w-full">{dev.name}</span>
-            {dev.privacy_active ? (
+              className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 backdrop-blur-md"
+              style={{
+                background: dev.online ? "rgba(15, 23, 42, 0.62)" : "rgba(15, 23, 42, 0.55)",
+                color: dev.online ? "#4ade80" : "#cbd5e1",
+              }}
+            >
               <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
-                style={{
-                  background: "rgba(139, 92, 246, 0.16)",
-                  color: "#8b5cf6",
-                  border: "1px solid rgba(139, 92, 246, 0.35)",
-                }}
-              >
-                <EyeOff className="w-2.5 h-2.5 shrink-0" />
-                <span>隐私黑屏中</span>
-              </span>
-            ) : null}
-            {dev.is_fallback && remoteDevicesLoading ? (
-              <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
-                style={{
-                  background: "rgba(var(--surface-rgb), 0.65)",
-                  color: "var(--text-secondary)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
-                <span>同步中</span>
-              </span>
-            ) : remoteDisabled ? (
-              <span
-                className="px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
-                style={{
-                  background: "rgba(var(--surface-rgb), 0.65)",
-                  color: "var(--text-secondary)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                未开远控
-              </span>
-            ) : dev.apollo_running && remoteReady ? (
-              <span
-                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
-                style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
-              >
-                高刷待命
-              </span>
-            ) : null}
-            {dev.uac_service_installed && remoteReady ? (
-              <span
-                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
-                style={{
-                  background: "rgba(56, 189, 248, 0.14)",
-                  color: "var(--accent-strong)",
-                  border: "1px solid rgba(56, 189, 248, 0.28)",
-                }}
-              >
-                UAC 就绪
-              </span>
-            ) : null}
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ background: dev.online ? "#4ade80" : "#94a3b8" }}
+              />
+              {dev.online ? "在线" : "离线"}
+            </span>
           </div>
-          <div className="text-[11.5px] mt-1 truncate" style={{ color: "var(--text-secondary)" }}>
-            {dev.is_fallback && remoteDevicesLoading
-              ? "正在同步设备规格与远控状态…"
-              : remoteDisabled
-                ? dev.online
-                  ? primaryDisp
-                    ? `已在线 · 未开远控 · ${primaryDisp.width}×${primaryDisp.height}`
-                    : "已在线 · 消息与文件同步就绪"
-                  : "当前离线 · 未启用远控"
-                : primaryDisp
-                  ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
-                  : dev.online
-                    ? "点击进入高刷原画桌面"
-                    : "当前离线"}
-            {dev.gpu_name ? ` · ${dev.gpu_name}` : ""}
-          </div>
-        </div>
 
-        <ChevronRight className="w-4.5 h-4.5 opacity-55 shrink-0" />
-      </button>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-bold text-[14.5px] truncate max-w-full">{dev.name}</span>
+              {dev.privacy_active ? (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(139, 92, 246, 0.16)",
+                    color: "#8b5cf6",
+                    border: "1px solid rgba(139, 92, 246, 0.35)",
+                  }}
+                >
+                  <EyeOff className="w-2.5 h-2.5 shrink-0" />
+                  <span>隐私黑屏中</span>
+                </span>
+              ) : null}
+              {dev.is_fallback && remoteDevicesLoading ? (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.65)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                  <span>同步中</span>
+                </span>
+              ) : remoteDisabled ? (
+                <span
+                  className="px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.65)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  未开远控
+                </span>
+              ) : dev.apollo_running && remoteReady ? (
+                <span
+                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  高刷待命
+                </span>
+              ) : null}
+              {dev.uac_service_installed && remoteReady ? (
+                <span
+                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
+                  style={{
+                    background: "rgba(56, 189, 248, 0.14)",
+                    color: "var(--accent-strong)",
+                    border: "1px solid rgba(56, 189, 248, 0.28)",
+                  }}
+                >
+                  UAC 就绪
+                </span>
+              ) : null}
+            </div>
+            <div className="text-[11.5px] mt-1 truncate" style={{ color: "var(--text-secondary)" }}>
+              {dev.is_fallback && remoteDevicesLoading
+                ? "正在同步设备规格与远控状态…"
+                : remoteDisabled
+                  ? dev.online
+                    ? primaryDisp
+                      ? `已在线 · 未开远控 · ${primaryDisp.width}×${primaryDisp.height}`
+                      : "已在线 · 消息与文件同步就绪"
+                    : "当前离线 · 未启用远控"
+                  : primaryDisp
+                    ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
+                    : dev.online
+                      ? "点击进入高刷原画桌面"
+                      : "当前离线"}
+              {dev.gpu_name ? ` · ${dev.gpu_name}` : ""}
+            </div>
+          </div>
+
+          <ChevronRight className="w-4.5 h-4.5 opacity-55 shrink-0" />
+        </button>
+
+        {canOpenTerminal ? (
+          <button
+            type="button"
+            onClick={() => onOpenRemoteTerminal?.(dev)}
+            aria-label={`打开 ${dev.name} 远程终端`}
+            title="零显存远程终端（不唤醒远控服务）"
+            className="glass-chrome spring-btn h-9 w-9 sm:w-auto sm:px-3 rounded-full flex items-center justify-center gap-1.5 text-[11.5px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+            style={{
+              color: "var(--accent-strong)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Terminal className="w-4 h-4 shrink-0" />
+            <span className="hidden sm:inline">终端</span>
+          </button>
+        ) : null}
+      </div>
     );
   };
 
@@ -449,25 +476,39 @@ export function DevicesPage({
                 </span>
               ) : null}
             </div>
-            {remoteReleasingByDevice[localHost.device_id] ? (
-              <span
-                className="glass-chrome px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 shrink-0"
-                style={{ color: "var(--accent-strong)" }}
-              >
-                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                <span>后台释显存中…</span>
-              </span>
-            ) : (localHost.apollo_running || localHost.active_session) && onStopRemoteSession ? (
-              <button
-                type="button"
-                disabled={remoteBusy}
-                onClick={() => void onStopRemoteSession(localHost)}
-                className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
-                style={{ color: "var(--danger)" }}
-              >
-                停止并释显存
-              </button>
-            ) : null}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {canDeviceOpenTerminal(localHost) && onOpenRemoteTerminal ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenRemoteTerminal(localHost)}
+                  className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                  style={{ color: "var(--accent-strong)" }}
+                  title="打开本机零显存终端"
+                >
+                  <Terminal className="w-3 h-3 shrink-0" />
+                  <span>终端</span>
+                </button>
+              ) : null}
+              {remoteReleasingByDevice[localHost.device_id] ? (
+                <span
+                  className="glass-chrome px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 shrink-0"
+                  style={{ color: "var(--accent-strong)" }}
+                >
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span>后台释显存中…</span>
+                </span>
+              ) : (localHost.apollo_running || localHost.active_session) && onStopRemoteSession ? (
+                <button
+                  type="button"
+                  disabled={remoteBusy}
+                  onClick={() => void onStopRemoteSession(localHost)}
+                  className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+                  style={{ color: "var(--danger)" }}
+                >
+                  停止并释显存
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
 

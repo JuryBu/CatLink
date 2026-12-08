@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CatLinkGatewayClient, isAbortError, type GatewayRealtimeEvent } from "./api/client";
 import {
   detectPlatform,
@@ -97,6 +97,8 @@ import { ContactsView } from "./components/ContactsView";
 import { ConversationList } from "./components/ConversationList";
 import { CreateBoardModal } from "./components/CreateBoardModal";
 import { DevicesPage } from "./components/DevicesPage";
+
+const LazyRemoteTerminalView = lazy(() => import("./components/RemoteTerminalView"));
 import {
   ORIGINAL_EVICTED_SENTINEL,
   SOURCE_OFFLINE_SENTINEL_PREFIX,
@@ -109,6 +111,7 @@ import { UpdateModal } from "./components/UpdateModal";
 import {
   evaluateRemoteProfileSync,
   isInternalControlOrStagingLeakMessage,
+  partitionDevicesForPlatform,
 } from "./utils/profileSyncGuard";
 import {
   TRANSFER_ENTITY_ID,
@@ -372,6 +375,8 @@ export function App() {
   const [transferSyncVersion, setTransferSyncVersion] = useState(0);
   const deletedTransferFileIdsRef = useRef<Set<string>>(new Set());
   const [selectedRemoteDeviceId, setSelectedRemoteDeviceId] = useState<string | null>(null);
+  const [activeTerminalDeviceId, setActiveTerminalDeviceId] = useState<string | null>(null);
+  const lastActiveTerminalDeviceRef = useRef<RemoteDeviceCard | null>(null);
   const [remotePrefs, setRemotePrefs] = useState<RemoteSessionPrefs>(() => loadRemotePrefs());
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [remoteLaunchElapsedSec, setRemoteLaunchElapsedSec] = useState(0);
@@ -3078,18 +3083,66 @@ export function App() {
     () => resolveEffectiveRemoteDevices(remoteDevices, gatewayStatus?.machine_id, connected),
     [remoteDevices, gatewayStatus?.machine_id, connected]
   );
+  const { remoteTargets: remoteSelectableDevices, localHost: localDesktopHost } = useMemo(
+    () =>
+      partitionDevicesForPlatform(effectiveRemoteDevices, {
+        platform: detectPlatform(),
+        localMachineId: gatewayStatus?.machine_id,
+        localPeerId: gatewayStatus?.peer_id,
+      }),
+    [effectiveRemoteDevices, gatewayStatus?.machine_id, gatewayStatus?.peer_id]
+  );
   const selectedRemoteDevice = useMemo(
-    () => findEffectiveRemoteDevice(effectiveRemoteDevices, selectedRemoteDeviceId),
-    [effectiveRemoteDevices, selectedRemoteDeviceId]
+    () => findEffectiveRemoteDevice(remoteSelectableDevices, selectedRemoteDeviceId),
+    [remoteSelectableDevices, selectedRemoteDeviceId]
+  );
+  const activeTerminalDevice = useMemo(() => {
+    if (!activeTerminalDeviceId) {
+      lastActiveTerminalDeviceRef.current = null;
+      return null;
+    }
+    const matched = findEffectiveRemoteDevice(effectiveRemoteDevices, activeTerminalDeviceId);
+    if (matched) {
+      lastActiveTerminalDeviceRef.current = matched;
+      return matched;
+    }
+    const cached = lastActiveTerminalDeviceRef.current;
+    if (
+      cached &&
+      (cached.device_id === activeTerminalDeviceId || cached.machine_id === activeTerminalDeviceId)
+    ) {
+      return cached;
+    }
+    return null;
+  }, [effectiveRemoteDevices, activeTerminalDeviceId]);
+  const isTerminalTargetLocalDesktopHost = Boolean(
+    activeTerminalDevice &&
+      localDesktopHost &&
+      activeTerminalDevice.device_id === localDesktopHost.device_id
+  );
+  const canSwitchTerminalToDesktop = Boolean(
+    activeTerminalDevice &&
+      !isTerminalTargetLocalDesktopHost &&
+      isDeviceRemoteReady(activeTerminalDevice)
   );
   const selectedRemoteDeviceRef = useRef<RemoteDeviceCard | null>(selectedRemoteDevice);
   selectedRemoteDeviceRef.current = selectedRemoteDevice;
   const activeRemoteDetailDeviceId =
-    activeTab === "devices" && selectedRemoteDevice ? selectedRemoteDevice.device_id : null;
+    activeTab === "devices" && !activeTerminalDeviceId && selectedRemoteDevice
+      ? selectedRemoteDevice.device_id
+      : null;
   const activeRemoteDetailKey =
-    activeTab === "devices" && selectedRemoteDevice
+    activeTab === "devices" && !activeTerminalDeviceId && selectedRemoteDevice
       ? selectedRemoteDevice.machine_id || selectedRemoteDevice.device_id
       : null;
+
+  // Single-source-of-truth cleanup: leaving the Devices tab via any route (NavRail, tray, notification, TitleBar)
+  // always clears activeTerminalDeviceId so returning to Devices never ghost-reopens a remote PTY.
+  useEffect(() => {
+    if (activeTab !== "devices" && activeTerminalDeviceId !== null) {
+      setActiveTerminalDeviceId(null);
+    }
+  }, [activeTab, activeTerminalDeviceId]);
   const selectedRemoteOnline = Boolean(selectedRemoteDevice?.online);
   const selectedRemoteIsFallback = Boolean(selectedRemoteDevice?.is_fallback);
   const selectedRemoteReady = isDeviceRemoteReady(selectedRemoteDevice);
@@ -4259,6 +4312,10 @@ export function App() {
   // Android hardware/gesture back button handling (ordered stack: base priority 0 < modals/sheets)
   useEffect(() => {
     return registerCatLinkBackHandler(() => {
+      if (activeTab === "devices" && activeTerminalDeviceId) {
+        setActiveTerminalDeviceId(null);
+        return true;
+      }
       if (activeTab === "devices" && selectedRemoteDeviceId) {
         setSelectedRemoteDeviceId(null);
         setRemoteError(null);
@@ -4278,7 +4335,7 @@ export function App() {
       }
       return false;
     }, 0);
-  }, [mobileInChat, inAssistantView, activeTab, selectedRemoteDeviceId]);
+  }, [mobileInChat, inAssistantView, activeTab, selectedRemoteDeviceId, activeTerminalDeviceId]);
 
   const mutedSet = useMemo(() => new Set(connection.muted_entities), [connection.muted_entities]);
 
@@ -5493,8 +5550,15 @@ export function App() {
             unreadMessages={unreadMessages}
             unreadBoards={unreadBoards}
             hasUpdateAvailable={updateCheckResult?.status === "available"}
-            hideMobileBar={(isChatMode && mobileInChat) || imeVisible}
+            hideMobileBar={
+              (isChatMode && mobileInChat) ||
+              imeVisible ||
+              (activeTab === "devices" && Boolean(activeTerminalDevice))
+            }
             onSelect={(tab) => {
+              if (tab !== "devices" && activeTerminalDeviceId) {
+                setActiveTerminalDeviceId(null);
+              }
               setActiveTab(tab);
               setMobileInChat(false);
             }}
@@ -5837,57 +5901,95 @@ export function App() {
             />
           )}
 
-          {activeTab === "devices" && (
-            <DevicesPage
-              connected={connected}
-              platform={detectPlatform()}
-              status={gatewayStatus}
-              remoteDevices={remoteDevices}
-              remoteDevicesLoading={remoteDevicesLoading}
-              remoteBusy={remoteBusy}
-              remoteLaunchElapsedSec={remoteLaunchElapsedSec}
-              remoteWarmupState={remoteWarmupState}
-              desktopRemoteEvent={desktopRemoteEvent}
-              desktopRemoteRunning={desktopRemoteRunning}
-              desktopRemoteActiveDeviceId={desktopRemoteActiveSession?.deviceId ?? null}
-              remoteReleasingByDevice={remoteReleasingByDevice}
-              remoteReleaseNoticeByDevice={remoteReleaseNoticeByDevice}
-              remotePrivacyTogglingByDevice={remotePrivacyTogglingByDevice}
-              remotePrivacyAlertByDevice={remotePrivacyAlertByDevice}
-              remoteError={remoteError}
-              selectedDeviceId={selectedRemoteDeviceId}
-              remotePrefs={remotePrefs}
-              onChangeRemotePrefs={handleUpdateRemotePrefs}
-              onToggleRemotePrivacy={handleToggleRemotePrivacy}
-              onDismissRemotePrivacyAlert={handleDismissRemotePrivacyAlert}
-              onSelectDevice={(nextId) => {
-                setSelectedRemoteDeviceId(nextId);
-                setRemoteError(null);
-              }}
-              resolveWallpaperUrl={(dev) => clientRef.current?.buildRemoteWallpaperUrl(dev) || null}
-              onLaunchRemoteDesktop={handleLaunchRemoteDesktop}
-              onCancelRemoteLaunch={handleCancelRemoteLaunch}
-              onStopRemoteSession={handleStopRemoteSession}
-              onOpenTransferAssistant={() => {
-                setSelectedEntityId(TRANSFER_ENTITY_ID);
-                setActiveTab("messages");
-                setMobileInChat(true);
-              }}
-              onSyncNow={async () => {
-                if (clientRef.current) {
-                  setRemoteDevicesLoading(true);
-                  try {
-                    await clientRef.current.triggerSync();
-                    await refreshDirectoryAndStatus(clientRef.current, true);
-                    const r = await clientRef.current.fetchRemoteDevices();
-                    if (r.supported && r.ok) setRemoteDevices(r.devices);
-                  } finally {
-                    setRemoteDevicesLoading(false);
-                  }
+          {activeTab === "devices" &&
+            (activeTerminalDevice ? (
+              <Suspense
+                fallback={
+                  <main className="flex-1 flex items-center justify-center p-6">
+                    <div className="glass-panel rounded-[22px] px-5 py-4 text-[13px] font-medium">
+                      正在按需加载零显存远程终端…
+                    </div>
+                  </main>
                 }
-              }}
-            />
-          )}
+              >
+                <LazyRemoteTerminalView
+                  client={clientRef.current}
+                  device={activeTerminalDevice}
+                  availableDevices={effectiveRemoteDevices}
+                  resolvedTheme={resolvedTheme}
+                  platform={detectPlatform()}
+                  onBack={() => setActiveTerminalDeviceId(null)}
+                  onSelectDevice={(nextId) => {
+                    setActiveTerminalDeviceId(nextId);
+                    if (selectedRemoteDeviceId && selectedRemoteDeviceId !== nextId) {
+                      setSelectedRemoteDeviceId(null);
+                    }
+                  }}
+                  onSwitchToDesktop={
+                    canSwitchTerminalToDesktop
+                      ? (dev) => {
+                          setActiveTerminalDeviceId(null);
+                          setSelectedRemoteDeviceId(dev.device_id);
+                        }
+                      : undefined
+                  }
+                />
+              </Suspense>
+            ) : (
+              <DevicesPage
+                connected={connected}
+                platform={detectPlatform()}
+                status={gatewayStatus}
+                remoteDevices={remoteDevices}
+                remoteDevicesLoading={remoteDevicesLoading}
+                remoteBusy={remoteBusy}
+                remoteLaunchElapsedSec={remoteLaunchElapsedSec}
+                remoteWarmupState={remoteWarmupState}
+                desktopRemoteEvent={desktopRemoteEvent}
+                desktopRemoteRunning={desktopRemoteRunning}
+                desktopRemoteActiveDeviceId={desktopRemoteActiveSession?.deviceId ?? null}
+                remoteReleasingByDevice={remoteReleasingByDevice}
+                remoteReleaseNoticeByDevice={remoteReleaseNoticeByDevice}
+                remotePrivacyTogglingByDevice={remotePrivacyTogglingByDevice}
+                remotePrivacyAlertByDevice={remotePrivacyAlertByDevice}
+                remoteError={remoteError}
+                selectedDeviceId={selectedRemoteDeviceId}
+                remotePrefs={remotePrefs}
+                onChangeRemotePrefs={handleUpdateRemotePrefs}
+                onToggleRemotePrivacy={handleToggleRemotePrivacy}
+                onDismissRemotePrivacyAlert={handleDismissRemotePrivacyAlert}
+                onSelectDevice={(nextId) => {
+                  setSelectedRemoteDeviceId(nextId);
+                  setRemoteError(null);
+                }}
+                onOpenRemoteTerminal={(dev) => {
+                  setRemoteError(null);
+                  setActiveTerminalDeviceId(dev.device_id);
+                }}
+                resolveWallpaperUrl={(dev) => clientRef.current?.buildRemoteWallpaperUrl(dev) || null}
+                onLaunchRemoteDesktop={handleLaunchRemoteDesktop}
+                onCancelRemoteLaunch={handleCancelRemoteLaunch}
+                onStopRemoteSession={handleStopRemoteSession}
+                onOpenTransferAssistant={() => {
+                  setSelectedEntityId(TRANSFER_ENTITY_ID);
+                  setActiveTab("messages");
+                  setMobileInChat(true);
+                }}
+                onSyncNow={async () => {
+                  if (clientRef.current) {
+                    setRemoteDevicesLoading(true);
+                    try {
+                      await clientRef.current.triggerSync();
+                      await refreshDirectoryAndStatus(clientRef.current, true);
+                      const r = await clientRef.current.fetchRemoteDevices();
+                      if (r.supported && r.ok) setRemoteDevices(r.devices);
+                    } finally {
+                      setRemoteDevicesLoading(false);
+                    }
+                  }
+                }}
+              />
+            ))}
 
           {activeTab === "appearance" && (
             <AppearancePage
