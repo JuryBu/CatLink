@@ -2093,7 +2093,7 @@ mod win32 {
         let mut toolbar_creation_failed = false;
         let mut toolbar_visible = false;
         let mut last_toolbar_rect: Option<ScreenRect> = None;
-        let mut resize_ctrl: Option<super::resize_handles::ResizeHandlesController> = None;
+        let mut resize_ctrl: Option<crate::desktop_remote::resize_handles::ResizeHandlesController> = None;
         let mut resize_spawn_failed = false;
         let mut styled_hwnd: HWND = 0;
         let mut last_applied_rounded: Option<bool> = None;
@@ -2341,7 +2341,7 @@ mod win32 {
                 let shared_start = Arc::clone(&shared);
                 let shared_rect = Arc::clone(&shared);
                 let shared_end = Arc::clone(&shared);
-                let callbacks = super::resize_handles::ResizeCallbacks {
+                let callbacks = crate::desktop_remote::resize_handles::ResizeCallbacks {
                     on_resize_start: Arc::new(move || {
                         let mut guard = shared_start
                             .lock()
@@ -2462,7 +2462,7 @@ mod win32 {
                         }
                     }),
                 };
-                if let Some(ctrl) = super::resize_handles::ResizeHandlesController::spawn(callbacks) {
+                if let Some(ctrl) = crate::desktop_remote::resize_handles::ResizeHandlesController::spawn(callbacks) {
                     if *stop_rx.borrow() {
                         ctrl.shutdown();
                         break;

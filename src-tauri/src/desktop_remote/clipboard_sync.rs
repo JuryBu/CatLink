@@ -382,6 +382,7 @@ fn get_tls_client_config() -> Result<Arc<ClientConfig>, String> {
                 return Err("未能从操作系统证书库加载可用根证书".to_string());
             }
 
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let config = ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
