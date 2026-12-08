@@ -1315,7 +1315,7 @@ export class CatLinkGatewayClient {
     const raw = await this.requestJson<Record<string, unknown>>("/api/v1/remote/session/prepare", {
       method: "POST",
       body,
-      timeoutMs: 25_000,
+      timeoutMs: 35_000,
       signal: options?.signal,
     });
     return normalizeRemotePrepareResponse(raw);
@@ -1382,7 +1382,7 @@ export class CatLinkGatewayClient {
       await this.requestJson("/api/v1/remote/session/stop", {
         method: "POST",
         body: params,
-        timeoutMs: 12_000,
+        timeoutMs: 35_000,
       });
       return { ok: true };
     } catch {

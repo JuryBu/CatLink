@@ -517,11 +517,17 @@ enum MoonlightListError {
     Fatal(String),
 }
 
-fn classify_moonlight_list_failure(
-    stdout: &str,
-    stderr: &str,
+fn contains_bytes_slice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn classify_moonlight_list_failure_bytes(
+    stdout_bytes: &[u8],
+    stderr_bytes: &[u8],
     exit_code: Option<i32>,
 ) -> MoonlightListError {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let stderr = String::from_utf8_lossy(stderr_bytes);
     let stderr_trim = stderr.trim();
     let stdout_trim = stdout.trim();
     let detail = if !stderr_trim.is_empty() {
@@ -532,17 +538,43 @@ fn classify_moonlight_list_failure(
         format!("Moonlight list 退出码 {:?}", exit_code)
     };
 
-    let lower = format!("{stderr_trim}\n{stdout_trim}").to_ascii_lowercase();
+    let combined = format!("{stderr_trim}\n{stdout_trim}");
+    let lower = combined.to_ascii_lowercase();
+    // On Chinese Windows, Qt writes localized stderr in ANSI/GBK (CP936), which UTF-8 lossy
+    // decoding turns into U+FFFD replacement characters. Match both UTF-8 text and raw GBK/Big5 bytes.
+    const GBK_UNPAIRED_SIMP: &[u8] = &[0xCE, 0xB4, 0xC5, 0xE4, 0xB6, 0xD4]; // "未配对" in CP936
+    const GBK_UNPAIRED_TRAD: &[u8] = &[0xCE, 0xB4, 0xC5, 0xE4, 0x8C, 0xA6]; // "未配對" in CP936
+    const BIG5_UNPAIRED_TRAD: &[u8] = &[0xA5, 0xBC, 0xB0, 0x74, 0xB9, 0xEF]; // "未配對" in CP950
+
     let is_not_paired = lower.contains("has not been paired")
         || lower.contains("not paired")
         || lower.contains("not yet paired")
-        || lower.contains("unpaired");
+        || lower.contains("unpaired")
+        || lower.contains("pair with moonlight")
+        || combined.contains("未配对")
+        || combined.contains("尚未配对")
+        || combined.contains("未配對")
+        || contains_bytes_slice(stderr_bytes, GBK_UNPAIRED_SIMP)
+        || contains_bytes_slice(stdout_bytes, GBK_UNPAIRED_SIMP)
+        || contains_bytes_slice(stderr_bytes, GBK_UNPAIRED_TRAD)
+        || contains_bytes_slice(stdout_bytes, GBK_UNPAIRED_TRAD)
+        || contains_bytes_slice(stderr_bytes, BIG5_UNPAIRED_TRAD)
+        || contains_bytes_slice(stdout_bytes, BIG5_UNPAIRED_TRAD);
 
     if is_not_paired {
         MoonlightListError::NotPaired(detail)
     } else {
         MoonlightListError::Fatal(format!("Moonlight 检测主机状态失败：{detail}"))
     }
+}
+
+#[cfg(test)]
+fn classify_moonlight_list_failure(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> MoonlightListError {
+    classify_moonlight_list_failure_bytes(stdout.as_bytes(), stderr.as_bytes(), exit_code)
 }
 
 async fn run_moonlight_list(
@@ -583,16 +615,15 @@ async fn run_moonlight_list(
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(classify_moonlight_list_failure(
-            &stdout,
-            &stderr,
+        return Err(classify_moonlight_list_failure_bytes(
+            &output.stdout,
+            &output.stderr,
             output.status.code(),
         ));
     }
 
+    let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_moonlight_list_output(&stdout))
 }
 
@@ -1972,6 +2003,19 @@ mod tests {
         ));
         assert!(matches!(
             classify_moonlight_list_failure("Computer is not paired with this client", "", Some(1)),
+            MoonlightListError::NotPaired(_)
+        ));
+        assert!(matches!(
+            classify_moonlight_list_failure("", "主机 Training-PC 未配对。请在请求游戏列表前使用 Moonlight 配对。", Some(-1)),
+            MoonlightListError::NotPaired(_)
+        ));
+        // Real Chinese Windows CP936 (GBK) raw bytes from Qt stderr: "主机 PC 未配对"
+        let gbk_stderr: &[u8] = &[
+            0xD6, 0xF7, 0xBB, 0xFA, 0x20, b'P', b'C', 0x20,
+            0xCE, 0xB4, 0xC5, 0xE4, 0xB6, 0xD4,
+        ];
+        assert!(matches!(
+            classify_moonlight_list_failure_bytes(&[], gbk_stderr, Some(-1)),
             MoonlightListError::NotPaired(_)
         ));
         assert!(matches!(
