@@ -32,7 +32,7 @@ const DESKTOP_BOTTOM_ITEMS: Array<{ id: MainNavTab; label: string; Icon: typeof 
 
 const MOBILE_PILL_ITEMS: Array<{ id: MainNavTab; label: string; Icon: typeof MessageCircle }> = [
   { id: "messages", label: "消息", Icon: MessageCircle },
-  { id: "boards", label: "协作板", Icon: LayoutGrid },
+  { id: "boards", label: "交流板", Icon: LayoutGrid },
   { id: "contacts", label: "通讯录", Icon: BookUser },
   { id: "devices", label: "设备", Icon: MonitorSmartphone },
   { id: "appearance", label: "外观", Icon: Palette },

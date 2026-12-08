@@ -16,7 +16,7 @@ import {
   shouldShowInMainMessages,
 } from "./entityHelpers.ts";
 
-test("getDisplayTitle prefers custom alias > resolved title > entity alias > raw title", () => {
+test("getDisplayTitle prefers custom alias > live entity alias/title > cached resolved title", () => {
   const ent: DirectoryEntity = {
     entity_id: "conv:development:antigravity:11111111-2222-3333-4444-555555555555",
     conversation_id: "11111111-2222-3333-4444-555555555555",
@@ -29,6 +29,16 @@ test("getDisplayTitle prefers custom alias > resolved title > entity alias > raw
       resolved_titles: { [ent.entity_id]: "应用端辅助对话" },
     }),
     "应用端辅助对话"
+  );
+  assert.equal(
+    getDisplayTitle(
+      { ...ent, title: "远端节点维护对话" },
+      {
+        entity_aliases: {},
+        resolved_titles: { [ent.entity_id]: "旧缓存标题" },
+      }
+    ),
+    "远端节点维护对话"
   );
   assert.equal(
     getDisplayTitle(ent, {
@@ -162,6 +172,12 @@ test("isGenericOrRawTitle detects placeholders, bare host names and raw IDs with
     "QQ",
     "11111111-2222-3333-4444-555555555555",
     "conv:development:antigravity:11111111-2222-3333-4444-555555555555",
+    "Antigravity 会话 (a1b2c3d4)",
+    "Codex 会话 (f9e8d7c6)",
+    "Windsurf 会话 (syntheti)",
+    "Antigravity · demo-workspace (1234abcd)",
+    "DSH · demo-workspace (session-)",
+    "训练机 AG · a1b2c3d4",
   ];
   for (const sample of genericCases) {
     assert.equal(isGenericOrRawTitle(sample), true, `expected generic/raw: ${sample}`);
@@ -172,6 +188,8 @@ test("isGenericOrRawTitle detects placeholders, bare host names and raw IDs with
     "[开发机系统巡查] 底座健康检查",
     "Antigravity 规则维护主线",
     "开发机 Codex 协作窗口",
+    "日常只读验收（14:00–14:25）",
+    "受限恢复旧启动入口 (Restore-OldEntry.ps1)",
     "cloud-relay",
     "memory-store",
     "前端交互打磨",

@@ -651,17 +651,29 @@ export function AppearancePage({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {STYLE_PRESETS.map((p) => {
+                  const hasCustomWallpaper =
+                    personalization.wallpaper_preset === "custom" && Boolean(safeCustomWallpaperUrl);
                   const isCurrentPreset =
                     p.patch.theme_mode === personalization.theme_mode &&
-                    (!p.patch.wallpaper_preset || p.patch.wallpaper_preset === personalization.wallpaper_preset) &&
+                    (hasCustomWallpaper ||
+                      !p.patch.wallpaper_preset ||
+                      p.patch.wallpaper_preset === personalization.wallpaper_preset) &&
                     (p.patch.theme_auto_solar === undefined || p.patch.theme_auto_solar === solarEnabled);
                   return (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => {
-                        onUpdate(p.patch);
-                        setTip(`已切换至「${p.title}」`);
+                        const effectivePatch: Partial<UiPersonalization> = { ...p.patch };
+                        if (hasCustomWallpaper && effectivePatch.wallpaper_preset) {
+                          delete effectivePatch.wallpaper_preset;
+                        }
+                        onUpdate(effectivePatch);
+                        setTip(
+                          hasCustomWallpaper && p.patch.wallpaper_preset
+                            ? `已切换至「${p.title}」（保留你的自定义壁纸）`
+                            : `已切换至「${p.title}」`
+                        );
                         if (p.patch.theme_auto_solar === true && !effectiveScheduleInfo.usingSolar) {
                           void handleRefreshSolarLocation();
                         }

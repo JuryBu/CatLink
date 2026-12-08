@@ -743,12 +743,22 @@ export function App() {
     syncAndroidNotificationSound(personalization.sound_preset || "classic");
   }, [booted, personalization.sound_preset]);
 
-  // 15s clock check & stale presence auto-idle guard (skips background ticks to save battery)
+  // 15s clock check & stale presence auto-idle guard
+  // Android skips hidden ticks to save battery; desktop keeps a gentle 60s alignment even when minimized/tray-hidden
+  // so crossing sunrise/sunset/midnight boundaries renders the fresh theme on the very first frame when reopened.
   useEffect(() => {
+    const isDesktop = detectPlatform() !== "android";
+    let hiddenTickCounter = 0;
     const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (hidden) {
+        if (!isDesktop) return;
+        hiddenTickCounter += 1;
+        if (hiddenTickCounter % 4 !== 0) return;
+        setClockTick(Date.now());
         return;
       }
+      hiddenTickCounter = 0;
       const now = Date.now();
       setClockTick(now);
       setPresenceByEntity((prev) => {
@@ -827,6 +837,9 @@ export function App() {
       setProfileSyncStatus("synced");
       setLastProfileSyncedAtMs(Date.now());
     } else {
+      if (res.rejected409) {
+        appendDiagLog("WARN", "PROFILE_SYNC", "Server rejected destructive profile overwrite (409); keeping cloud profile safe");
+      }
       setProfileSyncStatus("error");
     }
   }, []);
@@ -2897,6 +2910,7 @@ export function App() {
       const cleanupOrphanSession = (sessionId?: string) => {
         if (!sessionId) return;
         void client.stopRemoteSession({
+          device_id: device.device_id,
           session_id: sessionId,
           immediate: false,
           idle_shutdown_sec: 0,
@@ -3126,7 +3140,7 @@ export function App() {
     [mergeNativeRemoteGesturePrefs]
   );
 
-  const handleStopRemoteSession = useCallback(async (_device: RemoteDeviceCard) => {
+  const handleStopRemoteSession = useCallback(async (device: RemoteDeviceCard) => {
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
     handleCancelRemoteLaunch();
@@ -3135,8 +3149,9 @@ export function App() {
     setRemoteBusy(true);
     setRemoteError(null);
     try {
-      // Omit session_id so Bridge clears all active/orphaned remote sessions and releases GPU immediately
+      // Omit session_id so Bridge clears all active/orphaned remote sessions on target device and releases GPU immediately
       await client.stopRemoteSession({
+        device_id: device.device_id,
         immediate: true,
         idle_shutdown_sec: 0,
       });

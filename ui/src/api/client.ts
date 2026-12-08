@@ -858,7 +858,9 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async pushOwnerProfileSync(payload: OwnerProfileSyncPayload): Promise<{ supported: boolean; synced: boolean }> {
+  async pushOwnerProfileSync(
+    payload: OwnerProfileSyncPayload
+  ): Promise<{ supported: boolean; synced: boolean; rejected409?: boolean }> {
     try {
       await this.requestJson("/api/v1/profile/sync", {
         method: "PUT",
@@ -866,7 +868,11 @@ export class CatLinkGatewayClient {
         timeoutMs: 10000,
       });
       return { supported: true, synced: true };
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (msg.includes("409") || msg.includes("PROFILE_DESTRUCTIVE_WIPE_REJECTED")) {
+        return { supported: true, synced: false, rejected409: true };
+      }
       return { supported: false, synced: false };
     }
   }
@@ -1303,6 +1309,7 @@ export class CatLinkGatewayClient {
   }
 
   async stopRemoteSession(params: {
+    device_id?: string;
     session_id?: string;
     immediate?: boolean;
     idle_shutdown_sec?: number;
@@ -1331,6 +1338,7 @@ export class CatLinkGatewayClient {
 
   async pushRemoteClipboard(payload: {
     text: string;
+    device_id?: string;
     origin_device_id?: string;
   }): Promise<RemoteClipboardPayload | null> {
     try {
