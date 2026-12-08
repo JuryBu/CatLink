@@ -547,7 +547,6 @@ class LocalHttpProxyBridgeTest {
             assertTrue("expected HTTP 503 response, got: $respText", respText.contains("503 Service Unavailable"))
             assertNull("worker thread must never throw uncaught IOException", uncaught.get())
         } finally {
-            clientClosedLatch.countDown()
             bridge.stop()
         }
     }
