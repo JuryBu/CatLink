@@ -18,6 +18,7 @@ import {
 import { useEffect, useState } from "react";
 import { detectPlatform, openExternalUrl, type AppRuntimeInfo } from "../../api/platform";
 import type { UiPersonalization } from "../../api/types";
+import { formatSyncDateTime } from "../../utils/dateFormat";
 import { formatBytes } from "../../utils/themeSchedule";
 import {
   GITHUB_RELEASES_PAGE_URL,
@@ -29,13 +30,7 @@ import {
 import { MarkdownMessage } from "../MarkdownMessage";
 
 function formatSyncTimestamp(tsMs: number | null | undefined): string {
-  if (!tsMs || tsMs <= 0) return "";
-  const d = new Date(tsMs);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  return `${mm}-${dd} ${hh}:${min}`;
+  return formatSyncDateTime(tsMs);
 }
 
 function formatReleaseDate(iso: string | undefined): string {

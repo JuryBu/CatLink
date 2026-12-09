@@ -6,4 +6,6 @@
     <string name="notif_channel_msg_bubble">新消息提醒 · 轻盈气泡</string>
     <string name="notif_channel_msg_chime">新消息提醒 · 柔和风铃</string>
     <string name="notif_channel_msg_system">新消息提醒 · 系统默认</string>
+    <string name="notif_channel_adb_auth">无线调试（ADB）授权请求</string>
+    <string name="notif_channel_adb_active">无线调试（ADB）活跃状态</string>
 </resources>

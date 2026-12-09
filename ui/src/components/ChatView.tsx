@@ -28,7 +28,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import type {
   BoardMemberInfo,
   BundleRef,
@@ -86,6 +86,7 @@ import {
   formatQuoteExcerptsPrefix,
 } from "../utils/quoteExcerpt";
 import { formatBytes } from "../utils/themeSchedule";
+import { formatChatDateDivider, formatFullTimestamp, getLocalDayKey } from "../utils/dateFormat";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { BoardMemberProfileModal } from "./BoardMemberProfileModal";
 import { FileActionSheet } from "./FileActionSheet";
@@ -3099,14 +3100,33 @@ export function ChatView({
             </div>
           )
         ) : (
-          messages.map((msg) => {
+          messages.map((msg, idx) => {
             const isOut = isOwnerMessage(msg, ownerPeerId);
             const replied = msg.in_reply_to ? msgMap.get(msg.in_reply_to) : undefined;
             const expanded = expandedTrackMsgId === msg.msg_id;
+            const dayKey = getLocalDayKey(msg.created_at_ms);
+            const prevDayKey = idx > 0 ? getLocalDayKey(messages[idx - 1].created_at_ms) : "";
+            const showDateDivider = Boolean(dayKey) && dayKey !== prevDayKey;
+            const dateDividerLabel = showDateDivider ? formatChatDateDivider(msg.created_at_ms) : "";
 
             return (
-              <MessageBubble
-                key={msg.msg_id}
+              <Fragment key={msg.msg_id}>
+                {showDateDivider && dateDividerLabel && (
+                  <div
+                    className="flex justify-center my-2.5 select-none"
+                    role="separator"
+                    aria-label={dateDividerLabel}
+                  >
+                    <span
+                      className="glass-chrome px-3 py-0.5 rounded-full text-[11px] font-medium tracking-wide"
+                      style={{ color: "var(--text-secondary)" }}
+                      title={formatFullTimestamp(msg.created_at_ms)}
+                    >
+                      {dateDividerLabel}
+                    </span>
+                  </div>
+                )}
+                <MessageBubble
                 message={msg}
                 isOut={isOut}
                 isBoard={isBoardEntity}
@@ -3158,6 +3178,7 @@ export function ChatView({
                 cachedFileKeys={cachedFileKeys}
                 fileProgressByKey={fileProgressByKey}
               />
+              </Fragment>
             );
           })
         )}

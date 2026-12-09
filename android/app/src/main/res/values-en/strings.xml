@@ -6,4 +6,6 @@
     <string name="notif_channel_msg_bubble">Messages · Bubble</string>
     <string name="notif_channel_msg_chime">Messages · Soft Chime</string>
     <string name="notif_channel_msg_system">Messages · System Default</string>
+    <string name="notif_channel_adb_auth">Wireless ADB Authorization</string>
+    <string name="notif_channel_adb_active">Wireless ADB Active Session</string>
 </resources>

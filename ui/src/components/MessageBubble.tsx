@@ -63,11 +63,11 @@ import {
   stripMatchingQuotePrefixFromBody,
 } from "../utils/quoteExcerpt";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
+import { formatFullTimestamp, formatMessageBubbleTime } from "../utils/dateFormat";
 import {
   STAGE_LABELS,
   formatBytes,
   formatHumanElapsed,
-  formatShortTime,
   summarizeMessageStage,
   type StageSummary,
 } from "../utils/themeSchedule";
@@ -1435,7 +1435,12 @@ export function MessageBubble({
               <span>回复</span>
             </button>
 
-            <span className="opacity-80 text-[0.92em]">{formatShortTime(message.created_at_ms)}</span>
+            <span
+              className="opacity-80 text-[0.92em] whitespace-nowrap"
+              title={formatFullTimestamp(message.created_at_ms)}
+            >
+              {formatMessageBubbleTime(message.created_at_ms)}
+            </span>
 
             {isOut &&
               (isTransferMessage ? (

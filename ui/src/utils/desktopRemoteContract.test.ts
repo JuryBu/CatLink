@@ -614,7 +614,7 @@ test("Stage 2 zero-GPU remote terminal lazy chunking, lifecycle guards, version 
     "RemoteTerminalView must terminate fatal WS error frames without blind poll fallback"
   );
 
-  // 4. Unified version alignment across all manifests + mobile lightweight OTA preservation (min_android_version_code === 24)
+  // 4. Unified version alignment across all manifests + native versionCode gate check
   const expectedVer = pkgJson.version;
   assert.equal(tauriConf.version, expectedVer, "tauri.conf.json version must match package.json");
   assert.equal(otaCompat.min_desktop_version, expectedVer, "ota-compat.json min_desktop_version must match package.json");
@@ -624,10 +624,13 @@ test("Stage 2 zero-GPU remote terminal lazy chunking, lifecycle guards, version 
     updaterTs.includes(`APP_FALLBACK_VERSION = "${expectedVer}"`),
     "updater.ts APP_FALLBACK_VERSION must match package.json"
   );
+  const gradleVcMatch = gradleKts.match(/versionCode\s*=\s*(\d+)/);
+  assert.ok(gradleVcMatch, "build.gradle.kts must declare versionCode");
+  const gradleVersionCode = Number(gradleVcMatch[1]);
   assert.equal(
     otaCompat.min_android_version_code,
-    24,
-    "Stage 2 keeps zero Android native changes so min_android_version_code must stay 24 for lightweight Web OTA"
+    gradleVersionCode,
+    "Stage 3 adds Android native probe & wireless ADB so min_android_version_code must match build.gradle.kts versionCode"
   );
 
   // 5. Strict 0 WAKE_LOCK across Android main source & manifest
@@ -650,4 +653,42 @@ test("Stage 2 zero-GPU remote terminal lazy chunking, lifecycle guards, version 
     }
   }
   assert.deepEqual(wakeLockHits, [], `Android main sources must contain 0 WakeLock references, found: ${wakeLockHits.join(", ")}`);
+});
+
+test("Stage 3 phone read-only diagnostic probe & popup-authorized cross-cloud wireless ADB contract", () => {
+  const cloud5gKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/CloudRelay5gTransport.kt");
+  const pushSvcKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/RelayPushService.kt");
+  const pinnedTlsKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/PinnedTlsClient.kt");
+  const mainActKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/MainActivity.kt");
+  const tunnelProtoKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/remote/RemoteTunnelProtocol.kt");
+  const adbTunnelKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/adb/AdbReverseRelayTunnel.kt");
+  const adbMgrKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/adb/AdbAuthorizationManager.kt");
+  const probeKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/diag/PhoneDiagnosticProbe.kt");
+  const appTsx = readRepoFile("ui/src/App.tsx");
+
+  // 1. 5G control-frame handlers with strict sync_proof_v2 verification
+  assert.ok(cloud5gKt.includes('"catlink_phone_diag_request"') && cloud5gKt.includes("verifyDiagRequestProof"));
+  assert.ok(cloud5gKt.includes('"catlink_adb_auth_request"') && cloud5gKt.includes("verifyAuthRequestProof"));
+  assert.ok(cloud5gKt.includes('"catlink_adb_revoked"') && cloud5gKt.includes("verifyRevokedProof"));
+
+  // 2. RelayPushService handles realtime events & deterministic shutdown cleanup
+  assert.ok(pushSvcKt.includes('evType == "phone_diag_request"'));
+  assert.ok(pushSvcKt.includes('evType == "adb_auth_request"'));
+  assert.ok(pushSvcKt.includes('evType == "adb_revoked"'));
+  assert.ok(pushSvcKt.includes("AdbAuthorizationManager.shutdownAll(this)"));
+
+  // 3. PinnedTlsClient 5G RPC timeout covers /adb/respond 30s pairing window
+  assert.ok(pinnedTlsKt.includes('pathOnly.endsWith("/adb/respond") -> 40_000L'));
+  assert.ok(pinnedTlsKt.includes('pathOnly.endsWith("/terminal/poll")'));
+
+  // 4. Reverse ADB tunnel supports host role and restricts forwarding strictly to 127.0.0.1 allowlisted ports
+  assert.ok(tunnelProtoKt.includes("fun buildRoleHandshakeBytes("));
+  assert.ok(adbTunnelKt.includes('buildRoleHandshakeBytes("host"'));
+  assert.ok(adbTunnelKt.includes("127.0.0.1") && adbTunnelKt.includes("allowedPorts"));
+  assert.ok(adbMgrKt.includes("PENDING_APPROVAL") && adbMgrKt.includes("verifyAuthRequestProof"));
+  assert.ok(probeKt.includes("catlink_phone_diag_request") && probeKt.includes("/api/v1/diagnostics/client-logs"));
+
+  // 5. MainActivity JS bridge & App.tsx UI surfaces wired
+  assert.ok(mainActKt.includes("fun approveWirelessAdb(") && mainActKt.includes("fun revokeWirelessAdb("));
+  assert.ok(appTsx.includes("<AdbAuthModal") && appTsx.includes("<AdbActiveBanner"));
 });

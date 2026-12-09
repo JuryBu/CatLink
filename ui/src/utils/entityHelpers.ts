@@ -1,4 +1,5 @@
 import type { CleanMessageView, DirectoryEntity, NotifyMode, UiPersonalization } from "../api/types.ts";
+import { formatRelativeTimeSmart } from "./dateFormat.ts";
 
 export const TRANSFER_ENTITY_ID = "owner:transfer";
 export const INBOX_ENTITY_ID = "owner:inbox";
@@ -310,14 +311,8 @@ export function formatHostName(host?: string): string {
   return host;
 }
 
-export function formatRelativeTimeShort(ts?: number): string {
-  if (!ts) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
-  const d = new Date(ts);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
+export function formatRelativeTimeShort(ts?: number, nowMs?: number): string {
+  return formatRelativeTimeSmart(ts, nowMs);
 }
 
 export function getEffectiveNotifyMode(

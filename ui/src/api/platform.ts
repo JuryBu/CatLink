@@ -92,6 +92,14 @@ interface AndroidBridge {
   shareAttachment?(rawUrl: string, fileName: string, mimeHint: string): string;
   getAttachmentCacheStatusJson?(itemsJson: string): string;
   requestIpGeoLocation?(requestId: string): boolean;
+  getWirelessAdbStateJson?(): string;
+  refreshWirelessAdbDiscovery?(): boolean;
+  approveWirelessAdb?(sessionId: string, connectPort: number, pairPort: number): string;
+  denyWirelessAdb?(sessionId: string): string;
+  revokeWirelessAdb?(sessionId: string): string;
+  openWirelessDebuggingSettings?(): boolean;
+  startPhoneDiagnosticProbeAsync?(requestId: string): boolean;
+  runPhoneDiagnosticProbeJson?(): string;
 }
 
 declare global {
@@ -2013,5 +2021,160 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return ok;
   } catch {
     return false;
+  }
+}
+
+export function getAndroidWirelessAdbStateRaw(): unknown {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getWirelessAdbStateJson !== "function") {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getWirelessAdbStateJson();
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function refreshAndroidWirelessAdbDiscovery(): boolean {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.refreshWirelessAdbDiscovery !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.refreshWirelessAdbDiscovery());
+  } catch {
+    return false;
+  }
+}
+
+export function approveAndroidWirelessAdb(
+  sessionId: string,
+  opts?: { connectPort?: number; pairPort?: number }
+): { ok: boolean; status?: string; error?: string } {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.approveWirelessAdb !== "function") {
+    return { ok: false, error: "当前客户端不支持原生无线调试授权" };
+  }
+  try {
+    const connectPort = typeof opts?.connectPort === "number" && Number.isInteger(opts.connectPort) ? opts.connectPort : 0;
+    const pairPort = typeof opts?.pairPort === "number" && Number.isInteger(opts.pairPort) ? opts.pairPort : 0;
+    const raw = window.CatLinkAndroid.approveWirelessAdb(sessionId, connectPort, pairPort);
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; status?: string; error?: string; message?: string }) : null;
+    if (parsed && typeof parsed.ok === "boolean") {
+      return { ok: parsed.ok, status: parsed.status, error: parsed.error || parsed.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "批准无线调试失败" };
+  }
+}
+
+export function denyAndroidWirelessAdb(sessionId: string): { ok: boolean; error?: string } {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.denyWirelessAdb !== "function") {
+    return { ok: false, error: "当前客户端不支持原生无线调试授权" };
+  }
+  try {
+    const raw = window.CatLinkAndroid.denyWirelessAdb(sessionId);
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; error?: string }) : null;
+    return { ok: parsed?.ok !== false, error: parsed?.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "拒绝无线调试失败" };
+  }
+}
+
+export function revokeAndroidWirelessAdb(sessionId = ""): { ok: boolean; error?: string } {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.revokeWirelessAdb !== "function") {
+    return { ok: false, error: "当前客户端不支持原生无线调试控制" };
+  }
+  try {
+    const raw = window.CatLinkAndroid.revokeWirelessAdb(sessionId);
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; error?: string }) : null;
+    return { ok: parsed?.ok !== false, error: parsed?.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "断开无线调试失败" };
+  }
+}
+
+export function openAndroidWirelessDebuggingSettings(): boolean {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.openWirelessDebuggingSettings !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.openWirelessDebuggingSettings());
+  } catch {
+    return false;
+  }
+}
+
+const pendingPhoneDiagRequests = new Map<
+  string,
+  {
+    resolve: (value: Record<string, unknown> | null) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+>();
+
+export function handleAndroidPhoneDiagResultEvent(data: unknown): void {
+  if (!data || typeof data !== "object") return;
+  const obj = data as Record<string, unknown>;
+  const reqId = typeof obj.request_id === "string" ? obj.request_id.trim() : "";
+  if (!reqId) return;
+  const waiter = pendingPhoneDiagRequests.get(reqId);
+  if (!waiter) return;
+  pendingPhoneDiagRequests.delete(reqId);
+  clearTimeout(waiter.timer);
+  if (obj.ok === false) {
+    waiter.resolve({ ok: false, error: typeof obj.error === "string" ? obj.error : "本机网络探针采集失败" });
+    return;
+  }
+  const probe = obj.probe;
+  if (probe && typeof probe === "object" && !Array.isArray(probe)) {
+    waiter.resolve(probe as Record<string, unknown>);
+  } else {
+    waiter.resolve(null);
+  }
+}
+
+export function runAndroidPhoneDiagnosticProbeAsync(
+  timeoutMs = 10_000
+): Promise<Record<string, unknown> | null> {
+  if (detectPlatform() !== "android") return Promise.resolve(null);
+  if (typeof window.CatLinkAndroid?.startPhoneDiagnosticProbeAsync === "function") {
+    const reqId = `self_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingPhoneDiagRequests.delete(reqId);
+        resolve({ ok: false, error: "本机网络探针采集超时，请稍后重试" });
+      }, Math.max(3_000, timeoutMs));
+      pendingPhoneDiagRequests.set(reqId, { resolve, timer });
+      try {
+        const started = Boolean(window.CatLinkAndroid?.startPhoneDiagnosticProbeAsync?.(reqId));
+        if (!started) {
+          clearTimeout(timer);
+          pendingPhoneDiagRequests.delete(reqId);
+          resolve(runAndroidPhoneDiagnosticProbe());
+        }
+      } catch {
+        clearTimeout(timer);
+        pendingPhoneDiagRequests.delete(reqId);
+        resolve(runAndroidPhoneDiagnosticProbe());
+      }
+    });
+  }
+  return Promise.resolve(runAndroidPhoneDiagnosticProbe());
+}
+
+export function runAndroidPhoneDiagnosticProbe(): Record<string, unknown> | null {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.runPhoneDiagnosticProbeJson !== "function") {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.runPhoneDiagnosticProbeJson();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
   }
 }

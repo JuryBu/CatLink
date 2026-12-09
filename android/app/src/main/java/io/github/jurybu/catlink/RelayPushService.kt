@@ -133,6 +133,25 @@ class RelayPushService : Service() {
                     "Synced keep-alive policy: backgroundKeepAlive=${store.loadBackgroundKeepAlive()}"
                 )
             }
+            io.github.jurybu.catlink.adb.AdbAuthorizationManager.ACTION_ADB_DENY -> {
+                val sid = intent?.getStringExtra(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_ADB_SESSION_ID).orEmpty()
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.denyPendingSessionAsync(
+                    context = this,
+                    sessionId = sid,
+                    reason = "denied_from_notification",
+                    emitEvent = { dispatchEventToUi(it) },
+                )
+            }
+            io.github.jurybu.catlink.adb.AdbAuthorizationManager.ACTION_ADB_REVOKE -> {
+                val sid = intent?.getStringExtra(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_ADB_SESSION_ID).orEmpty()
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.revokeActiveSessionAsync(
+                    context = this,
+                    sessionId = sid,
+                    reason = "revoked_from_notification",
+                    notifyGateway = true,
+                    emitEvent = { dispatchEventToUi(it) },
+                )
+            }
             ACTION_STOP -> {
                 shutdownGracefully("user_stop")
                 return START_NOT_STICKY
@@ -185,6 +204,10 @@ class RelayPushService : Service() {
         }
         mainHandler.removeCallbacksAndMessages(null)
         unregisterNetworkMonitor()
+        try {
+            io.github.jurybu.catlink.adb.AdbAuthorizationManager.shutdownAll(this)
+        } catch (_: Exception) {
+        }
         closeActiveWs()
         stopCloud5g()
         clearClientCache()
@@ -209,6 +232,10 @@ class RelayPushService : Service() {
         }
         mainHandler.removeCallbacksAndMessages(null)
         unregisterNetworkMonitor()
+        try {
+            io.github.jurybu.catlink.adb.AdbAuthorizationManager.shutdownAll(this)
+        } catch (_: Exception) {
+        }
         closeActiveWs()
         stopCloud5g()
         clearClientCache()
@@ -656,8 +683,7 @@ class RelayPushService : Service() {
                 ownerEntity = cfg.ownerPeerId,
                 onRealtimeEvent = { rawJson ->
                     if (createdRef != null && cloud5gTransport === createdRef) {
-                        dispatchEventToUi(rawJson)
-                        maybeNotifyIncoming(rawJson)
+                        handleIncomingRealtimeFrame(rawJson)
                     }
                 },
                 onConnectionState = { isOk, detail ->
@@ -779,8 +805,7 @@ class RelayPushService : Service() {
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (activeWs !== webSocket) return
-                    dispatchEventToUi(text)
-                    maybeNotifyIncoming(text)
+                    handleIncomingRealtimeFrame(text)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -859,6 +884,33 @@ class RelayPushService : Service() {
         reconnectSoon(delay)
     }
 
+    /**
+     * Never forward raw native-only control events carrying single-use relay tickets,
+     * relay node host IPs, cert pins, or sync_proofs to WebView JS; handle them natively
+     * so the UI only receives sanitized state events such as adb_state_changed.
+     */
+    private fun isNativeOnlySensitiveEvent(rawJson: String): Boolean {
+        if (!rawJson.contains("adb_") && !rawJson.contains("phone_diag_request")) return false
+        return try {
+            when (JSONObject(rawJson).optString("type", "").trim()) {
+                "adb_auth_request",
+                "adb_revoked",
+                "adb_session_updated",
+                "phone_diag_request" -> true
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun handleIncomingRealtimeFrame(rawJson: String) {
+        if (!isNativeOnlySensitiveEvent(rawJson)) {
+            dispatchEventToUi(rawJson)
+        }
+        maybeNotifyIncoming(rawJson)
+    }
+
     private fun maybeNotifyIncoming(rawJson: String) {
         try {
             val root = JSONObject(rawJson)
@@ -884,6 +936,46 @@ class RelayPushService : Service() {
                             reason = data?.optString("reason", "").orEmpty(),
                         )
                     }
+                    return
+                }
+                if (evType == "phone_diag_request") {
+                    val data = root.optJSONObject("data") ?: JSONObject()
+                    io.github.jurybu.catlink.diag.PhoneDiagnosticProbe.handleRemoteDiagRequestAsync(
+                        context = this,
+                        data = data,
+                        source = "realtime",
+                    )
+                    return
+                }
+                if (evType == "adb_auth_request") {
+                    val data = root.optJSONObject("data") ?: return
+                    io.github.jurybu.catlink.adb.AdbAuthorizationManager.onAuthRequestReceived(
+                        context = this,
+                        data = data,
+                        source = "realtime",
+                        emitEvent = { dispatchEventToUi(it) },
+                    )
+                    return
+                }
+                if (evType == "adb_revoked") {
+                    val data = root.optJSONObject("data") ?: return
+                    val sid = data.optString("session_id", "").trim()
+                    val reason = data.optString("reason", "revoked_by_remote").ifBlank { "revoked_by_remote" }
+                    io.github.jurybu.catlink.adb.AdbAuthorizationManager.onRemoteRevoked(
+                        context = this,
+                        sessionId = sid,
+                        reason = reason,
+                        emitEvent = { dispatchEventToUi(it) },
+                    )
+                    return
+                }
+                if (evType == "adb_session_updated") {
+                    val data = root.optJSONObject("data") ?: return
+                    io.github.jurybu.catlink.adb.AdbAuthorizationManager.onRemoteSessionUpdated(
+                        context = this,
+                        data = data,
+                        emitEvent = { dispatchEventToUi(it) },
+                    )
                     return
                 }
             }
@@ -1151,12 +1243,29 @@ class RelayPushService : Service() {
                 enableVibration(true)
                 setShowBadge(true)
             }
+            val adbAuthCh = NotificationChannel(
+                CatLinkNativeHelpers.CHANNEL_ADB_AUTH,
+                appCtx.getString(R.string.notif_channel_adb_auth),
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                enableVibration(true)
+                setShowBadge(true)
+            }
+            val adbActiveCh = NotificationChannel(
+                CatLinkNativeHelpers.CHANNEL_ADB_ACTIVE,
+                appCtx.getString(R.string.notif_channel_adb_active),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                setShowBadge(false)
+            }
 
             nm.createNotificationChannel(serviceCh)
             nm.createNotificationChannel(classicCh)
             nm.createNotificationChannel(bubbleCh)
             nm.createNotificationChannel(chimeCh)
             nm.createNotificationChannel(systemCh)
+            nm.createNotificationChannel(adbAuthCh)
+            nm.createNotificationChannel(adbActiveCh)
         }
 
         @Volatile
@@ -1227,6 +1336,14 @@ class RelayPushService : Service() {
                 emitToListeners("""{"type":"bridge_ready","data":{"port":$port}}""")
             }
             emitToListeners(buildNativeStatusEventJson())
+            val svc = activeInstance
+            if (svc != null) {
+                try {
+                    val stateRaw = io.github.jurybu.catlink.adb.AdbAuthorizationManager.getStateJson(svc)
+                    emitToListeners("""{"type":"adb_state_changed","data":$stateRaw}""")
+                } catch (_: Throwable) {
+                }
+            }
         }
 
         private fun buildNativeStatusEventJson(
@@ -1251,6 +1368,10 @@ class RelayPushService : Service() {
                 .put("type", "native_status")
                 .put("data", data)
                 .toString()
+        }
+
+        fun broadcastRealtimeEvent(rawJson: String) {
+            emitToListeners(rawJson)
         }
 
         private fun emitToListeners(rawJson: String) {

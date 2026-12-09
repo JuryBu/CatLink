@@ -1934,4 +1934,128 @@ export class CatLinkGatewayClient {
       return false;
     }
   }
+
+  async requestPhoneDiagnostics(params?: {
+    dns_hosts?: string[];
+    wait_timeout_ms?: number;
+    from_machine?: string;
+  }): Promise<{
+    ok: boolean;
+    supported: boolean;
+    request_id?: string;
+    timed_out?: boolean;
+    reports?: Array<Record<string, unknown>>;
+    error?: string;
+  }> {
+    try {
+      const body: Record<string, unknown> = {
+        wait_timeout_ms: params?.wait_timeout_ms ?? 8_000,
+      };
+      if (Array.isArray(params?.dns_hosts) && params.dns_hosts.length > 0) {
+        body.dns_hosts = params.dns_hosts;
+      }
+      if (params?.from_machine) {
+        body.from_machine = params.from_machine;
+      }
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/phone/diagnostics/request", {
+        method: "POST",
+        body,
+        timeoutMs: 25_000,
+      });
+      return {
+        ok: true,
+        supported: true,
+        request_id: typeof data?.request_id === "string" ? data.request_id : undefined,
+        timed_out: Boolean(data?.timed_out),
+        reports: Array.isArray(data?.reports) ? (data.reports as Array<Record<string, unknown>>) : [],
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "拉取手机诊断探针失败");
+      if (status === 404 || status === 405 || status === 501 || /NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
+        return {
+          ok: false,
+          supported: false,
+          error: "当前网关底座尚未升级至支持手机网络诊断探针的版本",
+        };
+      }
+      return { ok: false, supported: true, error: msg };
+    }
+  }
+
+  async fetchLatestPhoneDiagnostics(params?: {
+    request_id?: string;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    supported: boolean;
+    latest: Record<string, unknown> | null;
+    reports: Array<Record<string, unknown>>;
+    error?: string;
+  }> {
+    try {
+      const qs = new URLSearchParams();
+      if (params?.request_id) qs.set("request_id", params.request_id);
+      if (typeof params?.limit === "number" && params.limit > 0) {
+        qs.set("limit", String(Math.min(20, Math.round(params.limit))));
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const data = await this.requestJson<Record<string, unknown>>(
+        `/api/v1/phone/diagnostics/latest${suffix}`,
+        { timeoutMs: 12_000 }
+      );
+      const latest =
+        data?.latest && typeof data.latest === "object" && !Array.isArray(data.latest)
+          ? (data.latest as Record<string, unknown>)
+          : null;
+      const reports = Array.isArray(data?.reports) ? (data.reports as Array<Record<string, unknown>>) : [];
+      return { ok: true, supported: true, latest, reports };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "查询手机诊断记录失败");
+      if (status === 404 || status === 405 || status === 501 || /NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
+        return { ok: false, supported: false, latest: null, reports: [], error: msg };
+      }
+      return { ok: false, supported: true, latest: null, reports: [], error: msg };
+    }
+  }
+
+  async listAdbSessions(): Promise<{
+    ok: boolean;
+    supported: boolean;
+    active_session_count: number;
+    sessions: Array<Record<string, unknown>>;
+  }> {
+    try {
+      const data = await this.requestJson<Record<string, unknown>>("/api/v1/adb/sessions", {
+        timeoutMs: 10_000,
+      });
+      const sessions = Array.isArray(data?.sessions) ? (data.sessions as Array<Record<string, unknown>>) : [];
+      const activeCount =
+        typeof data?.active_session_count === "number" ? data.active_session_count : 0;
+      return { ok: true, supported: true, active_session_count: activeCount, sessions };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 404 || status === 405 || status === 501 || /NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
+        return { ok: false, supported: false, active_session_count: 0, sessions: [] };
+      }
+      return { ok: false, supported: true, active_session_count: 0, sessions: [] };
+    }
+  }
+
+  async revokeAdbSession(sessionId?: string, reason = "revoked_by_user"): Promise<boolean> {
+    try {
+      const body: Record<string, unknown> = { reason };
+      if (sessionId) body.session_id = sessionId;
+      await this.requestJson("/api/v1/adb/revoke", {
+        method: "POST",
+        body,
+        timeoutMs: 15_000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }

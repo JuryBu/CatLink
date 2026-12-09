@@ -42,6 +42,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from "react";
+import { formatSyncDateTime } from "../utils/dateFormat";
 import {
   detectPlatform,
   getAndroidBackgroundKeepAlive,
@@ -82,6 +83,11 @@ import { PairingQrModal, PairingQrSvg } from "./PairingQrModal";
 import { QrScannerModal } from "./QrScannerModal";
 import { SettingsStorageSection } from "./settings/SettingsStorageSection";
 import { SettingsUpdatesSection } from "./settings/SettingsUpdatesSection";
+import {
+  summarizePhoneDiagProbe,
+  type AndroidAdbStateSnapshot,
+  type PhoneDiagProbeReport,
+} from "../utils/phoneAdb";
 
 export type SettingsSectionId =
   | "connection"
@@ -110,6 +116,16 @@ export interface SettingsPageProps {
   onSaveConnection: (next: ConnectionProfile, options?: { forceReconnect?: boolean }) => Promise<void>;
   onForceReconnect?: (reason?: string) => Promise<void>;
   onSyncDiagnosticLogs?: (note?: string) => Promise<{ ok: boolean; message: string }>;
+  androidAdbState?: AndroidAdbStateSnapshot;
+  onRefreshAndroidAdb?: () => void;
+  onOpenWirelessDebugging?: () => void;
+  onRunLocalPhoneProbe?: () => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
+  onRequestRemotePhoneProbe?: () => Promise<{
+    ok: boolean;
+    message: string;
+    report?: PhoneDiagProbeReport | null;
+  }>;
+  onFetchLatestPhoneProbe?: () => Promise<PhoneDiagProbeReport | null>;
   onUpdatePersonalization: (
     patch: Partial<UiPersonalization>,
     opts?: { skipCloudSync?: boolean }
@@ -285,13 +301,7 @@ function summarizeEndpointCompact(ep: RelayEndpointConfig): {
 }
 
 function formatSyncTimestamp(tsMs: number | null | undefined): string {
-  if (!tsMs || tsMs <= 0) return "";
-  const d = new Date(tsMs);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  return `${mm}-${dd} ${hh}:${min}`;
+  return formatSyncDateTime(tsMs);
 }
 
 export function SettingsPage({
@@ -313,6 +323,12 @@ export function SettingsPage({
   onSaveConnection,
   onForceReconnect,
   onSyncDiagnosticLogs,
+  androidAdbState,
+  onRefreshAndroidAdb,
+  onOpenWirelessDebugging,
+  onRunLocalPhoneProbe,
+  onRequestRemotePhoneProbe,
+  onFetchLatestPhoneProbe,
   onUpdatePersonalization,
   onTriggerProfileSync,
   onClearMemoryCache,
@@ -337,6 +353,9 @@ export function SettingsPage({
   const [savingConn, setSavingConn] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [syncingDiag, setSyncingDiag] = useState(false);
+  const [probingPhone, setProbingPhone] = useState(false);
+  const [phoneProbeReport, setPhoneProbeReport] = useState<PhoneDiagProbeReport | null>(null);
+  const [phoneProbeError, setPhoneProbeError] = useState<string | null>(null);
   const [hasPendingAndroidCrash, setHasPendingAndroidCrash] = useState(() =>
     Boolean(getAndroidConnectionState()?.has_pending_crash)
   );
@@ -1227,8 +1246,248 @@ export function SettingsPage({
                           去放行保活
                         </button>
                       </div>
+
+                      <div
+                        className="p-3.5 rounded-2xl space-y-2.5"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.45)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-2.5 flex-wrap">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-semibold text-[12.5px] flex items-center gap-1.5">
+                              <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                              <span>只读诊断探针与穿云无线调试（ADB）</span>
+                            </div>
+                            <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                              网络与 DNS 只读诊断常驻就绪；穿云无线调试每次须由你在本机弹窗亲自确认（默认 15 分钟自动断开）。
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 flex-wrap text-[11.5px]">
+                          <span
+                            className="px-2.5 py-0.5 rounded-full font-medium"
+                            style={{
+                              background:
+                                androidAdbState?.discovery?.best_connect_port ||
+                                androidAdbState?.discovery?.tcpip_5555_open
+                                  ? "rgba(16, 185, 129, 0.14)"
+                                  : "rgba(var(--surface-rgb), 0.72)",
+                              color:
+                                androidAdbState?.discovery?.best_connect_port ||
+                                androidAdbState?.discovery?.tcpip_5555_open
+                                  ? "var(--ok)"
+                                  : "var(--text-secondary)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            {androidAdbState?.discovery?.best_connect_port
+                              ? `已发现无线调试 :${androidAdbState.discovery.best_connect_port}${
+                                  androidAdbState.discovery.tcpip_5555_open &&
+                                  androidAdbState.discovery.best_connect_port !== 5555
+                                    ? " · 5555 待命"
+                                    : ""
+                                }`
+                              : androidAdbState?.discovery?.tcpip_5555_open
+                                ? "已就绪 · :5555 纯 5G 待命"
+                                : "未检测到活跃无线调试端口"}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {onRefreshAndroidAdb && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onRefreshAndroidAdb();
+                                setTip("已触发本机无线调试端口与 5555 探测刷新");
+                              }}
+                              className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                              <span>刷新端口检测</span>
+                            </button>
+                          )}
+                          {onOpenWirelessDebugging && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenWirelessDebugging()}
+                              className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                              style={{ color: "var(--accent-strong)" }}
+                            >
+                              <Sliders className="w-3.5 h-3.5 shrink-0" />
+                              <span>打开无线调试</span>
+                            </button>
+                          )}
+                          {onRunLocalPhoneProbe && (
+                            <button
+                              type="button"
+                              disabled={probingPhone}
+                              onClick={async () => {
+                                if (probingPhone) return;
+                                setProbingPhone(true);
+                                setPhoneProbeError(null);
+                                try {
+                                  const probe = await onRunLocalPhoneProbe();
+                                  if (probe && probe.ok !== false && !probe.error) {
+                                    setPhoneProbeReport({
+                                      platform: "android",
+                                      received_at: new Date().toISOString(),
+                                      probe,
+                                    });
+                                    setTip("已完成本机只读网络与云阵列探针自检");
+                                  } else if (probe && (probe.ok === false || probe.error)) {
+                                    setPhoneProbeError(
+                                      typeof probe.error === "string" && probe.error.trim()
+                                        ? `本机网络自检失败：${probe.error}`
+                                        : "本机网络自检失败，请稍后重试"
+                                    );
+                                  } else {
+                                    setPhoneProbeError("当前客户端版本暂不支持原生网络探针");
+                                  }
+                                } catch (err) {
+                                  setPhoneProbeError(
+                                    err instanceof Error ? err.message : "本机网络自检异常"
+                                  );
+                                } finally {
+                                  setProbingPhone(false);
+                                }
+                              }}
+                              className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-60"
+                            >
+                              <Wifi className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                              <span>{probingPhone ? "自检中..." : "本机网络自检"}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   )}
+
+                  {platform !== "android" && (onRequestRemotePhoneProbe || onFetchLatestPhoneProbe) && (
+                    <div
+                      className="p-3.5 rounded-2xl space-y-2.5"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.45)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-[12.5px] flex items-center gap-1.5">
+                          <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
+                          <span>手机远端只读诊断探针</span>
+                        </div>
+                        <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                          经云阵列 5G / 局域网安全拉取手机只读网络、DNS、代理与云节点连通摘要（零侵入、免弹窗）。
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {onRequestRemotePhoneProbe && (
+                          <button
+                            type="button"
+                            disabled={probingPhone || !connected}
+                            onClick={() => {
+                              setProbingPhone(true);
+                              setPhoneProbeError(null);
+                              void onRequestRemotePhoneProbe()
+                                .then((res) => {
+                                  if (res.report) setPhoneProbeReport(res.report);
+                                  if (res.ok) setTip(res.message);
+                                  else setPhoneProbeError(res.message);
+                                })
+                                .catch((err) => {
+                                  setPhoneProbeError(
+                                    err instanceof Error ? err.message : "拉取手机诊断探针失败"
+                                  );
+                                })
+                                .finally(() => setProbingPhone(false));
+                            }}
+                            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-55"
+                            style={{ color: "var(--accent-strong)" }}
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${probingPhone ? "animate-spin" : ""}`} />
+                            <span>{probingPhone ? "正在探测手机网络…" : "拉取手机网络诊断"}</span>
+                          </button>
+                        )}
+                        {onFetchLatestPhoneProbe && (
+                          <button
+                            type="button"
+                            disabled={probingPhone || !connected}
+                            onClick={() => {
+                              setProbingPhone(true);
+                              setPhoneProbeError(null);
+                              void onFetchLatestPhoneProbe()
+                                .then((latest) => {
+                                  if (latest) {
+                                    setPhoneProbeReport(latest);
+                                    setTip("已载入最近一条手机只读诊断记录");
+                                  } else {
+                                    setPhoneProbeError("暂无历史手机诊断记录，请先点击「拉取手机网络诊断」");
+                                  }
+                                })
+                                .catch((err) => {
+                                  setPhoneProbeError(
+                                    err instanceof Error ? err.message : "读取历史记录失败"
+                                  );
+                                })
+                                .finally(() => setProbingPhone(false));
+                            }}
+                            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-55"
+                          >
+                            <FileText className="w-3.5 h-3.5 shrink-0" />
+                            <span>查看最近记录</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {phoneProbeError && (
+                    <div
+                      className="rounded-xl px-3 py-2 text-[11.5px]"
+                      style={{
+                        background: "rgba(229, 72, 77, 0.12)",
+                        border: "1px solid rgba(229, 72, 77, 0.34)",
+                        color: "var(--danger)",
+                      }}
+                    >
+                      {phoneProbeError}
+                    </div>
+                  )}
+
+                  {phoneProbeReport?.probe && (() => {
+                    const summary = summarizePhoneDiagProbe(phoneProbeReport.probe);
+                    return (
+                      <div
+                        className="rounded-2xl p-3 space-y-1.5 text-[11.5px]"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.56)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap font-semibold text-[12px]">
+                          <span>
+                            手机网络诊断摘要 · {summary.transportLabel}
+                            {summary.hasVpn ? "（含 VPN）" : ""}
+                          </span>
+                          {summary.collectedAtMs && (
+                            <span className="text-[10.5px] font-normal tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                              {formatSyncTimestamp(summary.collectedAtMs)}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ color: "var(--text-secondary)" }}>系统代理：{summary.proxyLabel}</div>
+                        <div style={{ color: "var(--text-secondary)" }}>DNS 探测：{summary.dnsSummary}</div>
+                        <div style={{ color: "var(--text-secondary)" }}>云阵列连通：{summary.cloudSummary}</div>
+                        <div style={{ color: "var(--text-secondary)" }}>
+                          保活态：{summary.batteryLabel} ｜ 无线调试：{summary.adbPortsLabel}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </section>
 
                 {/* Collapsible Compact Endpoint List & Bearer Token */}

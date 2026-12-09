@@ -107,14 +107,18 @@ object RemoteTunnelProtocol {
         return MessageDigest.isEqual(ab, bb)
     }
 
-    fun buildClientHandshakeBytes(ticket: String): ByteArray {
+    fun buildRoleHandshakeBytes(role: String, ticket: String): ByteArray {
+        val cleanRole = role.trim().lowercase(Locale.ROOT)
+        require(cleanRole == "client" || cleanRole == "host") {
+            "Unsupported remote relay role: $role"
+        }
         val body = JSONObject()
-            .put("role", "client")
+            .put("role", cleanRole)
             .put("ticket", ticket)
             .toString()
             .toByteArray(Charsets.UTF_8)
         require(body.size in 1..MAX_HANDSHAKE_BYTES) {
-            "Client handshake JSON (${body.size} B) exceeds $MAX_HANDSHAKE_BYTES B"
+            "Handshake JSON (${body.size} B) exceeds $MAX_HANDSHAKE_BYTES B"
         }
         val out = ByteArray(WIRE_MAGIC.size + 4 + body.size)
         System.arraycopy(WIRE_MAGIC, 0, out, 0, WIRE_MAGIC.size)
@@ -122,6 +126,9 @@ object RemoteTunnelProtocol {
         System.arraycopy(body, 0, out, WIRE_MAGIC.size + 4, body.size)
         return out
     }
+
+    fun buildClientHandshakeBytes(ticket: String): ByteArray =
+        buildRoleHandshakeBytes("client", ticket)
 
     fun parseHandshakeReplyJson(jsonBytes: ByteArray): HandshakeReply {
         val obj = JSONObject(String(jsonBytes, Charsets.UTF_8))

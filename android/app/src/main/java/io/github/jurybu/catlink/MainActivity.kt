@@ -472,6 +472,9 @@ class MainActivity : ComponentActivity() {
         intent.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let { uriStr ->
             emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
         }
+        if (intent.getBooleanExtra(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_OPEN_ADB_PROMPT, false)) {
+            RelayPushService.replayStatusToUi()
+        }
     }
 
     private fun injectSafeAreaCss() {
@@ -495,6 +498,9 @@ class MainActivity : ComponentActivity() {
             ensureForegroundService()
         }
         RelayPushService.replayStatusToUi()
+        if (io.github.jurybu.catlink.adb.AdbAuthorizationManager.isPendingApproval()) {
+            io.github.jurybu.catlink.adb.AdbAuthorizationManager.refreshDiscoveryAsync(applicationContext)
+        }
         emitToJs("""{"type":"app_resumed","data":{"ts_ms":${System.currentTimeMillis()}}}""")
         try {
             val nativeGesturePrefs = io.github.jurybu.catlink.remote.RemoteGesturePrefs
@@ -943,6 +949,8 @@ class MainActivity : ComponentActivity() {
             obj.put("supports_multi_url_update", true)
             obj.put("supports_remote_desktop", true)
             obj.put("supports_native_attachment_viewer", true)
+            obj.put("supports_wireless_adb", true)
+            obj.put("supports_phone_diag_probe", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -1237,6 +1245,139 @@ class MainActivity : ComponentActivity() {
             val cleanReqId = SolarIpGeoLocator.normalizeValidRequestId(requestId) ?: return false
             if (isFinishing || isDestroyed) return false
             return dispatchIpGeoRequest(WeakReference(this@MainActivity), cleanReqId)
+        }
+
+        @JavascriptInterface
+        fun getWirelessAdbStateJson(): String {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.getStateJson(applicationContext)
+            } catch (_: Throwable) {
+                """{"status":"idle","pending_request":null,"active_session":null,"discovery":null,"last_error":null,"updated_at_ms":0}"""
+            }
+        }
+
+        @JavascriptInterface
+        fun refreshWirelessAdbDiscovery(): Boolean {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.refreshDiscoveryAsync(
+                    context = applicationContext,
+                    emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
+                )
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun approveWirelessAdb(sessionId: String?, connectPort: Int, pairPort: Int): String {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.approvePendingSessionAsync(
+                    context = applicationContext,
+                    sessionId = sessionId.orEmpty().trim(),
+                    overrideConnectPort = connectPort,
+                    overridePairPort = pairPort,
+                    emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
+                ).toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "批准无线调试失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun denyWirelessAdb(sessionId: String?): String {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.denyPendingSessionAsync(
+                    context = applicationContext,
+                    sessionId = sessionId.orEmpty().trim(),
+                    reason = "user_denied",
+                    emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
+                ).toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "拒绝无线调试失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun revokeWirelessAdb(sessionId: String?): String {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.revokeActiveSessionAsync(
+                    context = applicationContext,
+                    sessionId = sessionId.orEmpty().trim(),
+                    reason = "revoked_by_phone",
+                    notifyGateway = true,
+                    emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
+                ).toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "断开无线调试失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun openWirelessDebuggingSettings(): Boolean {
+            return try {
+                io.github.jurybu.catlink.adb.WirelessAdbDiscovery.openWirelessDebuggingSettings(this@MainActivity)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun startPhoneDiagnosticProbeAsync(requestId: String?): Boolean {
+            val cleanReqId = requestId.orEmpty().trim().ifBlank { "self_${System.currentTimeMillis()}" }
+            val appCtx = applicationContext
+            return try {
+                Thread({
+                    val payload = JSONObject().put("request_id", cleanReqId)
+                    try {
+                        val rawProbe = io.github.jurybu.catlink.diag.PhoneDiagnosticProbe.collectProbeSnapshotJson(
+                            context = appCtx,
+                            fromMachine = "self",
+                            requestId = cleanReqId,
+                        )
+                        payload.put("ok", true).put("probe", JSONObject(rawProbe))
+                    } catch (t: Throwable) {
+                        payload.put("ok", false).put("error", t.message ?: "本机网络探针采集失败")
+                    }
+                    RelayPushService.broadcastRealtimeEvent(
+                        JSONObject()
+                            .put("type", "phone_diag_result")
+                            .put("data", payload)
+                            .toString()
+                    )
+                }, "catlink-self-diag-probe").apply {
+                    isDaemon = true
+                    start()
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun runPhoneDiagnosticProbeJson(): String {
+            return try {
+                io.github.jurybu.catlink.diag.PhoneDiagnosticProbe.collectProbeSnapshotJson(
+                    context = applicationContext,
+                    fromMachine = "self",
+                    requestId = "",
+                )
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "本机网络探针采集失败")
+                    .toString()
+            }
         }
     }
 

@@ -990,10 +990,16 @@ class LocalHttpProxyBridge(
     }
 
     private fun rpcTimeoutMsForPath(pathOnly: String): Long =
-        if (pathOnly.endsWith("/remote/session/prepare") || pathOnly.endsWith("/remote/session/stop")) {
-            35_000L
-        } else {
-            15_000L
+        when {
+            pathOnly.endsWith("/adb/respond") -> 40_000L
+            pathOnly.endsWith("/remote/session/prepare") ||
+                pathOnly.endsWith("/remote/session/stop") -> 35_000L
+            pathOnly.endsWith("/adb/revoke") ||
+                pathOnly.endsWith("/adb/request") ||
+                pathOnly.endsWith("/phone/diagnostics/request") ||
+                pathOnly.endsWith("/terminal/open") ||
+                pathOnly.endsWith("/terminal/poll") -> 25_000L
+            else -> 15_000L
         }
 
     private fun streamOkHttpResponse(

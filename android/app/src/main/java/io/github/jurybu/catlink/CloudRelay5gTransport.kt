@@ -1736,6 +1736,45 @@ class CloudRelay5gTransport(
                         return
                     }
 
+                    if (op == "catlink_phone_diag_request") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        if (io.github.jurybu.catlink.diag.PhoneDiagnosticProbe.verifyDiagRequestProof(authToken, meta)) {
+                            onRealtimeEvent(
+                                JSONObject()
+                                    .put("type", "phone_diag_request")
+                                    .put("data", meta)
+                                    .toString()
+                            )
+                        }
+                        return
+                    }
+
+                    if (op == "catlink_adb_auth_request") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        if (io.github.jurybu.catlink.adb.AdbAuthProtocol.verifyAuthRequestProof(authToken, meta)) {
+                            onRealtimeEvent(
+                                JSONObject()
+                                    .put("type", "adb_auth_request")
+                                    .put("data", meta)
+                                    .toString()
+                            )
+                        }
+                        return
+                    }
+
+                    if (op == "catlink_adb_revoked") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        if (io.github.jurybu.catlink.adb.AdbAuthProtocol.verifyRevokedProof(authToken, meta)) {
+                            onRealtimeEvent(
+                                JSONObject()
+                                    .put("type", "adb_revoked")
+                                    .put("data", meta)
+                                    .toString()
+                            )
+                        }
+                        return
+                    }
+
                     if (op == "catlink_remote_clipboard") {
                         val meta = payloadObj.optJSONObject("meta") ?: return
                         val devId = meta.optString("device_id", "").trim()

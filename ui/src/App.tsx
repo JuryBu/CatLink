@@ -1,11 +1,14 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CatLinkGatewayClient, isAbortError, type GatewayRealtimeEvent } from "./api/client";
 import {
+  approveAndroidWirelessAdb,
+  denyAndroidWirelessAdb,
   detectPlatform,
   fetchIpGeoLocation,
   fetchNativeHttpsText,
   getAndroidConnectionState,
   getAndroidDiagnosticReport,
+  getAndroidWirelessAdbStateRaw,
   getAppRuntimeInfo,
   getDesktopRemoteRuntimeStatus,
   launchAndroidRemoteSession,
@@ -16,13 +19,18 @@ import {
   markAndroidCrashReportUploaded,
   markAndroidWebOtaHealthy,
   notifyActiveEntityToNative,
+  openAndroidWirelessDebuggingSettings,
   parseNativeRemoteGesturePrefsPayload,
   playSoftNotificationChime,
   pushDesktopNotification,
   readLocalGatewayBootstrap,
   readNativeRemoteGesturePrefs,
+  refreshAndroidWirelessAdbDiscovery,
   registerCatLinkBackHandler,
   resumePendingAndroidInstall,
+  revokeAndroidWirelessAdb,
+  handleAndroidPhoneDiagResultEvent,
+  runAndroidPhoneDiagnosticProbeAsync,
   saveStoredState,
   startNativeSelfUpdate,
   stopDesktopRemoteSession,
@@ -108,6 +116,14 @@ import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage";
 import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
+import { AdbActiveBanner } from "./components/AdbActiveBanner";
+import { AdbAuthModal } from "./components/AdbAuthModal";
+import {
+  EMPTY_ANDROID_ADB_STATE,
+  normalizeAndroidAdbState,
+  type AndroidAdbStateSnapshot,
+  type PhoneDiagProbeReport,
+} from "./utils/phoneAdb";
 import {
   evaluateRemoteProfileSync,
   isInternalControlOrStagingLeakMessage,
@@ -370,6 +386,12 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [androidAdbState, setAndroidAdbState] = useState<AndroidAdbStateSnapshot>(() => {
+    const raw = getAndroidWirelessAdbStateRaw();
+    return raw ? normalizeAndroidAdbState(raw) : EMPTY_ANDROID_ADB_STATE;
+  });
+  const [adbActionBusy, setAdbActionBusy] = useState(false);
+  const [adbToastError, setAdbToastError] = useState<string | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
   const [remoteDevicesLoading, setRemoteDevicesLoading] = useState(false);
   const [transferSyncVersion, setTransferSyncVersion] = useState(0);
@@ -2855,9 +2877,24 @@ export function App() {
         } else {
           pullNativeRemoteGesturePrefs({ forceApply: true });
         }
+      } else if (ev.type === "phone_diag_result" && ev.data) {
+        handleAndroidPhoneDiagResultEvent(ev.data);
+      } else if (ev.type === "adb_state_changed" && ev.data) {
+        const nextAdb = normalizeAndroidAdbState(ev.data);
+        setAndroidAdbState(nextAdb);
+        setAdbActionBusy(false);
+        if (nextAdb.status === "idle" && nextAdb.last_error) {
+          setAdbToastError(nextAdb.last_error);
+        } else if (nextAdb.status === "active") {
+          setAdbToastError(null);
+        }
       } else if (ev.type === "app_resumed") {
         setClockTick(Date.now());
         setAppResumeNonce((n) => n + 1);
+        const latestAdb = getAndroidWirelessAdbStateRaw();
+        if (latestAdb) {
+          setAndroidAdbState(normalizeAndroidAdbState(latestAdb));
+        }
         pullNativeRemoteGesturePrefs();
         triggerSilentUpdateCheckIfDue(120_000);
         void refreshSolarLocation();
@@ -5544,6 +5581,68 @@ export function App() {
           }}
         />
 
+        {androidAdbState.status === "active" && androidAdbState.active_session && (
+          <div
+            className="shrink-0 px-3 pb-1 z-30"
+            style={{
+              paddingTop:
+                detectPlatform() === "android"
+                  ? "calc(6px + var(--safe-top, 0px))"
+                  : "6px",
+            }}
+          >
+            <AdbActiveBanner
+              session={androidAdbState.active_session}
+              revoking={adbActionBusy}
+              onRevoke={(sid) => {
+                setAdbActionBusy(true);
+                const res = revokeAndroidWirelessAdb(sid);
+                if (!res.ok) {
+                  setAdbActionBusy(false);
+                  const errMsg = res.error || "断开无线调试失败";
+                  setAndroidAdbState((prev) => ({
+                    ...prev,
+                    last_error: errMsg,
+                  }));
+                  setAdbToastError(errMsg);
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {adbToastError && androidAdbState.status !== "pending_approval" && androidAdbState.status !== "connecting" && (
+          <div
+            className="shrink-0 px-3 pb-1 z-30"
+            style={{
+              paddingTop:
+                detectPlatform() === "android" && androidAdbState.status !== "active"
+                  ? "calc(6px + var(--safe-top, 0px))"
+                  : "4px",
+            }}
+          >
+            <div
+              role="alert"
+              className="glass-panel rounded-2xl px-3 py-2 flex items-center justify-between gap-2 text-[12px] shadow-sm"
+              style={{
+                background: "rgba(229, 72, 77, 0.14)",
+                border: "1px solid rgba(229, 72, 77, 0.42)",
+                color: "var(--danger)",
+              }}
+            >
+              <span className="min-w-0 flex-1 break-words">{adbToastError}</span>
+              <button
+                type="button"
+                onClick={() => setAdbToastError(null)}
+                className="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+                style={{ background: "rgba(229, 72, 77, 0.18)" }}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex-1 flex min-h-0 overflow-hidden">
           <NavRail
             activeTab={activeTab}
@@ -6025,6 +6124,56 @@ export function App() {
               onSaveConnection={handleSaveConnection}
               onForceReconnect={handleForceReconnect}
               onSyncDiagnosticLogs={handleSyncDiagnosticLogs}
+              androidAdbState={androidAdbState}
+              onRefreshAndroidAdb={() => {
+                refreshAndroidWirelessAdbDiscovery();
+              }}
+              onOpenWirelessDebugging={() => {
+                openAndroidWirelessDebuggingSettings();
+              }}
+              onRunLocalPhoneProbe={() => runAndroidPhoneDiagnosticProbeAsync()}
+              onRequestRemotePhoneProbe={async () => {
+                const client = clientRef.current;
+                if (!client || !client.hasCredentials()) {
+                  return { ok: false, message: "网关尚未连接" };
+                }
+                const res = await client.requestPhoneDiagnostics({ wait_timeout_ms: 8_000 });
+                if (!res.ok) {
+                  return { ok: false, message: res.error || "拉取手机诊断失败" };
+                }
+                const firstReport =
+                  res.reports && res.reports.length > 0
+                    ? (res.reports[0] as unknown as PhoneDiagProbeReport)
+                    : null;
+                if (firstReport?.probe) {
+                  return { ok: true, message: "已收到手机最新只读网络诊断摘要", report: firstReport };
+                }
+                if (res.request_id) {
+                  const latestRes = await client.fetchLatestPhoneDiagnostics({
+                    request_id: res.request_id,
+                    limit: 1,
+                  });
+                  if (latestRes.latest) {
+                    return {
+                      ok: true,
+                      message: "已收到手机最新只读网络诊断摘要",
+                      report: latestRes.latest as unknown as PhoneDiagProbeReport,
+                    };
+                  }
+                }
+                return {
+                  ok: false,
+                  message: res.timed_out
+                    ? "已向手机发出诊断请求，等待回传超时（手机可能处于离线状态）"
+                    : "已发出诊断请求，请稍后点击「查看最近记录」",
+                };
+              }}
+              onFetchLatestPhoneProbe={async () => {
+                const client = clientRef.current;
+                if (!client || !client.hasCredentials()) return null;
+                const res = await client.fetchLatestPhoneDiagnostics({ limit: 1 });
+                return res.latest ? (res.latest as unknown as PhoneDiagProbeReport) : null;
+              }}
               onUpdatePersonalization={updatePersonalization}
               onTriggerProfileSync={async () => {
                 await pushProfileSyncNow(personalizationRef.current);
@@ -6086,6 +6235,40 @@ export function App() {
         }}
         onSubmitCreate={handleCreateBoard}
         onSubmitInvite={handleInviteBoardMembers}
+      />
+
+      {/* Wireless ADB Foreground Authorization Modal (Never silent-allow) */}
+      <AdbAuthModal
+        state={androidAdbState}
+        busy={adbActionBusy}
+        onApprove={(sid, opts) => {
+          setAdbActionBusy(true);
+          const res = approveAndroidWirelessAdb(sid, opts);
+          if (!res.ok) {
+            setAdbActionBusy(false);
+            setAndroidAdbState((prev) => ({
+              ...prev,
+              last_error: res.error || "批准无线调试失败",
+            }));
+          }
+        }}
+        onDeny={(sid) => {
+          setAdbActionBusy(true);
+          const res = denyAndroidWirelessAdb(sid);
+          if (!res.ok) {
+            setAdbActionBusy(false);
+            setAndroidAdbState((prev) => ({
+              ...prev,
+              last_error: res.error || "拒绝无线调试失败",
+            }));
+          }
+        }}
+        onRefreshDiscovery={() => {
+          refreshAndroidWirelessAdbDiscovery();
+        }}
+        onOpenWirelessSettings={() => {
+          openAndroidWirelessDebuggingSettings();
+        }}
       />
 
       {/* Automatic Centered In-App Update Modal (Instant 1-Click Update / Lightweight Web OTA) */}

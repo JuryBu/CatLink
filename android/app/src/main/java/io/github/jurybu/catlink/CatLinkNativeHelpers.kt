@@ -32,6 +32,8 @@ object CatLinkNativeHelpers {
     const val CHANNEL_MESSAGES_BUBBLE = "catlink_msg_v2_bubble"
     const val CHANNEL_MESSAGES_CHIME = "catlink_msg_v2_chime"
     const val CHANNEL_MESSAGES_SYSTEM = "catlink_msg_v2_system"
+    const val CHANNEL_ADB_AUTH = "catlink_adb_auth_v1"
+    const val CHANNEL_ADB_ACTIVE = "catlink_adb_active_v1"
 
     const val MAX_THUMB_UPLOAD_BYTES = 128L * 1024L
     const val MAX_THUMB_JSON_BODY_BYTES = 192L * 1024L
@@ -79,12 +81,12 @@ object CatLinkNativeHelpers {
     )
 
     private val JSON_SECRET_REGEX = Regex(
-        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|hmac|password|secret|token)\"\\s*:\\s*\")[^\"]*(\")",
+        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token)\"\\s*:\\s*\")[^\"]*(\")",
         RegexOption.IGNORE_CASE,
     )
 
     private val KV_SECRET_REGEX = Regex(
-        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|hmac|password)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
+        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -202,7 +204,12 @@ object CatLinkNativeHelpers {
     }
 
     fun isControlRealtimeEvent(eventType: String?): Boolean =
-        eventType == "read_sync" || eventType == "request_client_logs"
+        eventType == "read_sync" ||
+            eventType == "request_client_logs" ||
+            eventType == "phone_diag_request" ||
+            eventType == "adb_auth_request" ||
+            eventType == "adb_revoked" ||
+            eventType == "adb_session_updated"
 
     fun isLoopbackHost(host: String?): Boolean {
         val h = host?.trim()?.lowercase(Locale.ROOT).orEmpty()

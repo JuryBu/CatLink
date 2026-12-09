@@ -1,3 +1,4 @@
+import { formatMessageBubbleTime } from "./dateFormat.ts";
 import {
   DEFAULT_THEME_SCHEDULE,
   type CleanMessageView,
@@ -257,9 +258,6 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function formatShortTime(tsMs: number): string {
-  const d = new Date(tsMs);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+export function formatShortTime(tsMs: number, nowMs?: number): string {
+  return formatMessageBubbleTime(tsMs, nowMs);
 }
