@@ -365,4 +365,61 @@ class RemoteCoreHelpersTest {
         val over = RemoteCoordinateMapper.clampTransform(8.0f, 0f, 0f, viewW, viewH, 2560, 1600)
         assertEquals(RemoteCoordinateMapper.MAX_ZOOM_SCALE, over.scale, 0.001f)
     }
+
+    @Test
+    fun imeQuickBarIncludesShiftEnterAndMultilineDraftSplitsSafely() {
+        val quickBar = RemoteKeyboardLayout.imeQuickBarShortcuts()
+        val newlineIdx = quickBar.indexOfFirst { it.id == "ime_newline" }
+        val enterIdx = quickBar.indexOfFirst { it.id == "ime_enter" }
+        assertTrue("Phone IME quick bar must expose Shift+Enter newline chip", newlineIdx >= 0)
+        assertTrue("Newline chip should sit immediately before Enter", enterIdx == newlineIdx + 1)
+        val newlineChip = quickBar[newlineIdx]
+        assertEquals("换行", newlineChip.title)
+        assertEquals("Shift+Enter", newlineChip.subtitle)
+        assertEquals(listOf(RemoteKeyboardLayout.VK_RETURN), newlineChip.vkCodes)
+        assertEquals(RemoteKeyboardLayout.MOD_SHIFT, newlineChip.modifiers)
+
+        assertTrue(RemoteKeyboardLayout.splitMultilineImeSegments("").isEmpty())
+        assertEquals(listOf("单行句子"), RemoteKeyboardLayout.splitMultilineImeSegments("单行句子"))
+        assertEquals(listOf("第一行", "第二行"), RemoteKeyboardLayout.splitMultilineImeSegments("第一行\n第二行"))
+        assertEquals(listOf("第一行", "", "第三行"), RemoteKeyboardLayout.splitMultilineImeSegments("第一行\n\n第三行"))
+        assertEquals(listOf("a", "b", "c"), RemoteKeyboardLayout.splitMultilineImeSegments("a\r\nb\rc"))
+        assertEquals(listOf("", ""), RemoteKeyboardLayout.splitMultilineImeSegments("\n"))
+        assertEquals(listOf("结尾换行", ""), RemoteKeyboardLayout.splitMultilineImeSegments("结尾换行\n"))
+
+        assertEquals(68L, RemoteKeyboardLayout.computeUtf8FollowupDelayMs(-10))
+        assertEquals(68L, RemoteKeyboardLayout.computeUtf8FollowupDelayMs(0))
+        assertEquals(76L, RemoteKeyboardLayout.computeUtf8FollowupDelayMs(32))
+        assertEquals(220L, RemoteKeyboardLayout.computeUtf8FollowupDelayMs(4096))
+
+        // Segment cap joins overflow lines cleanly so hundred-line pastes cannot stall inputExecutor
+        val hugePaste = (1..60).joinToString("\n") { "L$it" }
+        val capped = RemoteKeyboardLayout.splitMultilineImeSegments(hugePaste)
+        assertEquals(RemoteKeyboardLayout.MAX_MULTILINE_IME_SEGMENTS, capped.size)
+        assertEquals("L1", capped.first())
+        assertTrue(capped.last().startsWith("L48 L49"))
+        assertTrue(capped.last().endsWith("L60"))
+
+        // Compact landscape IME height thresholds prevent tab bar / close chip clipping
+        assertEquals(
+            RemoteKeyboardLayout.ImePanelLayout(collapseQuickStrip = false, maxInputLines = 3),
+            RemoteKeyboardLayout.resolveImePanelLayout(imeCompactMode = false, availableHeightDp = 70),
+        )
+        assertEquals(
+            RemoteKeyboardLayout.ImePanelLayout(collapseQuickStrip = false, maxInputLines = 3),
+            RemoteKeyboardLayout.resolveImePanelLayout(imeCompactMode = true, availableHeightDp = 150),
+        )
+        assertEquals(
+            RemoteKeyboardLayout.ImePanelLayout(collapseQuickStrip = false, maxInputLines = 2),
+            RemoteKeyboardLayout.resolveImePanelLayout(imeCompactMode = true, availableHeightDp = 130),
+        )
+        assertEquals(
+            RemoteKeyboardLayout.ImePanelLayout(collapseQuickStrip = true, maxInputLines = 2),
+            RemoteKeyboardLayout.resolveImePanelLayout(imeCompactMode = true, availableHeightDp = 104),
+        )
+        assertEquals(
+            RemoteKeyboardLayout.ImePanelLayout(collapseQuickStrip = true, maxInputLines = 1),
+            RemoteKeyboardLayout.resolveImePanelLayout(imeCompactMode = true, availableHeightDp = 80),
+        )
+    }
 }

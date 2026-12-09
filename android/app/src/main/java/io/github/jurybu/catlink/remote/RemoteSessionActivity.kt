@@ -781,6 +781,9 @@ class RemoteSessionActivity : ComponentActivity() {
                         userManuallyClosedImeWhileEditable = false
                         clearManualCloseSuppressAnchor()
                         setKeyboardPanelVisible(true)
+                        if (keyboardPanel.hasUnsentImeText()) {
+                            keyboardPanel.openPhoneImeDirectly()
+                        }
                     }
                 } else {
                     showShortToast("当前为仅观看模式，可在操控面板解除")
@@ -893,10 +896,10 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
             }
 
-            override fun onSendUtf8Text(text: String) {
+            override fun onSendMultilineText(text: String, sendEnter: Boolean) {
                 markUserActivity()
                 if (spec.viewOnly) return
-                engine?.sendUtf8Text(text)
+                engine?.sendMultilineUtf8Text(text, sendFinalEnter = sendEnter)
             }
 
             override fun onPastePhoneClipboard() {
@@ -1399,7 +1402,7 @@ class RemoteSessionActivity : ComponentActivity() {
                         clickSent = true
                     }
                     if (clickSent) {
-                        scheduleInputFocusProbe(action.x, action.y)
+                        scheduleInputFocusProbe(action.x, action.y, tapCount = action.tapCount)
                     }
                 }
             }
@@ -1624,7 +1627,7 @@ class RemoteSessionActivity : ComponentActivity() {
         manualCloseSuppressUntilMs = 0L
     }
 
-    private fun scheduleInputFocusProbe(tapX: Float, tapY: Float) {
+    private fun scheduleInputFocusProbe(tapX: Float, tapY: Float, tapCount: Int = 1) {
         if (!spec.autoKeyboardOnInput || spec.viewOnly || engine?.isConnected() != true) return
         if (!RemoteClipboardBridge.isValidTargetHostId(spec.deviceId)) return
         lastTapProbeX = tapX
@@ -1646,6 +1649,7 @@ class RemoteSessionActivity : ComponentActivity() {
         cancelPendingInputFocusProbe()
         val seq = inputFocusQuerySeq.incrementAndGet()
         val hostId = spec.deviceId
+        val probeDelayMs = RemoteClipboardBridge.resolveInputFocusProbeDelayMs(tapCount)
         val task = Runnable {
             pendingInputFocusRunnable = null
             if (released.get() || isFinishing || isDestroyed) return@Runnable
@@ -1661,7 +1665,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
         }
         pendingInputFocusRunnable = task
-        mainHandler.postDelayed(task, INPUT_FOCUS_PROBE_DEBOUNCE_MS)
+        mainHandler.postDelayed(task, probeDelayMs)
     }
 
     private fun handleInputFocusProbeResult(editable: Boolean?) {
@@ -2930,7 +2934,6 @@ class RemoteSessionActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_LAUNCH_SPEC_JSON = "catlink.remote.launch_spec_json"
-        private const val INPUT_FOCUS_PROBE_DEBOUNCE_MS = 130L
         private const val LAN_FAST_PROBE_TIMEOUT_MS = 450
         private const val REMOTE_HEARTBEAT_INTERVAL_MS = 45_000L
         private const val USER_ACTIVITY_THROTTLE_MS = 500L

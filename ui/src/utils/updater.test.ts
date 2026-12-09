@@ -16,8 +16,8 @@ import {
   parseSha256Sums,
 } from "./updater.ts";
 
-test("constants align with CatLink v0.5.7 release repo", () => {
-  assert.equal(APP_FALLBACK_VERSION, "0.5.7");
+test("constants align with CatLink v0.5.8 release repo", () => {
+  assert.equal(APP_FALLBACK_VERSION, "0.5.8");
   assert.equal(GITHUB_OWNER_REPO, "JuryBu/CatLink");
 });
 

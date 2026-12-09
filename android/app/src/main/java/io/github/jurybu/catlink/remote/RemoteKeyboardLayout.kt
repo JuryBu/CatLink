@@ -306,10 +306,63 @@ object RemoteKeyboardLayout {
         ShortcutCombo("ime_all", "全选", "Ctrl+A", listOf('A'.code), MOD_CTRL),
         ShortcutCombo("ime_undo", "撤销", "Ctrl+Z", listOf('Z'.code), MOD_CTRL),
         ShortcutCombo("ime_snip", "截图", "Win+Shift+S", listOf('S'.code), (MOD_META.toInt() or MOD_SHIFT.toInt()).toByte()),
+        ShortcutCombo("ime_newline", "换行", "Shift+Enter", listOf(VK_RETURN), MOD_SHIFT),
         ShortcutCombo("ime_enter", "Enter", "Enter", listOf(VK_RETURN), 0),
         ShortcutCombo("ime_esc", "Esc", "Esc", listOf(VK_ESCAPE), 0),
         ShortcutCombo("ime_tab", "Tab", "Tab", listOf(VK_TAB), 0),
     )
+
+    data class ImePanelLayout(
+        val collapseQuickStrip: Boolean,
+        val maxInputLines: Int,
+    )
+
+    const val MAX_MULTILINE_IME_SEGMENTS = 48
+
+    /**
+     * Resolves Phone IME quick-strip visibility and multi-line draft line ceiling from the
+     * remaining vertical height above the soft keyboard (in dp), preventing top tab-bar clipping
+     * on compact landscape screens while allowing up to 3 visible draft lines when space permits.
+     */
+    fun resolveImePanelLayout(imeCompactMode: Boolean, availableHeightDp: Int): ImePanelLayout {
+        if (!imeCompactMode) {
+            return ImePanelLayout(collapseQuickStrip = false, maxInputLines = 3)
+        }
+        return when {
+            availableHeightDp >= 146 -> ImePanelLayout(collapseQuickStrip = false, maxInputLines = 3)
+            availableHeightDp >= 122 -> ImePanelLayout(collapseQuickStrip = false, maxInputLines = 2)
+            availableHeightDp >= 92 -> ImePanelLayout(collapseQuickStrip = true, maxInputLines = 2)
+            else -> ImePanelLayout(collapseQuickStrip = true, maxInputLines = 1)
+        }
+    }
+
+    /**
+     * Splits a multi-line Phone IME draft into ordered segments separated by normalized `\n`.
+     * Preserves intentional blank lines (e.g. "a\n\nb" -> ["a", "", "b"]) and normalizes
+     * CRLF/CR so Windows inputs never double-break or trigger accidental bare-Enter submission.
+     * Caps segments at [MAX_MULTILINE_IME_SEGMENTS] by joining overflow lines with spaces so
+     * accidental hundred-line pastes cannot stall the single-threaded input queue.
+     */
+    fun splitMultilineImeSegments(rawText: String): List<String> {
+        if (rawText.isEmpty()) return emptyList()
+        val normalized = rawText.replace("\r\n", "\n").replace('\r', '\n')
+        val all = normalized.split('\n')
+        if (all.size <= MAX_MULTILINE_IME_SEGMENTS) return all
+        val head = all.take(MAX_MULTILINE_IME_SEGMENTS - 1)
+        val tail = all.drop(MAX_MULTILINE_IME_SEGMENTS - 1).joinToString(" ")
+        return head + tail
+    }
+
+    /**
+     * Computes safe pacing delay (ms) between a `LiSendUtf8TextEvent` (CTRL_CHANNEL_UTF8) and a
+     * follow-up key chord such as `Shift+Enter` or `Enter` (CTRL_CHANNEL_KEYBOARD).
+     * Strictly exceeds moonlight-common-c's 50ms pre-UTF8 flush wait (`InputStream.c`) and scales
+     * with UTF-8 byte length so cross-channel ENet traffic never reorders on 5G TCP 443 links.
+     */
+    fun computeUtf8FollowupDelayMs(utf8ByteLength: Int): Long {
+        val safeBytes = utf8ByteLength.coerceAtLeast(0)
+        return (68L + (safeBytes / 16) * 4L).coerceIn(68L, 220L)
+    }
 
     fun serializeCustomShortcuts(combos: List<ShortcutCombo>): String {
         val arr = JSONArray()

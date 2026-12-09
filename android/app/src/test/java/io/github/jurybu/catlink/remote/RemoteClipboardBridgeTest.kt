@@ -203,4 +203,18 @@ class RemoteClipboardBridgeTest {
         )
         assertTrue(emptyGracefulTargets.isEmpty())
     }
+
+    @Test
+    fun resolveInputFocusProbeDelayDebouncesDoubleTapsWithoutSlowingSingleTap() {
+        assertEquals(
+            RemoteClipboardBridge.INPUT_FOCUS_PROBE_SINGLE_TAP_DEBOUNCE_MS,
+            RemoteClipboardBridge.resolveInputFocusProbeDelayMs(0),
+        )
+        assertEquals(130L, RemoteClipboardBridge.resolveInputFocusProbeDelayMs(1))
+        assertEquals(
+            RemoteClipboardBridge.INPUT_FOCUS_PROBE_DOUBLE_TAP_DEBOUNCE_MS,
+            RemoteClipboardBridge.resolveInputFocusProbeDelayMs(2),
+        )
+        assertEquals(260L, RemoteClipboardBridge.resolveInputFocusProbeDelayMs(3))
+    }
 }

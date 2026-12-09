@@ -647,6 +647,17 @@ class RemoteClipboardBridge(
 
     companion object {
         const val NON_IMMEDIATE_IDLE_SHUTDOWN_SEC = 45
+        const val INPUT_FOCUS_PROBE_SINGLE_TAP_DEBOUNCE_MS = 130L
+        const val INPUT_FOCUS_PROBE_DOUBLE_TAP_DEBOUNCE_MS = 260L
+
+        /**
+         * Returns the input-focus probe delay after a left-click tap.
+         * Single taps keep a snappy 130ms cadence for instant keyboard popups; double/triple taps
+         * wait 260ms so Windows Explorer folder navigation or window launch finishes settling
+         * focus before probing, eliminating transitional false popups.
+         */
+        fun resolveInputFocusProbeDelayMs(tapCount: Int): Long =
+            if (tapCount >= 2) INPUT_FOCUS_PROBE_DOUBLE_TAP_DEBOUNCE_MS else INPUT_FOCUS_PROBE_SINGLE_TAP_DEBOUNCE_MS
 
         /**
          * Validates that a target host ID refers to a real remote PC rather than an empty string

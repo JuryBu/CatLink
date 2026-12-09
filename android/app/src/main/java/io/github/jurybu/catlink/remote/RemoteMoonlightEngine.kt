@@ -442,46 +442,126 @@ class RemoteMoonlightEngine(
         submitInputSafe {
             val c = connection ?: return@submitInputSafe
             if (!connected || stopped.get()) return@submitInputSafe
-            val modEntries = modifierBitmaskToPairs(targetModifiers)
-            var activeMask = 0
+            dispatchSequencedChordSync(c, vkCodes, targetModifiers)
+        }
+    }
+
+    private fun sleepInputPacing(ms: Long): Boolean {
+        if (ms <= 0L) return true
+        return try {
+            Thread.sleep(ms)
+            !stopped.get()
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
+    private fun dispatchSequencedChordSync(
+        c: NvConnection,
+        vkCodes: List<Int>,
+        targetModifiers: Byte,
+    ): Boolean {
+        if (!connected || stopped.get() || vkCodes.isEmpty()) return false
+        val modEntries = modifierBitmaskToPairs(targetModifiers)
+        val pressedMods = ArrayList<Pair<Byte, Int>>(modEntries.size)
+        val pressedVks = ArrayList<Int>(vkCodes.size)
+        var activeMask = 0
+        var completed = false
+        try {
             for ((bit, vk) in modEntries) {
                 activeMask = activeMask or bit.toInt()
                 c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_DOWN, activeMask.toByte(), 0)
+                pressedMods.add(bit to vk)
             }
-            if (modEntries.isNotEmpty()) {
-                try {
-                    Thread.sleep(14L)
-                } catch (_: InterruptedException) {
-                    return@submitInputSafe
-                }
+            if (modEntries.isNotEmpty() && !sleepInputPacing(14L)) {
+                return false
             }
             for (vk in vkCodes) {
                 c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_DOWN, activeMask.toByte(), 0)
+                pressedVks.add(vk)
             }
-            try {
-                Thread.sleep(14L)
-            } catch (_: InterruptedException) {
-                return@submitInputSafe
+            if (!sleepInputPacing(14L)) {
+                return false
             }
-            for (vk in vkCodes.asReversed()) {
+            for (vk in pressedVks.asReversed()) {
                 c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, activeMask.toByte(), 0)
             }
-            if (modEntries.isNotEmpty()) {
-                try {
-                    Thread.sleep(12L)
-                } catch (_: InterruptedException) {
-                    return@submitInputSafe
-                }
+            pressedVks.clear()
+            if (modEntries.isNotEmpty() && !sleepInputPacing(12L)) {
+                return false
             }
-            for ((bit, vk) in modEntries.asReversed()) {
+            for ((bit, vk) in pressedMods.asReversed()) {
                 activeMask = activeMask and bit.toInt().inv()
                 c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, activeMask.toByte(), 0)
+            }
+            pressedMods.clear()
+            completed = true
+            return true
+        } finally {
+            // Always emit remaining KEY_UPs on interruption/teardown so Shift/Ctrl never sticks on host
+            if (!completed && (pressedVks.isNotEmpty() || pressedMods.isNotEmpty())) {
+                try {
+                    for (vk in pressedVks.asReversed()) {
+                        c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, activeMask.toByte(), 0)
+                    }
+                    for ((bit, vk) in pressedMods.asReversed()) {
+                        activeMask = activeMask and bit.toInt().inv()
+                        c.sendKeyboardInput(RemoteKeyboardLayout.toMoonlightKeyCode(vk), KeyboardPacket.KEY_UP, activeMask.toByte(), 0)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Dispatches single-line or multi-line UTF-8 text in strict order on [inputExecutor].
+     * Line breaks inside [text] are emitted as explicit `Shift+Enter` chords rather than raw `\n`
+     * so chat/AI/browser composers insert genuine newlines instead of prematurely submitting.
+     * Bare `Enter` is only dispatched at the very end when [sendFinalEnter] is true.
+     */
+    fun sendMultilineUtf8Text(text: String, sendFinalEnter: Boolean = false) {
+        val segments = RemoteKeyboardLayout.splitMultilineImeSegments(text)
+        if (segments.isEmpty() && !sendFinalEnter) return
+        submitInputSafe {
+            val c = connection ?: return@submitInputSafe
+            if (!connected || stopped.get()) return@submitInputSafe
+            for ((index, segment) in segments.withIndex()) {
+                if (!connected || stopped.get()) return@submitInputSafe
+                val hasMoreSegments = index < segments.lastIndex
+                if (segment.isNotEmpty()) {
+                    c.sendUtf8Text(segment)
+                    if (hasMoreSegments || sendFinalEnter) {
+                        val waitMs = RemoteKeyboardLayout.computeUtf8FollowupDelayMs(
+                            segment.toByteArray(Charsets.UTF_8).size
+                        )
+                        if (!sleepInputPacing(waitMs)) return@submitInputSafe
+                    }
+                }
+                if (hasMoreSegments) {
+                    if (!dispatchSequencedChordSync(
+                            c,
+                            listOf(RemoteKeyboardLayout.VK_RETURN),
+                            RemoteKeyboardLayout.MOD_SHIFT,
+                        )
+                    ) {
+                        return@submitInputSafe
+                    }
+                    if (!sleepInputPacing(18L)) return@submitInputSafe
+                }
+            }
+            if (sendFinalEnter) {
+                dispatchSequencedChordSync(c, listOf(RemoteKeyboardLayout.VK_RETURN), 0)
             }
         }
     }
 
     fun sendUtf8Text(text: String) {
         if (text.isEmpty()) return
+        if (text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) {
+            sendMultilineUtf8Text(text, sendFinalEnter = false)
+            return
+        }
         submitInputSafe {
             val c = connection ?: return@submitInputSafe
             if (!connected || stopped.get()) return@submitInputSafe

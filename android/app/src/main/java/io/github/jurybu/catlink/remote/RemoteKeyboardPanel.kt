@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
@@ -39,7 +40,7 @@ class RemoteKeyboardPanel(
         fun onSendKey(vkCode: Int, modifiers: Byte)
         fun onModifierHoldChanged(modBit: Byte, down: Boolean, activeMask: Byte)
         fun onSendShortcut(combo: RemoteKeyboardLayout.ShortcutCombo)
-        fun onSendUtf8Text(text: String)
+        fun onSendMultilineText(text: String, sendEnter: Boolean)
         fun onPastePhoneClipboard()
         fun onImeDraftActivity()
         fun onDismissPanel()
@@ -173,7 +174,12 @@ class RemoteKeyboardPanel(
         }
         quickStrip.addView(pasteClipChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(6f) })
         for (sc in RemoteKeyboardLayout.imeQuickBarShortcuts()) {
-            val chip = createActionChip(sc.title, Color.parseColor("#44334155"), Color.WHITE) {
+            val isNewlineChip = sc.id == "ime_newline"
+            val chip = createActionChip(
+                sc.title,
+                if (isNewlineChip) Color.parseColor("#330EA5E9") else Color.parseColor("#44334155"),
+                if (isNewlineChip) Color.parseColor("#7DD3FC") else Color.WHITE,
+            ) {
                 listener.onSendShortcut(sc)
             }
             quickStrip.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(5f) })
@@ -183,40 +189,52 @@ class RemoteKeyboardPanel(
 
         val imeRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.BOTTOM
         }
         imeInputField = EditText(context).apply {
-            hint = "输入或语音直传电脑..."
+            // Set inputType BEFORE singleLine/maxLines/scrolling because TextView.setInputType resets them
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isSingleLine = false
+            setHorizontallyScrolling(false)
+            minLines = 1
+            maxLines = 3
+            isVerticalScrollBarEnabled = true
+            filters = arrayOf(InputFilter.LengthFilter(MAX_IME_DRAFT_CHARS))
+            hint = "多行输入（回车换行，「仅输入」留框不发）..."
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
             textSize = 12.5f
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.TOP or Gravity.START
             includeFontPadding = false
-            isSingleLine = true
             minHeight = dpInt(34f)
-            imeOptions = EditorInfo.IME_ACTION_SEND or
+            imeOptions = EditorInfo.IME_ACTION_NONE or
+                EditorInfo.IME_FLAG_NO_ENTER_ACTION or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or
                 EditorInfo.IME_FLAG_NO_FULLSCREEN
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = pillBg(Color.parseColor("#331E293B"), 12f)
-            setPadding(dpInt(10f), dpInt(4f), dpInt(10f), dpInt(4f))
-            setOnEditorActionListener { _, actionId, ev ->
-                if (actionId == EditorInfo.IME_ACTION_SEND ||
-                    actionId == EditorInfo.IME_ACTION_DONE ||
-                    (ev != null && ev.keyCode == KeyEvent.KEYCODE_ENTER && ev.action == KeyEvent.ACTION_DOWN)
-                ) {
-                    flushImeInput(sendEnter = true)
-                    true
-                } else {
-                    false
-                }
+            setPadding(dpInt(10f), dpInt(7f), dpInt(10f), dpInt(7f))
+            setOnEditorActionListener { _, actionId, _ ->
+                // Swallow stray DONE/NEXT/GO/SEARCH actions from third-party/voice IMEs so they
+                // never dismiss the keyboard or steal focus, while letting normal Enter insert `\n`.
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_NEXT ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEARCH
             }
             setOnKeyListener { _, keyCode, ev ->
-                if (keyCode == KeyEvent.KEYCODE_DEL && ev.action == KeyEvent.ACTION_DOWN && text.isNullOrEmpty()) {
-                    listener.onSendKey(RemoteKeyboardLayout.VK_BACK, 0)
-                    true
-                } else {
-                    false
+                if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when {
+                    keyCode == KeyEvent.KEYCODE_DEL && text.isNullOrEmpty() -> {
+                        listener.onSendKey(RemoteKeyboardLayout.VK_BACK, 0)
+                        true
+                    }
+                    keyCode == KeyEvent.KEYCODE_ENTER && ev.isCtrlPressed -> {
+                        flushImeInput(sendEnter = true)
+                        true
+                    }
+                    else -> false
                 }
             }
             addTextChangedListener(object : TextWatcher {
@@ -225,21 +243,25 @@ class RemoteKeyboardPanel(
                 override fun afterTextChanged(s: Editable?) {
                     if (suppressWatcher || s == null) return
                     listener.onImeDraftActivity()
-                    if (s.toString().endsWith("\n")) {
-                        flushImeInput(sendEnter = true)
-                    }
+                    refreshImeDraftBadge()
                 }
             })
         }
-        val sendTextBtn = createActionChip("发送文本", Color.parseColor("#DD0EA5E9"), Color.WHITE) {
+        val insertOnlyBtn = createActionChip("仅输入", Color.parseColor("#DD0EA5E9"), Color.WHITE) {
             flushImeInput(sendEnter = false)
         }
-        val backspaceBtn = createActionChip("⌫ 退格", Color.parseColor("#44475569"), Color.WHITE) {
+        val sendWithEnterBtn = createActionChip("发送↵", Color.parseColor("#DD16A34A"), Color.WHITE) {
+            flushImeInput(sendEnter = true)
+        }
+        val backspaceBtn = createActionChip("⌫", Color.parseColor("#44475569"), Color.WHITE) {
             listener.onSendKey(RemoteKeyboardLayout.VK_BACK, 0)
+        }.apply {
+            contentDescription = "退格"
         }
         imeRow.addView(imeInputField, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpInt(6f) })
-        imeRow.addView(sendTextBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dpInt(5f) })
-        imeRow.addView(backspaceBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        imeRow.addView(insertOnlyBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dpInt(34f)).apply { marginEnd = dpInt(5f) })
+        imeRow.addView(sendWithEnterBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dpInt(34f)).apply { marginEnd = dpInt(5f) })
+        imeRow.addView(backspaceBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dpInt(34f)))
         imeContainer.addView(imeRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(imeContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
@@ -312,10 +334,19 @@ class RemoteKeyboardPanel(
         }
         tabBar.setPadding(0, 0, 0, tabBarBottom)
         quickStrip.setPadding(0, 0, 0, dpInt(3f))
-        val collapseQuickStrip = imeCompactMode &&
-            activeTab == TabMode.PHONE_IME &&
-            availableHeightForImePx < dpInt(104f)
-        quickStripScroll.visibility = if (collapseQuickStrip) GONE else VISIBLE
+        val availDp = if (availableHeightForImePx == Int.MAX_VALUE) {
+            Int.MAX_VALUE
+        } else {
+            (availableHeightForImePx / density).roundToInt()
+        }
+        val imeLayout = RemoteKeyboardLayout.resolveImePanelLayout(
+            imeCompactMode = imeCompactMode && activeTab == TabMode.PHONE_IME,
+            availableHeightDp = availDp,
+        )
+        quickStripScroll.visibility = if (imeLayout.collapseQuickStrip) GONE else VISIBLE
+        if (imeInputField.maxLines != imeLayout.maxInputLines) {
+            imeInputField.maxLines = imeLayout.maxInputLines
+        }
     }
 
     fun openTab(tab: TabMode) {
@@ -331,22 +362,32 @@ class RemoteKeyboardPanel(
     }
 
     /**
-     * Returns true if the Phone IME draft box currently holds unsent text typed by the user.
+     * Returns true if the Phone IME draft box currently holds any unsent characters (including
+     * spaces or newlines) so draft badge, auto-close protection, and flush semantics stay aligned.
      */
     fun hasUnsentImeText(): Boolean =
-        !imeInputField.text?.toString()?.trim().isNullOrEmpty()
+        !imeInputField.text?.toString().isNullOrEmpty()
 
-    fun releaseModifiersAndHideIme() {
+    private fun releaseLockedModifiersOnly() {
         for (bit in heldLockedModifiers.toList()) {
             heldLockedModifiers.remove(bit)
             listener.onModifierHoldChanged(bit, down = false, activeMask = 0)
         }
         modifierLatch.clearAll()
         refreshModifierVisuals()
+    }
+
+    fun releaseModifiersAndHideIme() {
+        releaseLockedModifiersOnly()
         hideSoftIme()
     }
 
     private fun selectTab(tab: TabMode) {
+        if (tab != TabMode.FULL_PC_KEYBOARD) {
+            // Release any latched/locked PC Shift/Ctrl modifiers before entering IME or Shortcuts
+            // so Shift+Enter / Enter / shortcut chords never collide with stale held modifiers.
+            releaseLockedModifiersOnly()
+        }
         activeTab = tab
         updateTabVisual(tabImeBtn, tab == TabMode.PHONE_IME)
         updateTabVisual(tabShortcutBtn, tab == TabMode.SHORTCUTS)
@@ -362,9 +403,11 @@ class RemoteKeyboardPanel(
             imeInputField.isFocusable = true
             imeInputField.isFocusableInTouchMode = true
             imeInputField.requestFocus()
+            imeInputField.setSelection(imeInputField.text?.length ?: 0)
             postDelayed({
                 if (visibility == VISIBLE && activeTab == TabMode.PHONE_IME) {
                     imeInputField.requestFocus()
+                    imeInputField.setSelection(imeInputField.text?.length ?: 0)
                     val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                     imm?.showSoftInput(imeInputField, InputMethodManager.SHOW_IMPLICIT)
                 }
@@ -379,17 +422,26 @@ class RemoteKeyboardPanel(
         imm?.hideSoftInputFromWindow(imeInputField.windowToken, 0)
     }
 
+    private fun refreshImeDraftBadge() {
+        val nextLabel = if (hasUnsentImeText()) "手机输入法•" else "手机输入法"
+        if (tabImeBtn.text?.toString() != nextLabel) {
+            tabImeBtn.text = nextLabel
+        }
+    }
+
     private fun flushImeInput(sendEnter: Boolean) {
-        val text = imeInputField.text?.toString()?.replace("\n", "").orEmpty()
+        imeInputField.clearComposingText()
+        val text = imeInputField.text?.toString().orEmpty()
+        if (text.isEmpty() && !sendEnter) return
         if (text.isNotEmpty()) {
-            listener.onSendUtf8Text(text)
             suppressWatcher = true
             imeInputField.setText("")
             suppressWatcher = false
+            refreshImeDraftBadge()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.restartInput(imeInputField)
         }
-        if (sendEnter) {
-            listener.onSendKey(RemoteKeyboardLayout.VK_RETURN, 0)
-        }
+        listener.onSendMultilineText(text, sendEnter)
     }
 
     private fun rebuildShortcutsGrid() {
@@ -686,6 +738,8 @@ class RemoteKeyboardPanel(
             textSize = 11f
             gravity = Gravity.CENTER
             includeFontPadding = false
+            maxLines = 1
+            isSingleLine = true
             setTextColor(textColor)
             background = pillBg(bgColor, 10f)
             setPadding(dpInt(9f), dpInt(4f), dpInt(9f), dpInt(4f))
@@ -701,5 +755,6 @@ class RemoteKeyboardPanel(
 
     companion object {
         private const val KEY_CUSTOM_SHORTCUTS = "custom_shortcuts_v1"
+        private const val MAX_IME_DRAFT_CHARS = 2000
     }
 }
