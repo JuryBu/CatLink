@@ -67,6 +67,7 @@ class AdbReverseRelayTunnel(
         val outboundQueue = ArrayBlockingQueue<ByteArray>(STREAM_WRITE_QUEUE_CAPACITY)
         val remoteHalfClosed = AtomicBoolean(false)
         val localHalfClosed = AtomicBoolean(false)
+        val localCloseNotified = AtomicBoolean(false)
         val fullyClosed = AtomicBoolean(false)
     }
 
@@ -578,10 +579,11 @@ class AdbReverseRelayTunnel(
             abnormalError = true
         } finally {
             entry.localHalfClosed.set(true)
+            // Always send our side's TCP FIN back to the peer (even if remote already half-closed)
+            notifyRemoteCloseOnce(streamId, entry)
             if (abnormalError || entry.remoteHalfClosed.get()) {
-                closeLocalTcpFully(streamId, entry, notifyRemote = !entry.remoteHalfClosed.get())
+                closeLocalTcpFully(streamId, entry, notifyRemote = false)
             } else {
-                sendMuxNonBlocking(RemoteTunnelProtocol.MUX_OP_TCP_CLOSE, entry.targetPort, streamId)
                 scheduleTcpLingerClose(streamId, entry)
             }
         }
@@ -632,13 +634,19 @@ class AdbReverseRelayTunnel(
         }
     }
 
+    private fun notifyRemoteCloseOnce(streamId: Int, entry: LocalAdbStream) {
+        if (!closed.get() && entry.localCloseNotified.compareAndSet(false, true)) {
+            sendMuxNonBlocking(RemoteTunnelProtocol.MUX_OP_TCP_CLOSE, entry.targetPort, streamId)
+        }
+    }
+
     private fun closeLocalTcpFully(streamId: Int, entry: LocalAdbStream, notifyRemote: Boolean) {
         if (!entry.fullyClosed.compareAndSet(false, true)) return
         tcpStreams.remove(streamId, entry)
         entry.outboundQueue.clear()
         entry.outboundQueue.offer(TCP_EOF_SENTINEL)
-        if (notifyRemote && !closed.get()) {
-            sendMuxNonBlocking(RemoteTunnelProtocol.MUX_OP_TCP_CLOSE, entry.targetPort, streamId)
+        if (notifyRemote) {
+            notifyRemoteCloseOnce(streamId, entry)
         }
         val sock = entry.socketRef.getAndSet(null)
         try {

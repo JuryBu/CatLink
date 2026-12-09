@@ -249,20 +249,26 @@ class AdbAuthorizationStateTest {
         assertEquals(AdbSessionStatus.IDLE, sm.currentStatus())
         assertNull(sm.pendingRequest())
 
-        // Full valid lifecycle: IDLE -> PENDING_APPROVAL -> CONNECTING -> ACTIVE -> revoke -> IDLE
-        assertTrue(sm.onIncomingRequest(req, nowMs = baseNow + 1_000L).ok)
-        val (beginRes, approvedReq) = sm.beginApproval(req.sessionId, nowMs = baseNow + 2_000L)
+        // Replaying the already-expired session_id must be blocked as duplicate
+        val expiredReplay = sm.onIncomingRequest(req, nowMs = baseNow + 1_000L)
+        assertFalse(expiredReplay.ok)
+        assertTrue(expiredReplay.duplicate)
+
+        // Full valid lifecycle with a fresh session_id: IDLE -> PENDING_APPROVAL -> CONNECTING -> ACTIVE -> revoke -> IDLE
+        val req2 = req.copy(sessionId = "adb_fsm_02")
+        assertTrue(sm.onIncomingRequest(req2, nowMs = baseNow + 1_000L).ok)
+        val (beginRes, approvedReq) = sm.beginApproval(req2.sessionId, nowMs = baseNow + 2_000L)
         assertTrue(beginRes.ok)
         assertNotNull(approvedReq)
         assertEquals(AdbSessionStatus.CONNECTING, sm.currentStatus())
         assertNull(sm.pendingRequest())
-        assertEquals(req.sessionId, sm.connectingRequest()?.sessionId)
+        assertEquals(req2.sessionId, sm.connectingRequest()?.sessionId)
 
         val activeObj = ActiveAdbSession(
-            sessionId = req.sessionId,
-            requesterMachine = req.requesterMachine,
-            purpose = req.purpose,
-            mode = req.mode,
+            sessionId = req2.sessionId,
+            requesterMachine = req2.requesterMachine,
+            purpose = req2.purpose,
+            mode = req2.mode,
             adbPort = 39811,
             adbPairPort = null,
             relayNodeId = "relay-a",
@@ -279,14 +285,15 @@ class AdbAuthorizationStateTest {
         assertEquals(AdbSessionStatus.ACTIVE, sm.currentStatus())
 
         // Revoking matching session_id resets completely to IDLE
-        assertTrue(sm.revoke(req.sessionId, "user_revoked", nowMs = baseNow + 5_000L).ok)
+        assertTrue(sm.revoke(req2.sessionId, "user_revoked", nowMs = baseNow + 5_000L).ok)
         assertEquals(AdbSessionStatus.IDLE, sm.currentStatus())
         assertNull(sm.activeSession())
         assertNull(sm.pendingRequest())
 
         // Deny transitions PENDING_APPROVAL cleanly to IDLE
-        assertTrue(sm.onIncomingRequest(req, nowMs = baseNow + 6_000L).ok)
-        assertTrue(sm.deny(req.sessionId, "user_denied", nowMs = baseNow + 6_500L).ok)
+        val req3 = req.copy(sessionId = "adb_fsm_03")
+        assertTrue(sm.onIncomingRequest(req3, nowMs = baseNow + 6_000L).ok)
+        assertTrue(sm.deny(req3.sessionId, "user_denied", nowMs = baseNow + 6_500L).ok)
         assertEquals(AdbSessionStatus.IDLE, sm.currentStatus())
         assertNull(sm.pendingRequest())
     }
