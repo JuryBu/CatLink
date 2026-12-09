@@ -468,6 +468,119 @@ object CatLinkNativeHelpers {
         hasCloud5gConfigured: Boolean = true,
     ): Boolean = hasCloud5gConfigured && !hasWifiTransport && hasCellularTransport
 
+    private val IPV4_LITERAL_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+    private fun parseIpv4Slash16Prefix(rawIp: String?): String? {
+        val clean = rawIp?.trim().orEmpty()
+        val m = IPV4_LITERAL_REGEX.matchEntire(clean) ?: return null
+        val a = m.groupValues[1].toIntOrNull() ?: return null
+        val b = m.groupValues[2].toIntOrNull() ?: return null
+        val c = m.groupValues[3].toIntOrNull() ?: return null
+        val d = m.groupValues[4].toIntOrNull() ?: return null
+        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return null
+        if (a == 127 || (a == 169 && b == 254)) return null
+        return "$a.$b"
+    }
+
+    private fun extractIpv4HostFromUrl(rawUrl: String?): String? {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val host = URI(trimmed).host?.trim().orEmpty()
+            if (IPV4_LITERAL_REGEX.matches(host)) host else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Detects when the phone is connected to an external/campus/office Wi-Fi whose IPv4 `/16`
+     * prefix (e.g. `203.0.x.x`) shares zero overlap with any configured home LAN IPv4 endpoints
+     * (e.g. `198.51.x.x`). Returns false conservatively if local IPs are unavailable or any
+     * configured HTTP endpoint uses a domain name rather than a literal IPv4 address.
+     */
+    fun isForeignWifiSubnet(
+        localWifiIpv4s: Collection<String>,
+        httpEndpointUrls: Collection<String>,
+    ): Boolean {
+        val localPrefixes = localWifiIpv4s.mapNotNull { parseIpv4Slash16Prefix(it) }.toSet()
+        if (localPrefixes.isEmpty() || httpEndpointUrls.isEmpty()) return false
+        var sawLiteralIpv4 = false
+        for (url in httpEndpointUrls) {
+            val hostIp = extractIpv4HostFromUrl(url) ?: return false
+            val prefix = parseIpv4Slash16Prefix(hostIp) ?: return false
+            sawLiteralIpv4 = true
+            if (prefix in localPrefixes) return false
+        }
+        return sawLiteralIpv4
+    }
+
+    fun shouldThrottleForeignLanProbe(
+        hasWifiTransport: Boolean,
+        lanLikelyUnreachable: Boolean,
+        hasCloud5gConfigured: Boolean,
+    ): Boolean = hasWifiTransport && lanLikelyUnreachable && hasCloud5gConfigured
+
+    fun shouldPostServiceStatusUpdate(previousText: String?, nextText: String): Boolean {
+        val next = nextText.trim()
+        if (next.isEmpty()) return false
+        return previousText?.trim() != next
+    }
+
+    /**
+     * Determines whether a failed LAN HTTP request may safely failover to the 5G cloud-array
+     * transport without risking duplicate server-side execution of non-idempotent mutations.
+     *
+     * Idempotent reads (`GET`/`HEAD`/`OPTIONS`) are always safe before response headers are sent.
+     * Mutations (`POST`/`PUT`/`PATCH`/`DELETE`) may failover ONLY if zero request-body bytes have
+     * been written to the upstream socket AND the failure occurred before reaching the server
+     * (connect / route / DNS / TLS handshake failure, not an upstream read timeout or mid-response EOF).
+     */
+    fun isSafeToFailoverAfterLanError(
+        method: String,
+        upstreamWriteStarted: Boolean,
+        error: Throwable,
+    ): Boolean {
+        val upper = method.trim().uppercase(Locale.ROOT)
+        if (upper == "GET" || upper == "HEAD" || upper == "OPTIONS") {
+            return true
+        }
+        if (upstreamWriteStarted) {
+            return false
+        }
+        var cur: Throwable? = error
+        var depth = 0
+        val visited = ArrayList<Throwable>(8)
+        while (cur != null && depth < 8) {
+            if (visited.any { it === cur }) break
+            visited.add(cur)
+            if (cur is java.net.ConnectException ||
+                cur is java.net.NoRouteToHostException ||
+                cur is java.net.UnknownHostException ||
+                cur is javax.net.ssl.SSLHandshakeException
+            ) {
+                return true
+            }
+            val msg = cur.message?.lowercase(Locale.ROOT).orEmpty()
+            if (cur is java.net.SocketTimeoutException &&
+                (msg.contains("connect") || msg.contains("failed to connect"))
+            ) {
+                return true
+            }
+            if (msg.contains("failed to connect") || msg.contains("network is unreachable")) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    fun shouldPauseWebViewOnPause(isPickingExternalFile: Boolean): Boolean = !isPickingExternalFile
+
+    fun <T> normalizeFileChooserUris(uris: List<T>?): List<T>? =
+        if (uris.isNullOrEmpty()) null else uris
+
     fun selectBridgeRoute(
         hasWifiTransport: Boolean,
         hasCellularTransport: Boolean,
@@ -475,6 +588,7 @@ object CatLinkNativeHelpers {
         cloud5gConnected: Boolean,
         hasHttpEndpoints: Boolean,
         hasCloudRpcEndpoints: Boolean,
+        lanLikelyUnreachable: Boolean = false,
     ): TransportRouteDecision {
         // Without Wi-Fi, route directly to cloud 5G endpoints whenever available
         if (!hasWifiTransport && hasCloudRpcEndpoints) {
@@ -486,6 +600,11 @@ object CatLinkNativeHelpers {
         }
         // When LAN is offline but 5G cloud tunnel is online, route via 5G
         if (!lanWsConnected && cloud5gConnected && hasCloudRpcEndpoints) {
+            return TransportRouteDecision.CLOUD_5G
+        }
+        // On external/campus Wi-Fi where home LAN is confirmed/subnetwork-unreachable,
+        // wait for or route via cloud 5G immediately instead of stalling 3.5s on a blackhole LAN IP
+        if (hasWifiTransport && !lanWsConnected && lanLikelyUnreachable && hasCloudRpcEndpoints) {
             return TransportRouteDecision.CLOUD_5G
         }
         // Fallback while connecting on Wi-Fi or non-cellular networks

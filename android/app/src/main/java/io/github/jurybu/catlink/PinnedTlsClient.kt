@@ -219,6 +219,7 @@ class LocalHttpProxyBridge(
     private val rpcFallbackProvider: () -> CloudRelay5gTransport? = { null },
     private val tempDirProvider: () -> File = { File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp") },
     private val rpcTransportProvider: (() -> Proxy5gTransport?)? = null,
+    private val isLanConnectedProvider: () -> Boolean = { false },
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -232,9 +233,9 @@ class LocalHttpProxyBridge(
 
     private val acceptExecutor = Executors.newSingleThreadExecutor()
     private val workerExecutor = ThreadPoolExecutor(
-        4,
-        24,
-        60L,
+        12,
+        32,
+        30L,
         TimeUnit.SECONDS,
         LinkedBlockingQueue(64),
         ThreadFactory { runnable ->
@@ -254,10 +255,42 @@ class LocalHttpProxyBridge(
                 }
             }
         },
-    )
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     private fun resolveRpc5g(): Proxy5gTransport? =
         rpcTransportProvider?.invoke() ?: rpcFallbackProvider()?.let { CloudRelay5gTransportAdapter(it) }
+
+    /**
+     * Briefly waits for an in-progress 5G cloud-array handshake (typically 80-250ms) so requests
+     * fired right after app launch, network switch, or foreground resume do not needlessly fail
+     * with 503 or fall through to an unreachable home LAN IP on campus/external Wi-Fi.
+     */
+    private fun awaitRpc5gConnected(
+        maxWaitMs: Long = CLOUD_READY_WAIT_MS,
+        clientSocket: Socket? = null,
+    ): Proxy5gTransport? {
+        val immediate = resolveRpc5g()
+        if (immediate != null && immediate.isConnected()) return immediate
+        if (immediate == null || maxWaitMs <= 0L) return null
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
+        while (running.get() && System.nanoTime() < deadline) {
+            if (clientSocket != null && (clientSocket.isClosed || clientSocket.isInputShutdown)) {
+                return null
+            }
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            val candidate = resolveRpc5g()
+            if (candidate != null && candidate.isConnected()) return candidate
+        }
+        val finalCandidate = resolveRpc5g()
+        return if (finalCandidate != null && finalCandidate.isConnected()) finalCandidate else null
+    }
 
     @Volatile
     var localPort: Int = 0
@@ -433,11 +466,17 @@ class LocalHttpProxyBridge(
                 }
             }
 
-            // 1. Primary 5G cloud-array mode (cloud_rpc endpoint or no LAN HTTP endpoint)
-            if (rpc5g != null && rpc5g.isConnected() && (endpoint == null || endpoint.mode == "cloud_rpc")) {
+            // 1. Primary 5G cloud-array mode (cloud_rpc endpoint or no LAN HTTP endpoint).
+            //    When endpoint is cloud_rpc and 5G is mid-handshake (100-250ms), wait briefly before failing 503.
+            val activeRpc5g = if (endpoint == null || endpoint.mode == "cloud_rpc") {
+                awaitRpc5gConnected(if (endpoint?.mode == "cloud_rpc") CLOUD_READY_WAIT_MS else 0L, socket)
+            } else {
+                if (rpc5g != null && rpc5g.isConnected()) rpc5g else null
+            }
+            if (activeRpc5g != null && (endpoint == null || endpoint.mode == "cloud_rpc")) {
                 if (isUploadRoute) {
                     handle5gFileUpload(
-                        rpc5g = rpc5g,
+                        rpc5g = activeRpc5g,
                         input = BoundedInputStream(input, contentLength),
                         contentLength = contentLength,
                         headers = headers,
@@ -453,7 +492,7 @@ class LocalHttpProxyBridge(
                         return
                     }
                     handle5gThumbUpload(
-                        rpc5g = rpc5g,
+                        rpc5g = activeRpc5g,
                         pathOnly = pathOnly,
                         headers = headers,
                         queryMap = queryMap,
@@ -464,7 +503,7 @@ class LocalHttpProxyBridge(
                 }
                 if (downloadFileId != null) {
                     handle5gFileDownload(
-                        rpc5g = rpc5g,
+                        rpc5g = activeRpc5g,
                         method = method,
                         fileId = downloadFileId,
                         headers = headers,
@@ -474,7 +513,7 @@ class LocalHttpProxyBridge(
                     return
                 }
                 handle5gJsonRpc(
-                    rpc5g = rpc5g,
+                    rpc5g = activeRpc5g,
                     method = method,
                     pathOnly = pathOnly,
                     queryMap = queryMap,
@@ -499,7 +538,7 @@ class LocalHttpProxyBridge(
             //    and seamless 5G failover if LAN becomes unreachable before response headers are sent.
             val targetUrl = "${endpoint.url.trimEnd('/')}${if (rawPath.startsWith('/')) rawPath else "/$rawPath"}"
             val contentType = headers["content-type"]?.toMediaTypeOrNull()
-            val canFailover5g = rpc5g != null && rpc5g.isConnected()
+            val hasRpc5gTransport = rpc5g != null
 
             var stagedUploadFile: File? = null
             var smallBodyBytes: ByteArray? = null
@@ -526,6 +565,11 @@ class LocalHttpProxyBridge(
                 headers["range"]?.let { reqBuilder.header("Range", it) }
                 headers["if-none-match"]?.let { reqBuilder.header("If-None-Match", it) }
 
+                val upstreamWriteStarted = AtomicBoolean(false)
+                val shouldStageUploadForFailover = isUploadRoute &&
+                    hasRpc5gTransport &&
+                    (!isLanConnectedProvider() || contentLength <= MAX_LAN_STAGE_FAILOVER_BYTES)
+
                 when (method) {
                     "GET", "HEAD" -> {
                         reqBuilder.method(method, null)
@@ -536,45 +580,69 @@ class LocalHttpProxyBridge(
                         } else if (contentLength <= MAX_JSON_RPC_BODY_BYTES) {
                             val bytes = readExact(input, contentLength.toInt())
                             smallBodyBytes = bytes
-                            reqBuilder.method(method, bytes.toRequestBody(contentType))
+                            reqBuilder.method(
+                                method,
+                                TrackingRequestBody(bytes.toRequestBody(contentType), upstreamWriteStarted),
+                            )
                         } else {
                             reqBuilder.method(
                                 method,
-                                StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType)
+                                TrackingRequestBody(
+                                    StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType),
+                                    upstreamWriteStarted,
+                                ),
                             )
                         }
                     }
                     else -> {
                         if (contentLength == 0L) {
-                            reqBuilder.method(method, ByteArray(0).toRequestBody(contentType))
-                        } else if (isUploadRoute && canFailover5g) {
-                            // Stream to app cacheDir temp file (64 KiB buffer, zero OOM) so LAN failure
-                            // can seamlessly failover to 5G CBIN-V1 chunked upload without losing bytes.
+                            reqBuilder.method(
+                                method,
+                                TrackingRequestBody(ByteArray(0).toRequestBody(contentType), upstreamWriteStarted),
+                            )
+                        } else if (shouldStageUploadForFailover) {
+                            // Stream to app cacheDir temp file (64 KiB buffer, zero OOM) so LAN connect
+                            // failure can seamlessly failover to 5G CBIN-V1 chunked upload even if 5G connects mid-flight.
                             val stageFile = stageStreamToTempFile(BoundedInputStream(input, contentLength), contentLength)
                             stagedUploadFile = stageFile
-                            reqBuilder.method(method, FileStreamingRequestBody(stageFile, contentLength, contentType))
+                            reqBuilder.method(
+                                method,
+                                TrackingRequestBody(FileStreamingRequestBody(stageFile, contentLength, contentType), upstreamWriteStarted),
+                            )
                         } else if (isUploadRoute || contentLength > MAX_JSON_RPC_BODY_BYTES) {
                             // Direct 64 KiB streaming pipe from socket to OkHttp with zero ByteArray copy.
                             reqBuilder.method(
                                 method,
-                                StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType)
+                                TrackingRequestBody(
+                                    StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType),
+                                    upstreamWriteStarted,
+                                ),
                             )
                         } else {
-                            // Small JSON body (<= 2 MiB): keep in memory so LAN failure can failover to 5G RPC.
+                            // Small JSON body (<= 2 MiB): keep in memory so LAN connect failure can failover to 5G RPC.
                             val bytes = readExact(input, contentLength.toInt())
                             smallBodyBytes = bytes
-                            reqBuilder.method(method, bytes.toRequestBody(contentType))
+                            reqBuilder.method(
+                                method,
+                                TrackingRequestBody(bytes.toRequestBody(contentType), upstreamWriteStarted),
+                            )
                         }
                     }
                 }
 
-                try {
-                    clientProvider(endpoint).newCall(reqBuilder.build()).execute().use { resp ->
-                        streamOkHttpResponse(output, method, resp) { headersSent = true }
-                    }
+                val upstreamResp = try {
+                    clientProvider(endpoint).newCall(reqBuilder.build()).execute()
                 } catch (e: Exception) {
-                    if (headersSent || isExpectedClientDisconnect(e)) return
-                    if (canFailover5g && rpc5g != null) {
+                    // Upstream execution failed before any response headers arrived.
+                    // Never misclassify an upstream EOF/reset as a local client disconnect, and never
+                    // replay non-idempotent writes once bytes have already been sent to the upstream socket.
+                    val canFailover = CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                        method = method,
+                        upstreamWriteStarted = upstreamWriteStarted.get(),
+                        error = e,
+                    )
+                    val liveRpc5g = if (canFailover) awaitRpc5gConnected(CLOUD_FAILOVER_WAIT_MS, socket) else null
+                    if (liveRpc5g != null) {
                         CatLinkDiagLogger.log(
                             "WARN",
                             "Proxy",
@@ -584,7 +652,7 @@ class LocalHttpProxyBridge(
                         if (isUploadRoute && stage != null && stage.exists()) {
                             FileInputStream(stage).use { fis ->
                                 handle5gFileUpload(
-                                    rpc5g = rpc5g,
+                                    rpc5g = liveRpc5g,
                                     input = fis,
                                     contentLength = contentLength,
                                     headers = headers,
@@ -596,7 +664,7 @@ class LocalHttpProxyBridge(
                         }
                         if (thumbUploadFileId != null && smallBodyBytes != null) {
                             handle5gThumbUpload(
-                                rpc5g = rpc5g,
+                                rpc5g = liveRpc5g,
                                 pathOnly = pathOnly,
                                 headers = headers,
                                 queryMap = queryMap,
@@ -607,7 +675,7 @@ class LocalHttpProxyBridge(
                         }
                         if (downloadFileId != null) {
                             handle5gFileDownload(
-                                rpc5g = rpc5g,
+                                rpc5g = liveRpc5g,
                                 method = method,
                                 fileId = downloadFileId,
                                 headers = headers,
@@ -619,7 +687,7 @@ class LocalHttpProxyBridge(
                         if (contentLength == 0L || smallBodyBytes != null) {
                             try {
                                 val bodyStr = smallBodyBytes?.let { String(it, Charsets.UTF_8) }
-                                val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr, rpcTimeoutMsForPath(pathOnly))
+                                val rpcResp = liveRpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr, rpcTimeoutMsForPath(pathOnly))
                                 if (rpcResp.status >= 500) {
                                     CatLinkDiagLogger.log(
                                         "WARN",
@@ -647,10 +715,20 @@ class LocalHttpProxyBridge(
                         CatLinkDiagLogger.log(
                             "WARN",
                             "Proxy",
-                            "LAN upstream failed (502) for $method $pathOnly: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+                            "LAN upstream failed (502, replaySafe=$canFailover) for $method $pathOnly: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
                         )
                     }
                     writeJsonError(output, 502, "Bad Gateway", "UPSTREAM_UNREACHABLE", e.message ?: "upstream_error")
+                    return
+                }
+
+                try {
+                    upstreamResp.use { resp ->
+                        streamOkHttpResponse(output, method, resp) { headersSent = true }
+                    }
+                } catch (e: Exception) {
+                    if (headersSent || isExpectedClientDisconnect(e)) return
+                    throw e
                 }
             } catch (e: Exception) {
                 if (!headersSent && !isExpectedClientDisconnect(e)) {
@@ -1353,6 +1431,20 @@ class LocalHttpProxyBridge(
         }
     }
 
+    private class TrackingRequestBody(
+        private val delegate: RequestBody,
+        private val writeStarted: AtomicBoolean,
+    ) : RequestBody() {
+        override fun contentType(): MediaType? = delegate.contentType()
+        override fun contentLength(): Long = delegate.contentLength()
+        override fun isOneShot(): Boolean = true
+
+        override fun writeTo(sink: BufferedSink) {
+            writeStarted.set(true)
+            delegate.writeTo(sink)
+        }
+    }
+
     private class FileStreamingRequestBody(
         private val file: File,
         private val length: Long,
@@ -1360,6 +1452,7 @@ class LocalHttpProxyBridge(
     ) : RequestBody() {
         override fun contentType(): MediaType? = mediaType
         override fun contentLength(): Long = length
+        override fun isOneShot(): Boolean = true
 
         override fun writeTo(sink: BufferedSink) {
             val buf = ByteArray(STREAM_BUF_BYTES)
@@ -1381,11 +1474,14 @@ class LocalHttpProxyBridge(
     companion object {
         private const val STREAM_BUF_BYTES = 65_536
         private const val MAX_JSON_RPC_BODY_BYTES = 2L * 1024L * 1024L
+        private const val MAX_LAN_STAGE_FAILOVER_BYTES = 16L * 1024L * 1024L
         private const val MAX_FILE_UPLOAD_BYTES = 64L * 1024L * 1024L
         private const val MAX_THUMB_UPLOAD_BYTES = CatLinkNativeHelpers.MAX_THUMB_UPLOAD_BYTES
         private const val MAX_THUMB_JSON_BODY_BYTES = CatLinkNativeHelpers.MAX_THUMB_JSON_BODY_BYTES
         private const val SOCKET_TIMEOUT_MS = 300_000
         private const val MAX_CAUSE_CHAIN_DEPTH = 8
+        private const val CLOUD_READY_WAIT_MS = 1_500L
+        private const val CLOUD_FAILOVER_WAIT_MS = 800L
 
         internal fun isExpectedClientDisconnect(e: Throwable): Boolean {
             var cur: Throwable? = e

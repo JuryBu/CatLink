@@ -10,9 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import java.net.Inet4Address
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -47,7 +49,20 @@ class RelayPushService : Service() {
     private var isDestroyedFlag = false
     private val notifCounter = AtomicInteger(2000)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile private var activeNetworkHandle: Long = 0L
+    private data class NetworkSnapshot(
+        val handle: Long = 0L,
+        val hasWifi: Boolean = false,
+        val hasCellular: Boolean = false,
+        val hasVpn: Boolean = false,
+        val wifiIpv4s: List<String> = emptyList(),
+        val lanFailedCount: Int = 0,
+        val lanAllFailedHandle: Long = 0L,
+    )
+
+    private val netStateLock = Any()
+    @Volatile private var netSnapshot: NetworkSnapshot = NetworkSnapshot()
+    private val activeNetworkHandle: Long get() = netSnapshot.handle
+    @Volatile private var lastPostedServiceStatusText: String = ""
     @Volatile private var lastLanLabel: String = ""
     @Volatile private var lastGoodLanUrl: String = ""
     @Volatile private var lastCloud5gLabel: String = ""
@@ -73,6 +88,7 @@ class RelayPushService : Service() {
             clientProvider = { ep -> getOrCreateClient(ep) },
             rpcFallbackProvider = { cloud5gTransport },
             tempDirProvider = { applicationContext.cacheDir },
+            isLanConnectedProvider = { lanWsConnected },
         ).also {
             localBridgePort = it.start()
             CatLinkDiagLogger.log("INFO", "PushSvc", "Service created, localBridgePort=$localBridgePort")
@@ -90,6 +106,7 @@ class RelayPushService : Service() {
         when (action) {
             ACTION_RELOAD_CONFIG -> {
                 mainHandler.removeCallbacks(pauseCloud5gRunnable)
+                resetLanFailureTracking()
                 clearClientCache()
                 activeEndpointIndex = 0
                 lastGoodLanUrl = ""
@@ -108,6 +125,7 @@ class RelayPushService : Service() {
                 CatLinkDiagLogger.log("INFO", "PushSvc", "ACTION_FORCE_RECONNECT reason=$reason")
                 mainHandler.removeCallbacks(pauseCloud5gRunnable)
                 probeInitialNetworkState()
+                resetLanFailureTracking()
                 clearClientCache()
                 activeEndpointIndex = 0
                 backoffMs = 1000L
@@ -217,6 +235,7 @@ class RelayPushService : Service() {
         }
         localBridge = null
         localBridgePort = 0
+        lastPostedServiceStatusText = ""
         snapshotConnected = false
         snapshotLanConnected = false
         snapshotCloud5gConnected = false
@@ -242,6 +261,7 @@ class RelayPushService : Service() {
         localBridge?.stop()
         localBridge = null
         localBridgePort = 0
+        lastPostedServiceStatusText = ""
         snapshotConnected = false
         snapshotLanConnected = false
         snapshotCloud5gConnected = false
@@ -257,10 +277,13 @@ class RelayPushService : Service() {
         if (foreground && !isDestroyedFlag && !lanWsConnected && !cloud5gConnected) {
             mainHandler.post {
                 if (isDestroyedFlag || lanWsConnected || cloud5gConnected) return@post
-                if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                resetLanFailureTracking()
+                val snap = netSnapshot
+                if (CatLinkNativeHelpers.isNetworkCompletelyOffline(snap.hasWifi, snap.hasCellular, snap.handle)) {
                     probeInitialNetworkState()
                 }
-                if (!CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+                val after = netSnapshot
+                if (!CatLinkNativeHelpers.isNetworkCompletelyOffline(after.hasWifi, after.hasCellular, after.handle)) {
                     backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                     activeEndpointIndex = 0
                     cloud5gTransport?.forceReconnect("app_foreground")
@@ -272,18 +295,130 @@ class RelayPushService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun isTunnelInterface(ifName: String?): Boolean {
+        val lower = ifName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return lower.startsWith("tun") || lower.startsWith("utun") || lower.startsWith("ppp") || lower.startsWith("wg")
+    }
+
+    private fun extractIpv4Strings(lp: LinkProperties?): List<String> {
+        if (lp == null || isTunnelInterface(lp.interfaceName)) return emptyList()
+        return lp.linkAddresses
+            .mapNotNull { it.address as? Inet4Address }
+            .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            .mapNotNull { it.hostAddress?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .distinct()
+    }
+
+    private fun extractPhysicalWifiIpv4s(
+        cm: ConnectivityManager,
+        network: Network?,
+        caps: NetworkCapabilities?,
+    ): List<String> {
+        val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        if (!hasWifi && !hasVpn) return emptyList()
+        // If active default network is a VPN tunnel, never feed its TUN virtual IP (e.g. 10.x/198.18.x)
+        // into subnet comparison; inspect the underlying non-VPN Wi-Fi network instead.
+        if (hasVpn) {
+            return try {
+                @Suppress("DEPRECATION")
+                val underlying = cm.allNetworks.firstOrNull { net ->
+                    val nc = try { cm.getNetworkCapabilities(net) } catch (_: Throwable) { null }
+                    nc != null &&
+                        nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                }
+                if (underlying != null) extractIpv4Strings(cm.getLinkProperties(underlying)) else emptyList()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+        if (network == null) return emptyList()
+        return try {
+            extractIpv4Strings(cm.getLinkProperties(network))
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun resetLanFailureTracking() {
+        synchronized(netStateLock) {
+            netSnapshot = netSnapshot.copy(lanFailedCount = 0, lanAllFailedHandle = 0L)
+        }
+    }
+
+    private fun recordLanEndpointFailure(totalHttpEndpoints: Int) {
+        synchronized(netStateLock) {
+            val cur = netSnapshot
+            if (cur.hasWifi && totalHttpEndpoints > 0 && cur.handle != 0L) {
+                val nextCount = cur.lanFailedCount + 1
+                val nextAllFailed = if (nextCount >= totalHttpEndpoints) cur.handle else cur.lanAllFailedHandle
+                netSnapshot = cur.copy(lanFailedCount = nextCount, lanAllFailedHandle = nextAllFailed)
+            }
+        }
+    }
+
+    private fun updateNetworkSnapshot(
+        handle: Long,
+        hasWifi: Boolean,
+        hasCellular: Boolean,
+        hasVpn: Boolean,
+        wifiIpv4s: List<String>,
+        resetFailures: Boolean,
+    ): Pair<NetworkSnapshot, NetworkSnapshot> {
+        synchronized(netStateLock) {
+            val prev = netSnapshot
+            val handleChanged = prev.handle != handle
+            val wifiFlipped = prev.hasWifi != hasWifi
+            val clearFail = resetFailures || handleChanged || wifiFlipped
+            val next = NetworkSnapshot(
+                handle = handle,
+                hasWifi = hasWifi,
+                hasCellular = hasCellular,
+                hasVpn = hasVpn,
+                wifiIpv4s = wifiIpv4s,
+                lanFailedCount = if (clearFail) 0 else prev.lanFailedCount,
+                lanAllFailedHandle = if (clearFail) 0L else prev.lanAllFailedHandle,
+            )
+            netSnapshot = next
+            hasWifiTransport = next.hasWifi
+            hasCellularTransport = next.hasCellular
+            return prev to next
+        }
+    }
+
+    private fun isLanLikelyUnreachableOnCurrentWifi(cfg: ConnectionConfig, snap: NetworkSnapshot = netSnapshot): Boolean {
+        if (!snap.hasWifi || lanWsConnected) return false
+        val httpUrls = cfg.httpEndpoints().map { it.url }
+        if (httpUrls.isEmpty()) return false
+        if (snap.handle != 0L && snap.lanAllFailedHandle == snap.handle) {
+            return true
+        }
+        return CatLinkNativeHelpers.isForeignWifiSubnet(snap.wifiIpv4s, httpUrls)
+    }
+
     private fun probeInitialNetworkState() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val active = cm.activeNetwork
             val caps = if (active != null) cm.getNetworkCapabilities(active) else null
-            activeNetworkHandle = active?.networkHandle ?: 0L
-            hasWifiTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            hasCellularTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+            val nextHandle = active?.networkHandle ?: 0L
+            val nextWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            val nextCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+            val nextVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            val nextWifiIps = extractPhysicalWifiIpv4s(cm, active, caps)
+            val (_, next) = updateNetworkSnapshot(
+                handle = nextHandle,
+                hasWifi = nextWifi,
+                hasCellular = nextCell,
+                hasVpn = nextVpn,
+                wifiIpv4s = nextWifiIps,
+                resetFailures = false,
+            )
             CatLinkDiagLogger.log(
                 "INFO",
                 "NetMon",
-                "Network probe: handle=$activeNetworkHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                "Network probe: handle=${next.handle} wifi=${next.hasWifi} cell=${next.hasCellular} vpn=${next.hasVpn} wifiIps=${next.wifiIpv4s.size}"
             )
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("WARN", "NetMon", "Network probe failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -296,24 +431,30 @@ class RelayPushService : Service() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val handle = network.networkHandle
-                    val prevHandle = activeNetworkHandle
                     val caps = try {
                         cm.getNetworkCapabilities(network)
                     } catch (_: Throwable) {
                         null
                     }
-                    val prevWifi = hasWifiTransport
-                    if (caps != null) {
-                        hasWifiTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                        hasCellularTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    }
-                    val wifiFlipped = caps != null && hasWifiTransport != prevWifi
-                    val handleChanged = prevHandle != 0L && prevHandle != handle
-                    activeNetworkHandle = handle
+                    val cur = netSnapshot
+                    val nextWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: cur.hasWifi
+                    val nextCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ?: cur.hasCellular
+                    val nextVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ?: cur.hasVpn
+                    val nextIps = extractPhysicalWifiIpv4s(cm, network, caps)
+                    val (prev, next) = updateNetworkSnapshot(
+                        handle = handle,
+                        hasWifi = nextWifi,
+                        hasCellular = nextCell,
+                        hasVpn = nextVpn,
+                        wifiIpv4s = nextIps,
+                        resetFailures = false,
+                    )
+                    val wifiFlipped = caps != null && next.hasWifi != prev.hasWifi
+                    val handleChanged = prev.handle != next.handle
                     CatLinkDiagLogger.log(
                         "INFO",
                         "NetMon",
-                        "onAvailable handle=$handle prev=$prevHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                        "onAvailable handle=${next.handle} prev=${prev.handle} wifi=${next.hasWifi} cell=${next.hasCellular} vpn=${next.hasVpn} wifiIps=${next.wifiIpv4s.size}"
                     )
                     if (handleChanged || wifiFlipped || (!lanWsConnected && !cloud5gConnected)) {
                         handleNetworkTransition("net_available")
@@ -322,7 +463,6 @@ class RelayPushService : Service() {
 
                 override fun onLost(network: Network) {
                     val lostHandle = network.networkHandle
-                    val prevActiveHandle = activeNetworkHandle
                     val currentActive = try {
                         cm.activeNetwork
                     } catch (_: Throwable) {
@@ -334,50 +474,94 @@ class RelayPushService : Service() {
                         null
                     }
                     val newHandle = currentActive?.networkHandle ?: 0L
-                    hasWifiTransport = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-                    hasCellularTransport = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-                    activeNetworkHandle = newHandle
-                    if (CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(lostHandle, newHandle, prevActiveHandle)) {
+                    val nextWifi = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    val nextCell = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+                    val nextVpn = currentCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                    val nextIps = extractPhysicalWifiIpv4s(cm, currentActive, currentCaps)
+                    val (prev, next) = updateNetworkSnapshot(
+                        handle = newHandle,
+                        hasWifi = nextWifi,
+                        hasCellular = nextCell,
+                        hasVpn = nextVpn,
+                        wifiIpv4s = nextIps,
+                        resetFailures = false,
+                    )
+                    if (CatLinkNativeHelpers.shouldIgnoreStaleNetworkLost(lostHandle, next.handle, prev.handle)) {
                         CatLinkDiagLogger.log(
                             "INFO",
                             "NetMon",
-                            "onLost ignored stale network lost=$lostHandle activeNow=$newHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                            "onLost ignored stale network lost=$lostHandle activeNow=${next.handle} wifi=${next.hasWifi} cell=${next.hasCellular}"
                         )
                         return
                     }
                     CatLinkDiagLogger.log(
                         "WARN",
                         "NetMon",
-                        "onLost lost=$lostHandle activeNow=$newHandle wifi=$hasWifiTransport cell=$hasCellularTransport"
+                        "onLost lost=$lostHandle activeNow=${next.handle} wifi=${next.hasWifi} cell=${next.hasCellular}"
                     )
                     handleNetworkTransition("net_lost")
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                     val handle = network.networkHandle
-                    val prevHandle = activeNetworkHandle
-                    val prevWifi = hasWifiTransport
-                    val prevCell = hasCellularTransport
                     val newWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                     val newCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    hasWifiTransport = newWifi
-                    hasCellularTransport = newCell
-                    activeNetworkHandle = handle
-                    val handleChanged = prevHandle != 0L && prevHandle != handle
-                    val wifiFlipped = newWifi != prevWifi
+                    val newVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    val prevSnap = netSnapshot
+                    val handleChanged = prevSnap.handle != handle
+                    val wifiFlipped = newWifi != prevSnap.hasWifi
+                    val vpnFlipped = newVpn != prevSnap.hasVpn
+                    val nextIps = if (handleChanged || wifiFlipped || vpnFlipped || prevSnap.wifiIpv4s.isEmpty()) {
+                        extractPhysicalWifiIpv4s(cm, network, networkCapabilities)
+                    } else {
+                        prevSnap.wifiIpv4s
+                    }
+                    val (prev, next) = updateNetworkSnapshot(
+                        handle = handle,
+                        hasWifi = newWifi,
+                        hasCellular = newCell,
+                        hasVpn = newVpn,
+                        wifiIpv4s = nextIps,
+                        resetFailures = false,
+                    )
                     if (handleChanged || wifiFlipped) {
                         CatLinkDiagLogger.log(
                             "INFO",
                             "NetMon",
-                            "onCapabilitiesChanged handle=$handle wifi=$prevWifi->$newWifi cell=$prevCell->$newCell"
+                            "onCapabilitiesChanged handle=${next.handle} wifi=${prev.hasWifi}->${next.hasWifi} cell=${prev.hasCellular}->${next.hasCellular} vpn=${next.hasVpn} wifiIps=${next.wifiIpv4s.size}"
                         )
-                        handleNetworkTransition(if (wifiFlipped) "wifi_changed_$newWifi" else "net_handle_changed")
-                    } else if (newCell != prevCell) {
+                        handleNetworkTransition(if (wifiFlipped) "wifi_changed_${next.hasWifi}" else "net_handle_changed")
+                    } else if (next.hasCellular != prev.hasCellular) {
                         CatLinkDiagLogger.log(
                             "INFO",
                             "NetMon",
-                            "onCapabilitiesChanged cell=$prevCell->$newCell wifi=$newWifi"
+                            "onCapabilitiesChanged cell=${prev.hasCellular}->${next.hasCellular} wifi=${next.hasWifi}"
                         )
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val handle = network.networkHandle
+                    val cur = netSnapshot
+                    if (handle != cur.handle || !cur.hasWifi) return
+                    val nextIps = if (cur.hasVpn) {
+                        val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
+                        extractPhysicalWifiIpv4s(cm, network, caps)
+                    } else {
+                        extractIpv4Strings(linkProperties)
+                    }
+                    if (nextIps != cur.wifiIpv4s) {
+                        synchronized(netStateLock) {
+                            val latest = netSnapshot
+                            if (latest.handle == handle) {
+                                // Clear stale LAN failure lock if DHCP later supplies a fresh Wi-Fi IP
+                                netSnapshot = latest.copy(
+                                    wifiIpv4s = nextIps,
+                                    lanFailedCount = 0,
+                                    lanAllFailedHandle = 0L,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -447,16 +631,18 @@ class RelayPushService : Service() {
 
     private fun resolveBridgeEndpoint(): RelayEndpoint? {
         val cfg = store.loadConnectionConfig()
+        val snap = netSnapshot
         val httpList = cfg.httpEndpoints()
         val cloudList = cfg.cloudRpcEndpoints()
         return when (
             CatLinkNativeHelpers.selectBridgeRoute(
-                hasWifiTransport = hasWifiTransport,
-                hasCellularTransport = hasCellularTransport,
+                hasWifiTransport = snap.hasWifi,
+                hasCellularTransport = snap.hasCellular,
                 lanWsConnected = lanWsConnected,
                 cloud5gConnected = cloud5gConnected,
                 hasHttpEndpoints = httpList.isNotEmpty(),
                 hasCloudRpcEndpoints = cloudList.isNotEmpty(),
+                lanLikelyUnreachable = isLanLikelyUnreachableOnCurrentWifi(cfg, snap),
             )
         ) {
             CatLinkNativeHelpers.TransportRouteDecision.CLOUD_5G -> cloudList.firstOrNull()
@@ -594,6 +780,7 @@ class RelayPushService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIF_ID_SERVICE, notif, fgsType)
+            lastPostedServiceStatusText = statusText.trim()
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("ERROR", "PushSvc", "startAsForeground failed: ${t.javaClass.simpleName}: ${t.message}")
             shutdownGracefully("fgs_start_failed")
@@ -601,9 +788,13 @@ class RelayPushService : Service() {
     }
 
     private fun updateServiceStatus(statusText: String) {
+        if (!CatLinkNativeHelpers.shouldPostServiceStatusUpdate(lastPostedServiceStatusText, statusText)) {
+            return
+        }
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIF_ID_SERVICE, buildServiceNotification(statusText))
+            lastPostedServiceStatusText = statusText.trim()
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("WARN", "PushSvc", "updateServiceStatus failed: ${t.javaClass.simpleName}: ${t.message}")
         }
@@ -788,6 +979,7 @@ class RelayPushService : Service() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (activeWs !== webSocket) return
                     lanWsConnected = true
+                    resetLanFailureTracking()
                     backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                     lastGoodLanUrl = ep.url
                     activeEndpointIndex = 0
@@ -870,17 +1062,31 @@ class RelayPushService : Service() {
         if (httpList.size > 1) {
             activeEndpointIndex = (activeEndpointIndex + 1) % httpList.size
         }
+        recordLanEndpointFailure(httpList.size)
+        val prevSnapshotMode = snapshotMode
+        val prevSnapshotConnected = snapshotConnected
         syncStatusSnapshot(if (cloud5gConnected) null else statusText)
-        // Never overwrite an active 5G cloud-array connection with offline status when away from home LAN
+        // Never overwrite an active 5G cloud-array connection with offline status when away from home LAN;
+        // also avoid re-broadcasting identical online status to WebView on every foreign-Wi-Fi LAN probe retry.
         if (!cloud5gConnected) {
             updateServiceStatus(statusText)
             dispatchEventToUi(buildNativeStatusEventJson())
         } else {
-            updateServiceStatus("已连线 · ${lastCloud5gLabel.ifBlank { "云阵列 5G 加密直连" }}")
-            dispatchEventToUi(buildNativeStatusEventJson())
+            val onlineText = "已连线 · ${lastCloud5gLabel.ifBlank { "云阵列 5G 加密直连" }}"
+            updateServiceStatus(onlineText)
+            if (!prevSnapshotConnected || prevSnapshotMode != snapshotMode) {
+                dispatchEventToUi(buildNativeStatusEventJson())
+            }
         }
-        val delay = backoffMs
-        backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(backoffMs, !isAppForeground)
+        val snapAfter = netSnapshot
+        val lanUnreachable = isLanLikelyUnreachableOnCurrentWifi(cfg, snapAfter)
+        val rawDelay = backoffMs
+        val delay = if (CatLinkNativeHelpers.shouldThrottleForeignLanProbe(snapAfter.hasWifi, lanUnreachable, hasCloud5gConfigured)) {
+            maxOf(rawDelay, 60_000L)
+        } else {
+            rawDelay
+        }
+        backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(delay, !isAppForeground || lanUnreachable)
         reconnectSoon(delay)
     }
 

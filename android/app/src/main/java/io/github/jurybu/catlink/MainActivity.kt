@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -63,6 +64,10 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var activeWebOtaVersion: String = ""
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var isActivityResumed: Boolean = false
+    private var isPickingExternalFile: Boolean = false
+    private var hasPendingFileChooserResult: Boolean = false
+    private var pendingFileChooserUris: Array<Uri>? = null
     private var pendingWebPermRequest: PermissionRequest? = null
     private var pendingWebPermResources: List<String> = emptyList()
     private var pendingTargetEntity: String? = null
@@ -82,8 +87,28 @@ class MainActivity : ComponentActivity() {
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.GetMultipleContents()
     ) { uris ->
-        filePathCallback?.onReceiveValue(uris.toTypedArray())
+        isPickingExternalFile = false
+        val normalized = CatLinkNativeHelpers.normalizeFileChooserUris(uris)?.toTypedArray()
+        pendingFileChooserUris = normalized
+        hasPendingFileChooserResult = true
+        if (isActivityResumed) {
+            deliverPendingFileChooserResult()
+        }
+    }
+
+    private fun deliverPendingFileChooserResult() {
+        if (!hasPendingFileChooserResult) return
+        val callback = filePathCallback
+        val result = pendingFileChooserUris
+        hasPendingFileChooserResult = false
+        pendingFileChooserUris = null
         filePathCallback = null
+        if (callback != null) {
+            try {
+                callback.onReceiveValue(result)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private val notifPermLauncher = registerForActivityResult(
@@ -335,13 +360,27 @@ class MainActivity : ComponentActivity() {
                     callback: ValueCallback<Array<Uri>>?,
                     fileChooserParams: FileChooserParams?
                 ): Boolean {
-                    filePathCallback?.onReceiveValue(null)
+                    try {
+                        filePathCallback?.onReceiveValue(null)
+                    } catch (_: Exception) {
+                    }
                     filePathCallback = callback
+                    hasPendingFileChooserResult = false
+                    pendingFileChooserUris = null
                     val accept = fileChooserParams?.acceptTypes?.firstOrNull { it.isNotBlank() } ?: "*/*"
+                    // Hide soft keyboard cleanly before opening system gallery/document picker
+                    // so IME insets do not linger as a blank half-screen gap upon return.
+                    try {
+                        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.hideSoftInputFromWindow((webView ?: rootLayout).windowToken, 0)
+                    } catch (_: Throwable) {
+                    }
+                    isPickingExternalFile = true
                     return try {
                         fileChooserLauncher.launch(accept)
                         true
                     } catch (_: Exception) {
+                        isPickingExternalFile = false
                         filePathCallback = null
                         false
                     }
@@ -490,8 +529,38 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
+        isPickingExternalFile = false
         if (::webView.isInitialized) {
             webView.onResume()
+            if (hasPendingFileChooserResult) {
+                webView.post { deliverPendingFileChooserResult() }
+            } else if (filePathCallback != null) {
+                // Defensive release in case an external picker was cleared by FLAG_ACTIVITY_CLEAR_TOP
+                // without returning an ActivityResult; wait briefly so normal ActivityResult runs first.
+                webView.postDelayed({
+                    if (!isFinishing && !isDestroyed && isActivityResumed &&
+                        !isPickingExternalFile && !hasPendingFileChooserResult && filePathCallback != null
+                    ) {
+                        val stale = filePathCallback
+                        filePathCallback = null
+                        try {
+                            stale?.onReceiveValue(null)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }, 450L)
+            }
+        } else if (hasPendingFileChooserResult) {
+            deliverPendingFileChooserResult()
+        }
+        if (::rootLayout.isInitialized) {
+            ViewCompat.requestApplyInsets(rootLayout)
+            rootLayout.postDelayed({
+                if (!isFinishing && !isDestroyed && ::rootLayout.isInitialized) {
+                    ViewCompat.requestApplyInsets(rootLayout)
+                }
+            }, 150L)
         }
         RelayPushService.setAppForegroundState(this, true)
         if (RelayPushService.localBridgePort <= 0) {
@@ -524,10 +593,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (::webView.isInitialized) {
+        isActivityResumed = false
+        if (::webView.isInitialized && CatLinkNativeHelpers.shouldPauseWebViewOnPause(isPickingExternalFile)) {
             webView.onPause()
         }
         RelayPushService.setAppForegroundState(this, false)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        isActivityResumed = false
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
     }
 
     override fun onDestroy() {

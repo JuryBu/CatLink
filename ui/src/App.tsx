@@ -2895,9 +2895,13 @@ export function App() {
         triggerSilentUpdateCheckIfDue(120_000);
         void refreshSolarLocation();
         if (connectedRef.current) {
-          const curEid = selectedEntityRef.current;
-          if (curEid) {
-            void loadMessagesForEntity(curEid);
+          const nowMs = Date.now();
+          if (nowMs - lastForegroundSyncRef.current >= 2000) {
+            lastForegroundSyncRef.current = nowMs;
+            const curEid = selectedEntityRef.current;
+            if (curEid) {
+              void loadMessagesForEntity(curEid);
+            }
           }
           if (activeTabRef.current === "devices" && clientRef.current?.hasCredentials()) {
             void clientRef.current.fetchRemoteDevices().then((res) => {
@@ -2989,10 +2993,29 @@ export function App() {
       const client = clientRef.current;
       if (!client || !client.hasCredentials()) return;
       if (!connectedRef.current) {
-        appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
-        client.forceReconnect("foreground_resume");
-        triggerSilentUpdateCheckIfDue(120_000);
-        return;
+        if (detectPlatform() === "android") {
+          const nativeState = getAndroidConnectionState();
+          if (
+            nativeState &&
+            (nativeState.local_bridge_port ?? 0) > 0 &&
+            (nativeState.connected || nativeState.lan_connected || nativeState.cloud_5g_connected)
+          ) {
+            connectedRef.current = true;
+            setConnected(true);
+            if (nativeState.label) setConnectionDetail(nativeState.label);
+            appendDiagLog("INFO", "RESUME", "foreground resumed: native transport already online, skipping redundant forceReconnect");
+          } else {
+            appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
+            client.forceReconnect("foreground_resume");
+            triggerSilentUpdateCheckIfDue(120_000);
+            return;
+          }
+        } else {
+          appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
+          client.forceReconnect("foreground_resume");
+          triggerSilentUpdateCheckIfDue(120_000);
+          return;
+        }
       }
       void refreshDirectoryAndStatus(client);
       const curEid = selectedEntityRef.current;

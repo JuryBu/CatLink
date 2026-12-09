@@ -334,6 +334,95 @@ class CatLinkNativeHelpersTest {
                 hasCloudRpcEndpoints = false,
             ),
         )
+
+        // 6. Campus / external Wi-Fi (RFC5737 test ranges: 203.0.x.x vs home 198.51.x.x): detect foreign subnet and route straight to cloud 5G
+        assertTrue(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("203.0.113.42"),
+                httpEndpointUrls = listOf("https://198.51.100.18:19843", "https://192.0.2.10:19843"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("198.51.100.99"),
+                httpEndpointUrls = listOf("https://198.51.100.18:19843", "https://192.0.2.10:19843"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("203.0.113.42"),
+                httpEndpointUrls = listOf("https://home.example.com:19843"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("127.0.0.1", "169.254.1.2"),
+                httpEndpointUrls = listOf("https://198.51.100.18:19843"),
+            )
+        )
+        assertEquals(
+            CatLinkNativeHelpers.TransportRouteDecision.CLOUD_5G,
+            CatLinkNativeHelpers.selectBridgeRoute(
+                hasWifiTransport = true,
+                hasCellularTransport = false,
+                lanWsConnected = false,
+                cloud5gConnected = false,
+                hasHttpEndpoints = true,
+                hasCloudRpcEndpoints = true,
+                lanLikelyUnreachable = true,
+            ),
+        )
+        assertTrue(
+            CatLinkNativeHelpers.shouldThrottleForeignLanProbe(
+                hasWifiTransport = true,
+                lanLikelyUnreachable = true,
+                hasCloud5gConfigured = true,
+            )
+        )
+        assertFalse(CatLinkNativeHelpers.shouldPostServiceStatusUpdate("已连线 · 云阵列", "已连线 · 云阵列"))
+        assertTrue(CatLinkNativeHelpers.shouldPostServiceStatusUpdate("正在重连...", "已连线 · 云阵列"))
+        assertFalse(CatLinkNativeHelpers.shouldPostServiceStatusUpdate("已连线 · 云阵列", "   "))
+        // Failover replay safety guard: idempotent GET always safe; POST only before upstream write on connect failure
+        assertTrue(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "GET",
+                upstreamWriteStarted = true,
+                error = java.io.EOFException("upstream closed"),
+            )
+        )
+        assertTrue(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = false,
+                error = java.net.ConnectException("failed to connect"),
+            )
+        )
+        assertTrue(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = false,
+                error = java.net.SocketTimeoutException("connect timed out"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = true,
+                error = java.net.SocketTimeoutException("timeout"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = false,
+                error = java.io.EOFException("unexpected end of stream"),
+            )
+        )
+        assertFalse(CatLinkNativeHelpers.shouldPauseWebViewOnPause(isPickingExternalFile = true))
+        assertTrue(CatLinkNativeHelpers.shouldPauseWebViewOnPause(isPickingExternalFile = false))
+        assertNull(CatLinkNativeHelpers.normalizeFileChooserUris<String>(emptyList()))
+        assertNull(CatLinkNativeHelpers.normalizeFileChooserUris<String>(null))
+        assertEquals(listOf("content://img/1"), CatLinkNativeHelpers.normalizeFileChooserUris(listOf("content://img/1")))
     }
 
     @Test

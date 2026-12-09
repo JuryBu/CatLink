@@ -606,5 +606,156 @@ class LocalHttpProxyBridgeTest {
         assertFalse(LocalHttpProxyBridge.isExpectedClientDisconnect(ConnectException("Connection refused")))
         assertFalse(LocalHttpProxyBridge.isExpectedClientDisconnect(SocketTimeoutException("connect timed out")))
     }
+
+    @Test
+    fun cloudRpcRouteWaitsBrieflyForMidHandshakeInsteadOfImmediate503() {
+        val fake5g = FakeProxy5gTransport(initialConnected = false)
+        val cloudEndpoint = RelayEndpoint(
+            url = "tcp://198.51.100.10:443",
+            label = "cloud-node",
+            mode = "cloud_rpc",
+        )
+        val bridge = LocalHttpProxyBridge(
+            endpointProvider = { cloudEndpoint },
+            tokenProvider = { "test-tok" },
+            clientProvider = { buildTestOkHttpClient() },
+            rpcTransportProvider = { fake5g },
+        )
+        val port = bridge.start()
+        val activator = Thread {
+            Thread.sleep(160L)
+            fake5g.connected.set(true)
+        }.apply { start() }
+        try {
+            val respText = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "GET /api/v1/status HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1:$port\r\n" +
+                            "Authorization: Bearer test-tok\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.ISO_8859_1)
+                )
+                out.flush()
+                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+            assertTrue("expected HTTP 200 after brief handshake wait, got: $respText", respText.contains("200 OK"))
+            assertEquals(1, fake5g.dispatchRpcCalls.get())
+        } finally {
+            activator.join(2000L)
+            bridge.stop()
+        }
+    }
+
+    @Test
+    fun lanFailureReEvaluatesLive5gConnectedMidFlightAndFailoversCleanly() {
+        val fake5g = FakeProxy5gTransport(initialConnected = false)
+        // Reserve and immediately close a local port so LAN connect fails fast with Connection refused
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val lanEndpoint = RelayEndpoint(
+            url = "http://127.0.0.1:$closedPort",
+            label = "home-lan",
+            mode = "lan_http",
+        )
+        val okClient = buildTestOkHttpClient()
+        val bridge = LocalHttpProxyBridge(
+            endpointProvider = { lanEndpoint },
+            tokenProvider = { "test-tok" },
+            clientProvider = { okClient },
+            rpcTransportProvider = { fake5g },
+        )
+        val port = bridge.start()
+        val activator = Thread {
+            Thread.sleep(120L)
+            fake5g.connected.set(true)
+        }.apply { start() }
+        try {
+            val respText = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "GET /api/v1/directory HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1:$port\r\n" +
+                            "Authorization: Bearer test-tok\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.ISO_8859_1)
+                )
+                out.flush()
+                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+            assertTrue("expected HTTP 200 via mid-flight 5G failover, got: $respText", respText.contains("200 OK"))
+            assertEquals(1, fake5g.dispatchRpcCalls.get())
+        } finally {
+            activator.join(2000L)
+            bridge.stop()
+            shutdownOkHttpClient(okClient)
+        }
+    }
+
+    @Test
+    fun nonIdempotentPostAfterUpstreamWriteDoesNotReplayTo5g() {
+        val fake5g = FakeProxy5gTransport(initialConnected = true)
+        val receivedPostLatch = CountDownLatch(1)
+        val droppingUpstream = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val upstreamThread = Thread {
+            try {
+                droppingUpstream.accept().use { s ->
+                    val buf = ByteArray(1024)
+                    val n = s.getInputStream().read(buf)
+                    if (n > 0) receivedPostLatch.countDown()
+                    // Abruptly close socket after receiving POST body without writing HTTP response headers
+                }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        val lanEndpoint = RelayEndpoint(
+            url = "http://127.0.0.1:${droppingUpstream.localPort}",
+            label = "home-lan",
+            mode = "lan_http",
+        )
+        val okClient = buildTestOkHttpClient()
+        val bridge = LocalHttpProxyBridge(
+            endpointProvider = { lanEndpoint },
+            tokenProvider = { "test-tok" },
+            clientProvider = { okClient },
+            rpcTransportProvider = { fake5g },
+        )
+        val port = bridge.start()
+        try {
+            val payload = """{"text":"do-not-duplicate"}"""
+            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
+            val respText = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "POST /api/v1/messages HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1:$port\r\n" +
+                            "Authorization: Bearer test-tok\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${payloadBytes.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.ISO_8859_1)
+                )
+                out.write(payloadBytes)
+                out.flush()
+                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+            assertTrue("upstream must have received the POST bytes", receivedPostLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("expected HTTP 502 instead of silent drop or duplicate replay, got: $respText", respText.contains("502 Bad Gateway"))
+            assertEquals("non-idempotent POST must NOT replay to 5G after bytes reached LAN upstream", 0, fake5g.dispatchRpcCalls.get())
+        } finally {
+            bridge.stop()
+            try { droppingUpstream.close() } catch (_: Exception) {}
+            upstreamThread.join(2000L)
+            shutdownOkHttpClient(okClient)
+        }
+    }
 }
 
