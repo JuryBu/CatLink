@@ -130,6 +130,7 @@ class RemoteSessionActivity : ComponentActivity() {
     private var userManuallyClosedImeWhileEditable = false
     private var lastTapProbeX = Float.NaN
     private var lastTapProbeY = Float.NaN
+    private var lastDirectClickStreamPoint: RemoteCoordinateMapper.StreamPoint? = null
     private var manualCloseSuppressAnchorX = Float.NaN
     private var manualCloseSuppressAnchorY = Float.NaN
     private var manualCloseSuppressUntilMs = 0L
@@ -392,6 +393,11 @@ class RemoteSessionActivity : ComponentActivity() {
         gestureLogic = RemoteGestureLogic(
             touchSlopPx = touchSlopPx,
             doubleTapSlopPx = dp(RemoteGestureLogic.DOUBLE_TAP_SLOP_DP),
+            doubleClickSnapSlopPx = dp(RemoteGestureLogic.DOUBLE_CLICK_SNAP_SLOP_DP),
+            doubleTapDragSlopPx = maxOf(
+                touchSlopPx * 1.5f,
+                dp(RemoteGestureLogic.DOUBLE_TAP_DRAG_SLOP_MIN_DP),
+            ),
         )
         edgeAutoPanner = RemoteEdgeAutoPanner(density = density)
         val initNowMs = SystemClock.elapsedRealtime()
@@ -495,6 +501,7 @@ class RemoteSessionActivity : ComponentActivity() {
         clearManualCloseSuppressAnchor()
         lastTapProbeX = Float.NaN
         lastTapProbeY = Float.NaN
+        lastDirectClickStreamPoint = null
         setKeyboardPanelVisible(false)
         oneXPanHintShown = false
 
@@ -601,6 +608,7 @@ class RemoteSessionActivity : ComponentActivity() {
             val h = (bottom - top).toFloat()
             if (w > 0f && h > 0f && (abs(w - stageWidthPx) > 0.5f || abs(h - stageHeightPx) > 0.5f)) {
                 stopEdgeAutoPan()
+                clearDirectTapAnchor()
                 stageWidthPx = w
                 stageHeightPx = h
                 applySurfaceGeometry()
@@ -694,6 +702,7 @@ class RemoteSessionActivity : ComponentActivity() {
             override fun onTipMoved(tipViewX: Float, tipViewY: Float) {
                 markUserActivity()
                 if (spec.viewOnly) return
+                clearDirectTapAnchor()
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
                 engine?.sendAbsoluteMousePosition(mapped)
             }
@@ -702,6 +711,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 markUserActivity()
                 if (spec.viewOnly && down) return
                 dismissSelectionBubble()
+                clearDirectTapAnchor()
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
                 engine?.sendAbsoluteMousePosition(mapped)
                 engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down)
@@ -711,6 +721,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 markUserActivity()
                 if (spec.viewOnly) return
                 dismissSelectionBubble()
+                clearDirectTapAnchor()
                 val mapped = mapStagePointToStream(tipViewX, tipViewY)
                 engine?.sendRightClickAt(mapped)
             }
@@ -718,6 +729,7 @@ class RemoteSessionActivity : ComponentActivity() {
             override fun onScrollVertical(wheelDelta: Short) {
                 markUserActivity()
                 if (spec.viewOnly) return
+                clearDirectTapAnchor()
                 engine?.sendHighResScroll(wheelDelta)
             }
 
@@ -782,6 +794,7 @@ class RemoteSessionActivity : ComponentActivity() {
                     return
                 }
                 val next = virtualMouseView.visibility != View.VISIBLE
+                clearDirectTapAnchor()
                 if (!next) {
                     virtualMouseView.resetInteractionState()
                 }
@@ -1027,6 +1040,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 )
                 applySurfaceGeometry()
                 updateZoomPillText()
+                clearDirectTapAnchor()
                 gestureLogic.onScaleGestureMoved()
                 return true
             }
@@ -1056,6 +1070,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
     private fun handleMultiTouchPointerDown(ev: MotionEvent) {
         stopEdgeAutoPan()
+        lastDirectClickStreamPoint = null
         isMultiTouchGesture = true
         val midX = if (ev.pointerCount >= 2) (ev.getX(0) + ev.getX(1)) * 0.5f else ev.x
         val midY = if (ev.pointerCount >= 2) (ev.getY(0) + ev.getY(1)) * 0.5f else ev.y
@@ -1133,6 +1148,9 @@ class RemoteSessionActivity : ComponentActivity() {
                                 dy = delta.dy,
                             )
                             viewportTransform = panRes.transform
+                            if (panRes.moved) {
+                                clearDirectTapAnchor()
+                            }
                             applySurfaceGeometry()
                         } else if (!spec.viewOnly && !gestureLogic.hasHadThreeOrMoreFingers() && abs(delta.dy) >= 2f) {
                             // Two-finger vertical drag at 1x -> smooth high-res Windows scroll wheel
@@ -1310,6 +1328,9 @@ class RemoteSessionActivity : ComponentActivity() {
                     if (panRes.hasAnyPanRoom) {
                         rubberBandActive = false
                         viewportTransform = panRes.transform
+                        if (panRes.moved) {
+                            clearDirectTapAnchor()
+                        }
                         applySurfaceGeometry()
                     } else {
                         // Subtle rubber-band feedback at 1.0x when screen is completely filled
@@ -1354,14 +1375,25 @@ class RemoteSessionActivity : ComponentActivity() {
                     if (spec.viewOnly) continue
                     var clickSent = false
                     if (spec.touchMode == RemoteSessionConfig.TouchControlMode.DIRECT) {
-                        val pt = mapStagePointToStream(action.x, action.y)
+                        val cachedAnchor = if (action.tapCount >= 2) lastDirectClickStreamPoint else null
+                        val pt = if (cachedAnchor != null &&
+                            cachedAnchor.insideContent &&
+                            cachedAnchor.refWidth == streamWidth &&
+                            cachedAnchor.refHeight == streamHeight
+                        ) {
+                            cachedAnchor
+                        } else {
+                            mapStagePointToStream(action.x, action.y)
+                        }
                         if (pt.insideContent) {
+                            lastDirectClickStreamPoint = pt
                             engine?.sendLeftClickAt(pt)
                             clickSent = true
                         } else {
-                            gestureLogic.clearLastTap()
+                            clearDirectTapAnchor()
                         }
                     } else {
+                        lastDirectClickStreamPoint = null
                         engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = true)
                         engine?.sendMouseButton(MouseButtonPacket.BUTTON_LEFT, down = false)
                         clickSent = true
@@ -1551,6 +1583,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
     private fun releaseActiveLeftDragIfNeeded() {
         stopEdgeAutoPan()
+        lastDirectClickStreamPoint = null
         lastLeftDragX = Float.NaN
         lastLeftDragY = Float.NaN
         cancelPendingLongPress()
@@ -1704,8 +1737,16 @@ class RemoteSessionActivity : ComponentActivity() {
         }
     }
 
+    private fun clearDirectTapAnchor() {
+        lastDirectClickStreamPoint = null
+        if (::gestureLogic.isInitialized) {
+            gestureLogic.clearLastTap()
+        }
+    }
+
     private fun applyQuickZoom(targetScale: Float) {
         stopEdgeAutoPan()
+        clearDirectTapAnchor()
         surfaceView.animate().cancel()
         rubberBandActive = false
         viewportTransform = RemoteCoordinateMapper.applyQuickZoomPreset(
@@ -1739,6 +1780,7 @@ class RemoteSessionActivity : ComponentActivity() {
     private fun applySurfaceGeometry() {
         if (stageWidthPx <= 0f || stageHeightPx <= 0f) return
         // Re-clamp viewport transform on every layout or stream resolution transition to eliminate drift
+        val prevTransform = viewportTransform
         viewportTransform = RemoteCoordinateMapper.clampTransform(
             scale = viewportTransform.scale,
             panX = viewportTransform.panX,
@@ -1757,7 +1799,11 @@ class RemoteSessionActivity : ComponentActivity() {
         val lp = surfaceView.layoutParams as? FrameLayout.LayoutParams ?: return
         val targetW = base.width.roundToInt().coerceAtLeast(1)
         val targetH = base.height.roundToInt().coerceAtLeast(1)
-        if (lp.width != targetW || lp.height != targetH) {
+        val sizeChanged = lp.width != targetW || lp.height != targetH
+        if (viewportTransform != prevTransform || sizeChanged) {
+            clearDirectTapAnchor()
+        }
+        if (sizeChanged) {
             lp.width = targetW
             lp.height = targetH
             lp.gravity = Gravity.CENTER
@@ -2021,19 +2067,21 @@ class RemoteSessionActivity : ComponentActivity() {
                         stopEdgeAutoPan()
                     }
                     spec = spec.copy(touchMode = mode)
+                    clearDirectTapAnchor()
                     gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onSingleFingerDragModeChanged(mode: RemoteSessionConfig.SingleFingerDragMode) {
                     markUserActivity()
                     spec = spec.copy(singleFingerDragMode = mode)
+                    clearDirectTapAnchor()
                     gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onDoubleTapDragModeChanged(mode: RemoteSessionConfig.DoubleTapDragMode) {
                     markUserActivity()
                     spec = spec.copy(doubleTapDragMode = mode)
-                    gestureLogic.clearLastTap()
+                    clearDirectTapAnchor()
                     gesturePrefs.saveFromSpec(spec)
                 }
 
@@ -2059,6 +2107,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
                 override fun onVirtualMouseToggled(enabled: Boolean) {
                     markUserActivity()
+                    clearDirectTapAnchor()
                     if (!enabled) {
                         virtualMouseView.resetInteractionState()
                     }
@@ -2384,6 +2433,7 @@ class RemoteSessionActivity : ComponentActivity() {
                             if (width > 0 && height > 0) {
                                 if (width != streamWidth || height != streamHeight) {
                                     stopEdgeAutoPan()
+                                    clearDirectTapAnchor()
                                 }
                                 streamWidth = width
                                 streamHeight = height

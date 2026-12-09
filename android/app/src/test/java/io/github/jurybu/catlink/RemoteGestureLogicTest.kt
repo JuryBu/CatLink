@@ -28,7 +28,7 @@ class RemoteGestureLogicTest {
         val click1 = up1.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
         assertFalse(click1.isSecondTapOfDoubleTap)
 
-        // Tap 2 within 320ms and <= 44dp, released without moving -> standard double-click second click
+        // Tap 2 within 320ms and <= 44dp, released without moving -> standard double-click snapped to Tap 1 anchor
         val down2 = logic.onSingleDown(515f, 410f, nowMs = 1220L, insideNavDeadZone = false, config = defaultConfig)
         assertFalse("Second tap within window must defer long-press timer", down2.any { it is RemoteGestureLogic.GestureAction.ScheduleLongPress })
         assertTrue(logic.isPendingDoubleTapDrag())
@@ -36,14 +36,154 @@ class RemoteGestureLogicTest {
         val up2 = logic.onSingleUpOrCancel(515f, 410f, nowMs = 1270L, isCancel = false, config = defaultConfig)
         val click2 = up2.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
         assertTrue(click2.isSecondTapOfDoubleTap)
+        assertEquals(2, click2.tapCount)
+        assertEquals(click1.x, click2.x, 0.001f)
+        assertEquals(click1.y, click2.y, 0.001f)
 
-        // Tap 3 immediately after Tap 2 -> must NOT chain into double-tap drag (window was consumed)
+        // Tap 3 immediately after Tap 2 -> must NOT chain into double-tap drag (only Tap 2 triggers drag)
         val down3 = logic.onSingleDown(516f, 411f, nowMs = 1350L, insideNavDeadZone = false, config = defaultConfig)
         assertFalse(logic.isPendingDoubleTapDrag())
         assertTrue(down3.any { it is RemoteGestureLogic.GestureAction.ScheduleLongPress })
         val move3 = logic.onSingleMove(580f, 411f, defaultConfig)
         assertTrue(move3.any { it is RemoteGestureLogic.GestureAction.PanScreen })
         assertFalse(move3.any { it is RemoteGestureLogic.GestureAction.StartLeftHoldDrag })
+    }
+
+    @Test
+    fun directDoubleAndTripleTapSnapToFirstTapAnchorSurviveMicroSlipAndResetAfterThirdTap() {
+        val logic = RemoteGestureLogic(
+            touchSlopPx = 24f,
+            doubleTapSlopPx = 132f,
+            doubleClickSnapSlopPx = 72f,
+            doubleTapDragSlopPx = 42f,
+        )
+
+        // Tap 1 on desktop icon -> establishes anchor at (612, 488)
+        logic.onSingleDown(610f, 486f, nowMs = 1_000L, insideNavDeadZone = false, config = defaultConfig)
+        val up1 = logic.onSingleUpOrCancel(612f, 488f, nowMs = 1_045L, isCancel = false, config = defaultConfig)
+        val c1 = up1.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertEquals(612f, c1.x, 0.001f)
+        assertEquals(488f, c1.y, 0.001f)
+        assertEquals(1, c1.tapCount)
+
+        // Tap 2 lands 22px away (well outside Windows SM_CXDOUBLECLK=4px, inside 72px snap radius)
+        // and micro-slips 30px (> touchSlop 24px, <= dragSlop 42px)
+        logic.onSingleDown(630f, 500f, nowMs = 1_210L, insideNavDeadZone = false, config = defaultConfig)
+        assertTrue(logic.isPendingDoubleTapDrag())
+        val microSlip = logic.onSingleMove(654f, 518f, defaultConfig)
+        assertTrue("Small finger roll on 2nd tap must NOT hijack into drag", microSlip.isEmpty())
+        assertFalse(logic.isLeftHoldDragActive())
+
+        val up2 = logic.onSingleUpOrCancel(654f, 518f, nowMs = 1_260L, isCancel = false, config = defaultConfig)
+        val c2 = up2.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertTrue(c2.isSecondTapOfDoubleTap)
+        assertEquals(2, c2.tapCount)
+        assertEquals("2nd tap must snap strictly to 1st tap X for Windows 4px tolerance", 612f, c2.x, 0.001f)
+        assertEquals("2nd tap must snap strictly to 1st tap Y for Windows 4px tolerance", 488f, c2.y, 0.001f)
+
+        // Tap 3 within snap window snaps strictly to same anchor (enables Windows triple-click select-paragraph)
+        logic.onSingleDown(625f, 495f, nowMs = 1_410L, insideNavDeadZone = false, config = defaultConfig)
+        assertFalse("3rd tap must never enter pendingDoubleTapDrag", logic.isPendingDoubleTapDrag())
+        val up3 = logic.onSingleUpOrCancel(628f, 497f, nowMs = 1_455L, isCancel = false, config = defaultConfig)
+        val c3 = up3.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertFalse(c3.isSecondTapOfDoubleTap)
+        assertEquals(3, c3.tapCount)
+        assertEquals(612f, c3.x, 0.001f)
+        assertEquals(488f, c3.y, 0.001f)
+
+        // Tap 4 immediately after Tap 3 MUST start a fresh chain at its real coordinates (no infinite anchor lock)
+        logic.onSingleDown(640f, 512f, nowMs = 1_560L, insideNavDeadZone = false, config = defaultConfig)
+        assertFalse(logic.isPendingDoubleTapDrag())
+        val up4 = logic.onSingleUpOrCancel(642f, 514f, nowMs = 1_605L, isCancel = false, config = defaultConfig)
+        val c4 = up4.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertFalse(c4.isSecondTapOfDoubleTap)
+        assertEquals(1, c4.tapCount)
+        assertEquals(642f, c4.x, 0.001f)
+        assertEquals(514f, c4.y, 0.001f)
+    }
+
+    @Test
+    fun adjacentButtonBeyondSnapRadiusIsNotPulledBackAndRelaxedCadenceWithMicroSlipStillSnaps() {
+        val logic = RemoteGestureLogic(
+            touchSlopPx = 24f,
+            doubleTapSlopPx = 132f,
+            doubleClickSnapSlopPx = 72f,
+            doubleTapDragSlopPx = 42f,
+        )
+
+        // 1. Clicking adjacent button B 96px away (> 72px snap radius, < 132px drag slop) within 460ms
+        // must NOT snap back to button A
+        logic.onSingleDown(300f, 200f, nowMs = 1_000L, insideNavDeadZone = false, config = defaultConfig)
+        logic.onSingleUpOrCancel(300f, 200f, nowMs = 1_040L, isCancel = false, config = defaultConfig)
+        logic.onSingleDown(396f, 200f, nowMs = 1_200L, insideNavDeadZone = false, config = defaultConfig)
+        val adjUp = logic.onSingleUpOrCancel(396f, 200f, nowMs = 1_245L, isCancel = false, config = defaultConfig)
+        val adjClick = adjUp.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertFalse(adjClick.isSecondTapOfDoubleTap)
+        assertEquals(1, adjClick.tapCount)
+        assertEquals(396f, adjClick.x, 0.001f)
+        assertEquals(200f, adjClick.y, 0.001f)
+
+        // 2. Default config with relaxed 350ms cadence (> 320ms drag window, <= 460ms snap window):
+        // does NOT enter pendingDoubleTapDrag, resists 30px micro-slip without triggering PanScreen, and snaps on up
+        logic.onSingleDown(396f, 200f, nowMs = 1_595L, insideNavDeadZone = false, config = defaultConfig)
+        assertFalse("350ms gap exceeds 320ms drag window", logic.isPendingDoubleTapDrag())
+        val relaxedSlip = logic.onSingleMove(420f, 218f, defaultConfig)
+        assertTrue("Relaxed 2nd tap micro-slip must not prematurely trigger PanScreen", relaxedSlip.isEmpty())
+        val relaxedUp = logic.onSingleUpOrCancel(420f, 218f, nowMs = 1_640L, isCancel = false, config = defaultConfig)
+        val relaxedClick = relaxedUp.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertTrue(relaxedClick.isSecondTapOfDoubleTap)
+        assertEquals(2, relaxedClick.tapCount)
+        assertEquals(396f, relaxedClick.x, 0.001f)
+        assertEquals(200f, relaxedClick.y, 0.001f)
+
+        // 3. DoubleTapDragMode.OFF independently supports snapped double-click within 320ms
+        val offConfig = defaultConfig.copy(doubleTapDragMode = RemoteSessionConfig.DoubleTapDragMode.OFF)
+        logic.clearLastTap()
+        logic.onSingleDown(500f, 300f, nowMs = 2_000L, insideNavDeadZone = false, config = offConfig)
+        logic.onSingleUpOrCancel(500f, 300f, nowMs = 2_040L, isCancel = false, config = offConfig)
+        logic.onSingleDown(518f, 314f, nowMs = 2_200L, insideNavDeadZone = false, config = offConfig)
+        assertFalse(logic.isPendingDoubleTapDrag())
+        val offUp = logic.onSingleUpOrCancel(518f, 314f, nowMs = 2_250L, isCancel = false, config = offConfig)
+        val offClick = offUp.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertTrue(offClick.isSecondTapOfDoubleTap)
+        assertEquals(2, offClick.tapCount)
+        assertEquals(500f, offClick.x, 0.001f)
+        assertEquals(300f, offClick.y, 0.001f)
+
+        // 4. Holding past 460ms before lifting emits a fresh single click at real coordinates
+        logic.onSingleDown(515f, 312f, nowMs = 2_450L, insideNavDeadZone = false, config = offConfig)
+        val lateUp = logic.onSingleUpOrCancel(515f, 312f, nowMs = 2_860L, isCancel = false, config = offConfig)
+        val fresh = lateUp.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertFalse(fresh.isSecondTapOfDoubleTap)
+        assertEquals(1, fresh.tapCount)
+        assertEquals(515f, fresh.x, 0.001f)
+        assertEquals(312f, fresh.y, 0.001f)
+
+        // 5. clearLastTap() prevents snapping to stale anchor (e.g. after zoom/pan/layout/virtual mouse)
+        logic.clearLastTap()
+        logic.onSingleDown(522f, 318f, nowMs = 2_950L, insideNavDeadZone = false, config = defaultConfig)
+        val afterClear = logic.onSingleUpOrCancel(522f, 318f, nowMs = 2_990L, isCancel = false, config = defaultConfig)
+        val unSnapped = afterClear.filterIsInstance<RemoteGestureLogic.GestureAction.SendLeftClick>().single()
+        assertFalse(unSnapped.isSecondTapOfDoubleTap)
+        assertEquals(1, unSnapped.tapCount)
+        assertEquals(522f, unSnapped.x, 0.001f)
+        assertEquals(318f, unSnapped.y, 0.001f)
+
+        // 6. SingleFingerDragMode.LEFT_DRAG preserves both 1st-tap drag and 2nd-tap drag
+        val leftDragCfg = defaultConfig.copy(
+            singleFingerDragMode = RemoteSessionConfig.SingleFingerDragMode.LEFT_DRAG,
+            doubleTapDragMode = RemoteSessionConfig.DoubleTapDragMode.OFF,
+        )
+        logic.clearLastTap()
+        logic.onSingleDown(700f, 400f, nowMs = 4_000L, insideNavDeadZone = false, config = leftDragCfg)
+        logic.onSingleUpOrCancel(700f, 400f, nowMs = 4_040L, isCancel = false, config = leftDragCfg)
+        logic.onSingleDown(710f, 405f, nowMs = 4_200L, insideNavDeadZone = false, config = leftDragCfg)
+        val drag2 = logic.onSingleMove(770f, 405f, leftDragCfg)
+        assertEquals(
+            RemoteGestureLogic.DragTrigger.SINGLE_LEFT_DRAG,
+            drag2.filterIsInstance<RemoteGestureLogic.GestureAction.StartLeftHoldDrag>().single().trigger,
+        )
+        logic.onSingleUpOrCancel(770f, 405f, nowMs = 4_400L, isCancel = false, config = leftDragCfg)
     }
 
     @Test

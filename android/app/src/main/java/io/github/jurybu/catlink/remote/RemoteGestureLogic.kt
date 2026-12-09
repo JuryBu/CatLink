@@ -7,13 +7,17 @@ import kotlin.math.hypot
  *
  * Cleanly separates gesture recognition from Android Views so every threshold and transition
  * (single-finger screen pan / cursor move / direct left drag, double-tap-then-hold left drag
- * within <= 320ms & <= 44dp, standard double-click preservation, long-press drag toggle, and
- * multi-touch interruption safety) is deterministically unit-tested.
+ * within <= 320ms & <= 44dp with micro-slip guard, Windows SM_CXDOUBLECLK-safe multi-tap anchor
+ * snapping within <= 460ms, long-press drag toggle, and multi-touch interruption safety) is
+ * deterministically unit-tested.
  */
 class RemoteGestureLogic(
     private val touchSlopPx: Float,
     private val doubleTapSlopPx: Float,
     private val doubleTapWindowMs: Long = DOUBLE_TAP_WINDOW_MS,
+    private val doubleClickSnapWindowMs: Long = DOUBLE_CLICK_SNAP_WINDOW_MS,
+    private val doubleClickSnapSlopPx: Float = minOf(doubleTapSlopPx, maxOf(touchSlopPx * 3f, 72f)),
+    private val doubleTapDragSlopPx: Float = maxOf(touchSlopPx * 1.5f, touchSlopPx + 12f),
 ) {
     data class GestureConfig(
         val viewOnly: Boolean = false,
@@ -42,7 +46,12 @@ class RemoteGestureLogic(
         object EndPanScreen : GestureAction()
         data class MoveCursorAbsolute(val x: Float, val y: Float) : GestureAction()
         data class MoveCursorRelative(val dx: Float, val dy: Float) : GestureAction()
-        data class SendLeftClick(val x: Float, val y: Float, val isSecondTapOfDoubleTap: Boolean) : GestureAction()
+        data class SendLeftClick(
+            val x: Float,
+            val y: Float,
+            val isSecondTapOfDoubleTap: Boolean,
+            val tapCount: Int = if (isSecondTapOfDoubleTap) 2 else 1,
+        ) : GestureAction()
     }
 
     data class TwoFingerTapPoint(val x: Float, val y: Float)
@@ -69,6 +78,7 @@ class RemoteGestureLogic(
     private var moved = false
     private var startedInNavDeadZone = false
     private var pendingDoubleTapDrag = false
+    private var pendingMultiTapSnap = false
     private var activeDrag = ActiveDrag.NONE
 
     private var downX = 0f
@@ -79,6 +89,7 @@ class RemoteGestureLogic(
     private var lastSingleTapUpTimeMs = 0L
     private var lastSingleTapX = 0f
     private var lastSingleTapY = 0f
+    private var tapChainCount = 0
 
     fun isLeftHoldDragActive(): Boolean =
         activeDrag == ActiveDrag.DOUBLE_TAP_HOLD_DRAG ||
@@ -93,6 +104,7 @@ class RemoteGestureLogic(
 
     fun clearLastTap() {
         lastSingleTapUpTimeMs = 0L
+        tapChainCount = 0
     }
 
     /**
@@ -104,7 +116,7 @@ class RemoteGestureLogic(
 
     fun resetAll() {
         resetPerGestureState()
-        lastSingleTapUpTimeMs = 0L
+        clearLastTap()
     }
 
     fun onSingleDown(
@@ -136,11 +148,27 @@ class RemoteGestureLogic(
         }
 
         val elapsed = nowMs - lastSingleTapUpTimeMs
-        val withinDoubleTapWindow = lastSingleTapUpTimeMs > 0L &&
-            elapsed in 0L..doubleTapWindowMs &&
-            hypot(x - lastSingleTapX, y - lastSingleTapY) <= doubleTapSlopPx
+        val distToAnchor = if (lastSingleTapUpTimeMs > 0L && tapChainCount > 0) {
+            hypot(x - lastSingleTapX, y - lastSingleTapY)
+        } else {
+            Float.MAX_VALUE
+        }
 
-        if (withinDoubleTapWindow &&
+        // Tighter spatial snap radius prevents fast clicks on adjacent buttons/icons from getting pulled back.
+        val withinSnapWindow = tapChainCount in 1 until MAX_MULTI_TAP_CHAIN &&
+            elapsed in 0L..doubleClickSnapWindowMs &&
+            distToAnchor <= doubleClickSnapSlopPx
+        if (withinSnapWindow) {
+            pendingMultiTapSnap = true
+        }
+
+        // Only the 2nd tap (tapChainCount == 1) within the double-tap-drag window may enter
+        // DOUBLE_TAP_HOLD_DRAG; 3rd tap still snaps coordinates for triple-click without drag chaining.
+        val withinDoubleTapDragWindow = tapChainCount == 1 &&
+            elapsed in 0L..doubleTapWindowMs &&
+            distToAnchor <= doubleTapSlopPx
+
+        if (withinDoubleTapDragWindow &&
             config.doubleTapDragMode == RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG
         ) {
             // Defer long-press timer while waiting to see whether the 2nd tap drags or releases
@@ -162,7 +190,8 @@ class RemoteGestureLogic(
             return emptyList()
         }
         activeDrag = ActiveDrag.LONG_PRESS_DRAG
-        lastSingleTapUpTimeMs = 0L
+        pendingMultiTapSnap = false
+        clearLastTap()
         return listOf(GestureAction.StartLeftHoldDrag(downX, downY, DragTrigger.LONG_PRESS))
     }
 
@@ -209,25 +238,33 @@ class RemoteGestureLogic(
             )
         }
 
-        if (distFromDown <= touchSlopPx) {
+        // Guard quick double-tap releases against finger roll/micro-slip stealing the 2nd click into drag/pan
+        val effectiveSlopPx = if (pendingDoubleTapDrag || (pendingMultiTapSnap && tapChainCount == 1)) {
+            maxOf(touchSlopPx, doubleTapDragSlopPx)
+        } else {
+            touchSlopPx
+        }
+        if (distFromDown <= effectiveSlopPx) {
             return emptyList()
         }
 
-        // Crossed touchSlop for the first time in this gesture
+        // Crossed movement slop for the first time in this gesture
         val actions = ArrayList<GestureAction>(3)
         moved = true
         actions.add(GestureAction.CancelLongPress)
 
         if (pendingDoubleTapDrag) {
             pendingDoubleTapDrag = false
-            lastSingleTapUpTimeMs = 0L
+            pendingMultiTapSnap = false
+            clearLastTap()
             activeDrag = ActiveDrag.DOUBLE_TAP_HOLD_DRAG
             actions.add(GestureAction.StartLeftHoldDrag(downX, downY, DragTrigger.DOUBLE_TAP_HOLD))
             actions.add(GestureAction.MoveLeftHoldDrag(x, y, dx, dy))
             return actions
         }
 
-        lastSingleTapUpTimeMs = 0L
+        pendingMultiTapSnap = false
+        clearLastTap()
         when (config.singleFingerDragMode) {
             RemoteSessionConfig.SingleFingerDragMode.PAN_SCREEN -> {
                 activeDrag = ActiveDrag.PAN_SCREEN
@@ -265,7 +302,8 @@ class RemoteGestureLogic(
         }
         isMultiTouch = true
         pendingDoubleTapDrag = false
-        lastSingleTapUpTimeMs = 0L
+        pendingMultiTapSnap = false
+        clearLastTap()
         return actions
     }
 
@@ -380,22 +418,51 @@ class RemoteGestureLogic(
         }
 
         if (!moved && !isCancel && !config.viewOnly && !startedInNavDeadZone) {
-            val wasSecondTap = pendingDoubleTapDrag
-            actions.add(GestureAction.SendLeftClick(x, y, isSecondTapOfDoubleTap = wasSecondTap))
-            if (wasSecondTap) {
-                // Consume double-tap window so a 3rd tap starts fresh instead of chaining
-                lastSingleTapUpTimeMs = 0L
+            val elapsedAtUp = nowMs - lastSingleTapUpTimeMs
+            val snapToAnchor = pendingMultiTapSnap &&
+                lastSingleTapUpTimeMs > 0L &&
+                tapChainCount in 1 until MAX_MULTI_TAP_CHAIN &&
+                elapsedAtUp in 0L..doubleClickSnapWindowMs
+            if (snapToAnchor) {
+                val nextTapCount = tapChainCount + 1
+                val isSecondTap = nextTapCount == 2
+                // Snap multi-tap coordinates strictly to the 1st tap's anchor so Windows SM_CXDOUBLECLK (4px)
+                // reliably synthesizes WM_LBUTTONDBLCLK (open icons / select word) and triple-click.
+                actions.add(
+                    GestureAction.SendLeftClick(
+                        x = lastSingleTapX,
+                        y = lastSingleTapY,
+                        isSecondTapOfDoubleTap = isSecondTap,
+                        tapCount = nextTapCount,
+                    )
+                )
+                if (nextTapCount >= MAX_MULTI_TAP_CHAIN) {
+                    // Cap multi-tap chain at triple-click so a 4th tap starts fresh at its real coordinates.
+                    clearLastTap()
+                } else {
+                    lastSingleTapUpTimeMs = nowMs
+                    tapChainCount = nextTapCount
+                }
             } else {
+                actions.add(
+                    GestureAction.SendLeftClick(
+                        x = x,
+                        y = y,
+                        isSecondTapOfDoubleTap = false,
+                        tapCount = 1,
+                    )
+                )
                 lastSingleTapUpTimeMs = nowMs
                 lastSingleTapX = x
                 lastSingleTapY = y
+                tapChainCount = 1
             }
             resetPerGestureState()
             return actions
         }
 
         if (isCancel) {
-            lastSingleTapUpTimeMs = 0L
+            clearLastTap()
         }
         resetPerGestureState()
         return actions
@@ -409,12 +476,17 @@ class RemoteGestureLogic(
         moved = false
         startedInNavDeadZone = false
         pendingDoubleTapDrag = false
+        pendingMultiTapSnap = false
         activeDrag = ActiveDrag.NONE
     }
 
     companion object {
         const val DOUBLE_TAP_WINDOW_MS = 320L
+        const val DOUBLE_CLICK_SNAP_WINDOW_MS = 460L
         const val DOUBLE_TAP_SLOP_DP = 44f
+        const val DOUBLE_CLICK_SNAP_SLOP_DP = 24f
+        const val DOUBLE_TAP_DRAG_SLOP_MIN_DP = 14f
+        const val MAX_MULTI_TAP_CHAIN = 3
         const val LONG_PRESS_TIMEOUT_MS = 380L
     }
 }
