@@ -16,6 +16,8 @@ import {
   formatRemotePrivacyModeLabel,
   formatRemotePrivacyWarning,
   isCriticalPrivacyAlert,
+  isKnownPrivacyWarningCode,
+  resolveRemotePrivacyStateWarning,
   normalizeRemoteDeviceCard,
   normalizeRemotePrepareResponse,
   normalizeRemotePrivacyMode,
@@ -597,4 +599,68 @@ test("CatLinkGatewayClient.toggleRemotePrivacy handles unsupported, 404 error co
       assert.equal(res.error, "curtain window init failed");
     }
   );
+});
+
+test("resolveRemotePrivacyStateWarning suppresses benign lifecycle reasons and translates genuine alerts", () => {
+  const benignReasons = [
+    "session_stopped",
+    "session_pruned",
+    "idle_reclaimed",
+    "warmup_reclaimed",
+    "disabled",
+    "manual_disable",
+    "manual_enable",
+    "session_prepare",
+    "session_prepare_none",
+    "enabled_virtual_exclusive",
+    "enabled_curtain",
+    "physical_display_dark",
+  ];
+  for (const reason of benignReasons) {
+    assert.equal(
+      resolveRemotePrivacyStateWarning({
+        privacy_lost: false,
+        privacy_warning: null,
+        warning: null,
+        reason,
+      }),
+      null,
+      `Benign reason "${reason}" must never trigger a privacy downgrade banner`
+    );
+    assert.equal(isKnownPrivacyWarningCode(reason), false);
+  }
+
+  // Genuine alert codes in reason still surface friendly Chinese warnings
+  const physicalLit = resolveRemotePrivacyStateWarning({
+    privacy_lost: true,
+    reason: "physical_display_active",
+  });
+  assert.ok(physicalLit && physicalLit.includes("物理屏已意外复亮"));
+
+  const hotkey = resolveRemotePrivacyStateWarning({
+    privacy_lost: false,
+    reason: "escaped_by_hotkey",
+  });
+  assert.ok(hotkey && hotkey.includes("逃生热键"));
+
+  const reconnect = resolveRemotePrivacyStateWarning({
+    privacy_lost: false,
+    reason: "reconnect_required",
+  });
+  assert.ok(reconnect && reconnect.includes("重新进入桌面"));
+
+  // privacy_lost=true with empty reason falls back to default alert
+  const lostFallback = resolveRemotePrivacyStateWarning({
+    privacy_lost: true,
+    reason: null,
+  });
+  assert.ok(lostFallback && lostFallback.includes("物理屏已意外复亮"));
+
+  // Explicit warning always wins over benign reason
+  const explicitWarn = resolveRemotePrivacyStateWarning({
+    privacy_lost: false,
+    privacy_warning: "curtain_failed",
+    reason: "session_prepare",
+  });
+  assert.ok(explicitWarn && explicitWarn.includes("未能创建纯黑幕布"));
 });

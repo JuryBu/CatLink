@@ -144,7 +144,15 @@ const PRIVACY_WARNING_CODE_MAP: Record<string, string> = {
   curtain_failed: "目标电脑未能创建纯黑幕布窗口，当前屏幕仍可见",
   sudovda_required: "目标电脑尚未安装虚拟显示器驱动（SudoVDA），无法启用硬件真熄屏",
   privacy_lost: "目标电脑隐私黑屏已失效，实体屏幕可能已恢复显示",
+  privacy_config_failed: "目标电脑写入虚拟屏隐私配置失败，请重试或改用纯黑幕布",
+  privacy_apply_failed: "目标电脑启用隐私黑屏失败，请重试或改用纯黑幕布",
+  reconnect_required: "硬件真熄屏配置已更新，请断开并重新进入桌面生效",
 };
+
+export function isKnownPrivacyWarningCode(raw?: string | null): boolean {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return Boolean(clean && clean in PRIVACY_WARNING_CODE_MAP);
+}
 
 export function formatRemotePrivacyWarning(
   raw?: string | null,
@@ -160,6 +168,35 @@ export function formatRemotePrivacyWarning(
   }
   if (privacyLost) {
     return PRIVACY_WARNING_CODE_MAP.physical_display_active;
+  }
+  return null;
+}
+
+/**
+ * Resolves a human-readable warning from a realtime `remote_privacy_state` event.
+ * Benign lifecycle reasons (e.g. `session_stopped`, `disabled`, `idle_reclaimed`,
+ * `enabled_virtual_exclusive`, `physical_display_dark`) MUST NOT trigger a downgrade/alert banner.
+ */
+export function resolveRemotePrivacyStateWarning(payload: {
+  warning?: string | null;
+  privacy_warning?: string | null;
+  reason?: string | null;
+  privacy_lost?: boolean;
+}): string | null {
+  const explicitWarning =
+    (typeof payload.warning === "string" && payload.warning.trim()) ||
+    (typeof payload.privacy_warning === "string" && payload.privacy_warning.trim()) ||
+    null;
+  const lost = Boolean(payload.privacy_lost);
+  if (explicitWarning) {
+    return formatRemotePrivacyWarning(explicitWarning, lost);
+  }
+  const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
+  if (lost) {
+    return formatRemotePrivacyWarning(reason || null, true);
+  }
+  if (reason && isKnownPrivacyWarningCode(reason)) {
+    return formatRemotePrivacyWarning(reason, false);
   }
   return null;
 }

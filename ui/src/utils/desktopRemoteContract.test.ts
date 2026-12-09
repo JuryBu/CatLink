@@ -627,10 +627,9 @@ test("Stage 2 zero-GPU remote terminal lazy chunking, lifecycle guards, version 
   const gradleVcMatch = gradleKts.match(/versionCode\s*=\s*(\d+)/);
   assert.ok(gradleVcMatch, "build.gradle.kts must declare versionCode");
   const gradleVersionCode = Number(gradleVcMatch[1]);
-  assert.equal(
-    otaCompat.min_android_version_code,
-    gradleVersionCode,
-    "Stage 3 adds Android native probe & wireless ADB so min_android_version_code must match build.gradle.kts versionCode"
+  assert.ok(
+    otaCompat.min_android_version_code >= 27 && otaCompat.min_android_version_code <= gradleVersionCode,
+    `min_android_version_code (${otaCompat.min_android_version_code}) must stay >= 27 (native probe/ADB/multi-tap floor) and <= build.gradle.kts versionCode (${gradleVersionCode})`
   );
 
   // 5. Strict 0 WAKE_LOCK across Android main source & manifest

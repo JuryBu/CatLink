@@ -28,7 +28,16 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import type {
   BoardMemberInfo,
   BundleRef,
@@ -922,29 +931,77 @@ export function ChatView({
     [isTransferEntity, messages, ownerPeerId]
   );
 
-  // ResizeObserver for clean single-line placeholder without truncation on narrow viewports
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? 0;
-      setIsCompactComposer(w < 260);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [entity?.entity_id]);
-
-  // Auto-grow textarea smoothly (respects scaled font height)
-  useEffect(() => {
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
+    // Skip measurement while container is hidden (e.g. switched away to Devices/Settings tab)
+    // so scrollHeight=0 never collapses a multi-line draft back to 36px.
+    if (el.clientWidth === 0 && el.offsetWidth === 0) return;
     el.style.height = "auto";
     if (!draft) {
       el.style.height = `${Math.max(36, el.scrollHeight)}px`;
       return;
     }
     el.style.height = `${Math.min(120, Math.max(36, el.scrollHeight))}px`;
-  }, [draft, activeEntityId]);
+  }, [draft]);
+
+  const syncTextareaHeightRef = useRef(syncTextareaHeight);
+  syncTextareaHeightRef.current = syncTextareaHeight;
+
+  // ResizeObserver for clean single-line placeholder & re-measuring multi-line drafts when returning
+  // from hidden tabs (Devices / Remote / Settings) or viewport width changes.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastObservedWidth = el.clientWidth;
+    let rafId: number | null = null;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0;
+      if (w > 0) {
+        setIsCompactComposer(w < 260);
+        if (Math.abs(w - lastObservedWidth) >= 1) {
+          lastObservedWidth = w;
+          if (rafId !== null) window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            syncTextareaHeightRef.current();
+          });
+        }
+      } else {
+        lastObservedWidth = 0;
+      }
+    });
+    ro.observe(el);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [entity?.entity_id]);
+
+  // Auto-grow textarea smoothly (respects scaled font height & multi-line draft on remount/tab return)
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+    const rafId = window.requestAnimationFrame(() => {
+      syncTextareaHeightRef.current();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [syncTextareaHeight, activeEntityId, isCompactComposer]);
+
+  // Re-sync height when returning to the WebView from native Android RemoteSessionActivity or background
+  useEffect(() => {
+    const handleReturnVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      window.requestAnimationFrame(() => {
+        syncTextareaHeightRef.current();
+      });
+    };
+    document.addEventListener("visibilitychange", handleReturnVisible);
+    window.addEventListener("focus", handleReturnVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", handleReturnVisible);
+      window.removeEventListener("focus", handleReturnVisible);
+    };
+  }, []);
 
   // Dismiss popovers on outside pointer down or Esc
   useEffect(() => {
@@ -4220,6 +4277,9 @@ export function ChatView({
                 ref={textareaRef}
                 rows={1}
                 value={draft}
+                onFocus={() => {
+                  syncTextareaHeight();
+                }}
                 onCompositionStart={() => {
                   isComposingRef.current = true;
                 }}

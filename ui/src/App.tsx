@@ -89,6 +89,7 @@ import {
   REMOTE_WARMUP_POLL_INTERVAL_MS,
   findEffectiveRemoteDevice,
   formatRemotePrivacyWarning,
+  resolveRemotePrivacyStateWarning,
   isRemoteWarmupReady,
   isRemoteWarmupSkipped,
   loadRemotePrefs,
@@ -2748,12 +2749,7 @@ export function App() {
         const devId = typeof p.device_id === "string" ? p.device_id.trim() : "";
         const nextActive = Boolean(p.privacy_active);
         const nextMode = normalizeRemotePrivacyMode(p.privacy_mode);
-        const rawWarnInput =
-          (typeof p.warning === "string" && p.warning.trim()) ||
-          (typeof p.privacy_warning === "string" && p.privacy_warning.trim()) ||
-          (typeof p.reason === "string" && p.reason.trim()) ||
-          null;
-        const formattedWarn = formatRemotePrivacyWarning(rawWarnInput, Boolean(p.privacy_lost)) || "";
+        const formattedWarn = resolveRemotePrivacyStateWarning(p) || "";
         if (devId) {
           const matchedKeys = new Set<string>([devId]);
           const lowDevId = devId.toLowerCase();
