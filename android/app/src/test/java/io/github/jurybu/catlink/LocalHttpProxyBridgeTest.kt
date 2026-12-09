@@ -757,5 +757,106 @@ class LocalHttpProxyBridgeTest {
             shutdownOkHttpClient(okClient)
         }
     }
+
+    @Test
+    fun staleKeepAlivePooledConnectionRetriesPostCleanlyOnFreshSocket() {
+        val fake5g = FakeProxy5gTransport(initialConnected = false)
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val acceptCount = AtomicInteger(0)
+        val serverThread = Thread {
+            try {
+                // Socket 1: answer initial GET with Connection: keep-alive, then silently close (simulating Node 5s idle FIN)
+                server.accept().use { s1 ->
+                    acceptCount.incrementAndGet()
+                    s1.soTimeout = 3000
+                    val reader = s1.getInputStream()
+                    val buf = ByteArray(2048)
+                    reader.read(buf)
+                    val resp1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}"
+                    s1.getOutputStream().write(resp1.toByteArray(Charsets.ISO_8859_1))
+                    s1.getOutputStream().flush()
+                    Thread.sleep(60L)
+                    // Close s1 while OkHttp still holds it idle in ConnectionPool
+                }
+                // Socket 2: accept the automatic fresh-socket retry for the POST and return 200 OK
+                server.accept().use { s2 ->
+                    acceptCount.incrementAndGet()
+                    s2.soTimeout = 3000
+                    val buf = ByteArray(4096)
+                    s2.getInputStream().read(buf)
+                    val resp2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"sent\":\"fresh\"}"
+                    s2.getOutputStream().write(resp2.toByteArray(Charsets.ISO_8859_1))
+                    s2.getOutputStream().flush()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        val lanEndpoint = RelayEndpoint(
+            url = "http://127.0.0.1:${server.localPort}",
+            label = "home-lan",
+            mode = "lan_http",
+        )
+        val okClient = buildTestOkHttpClient()
+        val bridge = LocalHttpProxyBridge(
+            endpointProvider = { lanEndpoint },
+            tokenProvider = { "test-tok" },
+            clientProvider = { okClient },
+            rpcTransportProvider = { fake5g },
+        )
+        val port = bridge.start()
+        try {
+            // 1. Prime OkHttp's Keep-Alive pool with a GET
+            val getResp = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "GET /api/v1/status HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1:$port\r\n" +
+                            "Authorization: Bearer test-tok\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.ISO_8859_1)
+                )
+                out.flush()
+                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+            assertTrue("initial GET must succeed, got: $getResp", getResp.contains("200 OK"))
+
+            // Wait for server thread to close Socket 1 (leaving it half-closed in OkHttp's pool)
+            Thread.sleep(140L)
+
+            // 2. Fire POST /api/v1/messages: must detect stale pooled socket EOF and seamlessly succeed on Socket 2
+            val payload = """{"text":"hello after idle"}"""
+            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
+            val postResp = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "POST /api/v1/messages HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1:$port\r\n" +
+                            "Authorization: Bearer test-tok\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${payloadBytes.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.ISO_8859_1)
+                )
+                out.write(payloadBytes)
+                out.flush()
+                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+            assertTrue("POST must recover transparently on fresh socket, got: $postResp", postResp.contains("200 OK") && postResp.contains("\"fresh\""))
+            assertEquals("server must have seen both the stale socket and the fresh retry socket", 2, acceptCount.get())
+            assertEquals("must not fall back to 5G when fresh LAN retry succeeded", 0, fake5g.dispatchRpcCalls.get())
+        } finally {
+            bridge.stop()
+            try { server.close() } catch (_: Exception) {}
+            serverThread.join(2000L)
+            shutdownOkHttpClient(okClient)
+        }
+    }
 }
 

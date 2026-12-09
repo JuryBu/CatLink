@@ -1,5 +1,8 @@
 package io.github.jurybu.catlink
 
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.EventListener
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -20,6 +23,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -81,6 +86,9 @@ object PinnedTlsClientFactory {
             .readTimeout(300, TimeUnit.SECONDS)
             .writeTimeout(300, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
+            // Keep idle pooled connections strictly shorter than Node.js's default 5s keepAliveTimeout
+            // so the client gracefully retires idle sockets before the server sends a half-close FIN.
+            .connectionPool(ConnectionPool(5, 2500, TimeUnit.MILLISECONDS))
             .retryOnConnectionFailure(true)
 
         val expectedPin = ConnectionConfig.normalizeSha256(endpoint.certSha256)
@@ -570,68 +578,108 @@ class LocalHttpProxyBridge(
                     hasRpc5gTransport &&
                     (!isLanConnectedProvider() || contentLength <= MAX_LAN_STAGE_FAILOVER_BYTES)
 
+                // Read replayable request body once upfront so a stale pooled Keep-Alive FIN can safely
+                // retry on a fresh socket while still blocking blind replays after fresh-socket writes.
+                var streamingBody: RequestBody? = null
                 when (method) {
-                    "GET", "HEAD" -> {
-                        reqBuilder.method(method, null)
-                    }
+                    "GET", "HEAD" -> Unit
                     "DELETE" -> {
-                        if (contentLength == 0L) {
-                            reqBuilder.method(method, null)
-                        } else if (contentLength <= MAX_JSON_RPC_BODY_BYTES) {
-                            val bytes = readExact(input, contentLength.toInt())
-                            smallBodyBytes = bytes
-                            reqBuilder.method(
-                                method,
-                                TrackingRequestBody(bytes.toRequestBody(contentType), upstreamWriteStarted),
-                            )
-                        } else {
-                            reqBuilder.method(
-                                method,
-                                TrackingRequestBody(
-                                    StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType),
-                                    upstreamWriteStarted,
-                                ),
-                            )
+                        if (contentLength in 1L..MAX_JSON_RPC_BODY_BYTES) {
+                            smallBodyBytes = readExact(input, contentLength.toInt())
+                        } else if (contentLength > MAX_JSON_RPC_BODY_BYTES) {
+                            streamingBody = StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType)
                         }
                     }
                     else -> {
                         if (contentLength == 0L) {
-                            reqBuilder.method(
-                                method,
-                                TrackingRequestBody(ByteArray(0).toRequestBody(contentType), upstreamWriteStarted),
-                            )
+                            smallBodyBytes = ByteArray(0)
                         } else if (shouldStageUploadForFailover) {
                             // Stream to app cacheDir temp file (64 KiB buffer, zero OOM) so LAN connect
                             // failure can seamlessly failover to 5G CBIN-V1 chunked upload even if 5G connects mid-flight.
-                            val stageFile = stageStreamToTempFile(BoundedInputStream(input, contentLength), contentLength)
-                            stagedUploadFile = stageFile
-                            reqBuilder.method(
-                                method,
-                                TrackingRequestBody(FileStreamingRequestBody(stageFile, contentLength, contentType), upstreamWriteStarted),
-                            )
+                            stagedUploadFile = stageStreamToTempFile(BoundedInputStream(input, contentLength), contentLength)
                         } else if (isUploadRoute || contentLength > MAX_JSON_RPC_BODY_BYTES) {
                             // Direct 64 KiB streaming pipe from socket to OkHttp with zero ByteArray copy.
-                            reqBuilder.method(
-                                method,
-                                TrackingRequestBody(
-                                    StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType),
-                                    upstreamWriteStarted,
-                                ),
-                            )
+                            streamingBody = StreamingInputRequestBody(BoundedInputStream(input, contentLength), contentLength, contentType)
                         } else {
                             // Small JSON body (<= 2 MiB): keep in memory so LAN connect failure can failover to 5G RPC.
-                            val bytes = readExact(input, contentLength.toInt())
-                            smallBodyBytes = bytes
-                            reqBuilder.method(
-                                method,
-                                TrackingRequestBody(bytes.toRequestBody(contentType), upstreamWriteStarted),
-                            )
+                            smallBodyBytes = readExact(input, contentLength.toInt())
+                        }
+                    }
+                }
+
+                fun buildUpstreamRequest(): Request {
+                    val b = reqBuilder.build().newBuilder()
+                    when (method) {
+                        "GET", "HEAD" -> b.method(method, null)
+                        "DELETE" -> {
+                            val sb = smallBodyBytes
+                            val st = streamingBody
+                            when {
+                                contentLength == 0L -> b.method(method, null)
+                                sb != null -> b.method(method, TrackingRequestBody(sb.toRequestBody(contentType), upstreamWriteStarted))
+                                st != null -> b.method(method, TrackingRequestBody(st, upstreamWriteStarted))
+                                else -> b.method(method, null)
+                            }
+                        }
+                        else -> {
+                            val stage = stagedUploadFile
+                            val sb = smallBodyBytes
+                            val st = streamingBody
+                            when {
+                                stage != null -> b.method(
+                                    method,
+                                    TrackingRequestBody(FileStreamingRequestBody(stage, contentLength, contentType), upstreamWriteStarted),
+                                )
+                                st != null -> b.method(method, TrackingRequestBody(st, upstreamWriteStarted))
+                                sb != null -> b.method(method, TrackingRequestBody(sb.toRequestBody(contentType), upstreamWriteStarted))
+                                else -> b.method(method, TrackingRequestBody(ByteArray(0).toRequestBody(contentType), upstreamWriteStarted))
+                            }
+                        }
+                    }
+                    return b.build()
+                }
+
+                fun executeWithStalePoolRecovery(): Response {
+                    val baseClient = clientProvider(endpoint)
+                    val canRetryStalePool = streamingBody == null
+                    var attempt = 0
+                    while (true) {
+                        attempt += 1
+                        upstreamWriteStarted.set(false)
+                        val usedFreshConnection = AtomicBoolean(false)
+                        val callClient = baseClient.newBuilder()
+                            .eventListener(object : EventListener() {
+                                override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                                    usedFreshConnection.set(true)
+                                }
+                            })
+                            .build()
+                        try {
+                            return callClient.newCall(buildUpstreamRequest()).execute()
+                        } catch (e: IOException) {
+                            // If a pooled Keep-Alive socket was silently closed by the server (e.g. Node 5s
+                            // keepAliveTimeout FIN) before receiving this request, OkHttp never ran connectStart.
+                            // Safely evict the stale socket and retry once on a brand-new connection.
+                            val isStalePoolReuse = !usedFreshConnection.get()
+                            if (attempt == 1 && canRetryStalePool && isStalePoolReuse) {
+                                CatLinkDiagLogger.log(
+                                    "INFO",
+                                    "Proxy",
+                                    "Stale pooled LAN connection hit ${e.javaClass.simpleName} for $method $pathOnly; retrying once on fresh socket"
+                                )
+                                try {
+                                    baseClient.connectionPool.evictAll()
+                                } catch (_: Exception) {
+                                }
+                                continue
+                            }
+                            throw e
                         }
                     }
                 }
 
                 val upstreamResp = try {
-                    clientProvider(endpoint).newCall(reqBuilder.build()).execute()
+                    executeWithStalePoolRecovery()
                 } catch (e: Exception) {
                     // Upstream execution failed before any response headers arrived.
                     // Never misclassify an upstream EOF/reset as a local client disconnect, and never
