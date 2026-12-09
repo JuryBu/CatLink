@@ -21,6 +21,7 @@ import java.util.ArrayDeque
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -42,6 +43,29 @@ object WirelessAdbDiscovery {
     private const val MIN_SCAN_TIMEOUT_MS = 300L
     private const val MAX_SCAN_TIMEOUT_MS = 4_000L
     private const val MAX_PENDING_LEGACY_RESOLVES = 12
+
+    /**
+     * Long-lived daemon executor for Android 14/15+ NsdManager.ServiceInfoCallback.
+     * Android's ConnectivityThread asynchronously posts onServiceInfoCallbackUnregistered()
+     * AFTER unregisterServiceInfoCallback() returns; shutting down a per-scan executor caused
+     * uncaught RejectedExecutionException on ConnectivityThread. Keeping a single never-shutdown
+     * daemon executor wrapped in a non-throwing Executor completely eliminates that crash.
+     */
+    private val sharedNsdExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "catlink-adb-nsd").apply { isDaemon = true }
+    }
+
+    private val safeNsdCallbackExecutor = Executor { runnable ->
+        try {
+            sharedNsdExecutorService.execute {
+                try {
+                    runnable.run()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
 
     data class AdbDiscoverySnapshot(
         val connectPorts: List<Int>,
@@ -192,13 +216,6 @@ object WirelessAdbDiscovery {
             val activeDiscoveryListeners = CopyOnWriteArrayList<NsdManager.DiscoveryListener>()
             val api34UnregisterActions = ArrayList<() -> Unit>()
             val api34LifecycleLock = Any()
-            val callbackExecutor = if (nsdManager != null) {
-                Executors.newSingleThreadExecutor { runnable ->
-                    Thread(runnable, "catlink-adb-nsd").apply { isDaemon = true }
-                }
-            } else {
-                null
-            }
             val legacyResolveQueue = ArrayDeque<Pair<NsdServiceInfo, Boolean>>()
             val legacyResolveLock = Any()
             var legacyResolveInFlight = false
@@ -247,14 +264,18 @@ object WirelessAdbDiscovery {
 
             fun resolveDiscoveredService(mgr: NsdManager, serviceInfo: NsdServiceInfo, isPair: Boolean) {
                 if (scanFinished.get()) return
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && callbackExecutor != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val registered = synchronized(api34LifecycleLock) {
                         if (scanFinished.get()) return
                         tryRegisterApi34ServiceInfoCallback(
                             nsdManager = mgr,
                             serviceInfo = serviceInfo,
-                            executor = callbackExecutor,
-                            onResolved = { hosts, port -> recordResolvedPort(isPair, hosts, port) },
+                            executor = safeNsdCallbackExecutor,
+                            onResolved = { hosts, port ->
+                                if (!scanFinished.get()) {
+                                    recordResolvedPort(isPair, hosts, port)
+                                }
+                            },
                         )?.also { api34UnregisterActions.add(it) }
                     }
                     if (registered != null) {
@@ -339,10 +360,6 @@ object WirelessAdbDiscovery {
                 }
                 synchronized(legacyResolveLock) {
                     legacyResolveQueue.clear()
-                }
-                try {
-                    callbackExecutor?.shutdownNow()
-                } catch (_: Throwable) {
                 }
             }
 
