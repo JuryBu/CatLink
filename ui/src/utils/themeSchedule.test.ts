@@ -6,6 +6,7 @@ import {
   formatLocalClock,
   mergeMessageStateUpdate,
   resolveThemeBySchedule,
+  sanitizeStageLatencyMs,
   summarizeMessageStage,
 } from "./themeSchedule.ts";
 import type { CleanMessageView, StateTrackEntry } from "../api/types.ts";
@@ -223,4 +224,149 @@ test("formatBytes formats readable units", () => {
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(18432), "18.0 KB");
   assert.equal(formatBytes(2 * 1024 * 1024), "2.00 MB");
+});
+
+test("summarizeMessageStage normalizes historical backfilled messages and filters bogus latency", () => {
+  const createdMs = Date.parse("2026-12-06T04:13:00+08:00");
+  const backfillSyncMs = Date.parse("2026-12-09T21:40:00+08:00"); // +89h27m later
+  const nowMs = Date.parse("2026-12-10T21:00:00+08:00");
+
+  const makeBackfill = (states: StateTrackEntry[], extra?: Partial<CleanMessageView>): CleanMessageView => ({
+    msg_id: "msg_in_bf_8d8d1249445446852feb673eff06",
+    target_entity: "conv:development:antigravity:demo",
+    from_peer: "P_owner",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: createdMs,
+    op: "message",
+    recipients: ["P_dev"],
+    body: "历史消息测试",
+    meta: { backfilled: true },
+    sender_display: { title: "主人", host: "catlink", machine_id: "development" },
+    states,
+    ...extra,
+  });
+
+  // 1. Backfilled empty states WITH subsequent agent reply -> 已回复 (green, no bogus latency)
+  const bfReplied = summarizeMessageStage(makeBackfill([]), { hasSubsequentReply: true, nowMs });
+  assert.equal(bfReplied.stage, 5);
+  assert.equal(bfReplied.label, "已回复");
+  assert.equal(bfReplied.tone, "success");
+  assert.equal(bfReplied.latencyMs, null);
+  assert.equal(bfReplied.isLiveTicking, false);
+
+  // 2. Backfilled empty states WITHOUT subsequent reply -> 历史已送达 (muted, never stuck on 发送中)
+  const bfUnreplied = summarizeMessageStage(makeBackfill([]), { hasSubsequentReply: false, nowMs });
+  assert.equal(bfUnreplied.stage, 5);
+  assert.equal(bfUnreplied.label, "历史已送达");
+  assert.equal(bfUnreplied.tone, "muted");
+  assert.equal(bfUnreplied.latencyMs, null);
+  assert.equal(bfUnreplied.isLiveTicking, false);
+
+  // 3. Backfilled message with late secondary-machine stage 2 report (+89h27m) -> 历史已送达 with null latency
+  const lateStage2: StateTrackEntry = {
+    msg_id: "msg_in_bf_8d8d1249445446852feb673eff06",
+    target_entity: "conv:development:antigravity:demo",
+    from_peer: "P_owner",
+    reporter_peer: "P_training_catlink_bridge",
+    stage: 2,
+    stage_name: "TARGET_DELIVERED",
+    ack_seq: 1,
+    result: null,
+    note: null,
+    meta: {},
+    updated_at_ms: backfillSyncMs,
+  };
+  const bfLateStage2 = summarizeMessageStage(makeBackfill([lateStage2]), {
+    hasSubsequentReply: false,
+    nowMs,
+  });
+  assert.equal(bfLateStage2.stage, 5);
+  assert.equal(bfLateStage2.label, "历史已送达");
+  assert.equal(bfLateStage2.tone, "muted");
+  assert.equal(bfLateStage2.latencyMs, null);
+
+  // 4. Fresh live message sent 5 seconds ago with empty states stays 发送中
+  const freshMsg: CleanMessageView = {
+    ...makeBackfill([], { msg_id: "msg_live_fresh_1", created_at_ms: nowMs - 5000, meta: {} }),
+  };
+  const freshSum = summarizeMessageStage(freshMsg, { hasSubsequentReply: false, nowMs });
+  assert.equal(freshSum.stage, 1);
+  assert.equal(freshSum.label, "发送中");
+  assert.equal(freshSum.tone, "muted");
+
+  // 5. Explicit stage 5 failed is NEVER masked even if a later reply exists
+  const failedState: StateTrackEntry = {
+    ...lateStage2,
+    msg_id: "msg_live_fail_1",
+    stage: 5,
+    stage_name: "PROCESSED",
+    result: "failed",
+    note: "投递失败",
+    updated_at_ms: nowMs - 4000,
+  };
+  const failSum = summarizeMessageStage(
+    makeBackfill([failedState], { msg_id: "msg_live_fail_1", created_at_ms: nowMs - 6000, meta: {} }),
+    { hasSubsequentReply: true, nowMs }
+  );
+  assert.equal(failSum.stage, 5);
+  assert.equal(failSum.label, "处理失败");
+  assert.equal(failSum.tone, "danger");
+  assert.equal(failSum.latencyMs, 2000);
+
+  // 6. Mid-turn fresh processing message (<2m old) is NOT falsely marked 已回复 by an unrelated reply,
+  //    while direct reply or >2m stale processing message resolves cleanly to 已回复
+  const stuckProc: StateTrackEntry = {
+    ...failedState,
+    result: "processing",
+    note: "处理中",
+    updated_at_ms: nowMs - 15_000,
+  };
+  const midTurnFresh = summarizeMessageStage(
+    makeBackfill([stuckProc], { msg_id: "msg_live_proc_1", created_at_ms: nowMs - 20_000, meta: {} }),
+    { hasSubsequentReply: true, hasDirectReply: false, nowMs }
+  );
+  assert.equal(midTurnFresh.stage, 5);
+  assert.equal(midTurnFresh.label, "处理中");
+  assert.equal(midTurnFresh.tone, "working");
+  assert.equal(midTurnFresh.isLiveTicking, true);
+
+  const directRepliedProc = summarizeMessageStage(
+    makeBackfill([stuckProc], { msg_id: "msg_live_proc_1", created_at_ms: nowMs - 20_000, meta: {} }),
+    { hasSubsequentReply: true, hasDirectReply: true, nowMs }
+  );
+  assert.equal(directRepliedProc.stage, 5);
+  assert.equal(directRepliedProc.label, "已回复");
+  assert.equal(directRepliedProc.tone, "success");
+  assert.equal(directRepliedProc.isLiveTicking, false);
+
+  // 7. Aged (>12h) stage 4 & stage 5 processing archive cleanly to 历史已送达 (never spin forever)
+  const agedProc = summarizeMessageStage(
+    makeBackfill(
+      [{ ...stuckProc, updated_at_ms: createdMs + 5000 }],
+      { msg_id: "msg_old_proc", created_at_ms: createdMs, meta: {} }
+    ),
+    { hasSubsequentReply: false, nowMs }
+  );
+  assert.equal(agedProc.stage, 5);
+  assert.equal(agedProc.label, "历史已送达");
+  assert.equal(agedProc.tone, "muted");
+  assert.equal(agedProc.isLiveTicking, false);
+
+  // 8. Board posts with empty states stay stably 已发布 (never flip from 发送中 to 历史已送达 at 12h)
+  const freshBoard = summarizeMessageStage(
+    makeBackfill([], { msg_id: "board_post_1", created_at_ms: nowMs - 5000, meta: {} }),
+    { isBoard: true, nowMs }
+  );
+  assert.equal(freshBoard.stage, 5);
+  assert.equal(freshBoard.label, "已发布");
+  assert.equal(freshBoard.tone, "muted");
+
+  // 9. sanitizeStageLatencyMs rejects >30m for stages 1..3, >6h for stages 4..5, and all backfill stages
+  assert.equal(sanitizeStageLatencyMs(2, createdMs, createdMs + 4500), 4500);
+  assert.equal(sanitizeStageLatencyMs(2, createdMs, createdMs + 31 * 60 * 1000), null);
+  assert.equal(sanitizeStageLatencyMs(2, createdMs, createdMs + 500, { isBackfill: true }), null);
+  assert.equal(sanitizeStageLatencyMs(5, createdMs, createdMs + 500, { isBackfill: true }), null);
+  assert.equal(sanitizeStageLatencyMs(5, createdMs, createdMs + 45 * 60 * 1000), 45 * 60 * 1000);
+  assert.equal(sanitizeStageLatencyMs(5, createdMs, createdMs + 7 * 60 * 60 * 1000), null);
 });

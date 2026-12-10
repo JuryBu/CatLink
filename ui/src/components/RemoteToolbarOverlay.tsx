@@ -195,11 +195,11 @@ function getCapsuleSurfaceStyle(theme: ToolbarTheme): {
 } {
   if (theme === "light") {
     return {
-      capsuleBg: "rgba(248, 251, 255, 0.90)",
-      capsuleBorder: "1px solid rgba(47, 155, 244, 0.34)",
+      capsuleBg: "linear-gradient(180deg, rgba(252, 254, 255, 0.96) 0%, rgba(242, 248, 255, 0.94) 100%)",
+      capsuleBorder: "1px solid rgba(47, 155, 244, 0.36)",
       capsuleShadow:
-        "0 6px 20px rgba(15, 32, 60, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.92)",
-      pillBarBg: "rgba(248, 251, 255, 0.88)",
+        "0 6px 20px rgba(15, 32, 60, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.95)",
+      pillBarBg: "rgba(248, 251, 255, 0.94)",
       pillBarBorder: "1px solid rgba(47, 155, 244, 0.48)",
       dividerColor: "rgba(15, 23, 42, 0.12)",
       btnHoverBg: "rgba(47, 155, 244, 0.12)",
@@ -207,22 +207,22 @@ function getCapsuleSurfaceStyle(theme: ToolbarTheme): {
   }
   if (theme === "warm-dark") {
     return {
-      capsuleBg: "rgba(28, 29, 34, 0.88)",
-      capsuleBorder: "1px solid rgba(235, 176, 94, 0.34)",
+      capsuleBg: "linear-gradient(180deg, rgba(36, 37, 44, 0.95) 0%, rgba(24, 25, 30, 0.94) 100%)",
+      capsuleBorder: "1px solid rgba(235, 176, 94, 0.36)",
       capsuleShadow:
-        "0 8px 22px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 238, 210, 0.14)",
-      pillBarBg: "rgba(32, 31, 36, 0.86)",
+        "0 8px 22px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 238, 210, 0.16)",
+      pillBarBg: "rgba(32, 31, 36, 0.92)",
       pillBarBorder: "1px solid rgba(235, 176, 94, 0.45)",
       dividerColor: "rgba(255, 245, 230, 0.14)",
       btnHoverBg: "rgba(235, 176, 94, 0.16)",
     };
   }
   return {
-    capsuleBg: "rgba(16, 25, 44, 0.88)",
-    capsuleBorder: "1px solid rgba(90, 200, 250, 0.36)",
+    capsuleBg: "linear-gradient(180deg, rgba(22, 33, 58, 0.95) 0%, rgba(13, 21, 38, 0.94) 100%)",
+    capsuleBorder: "1px solid rgba(90, 200, 250, 0.38)",
     capsuleShadow:
-      "0 8px 24px rgba(4, 10, 24, 0.50), inset 0 1px 0 rgba(160, 224, 255, 0.16)",
-    pillBarBg: "rgba(18, 28, 50, 0.86)",
+      "0 8px 24px rgba(4, 10, 24, 0.50), inset 0 1px 0 rgba(160, 224, 255, 0.18)",
+    pillBarBg: "rgba(18, 28, 50, 0.92)",
     pillBarBorder: "1px solid rgba(90, 200, 250, 0.48)",
     dividerColor: "rgba(186, 226, 255, 0.15)",
     btnHoverBg: "rgba(90, 200, 250, 0.16)",
@@ -890,13 +890,6 @@ export function RemoteToolbarOverlay() {
       onMouseLeave={handleRootMouseLeave}
       onMouseDown={preventFocusSteal}
     >
-      <style>{`
-        @keyframes catlinkRemotePulse {
-          0%, 100% { opacity: 1; transform: scale(1); }
-          50% { opacity: 0.55; transform: scale(0.86); }
-        }
-      `}</style>
-
       {!expanded ? (
         <div
           role="button"
@@ -929,8 +922,6 @@ export function RemoteToolbarOverlay() {
               height: "10px",
               background: surface.pillBarBg,
               border: surface.pillBarBorder,
-              backdropFilter: "blur(16px) saturate(1.55)",
-              WebkitBackdropFilter: "blur(16px) saturate(1.55)",
               boxShadow: "0 3px 12px rgba(6, 14, 34, 0.36)",
             }}
           >
@@ -940,7 +931,6 @@ export function RemoteToolbarOverlay() {
                 width: "4px",
                 height: "4px",
                 ...collapsedPulseStyle,
-                animation: "catlinkRemotePulse 2.4s ease-in-out infinite",
               }}
             />
             <span
@@ -972,8 +962,6 @@ export function RemoteToolbarOverlay() {
             background: surface.capsuleBg,
             border: surface.capsuleBorder,
             boxShadow: surface.capsuleShadow,
-            backdropFilter: "blur(20px) saturate(1.55)",
-            WebkitBackdropFilter: "blur(20px) saturate(1.55)",
           }}
         >
           {/* Wide left drag region: grip + status dot + device name + transport badge */}
@@ -1007,7 +995,7 @@ export function RemoteToolbarOverlay() {
               <GripVertical className="w-3.5 h-3.5 pointer-events-none" />
             </span>
 
-            {/* Live pulse dot + target device name */}
+            {/* Live status dot + target device name */}
             <div className="flex items-center gap-1.5 min-w-0 max-w-[116px] pr-0.5 pointer-events-none">
               <span
                 className="rounded-full shrink-0"
@@ -1016,7 +1004,6 @@ export function RemoteToolbarOverlay() {
                   height: "7px",
                   background: "var(--ok)",
                   boxShadow: "0 0 8px var(--ok)",
-                  animation: "catlinkRemotePulse 2.4s ease-in-out infinite",
                 }}
               />
               <span

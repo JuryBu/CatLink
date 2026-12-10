@@ -361,17 +361,88 @@ body,
 
 .anim-bubble {
   animation: catlinkBubbleIn var(--motion-mid) var(--spring-ease) both;
-  will-change: transform, opacity;
 }
 
 .anim-slide-in {
   animation: catlinkSlideInRight var(--motion-mid) var(--spring-ease) both;
-  will-change: transform, opacity;
 }
 
 .anim-pop {
   animation: catlinkPopIn var(--motion-fast) var(--spring-ease) both;
-  will-change: transform, opacity;
+}
+
+/* Pause infinite decorative animations when hidden/blurred or while desktop remote is streaming
+   so idle/background WebView2 drops near 0% GPU/renderer usage on high-refresh displays
+   without freezing one-shot entrance animations or active file-preview spinners. */
+:root[data-window-hidden="true"] .animate-pulse,
+:root[data-window-hidden="true"] .animate-bounce,
+:root[data-window-hidden="true"] .animate-ping,
+:root[data-window-hidden="true"] .animate-spin,
+:root[data-window-blurred="true"] .animate-pulse,
+:root[data-window-blurred="true"] .animate-bounce,
+:root[data-window-blurred="true"] .animate-ping,
+:root[data-remote-active="true"] .animate-pulse,
+:root[data-remote-active="true"] .animate-bounce,
+:root[data-remote-active="true"] .animate-ping {
+  animation-play-state: paused !important;
+}
+
+/* Yield iGPU backdrop-filter bandwidth during active desktop remote streaming while maintaining legibility */
+:root[data-remote-active="true"] .glass-bubble-in {
+  background: rgba(var(--bubble-in-rgb), max(var(--bubble-alpha), 0.90));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-remote-active="true"] .glass-bubble-out {
+  background: rgba(var(--bubble-out-rgb), max(var(--bubble-alpha), 0.90));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-remote-active="true"] .catlink-sender-chip {
+  background: rgba(var(--surface-rgb), 0.90);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-remote-active="true"] .glass-chrome,
+:root[data-remote-active="true"] .glass-sidebar,
+:root[data-remote-active="true"] .glass-panel {
+  backdrop-filter: blur(min(var(--glass-blur), 8px));
+  -webkit-backdrop-filter: blur(min(var(--glass-blur), 8px));
+}
+
+:root[data-remote-active="true"] .glass-header-pill,
+:root[data-remote-active="true"] .glass-nav-pill {
+  background: rgba(var(--surface-rgb), max(var(--chrome-alpha), 0.92));
+  backdrop-filter: blur(clamp(10px, var(--glass-blur), 12px));
+  -webkit-backdrop-filter: blur(clamp(10px, var(--glass-blur), 12px));
+}
+
+/* Offline KaTeX math formula styling across light / warm-dark / midnight-blue themes */
+.catlink-math-block .katex-display {
+  margin: 0.15em 0;
+}
+
+.catlink-math-block .katex,
+.catlink-math-inline .katex {
+  color: inherit;
+  font-size: 1.03em;
+}
+
+.catlink-math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+  vertical-align: baseline;
+  padding: 0.08em 0;
+  scrollbar-width: none;
+}
+
+.catlink-math-inline::-webkit-scrollbar {
+  display: none;
 }
 
 .spring-btn {

@@ -775,6 +775,14 @@ pub fn build_moonlight_stream_args(
     args.push("--display-mode".to_string());
     args.push(display_mode_flag.to_string());
 
+    // In windowed mode on Windows, DWM already provides desktop-wide triple-buffered composition.
+    // Disabling Moonlight's own VSync and frame pacing prevents double-VSync Present queue stalls
+    // that make sibling desktop windows and WebView2 feel sluggish on high-refresh hybrid-GPU laptops.
+    if display_mode_flag == "windowed" {
+        args.push("--no-vsync".to_string());
+        args.push("--no-frame-pacing".to_string());
+    }
+
     args.push("--video-decoder".to_string());
     args.push("hardware".to_string());
 
@@ -2755,6 +2763,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--fps", "120"]));
         assert!(args.windows(2).any(|w| w == ["--bitrate", "35000"]));
         assert!(args.windows(2).any(|w| w == ["--display-mode", "borderless"]));
+        assert!(!args.iter().any(|a| a == "--no-vsync"));
+        assert!(!args.iter().any(|a| a == "--no-frame-pacing"));
         assert!(args.windows(2).any(|w| w == ["--video-decoder", "hardware"]));
         assert!(args.windows(2).any(|w| w == ["--video-codec", "HEVC"]));
         assert!(args.iter().any(|a| a == "--absolute-mouse"));
@@ -2789,6 +2799,8 @@ mod tests {
         assert!(!args2.iter().any(|a| a == "--resolution"));
         assert!(args2.windows(2).any(|w| w == ["--video-codec", "H.264"]));
         assert!(args2.windows(2).any(|w| w == ["--display-mode", "windowed"]));
+        assert!(args2.iter().any(|a| a == "--no-vsync"));
+        assert!(args2.iter().any(|a| a == "--no-frame-pacing"));
         assert!(args2.iter().any(|a| a == "--mute-on-focus-loss"));
 
         // Exclusive fullscreen maps to borderless fullscreen for seamless overlay & exit compatibility

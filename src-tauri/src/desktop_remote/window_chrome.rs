@@ -450,7 +450,7 @@ pub fn compute_toolbar_rect(
 }
 
 /// Computes the rounded-corner ellipse diameter for Win10 `CreateRoundRectRgn` (20px at 100% DPI).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub fn compute_win10_round_diameter(scale_factor: f64) -> i32 {
     let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
         scale_factor.clamp(0.5, 4.0)
@@ -458,6 +458,55 @@ pub fn compute_win10_round_diameter(scale_factor: f64) -> i32 {
         1.0
     };
     ((20.0 * scale).round() as i32).clamp(12, 48)
+}
+
+/// Returns `true` when the cursor is near the outer perimeter of `win_rect` (within ~22 logical px
+/// of any edge or corner). Showing the 8 transparent WS_EX_LAYERED resize handles only on border
+/// proximity keeps 0 layered overlays over Moonlight's D3D11 surface during normal remote desktop
+/// use so Windows DWM MPO / Direct Flip stays intact.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_cursor_near_resize_border(
+    cx: i32,
+    cy: i32,
+    win_rect: ScreenRect,
+    scale: f64,
+) -> bool {
+    if !win_rect.is_valid() {
+        return false;
+    }
+    let s = if scale.is_finite() && scale > 0.25 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let margin = (22.0 * s).round().clamp(14.0, 72.0) as i32;
+    if !win_rect.contains_point_with_margin(cx, cy, margin) {
+        return false;
+    }
+    if win_rect.width() <= margin.saturating_mul(2)
+        || win_rect.height() <= margin.saturating_mul(2)
+    {
+        return true;
+    }
+    let inner_left = win_rect.left.saturating_add(margin);
+    let inner_right = win_rect.right.saturating_sub(margin);
+    let inner_top = win_rect.top.saturating_add(margin);
+    let inner_bottom = win_rect.bottom.saturating_sub(margin);
+    !(cx > inner_left && cx < inner_right && cy > inner_top && cy < inner_bottom)
+}
+
+/// Selects tracking-loop poll interval: responsive (60ms) while discovering or interacting with
+/// the remote window, and relaxed (200ms) while minimized or unfocused.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn select_tracking_interval_ms(
+    active_window_ready: bool,
+    is_foreground_or_interactive: bool,
+) -> u64 {
+    if !active_window_ready || is_foreground_or_interactive {
+        60
+    } else {
+        200
+    }
 }
 
 /// Deterministically hides and destroys the floating `remote-toolbar` WebView window if it exists.
@@ -516,8 +565,6 @@ struct ChromeInner {
     resize_handles: Option<super::resize_handles::ResizeHandlesController>,
     #[cfg(windows)]
     win11_dwm_supported: Option<bool>,
-    #[cfg(windows)]
-    last_rgn_size: Option<(i32, i32, i32)>,
 }
 
 /// Thread-safe manager controlling the borderless Moonlight window chrome and the floating toolbar overlay.
@@ -592,7 +639,6 @@ impl RemoteChromeManager {
                 guard.last_resize_instant = None;
                 guard.resize_handles = None;
                 guard.win11_dwm_supported = None;
-                guard.last_rgn_size = None;
             }
         }
 
@@ -646,7 +692,6 @@ impl RemoteChromeManager {
                 guard.last_drag_instant = None;
                 guard.resizing = false;
                 guard.last_resize_instant = None;
-                guard.last_rgn_size = None;
                 guard.resize_handles.take()
             };
             #[cfg(not(windows))]
@@ -697,7 +742,6 @@ impl RemoteChromeManager {
                 guard.last_drag_instant = None;
                 guard.resizing = false;
                 guard.last_resize_instant = None;
-                guard.last_rgn_size = None;
                 guard.resize_handles.take()
             };
             #[cfg(not(windows))]
@@ -1046,16 +1090,7 @@ impl RemoteChromeManager {
             win32::set_window_bounds(hwnd, target_rect, false);
             let want_rounded = !next_maximized;
             let scale = win32::get_window_scale_factor(hwnd);
-            let diameter = compute_win10_round_diameter(scale);
-            let win11 = win32::apply_corner_style(
-                hwnd,
-                &theme_mode,
-                want_rounded,
-                target_rect.width(),
-                target_rect.height(),
-                scale,
-                win11_hint,
-            );
+            let win11 = win32::apply_corner_style(hwnd, &theme_mode, want_rounded, win11_hint);
 
             if tb_hwnd != 0 && win32::is_window_valid(tb_hwnd) {
                 let tb_rect = compute_toolbar_rect(target_rect, expanded, scale);
@@ -1073,15 +1108,12 @@ impl RemoteChromeManager {
                 guard.restore_rect = next_restore;
                 guard.was_maximized_before_fullscreen = false;
                 guard.win11_dwm_supported = Some(win11);
-                guard.last_rgn_size = if !win11 && want_rounded {
-                    Some((target_rect.width(), target_rect.height(), diameter))
-                } else {
-                    None
-                };
                 (guard.toolbar_state.clone(), guard.resize_handles.clone())
             };
             if let Some(ctrl) = resize_ctrl {
-                if next_maximized {
+                let cursor_near_border = win32::get_cursor_point()
+                    .is_some_and(|(cx, cy)| is_cursor_near_resize_border(cx, cy, target_rect, scale));
+                if next_maximized || !cursor_near_border {
                     ctrl.hide();
                 } else {
                     ctrl.sync_visible(hwnd, tb_hwnd, target_rect, scale);
@@ -1182,16 +1214,7 @@ impl RemoteChromeManager {
             win32::set_window_bounds(hwnd, target_rect, next_fs);
             let want_rounded = !next_fs && !next_max;
             let scale = win32::get_window_scale_factor(hwnd);
-            let diameter = compute_win10_round_diameter(scale);
-            let win11 = win32::apply_corner_style(
-                hwnd,
-                &theme_mode,
-                want_rounded,
-                target_rect.width(),
-                target_rect.height(),
-                scale,
-                win11_hint,
-            );
+            let win11 = win32::apply_corner_style(hwnd, &theme_mode, want_rounded, win11_hint);
 
             if tb_hwnd != 0 && win32::is_window_valid(tb_hwnd) {
                 let tb_rect = compute_toolbar_rect(target_rect, expanded, scale);
@@ -1209,15 +1232,12 @@ impl RemoteChromeManager {
                 guard.restore_rect = next_restore;
                 guard.was_maximized_before_fullscreen = next_was_max_before_fs;
                 guard.win11_dwm_supported = Some(win11);
-                guard.last_rgn_size = if !win11 && want_rounded {
-                    Some((target_rect.width(), target_rect.height(), diameter))
-                } else {
-                    None
-                };
                 (guard.toolbar_state.clone(), guard.resize_handles.clone())
             };
             if let Some(ctrl) = resize_ctrl {
-                if next_fs || next_max {
+                let cursor_near_border = win32::get_cursor_point()
+                    .is_some_and(|(cx, cy)| is_cursor_near_resize_border(cx, cy, target_rect, scale));
+                if next_fs || next_max || !cursor_near_border {
                     ctrl.hide();
                 } else {
                     ctrl.sync_visible(hwnd, tb_hwnd, target_rect, scale);
@@ -1387,13 +1407,12 @@ impl RemoteChromeManager {
 mod win32 {
     use super::*;
     use std::ffi::c_void;
+    use std::sync::OnceLock;
     use std::time::Duration;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
-    use tokio::time::MissedTickBehavior;
 
     pub type HWND = isize;
     type HICON = isize;
-    type HRGN = isize;
     type HMONITOR = isize;
     type HMODULE = isize;
     type BOOL = i32;
@@ -1452,8 +1471,6 @@ mod win32 {
     const LR_SHARED: u32 = 0x8000;
     const IDI_APPLICATION_RES_ID: usize = 32512;
 
-    const TRACK_INTERVAL_MS: u64 = 50;
-    const RECHECK_WINDOW_TICKS: u32 = 10;
     const DRAG_VISIBILITY_GRACE_MS: u64 = 450;
     const TOOLBAR_READY_FALLBACK_MS: u64 = 350;
 
@@ -1548,7 +1565,6 @@ mod win32 {
         fn MonitorFromWindow(h_wnd: HWND, dw_flags: u32) -> HMONITOR;
         fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
         fn GetSystemMetrics(n_index: i32) -> i32;
-        fn SetWindowRgn(h_wnd: HWND, h_rgn: HRGN, b_redraw: BOOL) -> i32;
         fn GetClassNameW(h_wnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn LoadImageW(
             h_inst: HMODULE,
@@ -1577,12 +1593,6 @@ mod win32 {
         fn SetWindowLongPtrW(h_wnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
         #[link_name = "GetClassLongW"]
         fn GetClassLongPtrW(h_wnd: HWND, n_index: i32) -> isize;
-    }
-
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
-        fn DeleteObject(ho: isize) -> BOOL;
     }
 
     #[link(name = "dwmapi")]
@@ -1704,35 +1714,43 @@ mod win32 {
 
     pub fn get_window_scale_factor(hwnd: HWND) -> f64 {
         type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
-        const USER32_W: [u16; 11] = [
-            b'u' as u16,
-            b's' as u16,
-            b'e' as u16,
-            b'r' as u16,
-            b'3' as u16,
-            b'2' as u16,
-            b'.' as u16,
-            b'd' as u16,
-            b'l' as u16,
-            b'l' as u16,
-            0,
-        ];
-        unsafe {
-            let module = GetModuleHandleW(USER32_W.as_ptr());
-            if module == 0 {
-                return 1.0;
+        static GET_DPI_FOR_WINDOW: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
+        let func_opt = *GET_DPI_FOR_WINDOW.get_or_init(|| {
+            const USER32_W: [u16; 11] = [
+                b'u' as u16,
+                b's' as u16,
+                b'e' as u16,
+                b'r' as u16,
+                b'3' as u16,
+                b'2' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            unsafe {
+                let module = GetModuleHandleW(USER32_W.as_ptr());
+                if module == 0 {
+                    return None;
+                }
+                let proc_addr = GetProcAddress(module, b"GetDpiForWindow\0".as_ptr());
+                if proc_addr.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<*const c_void, GetDpiForWindowFn>(
+                    proc_addr,
+                ))
             }
-            let proc_addr = GetProcAddress(module, b"GetDpiForWindow\0".as_ptr());
-            if proc_addr.is_null() {
-                return 1.0;
-            }
-            let func: GetDpiForWindowFn = std::mem::transmute(proc_addr);
-            let dpi = func(hwnd);
-            if dpi >= 48 {
-                (dpi as f64) / 96.0
-            } else {
-                1.0
-            }
+        });
+        let Some(func) = func_opt else {
+            return 1.0;
+        };
+        let dpi = unsafe { func(hwnd) };
+        if dpi >= 48 {
+            (dpi as f64) / 96.0
+        } else {
+            1.0
         }
     }
 
@@ -1965,54 +1983,22 @@ mod win32 {
         }
     }
 
-    fn apply_win10_round_region(hwnd: HWND, width: i32, height: i32, diameter: i32) {
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-            if rgn != 0 {
-                // On success, the OS owns the HRGN handle and MUST NOT be freed with DeleteObject.
-                if SetWindowRgn(hwnd, rgn, 1) == 0 {
-                    let _ = DeleteObject(rgn);
-                }
-            }
-        }
-    }
-
-    fn clear_window_region(hwnd: HWND) {
-        unsafe {
-            let _ = SetWindowRgn(hwnd, 0, 1);
-        }
-    }
-
-    /// Applies Win11 DWM rounded corners or Win10 region clipping cleanly; returns `true` on Win11.
+    /// Applies zero-overhead native Win11 DWM rounded corners; on Win10 intentionally skips
+    /// GDI `SetWindowRgn` clipping so Moonlight's D3D11 SwapChain keeps hardware MPO / Direct Flip.
     pub fn apply_corner_style(
         hwnd: HWND,
         theme_mode: &str,
         want_rounded: bool,
-        width: i32,
-        height: i32,
-        scale: f64,
         win11_hint: Option<bool>,
     ) -> bool {
-        let is_win11 = match win11_hint {
+        match win11_hint {
             Some(true) => {
                 apply_win11_dwm_chrome(hwnd, theme_mode, want_rounded);
                 true
             }
             Some(false) => false,
             None => apply_win11_dwm_chrome(hwnd, theme_mode, want_rounded),
-        };
-        if !is_win11 {
-            if want_rounded {
-                let diameter = compute_win10_round_diameter(scale);
-                apply_win10_round_region(hwnd, width, height, diameter);
-            } else {
-                clear_window_region(hwnd);
-            }
         }
-        is_win11
     }
 
     struct EnumSearchCtx {
@@ -2204,8 +2190,8 @@ mod win32 {
         child_pid: u32,
         mut stop_rx: watch::Receiver<bool>,
     ) {
-        let mut ticker = tokio::time::interval(Duration::from_millis(TRACK_INTERVAL_MS));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut first_tick = true;
+        let mut next_interval_ms: u64 = select_tracking_interval_ms(false, false);
 
         let mut active_hwnd: HWND = 0;
         let mut toolbar_hwnd: HWND = 0;
@@ -2218,13 +2204,16 @@ mod win32 {
         let mut styled_hwnd: HWND = 0;
         let mut last_applied_rounded: Option<bool> = None;
         let mut last_applied_theme = String::new();
-        let mut tick_count: u32 = 0;
 
         loop {
-            tokio::select! {
-                biased;
-                _ = wait_stop_true(&mut stop_rx) => break,
-                _ = ticker.tick() => {}
+            if first_tick {
+                first_tick = false;
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_stop_true(&mut stop_rx) => break,
+                    _ = tokio::time::sleep(Duration::from_millis(next_interval_ms)) => {}
+                }
             }
 
             if *stop_rx.borrow() {
@@ -2240,9 +2229,9 @@ mod win32 {
                 cur_fs,
                 cur_max,
                 win11_hint,
-                last_rgn_size,
                 is_dragging,
                 recently_dragged,
+                is_resizing,
                 recently_resized,
             ) = {
                 let guard = shared
@@ -2267,20 +2256,35 @@ mod win32 {
                     guard.toolbar_state.fullscreen,
                     guard.toolbar_state.maximized,
                     guard.win11_dwm_supported,
-                    guard.last_rgn_size,
                     guard.dragging,
                     dragged,
+                    guard.resizing,
                     resized,
                 )
             };
 
-            tick_count = tick_count.wrapping_add(1);
+            // 1. Discover the top-level Moonlight window when missing, invalid, hidden/replaced,
+            //    or when another visible top-level window of `child_pid` becomes foreground
+            //    (e.g. Moonlight transitioning from its Qt launcher window to the SDL2 stream window).
+            let fg_probe = unsafe { GetForegroundWindow() };
+            let fg_belongs_to_child = if fg_probe != 0
+                && fg_probe != active_hwnd
+                && fg_probe != toolbar_hwnd
+                && is_window_visible(fg_probe)
+            {
+                let mut fg_pid: u32 = 0;
+                unsafe {
+                    let _ = GetWindowThreadProcessId(fg_probe, &mut fg_pid);
+                }
+                fg_pid == child_pid
+            } else {
+                false
+            };
 
-            // 1. Discover or re-acquire the latest visible top-level Moonlight main window
             let need_discover = active_hwnd == 0
                 || !is_window_valid(active_hwnd)
                 || (!is_window_visible(active_hwnd) && !is_iconic(active_hwnd))
-                || (tick_count % RECHECK_WINDOW_TICKS == 0);
+                || fg_belongs_to_child;
 
             if need_discover {
                 if let Some(found) = find_moonlight_main_window(child_pid) {
@@ -2296,7 +2300,6 @@ mod win32 {
                             break;
                         }
                         guard.moonlight_hwnd = active_hwnd;
-                        guard.last_rgn_size = None;
                     }
                 } else if active_hwnd != 0 && !is_window_valid(active_hwnd) {
                     active_hwnd = 0;
@@ -2315,11 +2318,13 @@ mod win32 {
                     if guard.generation == generation {
                         guard.moonlight_hwnd = 0;
                     }
+                    next_interval_ms = select_tracking_interval_ms(false, false);
                     continue;
                 }
             }
 
             if active_hwnd == 0 || !is_window_valid(active_hwnd) {
+                next_interval_ms = select_tracking_interval_ms(false, false);
                 continue;
             }
 
@@ -2332,6 +2337,7 @@ mod win32 {
                     hide_toolbar(toolbar_hwnd);
                     toolbar_visible = false;
                 }
+                next_interval_ms = select_tracking_interval_ms(true, false);
                 continue;
             }
 
@@ -2396,33 +2402,17 @@ mod win32 {
                 last_applied_rounded = None;
             }
 
-            // 3. Apply Win11 DWM rounded corners + theme border or Win10 CreateRoundRectRgn
-            let cur_diameter = compute_win10_round_diameter(scale);
-            let cur_rgn_key = (win_rect.width(), win_rect.height(), cur_diameter);
+            // 3. Apply native Win11 DWM rounded corners + theme border (skip GDI clipping on Win10 to preserve MPO)
             let need_corner_update = match win11_hint {
                 Some(true) => {
                     last_applied_rounded != Some(want_rounded) || last_applied_theme != theme_mode
                 }
-                Some(false) => {
-                    if want_rounded {
-                        last_rgn_size != Some(cur_rgn_key) || last_applied_rounded != Some(true)
-                    } else {
-                        last_rgn_size.is_some() || last_applied_rounded != Some(false)
-                    }
-                }
+                Some(false) => false,
                 None => true,
             };
 
             if need_corner_update {
-                let win11 = apply_corner_style(
-                    active_hwnd,
-                    &theme_mode,
-                    want_rounded,
-                    cur_rgn_key.0,
-                    cur_rgn_key.1,
-                    scale,
-                    win11_hint,
-                );
+                let win11 = apply_corner_style(active_hwnd, &theme_mode, want_rounded, win11_hint);
                 last_applied_rounded = Some(want_rounded);
                 last_applied_theme = theme_mode.clone();
 
@@ -2433,11 +2423,6 @@ mod win32 {
                     break;
                 }
                 guard.win11_dwm_supported = Some(win11);
-                guard.last_rgn_size = if !win11 && want_rounded {
-                    Some(cur_rgn_key)
-                } else {
-                    None
-                };
             }
 
             // Emit state update if detected maximized/fullscreen geometry changed externally
@@ -2493,39 +2478,17 @@ mod win32 {
                                 guard.moonlight_hwnd,
                                 guard.toolbar_hwnd,
                                 guard.expanded || guard.toolbar_state.pinned,
-                                guard.toolbar_state.theme_mode.clone(),
-                                guard.win11_dwm_supported,
                             )
                         };
                         let Some(rect) = final_rect else {
                             return;
                         };
-                        let (hwnd, tb_hwnd, exp, theme, win11_opt) = snap;
+                        let (hwnd, tb_hwnd, exp) = snap;
                         if hwnd == 0 || !is_window_valid(hwnd) {
                             return;
                         }
-                        let s = get_window_scale_factor(hwnd);
-                        if win11_opt != Some(true) {
-                            let diam = compute_win10_round_diameter(s);
-                            let key = (rect.width(), rect.height(), diam);
-                            let is_win11 = apply_corner_style(
-                                hwnd,
-                                &theme,
-                                true,
-                                key.0,
-                                key.1,
-                                s,
-                                win11_opt,
-                            );
-                            let mut guard = shared_end
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if guard.generation == generation {
-                                guard.win11_dwm_supported = Some(is_win11);
-                                guard.last_rgn_size = if !is_win11 { Some(key) } else { None };
-                            }
-                        }
                         if tb_hwnd != 0 && is_window_valid(tb_hwnd) {
+                            let s = get_window_scale_factor(hwnd);
                             let tb_rect = compute_toolbar_rect(rect, exp, s);
                             position_toolbar_noactivate(tb_hwnd, tb_rect, false);
                         }
@@ -2599,15 +2562,26 @@ mod win32 {
                 if let Some(ctrl) = resize_ctrl.as_ref() {
                     let fg_no_tb = unsafe { GetForegroundWindow() };
                     let fg_is_handle = ctrl.owns_hwnd(fg_no_tb);
+                    let cursor_near_border = get_cursor_point()
+                        .is_some_and(|(cx, cy)| is_cursor_near_resize_border(cx, cy, win_rect, scale));
                     if !is_fs
                         && !is_max
                         && !is_dragging
-                        && (fg_no_tb == active_hwnd || fg_is_handle || recently_resized)
+                        && (is_resizing
+                            || recently_resized
+                            || fg_is_handle
+                            || (fg_no_tb == active_hwnd && cursor_near_border))
                     {
                         ctrl.sync_visible(active_hwnd, 0, win_rect, scale);
                     } else {
                         ctrl.hide();
                     }
+                    next_interval_ms = select_tracking_interval_ms(
+                        true,
+                        fg_no_tb == active_hwnd || fg_is_handle || is_resizing || recently_resized,
+                    );
+                } else {
+                    next_interval_ms = select_tracking_interval_ms(true, false);
                 }
                 continue;
             }
@@ -2622,6 +2596,8 @@ mod win32 {
                 let probe_rect = last_toolbar_rect.unwrap_or(tb_target_rect);
                 probe_rect.contains_point_with_margin(cx, cy, 8)
             });
+            let cursor_near_border = cursor_pt
+                .is_some_and(|(cx, cy)| is_cursor_near_resize_border(cx, cy, win_rect, scale));
             let cursor_hovering_top_strip = cursor_pt.is_some_and(|(cx, cy)| {
                 is_cursor_hovering_unobstructed_top_strip(
                     cx,
@@ -2658,16 +2634,21 @@ mod win32 {
                 let can_show_handles = !is_fs
                     && !is_max
                     && !is_dragging
-                    && (fg == active_hwnd
-                        || fg == toolbar_hwnd
+                    && (is_resizing
+                        || recently_resized
                         || fg_is_resize_handle
-                        || recently_resized);
+                        || ((fg == active_hwnd || fg == toolbar_hwnd) && cursor_near_border));
                 if can_show_handles {
                     ctrl.sync_visible(active_hwnd, toolbar_hwnd, win_rect, scale);
                 } else {
                     ctrl.hide();
                 }
             }
+
+            next_interval_ms = select_tracking_interval_ms(
+                true,
+                should_show || is_dragging || is_resizing || cursor_near_border,
+            );
         }
 
         // Deterministic cleanup if this generation is still active when loop exits
@@ -3083,5 +3064,46 @@ mod tests {
             privacy_warning: Some("   ".to_string()),
         });
         assert_eq!(blank_warn.privacy_warning, None);
+    }
+
+    #[test]
+    fn cursor_near_resize_border_activates_only_around_perimeter() {
+        let win = ScreenRect {
+            left: 200,
+            top: 100,
+            right: 1800,
+            bottom: 1000,
+        };
+        // Center of remote desktop canvas must NOT wake layered resize handles
+        assert!(!is_cursor_near_resize_border(1000, 550, win, 1.0));
+        assert!(!is_cursor_near_resize_border(1000, 550, win, 1.5));
+        // Far outside window must NOT wake handles
+        assert!(!is_cursor_near_resize_border(50, 50, win, 1.0));
+        assert!(!is_cursor_near_resize_border(1900, 550, win, 1.0));
+
+        // Near left, right, top, bottom edges and corners wakes handles (margin = 22px at 1.0, 33px at 1.5)
+        assert!(is_cursor_near_resize_border(205, 500, win, 1.0));
+        assert!(is_cursor_near_resize_border(185, 500, win, 1.0));
+        assert!(is_cursor_near_resize_border(1790, 500, win, 1.0));
+        assert!(is_cursor_near_resize_border(900, 108, win, 1.0));
+        assert!(is_cursor_near_resize_border(900, 995, win, 1.0));
+        assert!(is_cursor_near_resize_border(200, 100, win, 1.5));
+        // At 150% DPI, 28px inside left edge is within 33px margin -> true; 45px inside -> false
+        assert!(is_cursor_near_resize_border(228, 500, win, 1.5));
+        assert!(!is_cursor_near_resize_border(245, 500, win, 1.5));
+
+        // Invalid rect returns false
+        let invalid = ScreenRect {
+            left: 100,
+            top: 100,
+            right: 100,
+            bottom: 100,
+        };
+        assert!(!is_cursor_near_resize_border(100, 100, invalid, 1.0));
+
+        // Adaptive polling intervals
+        assert_eq!(select_tracking_interval_ms(false, false), 60);
+        assert_eq!(select_tracking_interval_ms(true, true), 60);
+        assert_eq!(select_tracking_interval_ms(true, false), 200);
     }
 }

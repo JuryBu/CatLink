@@ -111,9 +111,104 @@ export const STAGE_LABELS: Record<DeliveryStage, string> = {
   5: "完成",
 };
 
-export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
+const REAL_EPOCH_MIN_MS = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+const HISTORICAL_STALE_MS = 12 * 60 * 60 * 1000; // 12h
+const INFERRED_REPLY_GRACE_MS = 2 * 60 * 1000; // 2m guard so in-flight/interrupted messages are not overwritten by unrelated replies
+const MAX_TRANSIT_STAGE_LATENCY_MS = 30 * 60 * 1000; // 30m for stages 1..3
+const MAX_TERMINAL_STAGE_LATENCY_MS = 6 * 60 * 60 * 1000; // 6h for stages 4..5
+
+export function isBackfilledMessage(
+  msg: Pick<CleanMessageView, "msg_id" | "meta">
+): boolean {
+  if (typeof msg.msg_id === "string" && msg.msg_id.startsWith("msg_in_bf_")) {
+    return true;
+  }
+  const meta = msg.meta as Record<string, unknown> | undefined;
+  return Boolean(meta && (meta.backfilled === true || meta.backfill === true));
+}
+
+export function sanitizeStageLatencyMs(
+  stage: DeliveryStage,
+  createdAtMs: number,
+  updatedAtMs: number,
+  options?: { isBackfill?: boolean }
+): number | null {
+  if (!Number.isFinite(createdAtMs) || !Number.isFinite(updatedAtMs) || updatedAtMs < createdAtMs) {
+    return null;
+  }
+  if (options?.isBackfill) {
+    return null;
+  }
+  const diff = updatedAtMs - createdAtMs;
+  if (stage <= 3 && diff > MAX_TRANSIT_STAGE_LATENCY_MS) {
+    return null;
+  }
+  if (stage >= 4 && diff > MAX_TERMINAL_STAGE_LATENCY_MS) {
+    return null;
+  }
+  return diff;
+}
+
+export interface SummarizeMessageStageOptions {
+  hasSubsequentReply?: boolean;
+  hasDirectReply?: boolean;
+  isBoard?: boolean;
+  nowMs?: number;
+}
+
+export function summarizeMessageStage(
+  msg: CleanMessageView,
+  options?: SummarizeMessageStageOptions
+): StageSummary {
   const startedAtMs = msg.created_at_ms;
+  const nowMs = options?.nowMs ?? Date.now();
+  const hasSubsequentReply = Boolean(options?.hasSubsequentReply);
+  const hasDirectReply = Boolean(options?.hasDirectReply);
+  const isBoard = Boolean(options?.isBoard);
+  const isBackfill = isBackfilledMessage(msg);
+  const isAgedRealMsg =
+    Number.isFinite(startedAtMs) &&
+    startedAtMs >= REAL_EPOCH_MIN_MS &&
+    nowMs - startedAtMs >= HISTORICAL_STALE_MS;
+
   if (!msg.states || msg.states.length === 0) {
+    if (isBoard) {
+      return {
+        stage: 5,
+        label: "已发布",
+        tone: "muted",
+        latencyMs: null,
+        note: null,
+        isLiveTicking: false,
+        startedAtMs,
+      };
+    }
+    const quietEnoughToInfer =
+      isBackfill ||
+      isAgedRealMsg ||
+      (startedAtMs >= REAL_EPOCH_MIN_MS && nowMs - startedAtMs >= INFERRED_REPLY_GRACE_MS);
+    if (hasDirectReply || (hasSubsequentReply && quietEnoughToInfer)) {
+      return {
+        stage: 5,
+        label: "已回复",
+        tone: "success",
+        latencyMs: null,
+        note: null,
+        isLiveTicking: false,
+        startedAtMs,
+      };
+    }
+    if (isBackfill || isAgedRealMsg) {
+      return {
+        stage: 5,
+        label: "历史已送达",
+        tone: "muted",
+        latencyMs: null,
+        note: null,
+        isLiveTicking: false,
+        startedAtMs,
+      };
+    }
     return {
       stage: 1,
       label: "发送中",
@@ -137,8 +232,14 @@ export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
     }
   }
 
-  const latencyMs =
-    best.updated_at_ms >= msg.created_at_ms ? best.updated_at_ms - msg.created_at_ms : null;
+  const latencyMs = sanitizeStageLatencyMs(best.stage, msg.created_at_ms, best.updated_at_ms, {
+    isBackfill,
+  });
+  const lastActivityMs = Math.max(startedAtMs, best.updated_at_ms || 0);
+  const quietEnoughToInfer =
+    isBackfill ||
+    isAgedRealMsg ||
+    (lastActivityMs >= REAL_EPOCH_MIN_MS && nowMs - lastActivityMs >= INFERRED_REPLY_GRACE_MS);
 
   if (best.stage === 5) {
     if (best.result === "failed") {
@@ -153,6 +254,28 @@ export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
       };
     }
     if (best.result === "processing") {
+      if (hasDirectReply || (hasSubsequentReply && quietEnoughToInfer)) {
+        return {
+          stage: 5,
+          label: "已回复",
+          tone: "success",
+          latencyMs: null,
+          note: best.note,
+          isLiveTicking: false,
+          startedAtMs,
+        };
+      }
+      if (isBackfill || isAgedRealMsg) {
+        return {
+          stage: 5,
+          label: "历史已送达",
+          tone: "muted",
+          latencyMs: null,
+          note: null,
+          isLiveTicking: false,
+          startedAtMs,
+        };
+      }
       return {
         stage: 5,
         label: "处理中",
@@ -173,6 +296,31 @@ export function summarizeMessageStage(msg: CleanMessageView): StageSummary {
       startedAtMs,
     };
   }
+
+  if (hasDirectReply || (hasSubsequentReply && quietEnoughToInfer)) {
+    return {
+      stage: 5,
+      label: "已回复",
+      tone: "success",
+      latencyMs: null,
+      note: best.note,
+      isLiveTicking: false,
+      startedAtMs,
+    };
+  }
+
+  if (isBackfill || isAgedRealMsg) {
+    return {
+      stage: 5,
+      label: "历史已送达",
+      tone: "muted",
+      latencyMs: null,
+      note: null,
+      isLiveTicking: false,
+      startedAtMs,
+    };
+  }
+
   if (best.stage === 4) {
     return {
       stage: 4,

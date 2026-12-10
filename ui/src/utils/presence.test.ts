@@ -338,11 +338,15 @@ test("deriveTrailingProcessingNote restores rich custom ACK note across app rest
     ],
   };
 
-  const restored = deriveTrailingProcessingNote([inFlightMsg], "P_owner");
+  const restored = deriveTrailingProcessingNote([inFlightMsg], "P_owner", base + 10 * 60 * 1000);
   assert.deepEqual(restored, {
     msgId: "m-long-1",
     text: "已收到 5 张 QQ 搜索聊天内容参考图，正在细看并纳入 v0.5.0 统一规划与落地",
   });
+
+  // Stale (>12h) abandoned processing message must NOT resurrect a ghost banner across restarts
+  const expired = deriveTrailingProcessingNote([inFlightMsg], "P_owner", base + 13 * 60 * 60 * 1000);
+  assert.equal(expired, null);
 
   // Even 10 minutes later (> old 3 min guard), a generic bridge heartbeat must NOT overwrite the custom note
   const curPresence: EntityPresenceState = {

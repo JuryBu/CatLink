@@ -1,4 +1,4 @@
-import { Check, Copy, WrapText } from "lucide-react";
+import { Check, Copy, ExternalLink, Image as ImageIcon, WrapText } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { detectPlatform, openExternalUrl } from "../api/platform";
 import {
@@ -8,12 +8,206 @@ import {
   type TableAlign,
 } from "../utils/markdownParser";
 import { HorizontalScrollShell } from "./HorizontalScrollShell";
+import type { LightboxImageItem } from "./ImageLightboxModal";
+
+type KatexRenderer = (expr: string, displayMode: boolean) => string | null;
+
+let cachedKatexRenderer: KatexRenderer | null = null;
+let katexLoadPromise: Promise<KatexRenderer | null> | null = null;
+
+function ensureKatexLoaded(): Promise<KatexRenderer | null> {
+  if (cachedKatexRenderer) return Promise.resolve(cachedKatexRenderer);
+  if (!katexLoadPromise) {
+    katexLoadPromise = import("../utils/katexLoader")
+      .then((mod) => {
+        if (mod && typeof mod.renderLatexToHtml === "function") {
+          cachedKatexRenderer = mod.renderLatexToHtml;
+          return mod.renderLatexToHtml;
+        }
+        katexLoadPromise = null;
+        return null;
+      })
+      .catch(() => {
+        katexLoadPromise = null;
+        return null;
+      });
+  }
+  return katexLoadPromise;
+}
+
+function inlineNodesHaveMath(nodes: InlineNode[]): boolean {
+  for (const n of nodes) {
+    if (n.type === "math_inline") return true;
+    if ((n.type === "bold" || n.type === "italic" || n.type === "strike") && inlineNodesHaveMath(n.children)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function blocksHaveMath(blocks: MarkdownBlock[]): boolean {
+  for (const b of blocks) {
+    if (b.type === "math_block") return true;
+    if (b.type === "paragraph" || b.type === "heading" || b.type === "blockquote") {
+      if (inlineNodesHaveMath(b.children)) return true;
+    } else if (b.type === "list") {
+      if (b.items.some((item) => inlineNodesHaveMath(item))) return true;
+    } else if (b.type === "table") {
+      if (b.headers.some((h) => inlineNodesHaveMath(h))) return true;
+      if (b.rows.some((r) => r.some((c) => inlineNodesHaveMath(c)))) return true;
+    }
+  }
+  return false;
+}
+
+function InlineMarkdownImage({
+  alt,
+  src,
+  resolveImageSrc,
+  loadCachedImageUrl,
+  onOpenLightbox,
+}: {
+  alt: string;
+  src: string;
+  resolveImageSrc?: (rawSrc: string) => string | null;
+  loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
+  onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+}): JSX.Element {
+  const isRelativeApiPath = src.startsWith("/api/v1/");
+  const resolvedSrc = useMemo(() => {
+    const out = resolveImageSrc ? resolveImageSrc(src) : src;
+    if (!out || !out.trim()) return null;
+    // Unresolved relative `/api/v1/...` cannot load in Tauri (`http://tauri.localhost`) or Android asset WebView
+    if (out.startsWith("/api/v1/") && detectPlatform() !== "web") {
+      return null;
+    }
+    return out.trim();
+  }, [resolveImageSrc, src]);
+
+  const [cachedBlobUrl, setCachedBlobUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const label = alt || "图片";
+
+  useEffect(() => {
+    setFailed(false);
+    setCachedBlobUrl(null);
+    if (!resolvedSrc || !isRelativeApiPath || !loadCachedImageUrl) return;
+    let cancelled = false;
+    void loadCachedImageUrl(resolvedSrc)
+      .then((blobUrl) => {
+        if (!cancelled && blobUrl) {
+          setCachedBlobUrl(blobUrl);
+        }
+      })
+      .catch(() => {
+        // Fallback directly to resolvedSrc below
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isRelativeApiPath, loadCachedImageUrl, resolvedSrc]);
+
+  const effectiveImgSrc = cachedBlobUrl || resolvedSrc;
+
+  if (!resolvedSrc) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 my-0.5 rounded-lg text-[0.9em] align-middle opacity-80"
+        style={{
+          background: "rgba(var(--surface-rgb), 0.45)",
+          border: "1px solid var(--border-subtle)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate max-w-[200px]">{label}（网关未连接）</span>
+      </span>
+    );
+  }
+
+  if (failed) {
+    const canOpenExternal = /^https?:\/\//i.test(resolvedSrc);
+    if (!canOpenExternal) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 my-0.5 rounded-lg text-[0.9em] align-middle opacity-80"
+          style={{
+            background: "rgba(var(--surface-rgb), 0.45)",
+            border: "1px solid var(--border-subtle)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate max-w-[200px]">{label}（图片加载失败）</span>
+        </span>
+      );
+    }
+    return (
+      <a
+        href={resolvedSrc}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(e) => {
+          if (detectPlatform() === "tauri") {
+            e.preventDefault();
+            void openExternalUrl(resolvedSrc);
+          }
+        }}
+        className="inline-flex items-center gap-1 px-2 py-0.5 my-0.5 rounded-lg text-[0.9em] underline decoration-dotted align-middle"
+        style={{
+          background: "rgba(var(--surface-rgb), 0.45)",
+          border: "1px solid var(--border-subtle)",
+          color: "var(--accent-strong)",
+        }}
+      >
+        <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate max-w-[200px]">{label}</span>
+        <ExternalLink className="w-3 h-3 shrink-0 opacity-75" />
+      </a>
+    );
+  }
+
+  return (
+    <span className="block my-1.5 max-w-full">
+      <button
+        type="button"
+        onClick={() => {
+          if (onOpenLightbox) {
+            onOpenLightbox(
+              [{ url: effectiveImgSrc || resolvedSrc, rawUrl: resolvedSrc, name: label }],
+              0
+            );
+          } else if (detectPlatform() === "tauri" && /^https?:\/\//i.test(resolvedSrc)) {
+            void openExternalUrl(resolvedSrc);
+          } else {
+            window.open(resolvedSrc, "_blank", "noopener,noreferrer");
+          }
+        }}
+        title={`点击查看大图：${label}`}
+        className="block rounded-xl overflow-hidden max-w-full cursor-pointer shadow-sm bg-black/5 select-none"
+      >
+        <img
+          src={effectiveImgSrc || resolvedSrc}
+          alt={label}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          draggable={false}
+          onError={() => setFailed(true)}
+          className="block max-h-[280px] max-w-full w-auto h-auto object-contain rounded-xl"
+        />
+      </button>
+    </span>
+  );
+}
 
 export interface MarkdownMessageProps {
   content: string;
   className?: string;
   compact?: boolean;
   onCopyCode?: (code: string, blockIndex: number) => void;
+  onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+  resolveImageSrc?: (rawSrc: string) => string | null;
+  loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
 }
 
 async function copyTextSafe(text: string): Promise<boolean> {
@@ -43,7 +237,18 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
-function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): JSX.Element[] {
+interface InlineRenderCallbacks {
+  onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+  resolveImageSrc?: (rawSrc: string) => string | null;
+  loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
+}
+
+function renderInlineNodes(
+  nodes: InlineNode[],
+  keyPrefix: string,
+  renderMath: KatexRenderer | null,
+  callbacks: InlineRenderCallbacks
+): JSX.Element[] {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (node.type) {
@@ -61,23 +266,56 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): JSX.Element[
             {node.text}
           </code>
         );
+      case "math_inline": {
+        const html = renderMath ? renderMath(node.content, false) : null;
+        if (html) {
+          return (
+            <span
+              key={key}
+              className="catlink-math-inline"
+              // Safe: generated offline by KaTeX with trust: false (no raw HTML/URL protocols allowed)
+              dangerouslySetInnerHTML={{ __html: html }}
+            />
+          );
+        }
+        return (
+          <code
+            key={key}
+            className="px-1.5 py-0.5 rounded-md text-[0.88em] font-mono break-all"
+            style={{ background: "rgba(128, 148, 178, 0.16)" }}
+          >
+            {node.content}
+          </code>
+        );
+      }
       case "bold":
         return (
           <strong key={key} className="font-semibold">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, renderMath, callbacks)}
           </strong>
         );
       case "italic":
         return (
           <em key={key} className="italic">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, renderMath, callbacks)}
           </em>
         );
       case "strike":
         return (
           <del key={key} className="line-through opacity-75">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, renderMath, callbacks)}
           </del>
+        );
+      case "image":
+        return (
+          <InlineMarkdownImage
+            key={key}
+            alt={node.alt}
+            src={node.src}
+            resolveImageSrc={callbacks.resolveImageSrc}
+            loadCachedImageUrl={callbacks.loadCachedImageUrl}
+            onOpenLightbox={callbacks.onOpenLightbox}
+          />
         );
       case "link":
         return (
@@ -119,8 +357,19 @@ export function MarkdownMessage({
   className = "",
   compact = false,
   onCopyCode,
+  onOpenLightbox,
+  resolveImageSrc,
+  loadCachedImageUrl,
 }: MarkdownMessageProps): JSX.Element {
+  const inlineCallbacks = useMemo<InlineRenderCallbacks>(
+    () => ({ onOpenLightbox, resolveImageSrc, loadCachedImageUrl }),
+    [loadCachedImageUrl, onOpenLightbox, resolveImageSrc]
+  );
   const blocks = useMemo(() => parseMarkdown(content), [content]);
+  const hasMath = useMemo(() => blocksHaveMath(blocks), [blocks]);
+  const [katexRenderer, setKatexRenderer] = useState<KatexRenderer | null>(
+    () => cachedKatexRenderer
+  );
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [wrappedMap, setWrappedMap] = useState<Record<number, boolean>>({});
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
@@ -128,6 +377,19 @@ export function MarkdownMessage({
     return detectPlatform() === "android" || window.innerWidth < 640;
   });
   const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!hasMath || katexRenderer) return;
+    let cancelled = false;
+    void ensureKatexLoaded().then((fn) => {
+      if (!cancelled && fn) {
+        setKatexRenderer(() => fn);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasMath, katexRenderer]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -180,7 +442,7 @@ export function MarkdownMessage({
     switch (block.type) {
       case "heading": {
         const cls = `m-0 break-words ${headingClass(block.level)}`;
-        const inner = renderInlineNodes(block.children, `h-${idx}`);
+        const inner = renderInlineNodes(block.children, `h-${idx}`, katexRenderer, inlineCallbacks);
         if (block.level === 1) return <h1 key={idx} className={cls}>{inner}</h1>;
         if (block.level === 2) return <h2 key={idx} className={cls}>{inner}</h2>;
         return <h3 key={idx} className={cls}>{inner}</h3>;
@@ -189,9 +451,37 @@ export function MarkdownMessage({
       case "paragraph":
         return (
           <p key={idx} className="m-0 break-words whitespace-pre-wrap">
-            {renderInlineNodes(block.children, `p-${idx}`)}
+            {renderInlineNodes(block.children, `p-${idx}`, katexRenderer, inlineCallbacks)}
           </p>
         );
+
+      case "math_block": {
+        const html = katexRenderer ? katexRenderer(block.content, true) : null;
+        return (
+          <div
+            key={idx}
+            className="catlink-math-block w-full max-w-full overflow-hidden rounded-xl my-1 px-2.5 py-2"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.30)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <HorizontalScrollShell enabled tone="surface" ariaLabel="数学公式横向滚动条">
+              {html ? (
+                <div
+                  className="w-max min-w-full text-center py-0.5"
+                  // Safe: generated offline by KaTeX with trust: false
+                  dangerouslySetInnerHTML={{ __html: html }}
+                />
+              ) : (
+                <pre className="m-0 font-mono text-[0.88em] whitespace-pre w-max min-w-full text-center opacity-85">
+                  {block.content}
+                </pre>
+              )}
+            </HorizontalScrollShell>
+          </div>
+        );
+      }
 
       case "code": {
         const isCopied = copiedIdx === idx;
@@ -263,14 +553,14 @@ export function MarkdownMessage({
               background: "rgba(128, 148, 178, 0.10)",
             }}
           >
-            {renderInlineNodes(block.children, `bq-${idx}`)}
+            {renderInlineNodes(block.children, `bq-${idx}`, katexRenderer, inlineCallbacks)}
           </blockquote>
         );
 
       case "list": {
         const listItems = block.items.map((itemNodes, itemIdx) => (
           <li key={itemIdx} className="break-words pl-0.5">
-            {renderInlineNodes(itemNodes, `li-${idx}-${itemIdx}`)}
+            {renderInlineNodes(itemNodes, `li-${idx}-${itemIdx}`, katexRenderer, inlineCallbacks)}
           </li>
         ));
         if (block.ordered) {
@@ -313,7 +603,7 @@ export function MarkdownMessage({
                         )}`}
                         style={{ borderBottom: "1px solid var(--border-subtle)" }}
                       >
-                        {renderInlineNodes(cell, `th-${idx}-${cIdx}`)}
+                        {renderInlineNodes(cell, `th-${idx}-${cIdx}`, katexRenderer, inlineCallbacks)}
                       </th>
                     ))}
                   </tr>
@@ -333,7 +623,7 @@ export function MarkdownMessage({
                             block.alignments[cIdx] ?? null
                           )}`}
                         >
-                          {renderInlineNodes(cell, `td-${idx}-${rIdx}-${cIdx}`)}
+                          {renderInlineNodes(cell, `td-${idx}-${rIdx}-${cIdx}`, katexRenderer, inlineCallbacks)}
                         </td>
                       ))}
                     </tr>

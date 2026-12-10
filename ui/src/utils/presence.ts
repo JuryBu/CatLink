@@ -352,14 +352,15 @@ export interface PersistedDoneBanner {
  */
 export function deriveTrailingDoneBanner(
   messages: CleanMessageView[],
-  ownerPeerId: string
+  ownerPeerId: string,
+  nowMs?: number
 ): PersistedDoneBanner | null {
   if (!messages || messages.length === 0) return null;
   const last = messages[messages.length - 1];
   const isOwnerMsg = last.origin_kind === "human_owner" || last.from_peer === ownerPeerId;
   if (!isOwnerMsg) return null;
 
-  const summary = summarizeMessageStage(last);
+  const summary = summarizeMessageStage(last, nowMs !== undefined ? { nowMs } : undefined);
   if (summary.stage !== 5 || summary.tone !== "success") return null;
 
   const rawNote = (summary.note || "").trim();
@@ -382,7 +383,8 @@ export function deriveTrailingDoneBanner(
  */
 export function deriveTrailingProcessingNote(
   messages: CleanMessageView[],
-  ownerPeerId: string
+  ownerPeerId: string,
+  nowMs?: number
 ): { msgId: string; text: string } | null {
   if (!messages || messages.length === 0) return null;
   let scanned = 0;
@@ -394,7 +396,7 @@ export function deriveTrailingProcessingNote(
       break;
     }
     scanned += 1;
-    const summary = summarizeMessageStage(msg);
+    const summary = summarizeMessageStage(msg, nowMs !== undefined ? { nowMs } : undefined);
     const isInFlight =
       summary.isLiveTicking ||
       summary.stage === 4 ||

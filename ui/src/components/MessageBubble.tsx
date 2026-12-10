@@ -68,6 +68,8 @@ import {
   STAGE_LABELS,
   formatBytes,
   formatHumanElapsed,
+  isBackfilledMessage,
+  sanitizeStageLatencyMs,
   summarizeMessageStage,
   type StageSummary,
 } from "../utils/themeSchedule";
@@ -77,6 +79,8 @@ import { MarkdownMessage } from "./MarkdownMessage";
 export interface MessageBubbleProps {
   message: CleanMessageView;
   isOut: boolean;
+  hasSubsequentReply?: boolean;
+  hasDirectReply?: boolean;
   isBoard?: boolean;
   boardMembers?: BoardMemberInfo[];
   allEntities?: DirectoryEntity[];
@@ -385,6 +389,8 @@ async function copyImageSourceToClipboard(url: string, rawUrl?: string): Promise
 export function MessageBubble({
   message,
   isOut,
+  hasSubsequentReply = false,
+  hasDirectReply = false,
   isBoard = false,
   boardMembers = [],
   allEntities = [],
@@ -421,7 +427,49 @@ export function MessageBubble({
   cachedFileKeys,
   fileProgressByKey,
 }: MessageBubbleProps): JSX.Element {
-  const stageSummary = useMemo(() => summarizeMessageStage(message), [message]);
+  const isBackfill = useMemo(() => isBackfilledMessage(message), [message]);
+  const stageSummary = useMemo(
+    () =>
+      summarizeMessageStage(message, {
+        hasSubsequentReply,
+        hasDirectReply,
+        isBoard,
+      }),
+    [hasDirectReply, hasSubsequentReply, isBoard, message]
+  );
+
+  const resolveMarkdownImageSrc = useCallback(
+    (rawSrc: string): string | null => {
+      const trimmed = rawSrc.trim();
+      if (!trimmed) return null;
+      if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      const fileMatch = /^\/api\/v1\/files\/([^/?#]+)(?:\?([^#]*))?$/i.exec(trimmed);
+      if (fileMatch) {
+        try {
+          const fileId = decodeURIComponent(fileMatch[1]);
+          const params = new URLSearchParams(fileMatch[2] || "");
+          const variant = params.get("variant") === "thumb" ? "thumb" : "original";
+          const built = buildFileUrl(fileId, variant);
+          return built || null;
+        } catch {
+          return null;
+        }
+      }
+      const bundleMatch = /^\/api\/v1\/bundles\/([^/?#]+)\/entries\/([^?#]+)/i.exec(trimmed);
+      if (bundleMatch) {
+        try {
+          const bundleId = decodeURIComponent(bundleMatch[1]);
+          const entryName = decodeURIComponent(bundleMatch[2]);
+          const built = buildEntryUrl(bundleId, entryName);
+          return built || null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+    [buildEntryUrl, buildFileUrl]
+  );
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const [imageMenu, setImageMenu] = useState<ImageContextMenuState | null>(null);
   const stickerLongPressTimerRef = useRef<number | null>(null);
@@ -1337,6 +1385,9 @@ export function MessageBubble({
                 compact={compactBubbles}
                 className="catlink-scaled-msg"
                 onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
+                onOpenLightbox={onOpenLightbox}
+                resolveImageSrc={resolveMarkdownImageSrc}
+                loadCachedImageUrl={loadCachedImageUrl}
               />
             </div>
           )}
@@ -1507,20 +1558,25 @@ export function MessageBubble({
             <div className="flex items-center gap-1 flex-wrap justify-end">
               {([1, 2, 3, 4, 5] as const).map((step, i) => {
                 const entry = stateByStage.get(step);
+                const isSyntheticMutedTerminal =
+                  stageSummary.stage === 5 && stageSummary.tone === "muted";
                 const reached = stageSummary.stage >= step;
                 const failed = step === 5 && stageSummary.tone === "danger";
                 const done = step === 5 && stageSummary.tone === "success";
+                const stepLatencyMs = entry
+                  ? sanitizeStageLatencyMs(step, message.created_at_ms, entry.updated_at_ms, {
+                      isBackfill,
+                    })
+                  : null;
                 const stepHover = entry
                   ? `${STAGE_LABELS[step]} · ${entry.stage_name || ""}${
                       entry.note ? `\n说明：${entry.note}` : ""
-                    }${
-                      entry.updated_at_ms >= message.created_at_ms
-                        ? `\n耗时：${formatHumanElapsed(entry.updated_at_ms - message.created_at_ms)}`
-                        : ""
-                    }`
-                  : reached
-                    ? `${STAGE_LABELS[step]} 已完成`
-                    : `${STAGE_LABELS[step]} 等待中`;
+                    }${stepLatencyMs !== null ? `\n耗时：${formatHumanElapsed(stepLatencyMs)}` : ""}`
+                  : isSyntheticMutedTerminal
+                    ? `${STAGE_LABELS[step]}（${stageSummary.label} · 历史记录无分步明细）`
+                    : reached
+                      ? `${STAGE_LABELS[step]} 已完成`
+                      : `${STAGE_LABELS[step]} 等待中`;
 
                 return (
                   <span key={step} className="inline-flex items-center gap-1">
@@ -1532,16 +1588,20 @@ export function MessageBubble({
                           ? "rgba(229, 72, 77, 0.22)"
                           : done
                             ? "rgba(18, 184, 134, 0.20)"
-                            : reached
-                              ? "var(--accent-soft)"
-                              : "transparent",
+                            : isSyntheticMutedTerminal && !entry
+                              ? "rgba(128, 148, 178, 0.14)"
+                              : reached
+                                ? "var(--accent-soft)"
+                                : "transparent",
                         color: failed
                           ? "var(--danger)"
                           : done
                             ? "var(--ok)"
-                            : reached
-                              ? "var(--accent-strong)"
-                              : "var(--text-muted)",
+                            : isSyntheticMutedTerminal && !entry
+                              ? "var(--text-secondary)"
+                              : reached
+                                ? "var(--accent-strong)"
+                                : "var(--text-muted)",
                       }}
                     >
                       {STAGE_LABELS[step]}
@@ -2887,6 +2947,9 @@ function StageTickIcon({ summary }: { summary: StageSummary }): JSX.Element {
   }
   if (summary.stage === 5 && summary.tone === "success") {
     return <CheckCheck className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />;
+  }
+  if (summary.stage === 5 && summary.tone === "muted") {
+    return <CheckCheck className="w-3.5 h-3.5 shrink-0 opacity-70" />;
   }
   if (summary.stage >= 4) {
     return <CheckCheck className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />;

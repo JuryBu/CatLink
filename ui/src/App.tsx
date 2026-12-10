@@ -487,6 +487,7 @@ export function App() {
   desktopRemoteRunningRef.current = desktopRemoteRunning;
   const desktopRemoteActiveSessionRef = useRef<{ deviceId: string; sessionId: string } | null>(null);
   desktopRemoteActiveSessionRef.current = desktopRemoteActiveSession;
+  const exitedDesktopSessionIdsRef = useRef<Set<string>>(new Set());
   const remoteWarmupUnsupportedRef = useRef(false);
   const manualStopSuppressWarmupUntilRef = useRef<Map<string, number>>(new Map());
   const remoteReleaseNoticeTimersRef = useRef<Map<string, number>>(new Map());
@@ -892,6 +893,49 @@ export function App() {
     syncSystemStatusBar(resolvedTheme);
     void syncDesktopRemoteToolbarTheme(resolvedTheme);
   }, [resolvedTheme, personalization]);
+
+  // Track window visibility & focus on <html> so CSS pauses idle infinite animations in background/unfocused state
+  useEffect(() => {
+    const root = document.documentElement;
+    const syncVisibilityAndFocus = () => {
+      root.setAttribute("data-window-hidden", document.visibilityState === "hidden" ? "true" : "false");
+      const focused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+      root.setAttribute("data-window-blurred", focused ? "false" : "true");
+    };
+    const onBlur = () => root.setAttribute("data-window-blurred", "true");
+    const onFocus = () => {
+      root.setAttribute("data-window-hidden", document.visibilityState === "hidden" ? "true" : "false");
+      root.setAttribute("data-window-blurred", "false");
+      // Reconcile desktop remote state with Rust in case Moonlight exited while main window was unfocused or mid-launch
+      if (detectPlatform() === "tauri" && desktopRemoteRunningRef.current) {
+        void getDesktopRemoteRuntimeStatus().then((st) => {
+          if (st && !st.running && desktopRemoteRunningRef.current) {
+            desktopRemoteRunningRef.current = false;
+            desktopRemoteActiveSessionRef.current = null;
+            setDesktopRemoteRunning(false);
+            setDesktopRemoteActiveSession(null);
+          }
+        });
+      }
+    };
+    syncVisibilityAndFocus();
+    document.addEventListener("visibilitychange", syncVisibilityAndFocus);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibilityAndFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
+
+  // Yield heavy backdrop-filter compositing on the main window while desktop remote streaming is active
+  useEffect(() => {
+    document.documentElement.setAttribute(
+      "data-remote-active",
+      desktopRemoteRunning ? "true" : "false"
+    );
+  }, [desktopRemoteRunning]);
 
   // Sync Android native notification channel sound style whenever preset changes
   useEffect(() => {
@@ -3414,6 +3458,13 @@ export function App() {
           setDesktopRemoteActiveSession(nextSess);
         }
       } else if (ev.phase === "exited") {
+        if (ev.session_id) {
+          exitedDesktopSessionIdsRef.current.add(ev.session_id);
+          if (exitedDesktopSessionIdsRef.current.size > 32) {
+            const first = exitedDesktopSessionIdsRef.current.values().next().value;
+            if (first) exitedDesktopSessionIdsRef.current.delete(first);
+          }
+        }
         if (!isStaleSessionEvent) {
           desktopRemoteRunningRef.current = false;
           desktopRemoteActiveSessionRef.current = null;
@@ -3428,6 +3479,9 @@ export function App() {
           });
         }
       } else if (ev.phase === "error") {
+        if (ev.session_id) {
+          exitedDesktopSessionIdsRef.current.add(ev.session_id);
+        }
         if (!isStaleSessionEvent) {
           desktopRemoteRunningRef.current = false;
           desktopRemoteActiveSessionRef.current = null;
@@ -3455,6 +3509,9 @@ export function App() {
       setDesktopRemoteEvent(null);
       const targetId = payload.device_id || activeSnap?.deviceId;
       const sessionId = payload.session_id || activeSnap?.sessionId;
+      if (sessionId) {
+        exitedDesktopSessionIdsRef.current.add(sessionId);
+      }
       if (targetId) {
         triggerBackgroundRemoteRelease(targetId, {
           ...(sessionId ? { sessionId } : {}),
@@ -4125,7 +4182,8 @@ export function App() {
             return;
           }
           if (desktopStatus?.running) {
-            launchedSuccessfully = true;
+            const alreadyExitedDuringLaunch = exitedDesktopSessionIdsRef.current.has(prepared.session_id);
+            launchedSuccessfully = !alreadyExitedDuringLaunch;
             // Clear launching flag synchronously BEFORE awaiting fetchRemoteDevices so switching tabs
             // right after the remote window appears never triggers handleCancelRemoteLaunch().
             remoteLaunchingRef.current = false;
@@ -4136,14 +4194,21 @@ export function App() {
             }
             setRemoteBusy(false);
             setRemoteLaunchElapsedSec(0);
-            const nextSess = {
-              deviceId: device.device_id,
-              sessionId: prepared.session_id,
-            };
-            desktopRemoteRunningRef.current = true;
-            desktopRemoteActiveSessionRef.current = nextSess;
-            setDesktopRemoteRunning(true);
-            setDesktopRemoteActiveSession(nextSess);
+            if (!alreadyExitedDuringLaunch) {
+              const nextSess = {
+                deviceId: device.device_id,
+                sessionId: prepared.session_id,
+              };
+              desktopRemoteRunningRef.current = true;
+              desktopRemoteActiveSessionRef.current = nextSess;
+              setDesktopRemoteRunning(true);
+              setDesktopRemoteActiveSession(nextSess);
+            } else {
+              desktopRemoteRunningRef.current = false;
+              desktopRemoteActiveSessionRef.current = null;
+              setDesktopRemoteRunning(false);
+              setDesktopRemoteActiveSession(null);
+            }
             if (remoteWarmupSessionRef.current?.deviceId === device.device_id) {
               remoteWarmupSessionRef.current.launched = true;
             }

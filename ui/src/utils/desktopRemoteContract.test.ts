@@ -691,3 +691,41 @@ test("Stage 3 phone read-only diagnostic probe & popup-authorized cross-cloud wi
   assert.ok(mainActKt.includes("fun approveWirelessAdb(") && mainActKt.includes("fun revokeWirelessAdb("));
   assert.ok(appTsx.includes("<AdbAuthModal") && appTsx.includes("<AdbActiveBanner"));
 });
+
+test("v0.5.11 desktop smooth compositing, MPO preservation, idle animation pause, and offline KaTeX bundle guards", () => {
+  const launcherRs = readRepoFile("src-tauri/src/desktop_remote/launcher.rs");
+  const chromeRs = readRepoFile("src-tauri/src/desktop_remote/window_chrome.rs");
+  const overlayTsx = readRepoFile("ui/src/components/RemoteToolbarOverlay.tsx");
+  const themeCss = readRepoFile("ui/src/styles/theme.css");
+  const appTsx = readRepoFile("ui/src/App.tsx");
+  const viteConfigTs = readRepoFile("ui/vite.config.ts");
+  const katexLoaderTs = readRepoFile("ui/src/utils/katexLoader.ts");
+
+  // 1. Windowed Moonlight disables double-VSync/frame-pacing stalls on Windows DWM
+  const streamArgsBody = extractRustFnBody(launcherRs, "pub fn build_moonlight_stream_args");
+  assert.ok(
+    streamArgsBody.includes('display_mode_flag == "windowed"') &&
+      streamArgsBody.includes('"--no-vsync"') &&
+      streamArgsBody.includes('"--no-frame-pacing"'),
+    "launcher.rs must pass --no-vsync and --no-frame-pacing in windowed mode"
+  );
+
+  // 2. window_chrome.rs preserves Win10 MPO/Direct Flip: no GDI SetWindowRgn clipping, border-proximity handles, OnceLock DPI cache
+  assert.ok(!chromeRs.includes("SetWindowRgn("), "window_chrome.rs must not clip D3D11 Moonlight window via GDI SetWindowRgn");
+  assert.ok(chromeRs.includes("pub fn is_cursor_near_resize_border"), "window_chrome.rs must gate layered resize handles on cursor border proximity");
+  assert.ok(chromeRs.includes("OnceLock"), "window_chrome.rs must cache GetDpiForWindow via OnceLock");
+  assert.ok(chromeRs.includes("select_tracking_interval_ms"), "window_chrome.rs must adapt poll interval between foreground (60ms) and unfocused (200ms)");
+
+  // 3. Floating toolbar overlay runs at 0fps idle (no infinite keyframe pulse, no cross-process backdropFilter)
+  assert.ok(!overlayTsx.includes("catlinkRemotePulse"), "RemoteToolbarOverlay must not run an infinite pulse animation");
+  assert.ok(!overlayTsx.includes("backdropFilter"), "RemoteToolbarOverlay must not apply redundant cross-process backdropFilter");
+
+  // 4. Main window drops idle GPU/renderer burn when hidden/blurred or streaming remote desktop
+  assert.ok(themeCss.includes('data-window-blurred="true"') && themeCss.includes('data-remote-active="true"'));
+  assert.ok(!themeCss.includes("will-change: transform, opacity;"), "theme.css must not pin permanent will-change layers on every bubble");
+  assert.ok(appTsx.includes("data-window-blurred") && appTsx.includes("data-remote-active"));
+
+  // 5. Offline KaTeX splits into lazy vendor-katex chunk with woff2-only fonts and trust: false
+  assert.ok(viteConfigTs.includes('return "vendor-katex"') && viteConfigTs.includes("katexWoff2OnlyPlugin"));
+  assert.ok(katexLoaderTs.includes("trust: false") && katexLoaderTs.includes("throwOnError: false"));
+});

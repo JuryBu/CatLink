@@ -2,9 +2,29 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
 const uiRoot = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Strips legacy .woff and .ttf fallbacks from KaTeX CSS so only modern .woff2 math fonts
+ * are bundled (~254 KB instead of ~1.05 MB). WebView2 and Android Chrome 8.0+ natively support woff2.
+ */
+function katexWoff2OnlyPlugin(): Plugin {
+  return {
+    name: "catlink-katex-woff2-only",
+    enforce: "pre",
+    transform(code, id) {
+      const cleanId = id.split("?")[0].replace(/\\/g, "/");
+      if (!cleanId.includes("katex/dist/katex")) return null;
+      if (!cleanId.endsWith(".css")) return null;
+      const stripped = code
+        .replace(/,\s*url\([^)]+\.woff\)\s*format\(["']woff["']\)/g, "")
+        .replace(/,\s*url\([^)]+\.ttf\)\s*format\(["']truetype["']\)/g, "");
+      return { code: stripped, map: null };
+    },
+  };
+}
 
 export default defineConfig({
   root: uiRoot,
@@ -12,7 +32,7 @@ export default defineConfig({
   publicDir: path.resolve(uiRoot, "public"),
   clearScreen: false,
   envPrefix: ["VITE_", "TAURI_ENV_"],
-  plugins: [react(), tailwindcss()],
+  plugins: [katexWoff2OnlyPlugin(), react(), tailwindcss()],
   resolve: {
     alias: {
       "@": path.resolve(uiRoot, "src"),
@@ -30,6 +50,7 @@ export default defineConfig({
   build: {
     outDir: path.resolve(uiRoot, "dist"),
     emptyOutDir: true,
+    assetsInlineLimit: (filePath) => (filePath.toLowerCase().endsWith(".woff2") ? 0 : 4096),
     target: ["es2022", "chrome105", "safari15"],
     minify: "esbuild",
     cssMinify: true,
@@ -54,6 +75,9 @@ export default defineConfig({
           }
           if (id.includes("node_modules/@xterm/")) {
             return "vendor-xterm";
+          }
+          if (id.includes("node_modules/katex/")) {
+            return "vendor-katex";
           }
           return undefined;
         },

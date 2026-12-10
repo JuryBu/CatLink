@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseInlineNodes, parseMarkdown, sanitizeSafeHref } from "./markdownParser.ts";
+import {
+  parseInlineNodes,
+  parseMarkdown,
+  sanitizeSafeHref,
+  sanitizeSafeImageSrc,
+} from "./markdownParser.ts";
 
 test("sanitizeSafeHref allows only http/https and blocks dangerous protocols", () => {
   assert.equal(sanitizeSafeHref("https://example.com/path?a=1"), "https://example.com/path?a=1");
@@ -160,5 +165,185 @@ test("parseMarkdown safely tolerates unclosed code fences without dropping conte
   if (blocks[1].type === "code") {
     assert.equal(blocks[1].lang, "bash");
     assert.equal(blocks[1].content, "echo hello\necho world");
+  }
+});
+
+test("parseInlineNodes parses inline LaTeX math while protecting currency, env vars, escaped dollars and code", () => {
+  // Standard inline $...$ and \(...\)
+  const mathNodes = parseInlineNodes(
+    "设 $E = mc^2$，概率 \\(P(A|B) = \\frac{P(B|A)P(A)}{P(B)}\\)，乘法 $a * b = c$，复杂度 $O(n \\log n)$。"
+  );
+  const maths = mathNodes.filter((n) => n.type === "math_inline");
+  assert.equal(maths.length, 4);
+  if (maths[0].type === "math_inline") assert.equal(maths[0].content, "E = mc^2");
+  if (maths[1].type === "math_inline") {
+    assert.equal(maths[1].content, "P(A|B) = \\frac{P(B|A)P(A)}{P(B)}");
+  }
+  if (maths[2].type === "math_inline") assert.equal(maths[2].content, "a * b = c");
+  if (maths[3].type === "math_inline") assert.equal(maths[3].content, "O(n \\log n)");
+
+  // Currency values and env vars must NOT trigger math
+  const currency = parseInlineNodes("原价 $19.99，折后 $9.99；买咖啡花了 $5，吃午饭花了 $12；环境变量 $PATH 和 $HOME");
+  assert.equal(currency.filter((n) => n.type === "math_inline").length, 0);
+
+  // Escaped \$ stays literal dollar and does not pair
+  const escaped = parseInlineNodes("价格 \\$10 与公式 $x + 1 = 2$");
+  assert.equal(escaped.filter((n) => n.type === "math_inline").length, 1);
+  const textPart = escaped
+    .filter((n) => n.type === "text")
+    .map((n) => n.text)
+    .join("");
+  assert.ok(textPart.includes("$10"));
+
+  // Inline code isolates dollar signs completely
+  const inCode = parseInlineNodes("命令 `echo $HOME $USER` 不受影响");
+  assert.equal(inCode.filter((n) => n.type === "math_inline").length, 0);
+  assert.equal(inCode.filter((n) => n.type === "code").length, 1);
+});
+
+test("parseMarkdown parses display math blocks ($$ and \\[\\]) and tolerates unclosed $$", () => {
+  const sample = [
+    "下面是梯度下降更新公式：",
+    "$$",
+    "\\theta_{t+1} = \\theta_t - \\eta \\nabla_{\\theta} L(\\theta_t)",
+    "$$",
+    "单行块公式：",
+    "$$\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}$$",
+    "\\[",
+    "\\mathbf{A} \\mathbf{x} = \\lambda \\mathbf{x}",
+    "\\]",
+    "结尾段",
+  ].join("\n");
+
+  const blocks = parseMarkdown(sample);
+  const mathBlocks = blocks.filter((b) => b.type === "math_block");
+  assert.equal(mathBlocks.length, 3);
+  if (mathBlocks[0].type === "math_block") {
+    assert.equal(mathBlocks[0].content, "\\theta_{t+1} = \\theta_t - \\eta \\nabla_{\\theta} L(\\theta_t)");
+  }
+  if (mathBlocks[1].type === "math_block") {
+    assert.equal(mathBlocks[1].content, "\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}");
+  }
+  if (mathBlocks[2].type === "math_block") {
+    assert.equal(mathBlocks[2].content, "\\mathbf{A} \\mathbf{x} = \\lambda \\mathbf{x}");
+  }
+
+  // Unclosed $$ must fall back safely as paragraph text instead of swallowing the rest of the message
+  const unclosed = parseMarkdown("$$\n未闭合段落\n仍然可见");
+  assert.equal(unclosed.filter((b) => b.type === "math_block").length, 0);
+  assert.equal(unclosed.length, 1);
+  assert.equal(unclosed[0].type, "paragraph");
+});
+
+test("parseInlineNodes parses safe markdown images and blocks dangerous image protocols", () => {
+  assert.equal(sanitizeSafeImageSrc("https://example.com/pic.png"), "https://example.com/pic.png");
+  assert.equal(sanitizeSafeImageSrc("/api/v1/files/f_abc123?variant=thumb"), "/api/v1/files/f_abc123?variant=thumb");
+  assert.equal(sanitizeSafeImageSrc("/api/v1/files/../etc/passwd"), null);
+  assert.equal(sanitizeSafeImageSrc("/api/v1/files/%2e%2e/secret"), null);
+  assert.equal(sanitizeSafeImageSrc("javascript:alert(1)"), null);
+  assert.equal(sanitizeSafeImageSrc("data:image/svg+xml,<svg onload=alert(1)>"), null);
+  assert.equal(sanitizeSafeImageSrc("file:///C:/secret.png"), null);
+
+  const nodes = parseInlineNodes(
+    "看图 ![示例图](https://example.com/demo.png \"演示\") 和 ![恶意](javascript:alert(1)) 以及 ![内图](/api/v1/files/f_01)"
+  );
+  const imgs = nodes.filter((n) => n.type === "image");
+  assert.equal(imgs.length, 2);
+  assert.deepEqual(imgs[0], {
+    type: "image",
+    alt: "示例图",
+    src: "https://example.com/demo.png",
+  });
+  assert.deepEqual(imgs[1], {
+    type: "image",
+    alt: "内图",
+    src: "/api/v1/files/f_01",
+  });
+  const texts = nodes
+    .filter((n) => n.type === "text")
+    .map((n) => n.text)
+    .join("");
+  assert.ok(texts.includes("恶意"));
+  assert.ok(!texts.includes("javascript:"));
+});
+
+test("parseMarkdown protects tables with pipe/norm formulas, emphasis wrapping math, env vars, and code blocks after unclosed $$", () => {
+  // 1. Table with $P(A|B)$ and $\|x\|$ must preserve all columns and LaTeX norm escapes
+  const tblBlocks = parseMarkdown([
+    "| 公式 | 含义 |",
+    "| --- | --- |",
+    "| $P(A|B)$ | 条件概率 |",
+    "| $\\|x\\|$ | 范数 |",
+  ].join("\n"));
+  assert.equal(tblBlocks.length, 1);
+  assert.equal(tblBlocks[0].type, "table");
+  if (tblBlocks[0].type === "table") {
+    assert.equal(tblBlocks[0].rows.length, 2);
+    assert.deepEqual(tblBlocks[0].rows[0][0], [{ type: "math_inline", content: "P(A|B)" }]);
+    assert.deepEqual(tblBlocks[0].rows[0][1], [{ type: "text", text: "条件概率" }]);
+    assert.deepEqual(tblBlocks[0].rows[1][0], [{ type: "math_inline", content: "\\|x\\|" }]);
+    assert.deepEqual(tblBlocks[0].rows[1][1], [{ type: "text", text: "范数" }]);
+  }
+
+  // 2. Never pair $ across inline code spans
+  const codeDollar = parseInlineNodes("用 $a+`code`+$b$ 测试");
+  assert.ok(codeDollar.some((n) => n.type === "code" && n.text === "code"));
+  assert.ok(codeDollar.some((n) => n.type === "math_inline" && n.content === "b"));
+
+  // 3. No false positives on CJK env vars without spaces or punctuated currency before real math
+  const envNoSpace = parseInlineNodes("把$HOME和$USER打印出来");
+  assert.equal(envNoSpace.filter((n) => n.type === "math_inline").length, 0);
+
+  const curBeforeMath1 = parseInlineNodes("预算 $100-200，变量$x$");
+  assert.deepEqual(
+    curBeforeMath1.filter((n) => n.type === "math_inline"),
+    [{ type: "math_inline", content: "x" }]
+  );
+
+  const curBeforeMath2 = parseInlineNodes("原价$10/月，另加公式$a+b$");
+  assert.deepEqual(
+    curBeforeMath2.filter((n) => n.type === "math_inline"),
+    [{ type: "math_inline", content: "a+b" }]
+  );
+
+  const engCurBeforeMath = parseInlineNodes("Price is $10 (tax) and formula: $x+1$");
+  assert.deepEqual(
+    engCurBeforeMath.filter((n) => n.type === "math_inline"),
+    [{ type: "math_inline", content: "x+1" }]
+  );
+
+  const engCurTightBeforeMath = parseInlineNodes("Price is $10(tax) and formula:$x+1$");
+  assert.deepEqual(
+    engCurTightBeforeMath.filter((n) => n.type === "math_inline"),
+    [{ type: "math_inline", content: "x+1" }]
+  );
+
+  // Short single-digit math constant like $0$ or $1$ works
+  const shortMath = parseInlineNodes("当 $x = 0$ 时取 $1$");
+  assert.equal(shortMath.filter((n) => n.type === "math_inline").length, 2);
+
+  // 4. Italic & bold wrapping math with asterisks never split the inner formula
+  const italicMath = parseInlineNodes("*这是 $a*b$ 吗*");
+  assert.equal(italicMath.length, 1);
+  assert.equal(italicMath[0].type, "italic");
+  if (italicMath[0].type === "italic") {
+    assert.ok(italicMath[0].children.some((n) => n.type === "math_inline" && n.content === "a*b"));
+  }
+
+  const boldMath = parseInlineNodes("**幂运算 $2**n$ 很快**");
+  assert.equal(boldMath.length, 1);
+  assert.equal(boldMath[0].type, "bold");
+  if (boldMath[0].type === "bold") {
+    assert.ok(boldMath[0].children.some((n) => n.type === "math_inline" && n.content === "2**n"));
+  }
+
+  // 5. Unclosed $$ must not swallow a subsequent fenced code block containing $$
+  const unclosedBeforeCode = parseMarkdown("$$ 未闭合说明\n```bash\necho $$\n```");
+  assert.equal(unclosedBeforeCode.filter((b) => b.type === "math_block").length, 0);
+  const codeBlock = unclosedBeforeCode.find((b) => b.type === "code");
+  assert.ok(codeBlock && codeBlock.type === "code");
+  if (codeBlock && codeBlock.type === "code") {
+    assert.equal(codeBlock.lang, "bash");
+    assert.equal(codeBlock.content, "echo $$");
   }
 });

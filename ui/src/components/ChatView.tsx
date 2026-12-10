@@ -1118,6 +1118,37 @@ export function ChatView({
     return m;
   }, [messages]);
 
+  const { hasSubsequentReplyByMsgId, hasDirectReplyByMsgId } = useMemo(() => {
+    const subsequentIds = new Set<string>();
+    const directIds = new Set<string>();
+    const isAggregatedInbox =
+      activeEntityId === "owner:inbox" || entity?.kind === "inbox";
+    if (isBoardEntity || isTransferEntity || isAggregatedInbox) {
+      return { hasSubsequentReplyByMsgId: subsequentIds, hasDirectReplyByMsgId: directIds };
+    }
+    let seenNonOwnerReply = false;
+    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+      const m = messages[idx];
+      if (isOwnerMessage(m, ownerPeerId)) {
+        if (seenNonOwnerReply) {
+          subsequentIds.add(m.msg_id);
+        }
+      } else {
+        const isSystemEvent =
+          m.origin_kind === "external_event" ||
+          m.op === "system_control" ||
+          m.op === "control";
+        if (!isSystemEvent) {
+          seenNonOwnerReply = true;
+          if (typeof m.in_reply_to === "string" && m.in_reply_to.trim()) {
+            directIds.add(m.in_reply_to.trim());
+          }
+        }
+      }
+    }
+    return { hasSubsequentReplyByMsgId: subsequentIds, hasDirectReplyByMsgId: directIds };
+  }, [activeEntityId, entity?.kind, isBoardEntity, isTransferEntity, messages, ownerPeerId]);
+
   // Measure floating bottom composer height dynamically so attachment strips / banners never cover messages
   useEffect(() => {
     const barEl = composerBarRef.current;
@@ -3186,6 +3217,8 @@ export function ChatView({
                 <MessageBubble
                 message={msg}
                 isOut={isOut}
+                hasSubsequentReply={isOut && hasSubsequentReplyByMsgId.has(msg.msg_id)}
+                hasDirectReply={isOut && hasDirectReplyByMsgId.has(msg.msg_id)}
                 isBoard={isBoardEntity}
                 boardMembers={activeBoardMembers}
                 allEntities={allEntities}
@@ -3257,7 +3290,11 @@ export function ChatView({
               )}
             </div>
             <div className="glass-bubble-in rounded-[20px] rounded-tl-[6px] px-3.5 py-2 inline-flex items-start gap-2.5 max-w-[86%] min-w-0">
-              <span className="inline-flex items-center gap-1 shrink-0 pt-1.5" aria-hidden="true">
+              <span
+                className="inline-flex items-center gap-1 shrink-0 pt-1.5"
+                style={{ contain: "layout style paint" }}
+                aria-hidden="true"
+              >
                 {[0, 1, 2].map((dotIdx) => (
                   <span
                     key={dotIdx}
