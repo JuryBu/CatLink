@@ -160,9 +160,16 @@ class MainActivity : ComponentActivity() {
 
         store = RelayConfigStore(this)
         AppSelfUpdater.cleanupOldUpdateFilesAsync(applicationContext.cacheDir)
+        io.github.jurybu.catlink.files.IncomingShareManager.cleanupStaleInboxAsync(applicationContext.cacheDir)
         pendingTargetEntity = intent?.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
         intent?.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let {
             pendingPairingUri = it
+        }
+        if (savedInstanceState == null &&
+            (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE)
+        ) {
+            io.github.jurybu.catlink.files.IncomingShareManager.handleIncomingIntent(this, intent)
+            intent?.action = null
         }
 
         ensureForegroundService()
@@ -284,6 +291,7 @@ class MainActivity : ComponentActivity() {
                         ensureForegroundService()
                     }
                     RelayPushService.replayStatusToUi()
+                    io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
                 }
             }
             setDownloadListener { url, _, contentDisposition, mimeType, _ ->
@@ -478,6 +486,10 @@ class MainActivity : ComponentActivity() {
         if (ota != null) {
             try {
                 assetLoader = WebViewAssetLoader.Builder()
+                    .addPathHandler(
+                        io.github.jurybu.catlink.files.IncomingShareProtocol.SHARED_ASSET_PATH_PREFIX,
+                        io.github.jurybu.catlink.files.IncomingShareManager.createAssetPathHandler(),
+                    )
                     .addPathHandler("/", WebViewAssetLoader.InternalStoragePathHandler(this, ota.dir))
                     .build()
                 activeWebOtaVersion = ota.version
@@ -496,6 +508,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler(
+                io.github.jurybu.catlink.files.IncomingShareProtocol.SHARED_ASSET_PATH_PREFIX,
+                io.github.jurybu.catlink.files.IncomingShareManager.createAssetPathHandler(),
+            )
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
         activeWebOtaVersion = ""
@@ -513,6 +529,12 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.getBooleanExtra(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_OPEN_ADB_PROMPT, false)) {
             RelayPushService.replayStatusToUi()
+        }
+        if (intent.getBooleanExtra(EXTRA_FROM_SHARE_INGRESS, false)) {
+            intent.removeExtra(EXTRA_FROM_SHARE_INGRESS)
+            io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
+        } else if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            io.github.jurybu.catlink.files.IncomingShareManager.handleIncomingIntent(this, intent)
         }
     }
 
@@ -567,6 +589,7 @@ class MainActivity : ComponentActivity() {
             ensureForegroundService()
         }
         RelayPushService.replayStatusToUi()
+        io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
         if (io.github.jurybu.catlink.adb.AdbAuthorizationManager.isPendingApproval()) {
             io.github.jurybu.catlink.adb.AdbAuthorizationManager.refreshDiscoveryAsync(applicationContext)
         }
@@ -1029,6 +1052,7 @@ class MainActivity : ComponentActivity() {
             obj.put("supports_native_attachment_viewer", true)
             obj.put("supports_wireless_adb", true)
             obj.put("supports_phone_diag_probe", true)
+            obj.put("supports_incoming_share", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -1457,9 +1481,28 @@ class MainActivity : ComponentActivity() {
                     .toString()
             }
         }
+
+        @JavascriptInterface
+        fun getPendingShareJson(): String {
+            return try {
+                io.github.jurybu.catlink.files.IncomingShareManager.getPendingShareJson()
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun consumePendingShare(batchId: String?): Boolean {
+            return try {
+                io.github.jurybu.catlink.files.IncomingShareManager.consumePendingShare(batchId)
+            } catch (_: Throwable) {
+                false
+            }
+        }
     }
 
     companion object {
+        const val EXTRA_FROM_SHARE_INGRESS = "io.github.jurybu.catlink.EXTRA_FROM_SHARE_INGRESS"
         private const val MAX_LOCAL_DOWNLOAD_BYTES = 128L * 1024L * 1024L
 
         private fun dispatchIpGeoRequest(

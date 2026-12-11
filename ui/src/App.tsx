@@ -2,12 +2,15 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { CatLinkGatewayClient, isAbortError, type GatewayRealtimeEvent } from "./api/client";
 import {
   approveAndroidWirelessAdb,
+  consumeAndroidPendingShare,
   denyAndroidWirelessAdb,
   detectPlatform,
   fetchIpGeoLocation,
   fetchNativeHttpsText,
+  fetchSingleSharedFileAsBrowserFile,
   getAndroidConnectionState,
   getAndroidDiagnosticReport,
+  getAndroidPendingShareRaw,
   getAndroidWirelessAdbStateRaw,
   getAppRuntimeInfo,
   getDesktopRemoteRuntimeStatus,
@@ -119,6 +122,12 @@ import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { AdbActiveBanner } from "./components/AdbActiveBanner";
 import { AdbAuthModal } from "./components/AdbAuthModal";
+import { ShareTargetModal } from "./components/ShareTargetModal";
+import {
+  normalizeIncomingSharePayload,
+  type IncomingShareFileItem,
+  type IncomingSharePayload,
+} from "./utils/incomingShare";
 import {
   EMPTY_ANDROID_ADB_STATE,
   normalizeAndroidAdbState,
@@ -391,6 +400,9 @@ export function App() {
     const raw = getAndroidWirelessAdbStateRaw();
     return raw ? normalizeAndroidAdbState(raw) : EMPTY_ANDROID_ADB_STATE;
   });
+  const [pendingIncomingShare, setPendingIncomingShare] = useState<IncomingSharePayload | null>(() =>
+    normalizeIncomingSharePayload(getAndroidPendingShareRaw())
+  );
   const [adbActionBusy, setAdbActionBusy] = useState(false);
   const [adbToastError, setAdbToastError] = useState<string | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
@@ -2928,12 +2940,25 @@ export function App() {
         } else if (nextAdb.status === "active") {
           setAdbToastError(null);
         }
+      } else if (ev.type === "incoming_share" && ev.data) {
+        const nextShare = normalizeIncomingSharePayload(ev.data);
+        if (nextShare) {
+          setPendingIncomingShare((prev) =>
+            prev && prev.batch_id === nextShare.batch_id ? prev : nextShare
+          );
+        }
       } else if (ev.type === "app_resumed") {
         setClockTick(Date.now());
         setAppResumeNonce((n) => n + 1);
         const latestAdb = getAndroidWirelessAdbStateRaw();
         if (latestAdb) {
           setAndroidAdbState(normalizeAndroidAdbState(latestAdb));
+        }
+        const latestShare = normalizeIncomingSharePayload(getAndroidPendingShareRaw());
+        if (latestShare) {
+          setPendingIncomingShare((prev) =>
+            prev && prev.batch_id === latestShare.batch_id ? prev : latestShare
+          );
         }
         pullNativeRemoteGesturePrefs();
         triggerSilentUpdateCheckIfDue(120_000);
@@ -4938,11 +4963,12 @@ export function App() {
   );
 
   const handleSendMessage = useCallback(
-    async (payload: QueuedBurstItem) => {
+    async (payload: QueuedBurstItem, options?: { immediate?: boolean }) => {
       const eid = payload.target_entity_id || selectedEntityRef.current;
       if (!eid || !clientRef.current) return;
       const mergeMs = personalizationRef.current.burst_merge_ms;
       const hasImmediateMedia =
+        Boolean(options?.immediate) ||
         payload.file_ids.length > 0 ||
         Boolean(payload.context_refs && payload.context_refs.length > 0) ||
         Boolean(payload.mentions && payload.mentions.length > 0) ||
@@ -5458,6 +5484,195 @@ export function App() {
       }
     },
     [handleUploadFile]
+  );
+
+  const shareUploadedCacheRef = useRef<
+    Map<
+      string,
+      { file_id: string; name: string; bytes: number; mime_type: string; previewUrl?: string }
+    >
+  >(new Map());
+
+  const clearShareUploadedCacheForBatch = useCallback((batchId: string) => {
+    const prefix = `${batchId}:`;
+    for (const [key, val] of shareUploadedCacheRef.current.entries()) {
+      if (key.startsWith(prefix)) {
+        if (val.previewUrl) {
+          try {
+            URL.revokeObjectURL(val.previewUrl);
+          } catch {
+            // ignore
+          }
+        }
+        shareUploadedCacheRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const handleCloseIncomingShare = useCallback(
+    (batchId: string) => {
+      consumeAndroidPendingShare(batchId);
+      clearShareUploadedCacheForBatch(batchId);
+      setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
+    },
+    [clearShareUploadedCacheForBatch]
+  );
+
+  const navigateToShareTarget = useCallback(
+    (targetEntityId: string) => {
+      handleJumpToEntity(targetEntityId);
+      if (targetEntityId.startsWith("board:")) {
+        setActiveTab("boards");
+      }
+    },
+    [handleJumpToEntity]
+  );
+
+  const handleSendIncomingShareDirect = useCallback(
+    async (params: {
+      batchId: string;
+      targetEntityId: string;
+      text: string;
+      files: IncomingShareFileItem[];
+      onProgress?: (label: string) => void;
+    }) => {
+      const { batchId, targetEntityId, text, files, onProgress } = params;
+      if (!clientRef.current) throw new Error("网关尚未连接，请稍后重试");
+      const scope: "uploads" | "transfer" =
+        targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
+      const fileIds: string[] = [];
+      for (let idx = 0; idx < files.length; idx += 1) {
+        const item = files[idx];
+        const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
+        const cached = shareUploadedCacheRef.current.get(cacheKey);
+        if (cached) {
+          fileIds.push(cached.file_id);
+          continue;
+        }
+        onProgress?.(`正在读取并上传 (${idx + 1}/${files.length})...`);
+        const browserFile = await fetchSingleSharedFileAsBrowserFile(item);
+        const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
+        shareUploadedCacheRef.current.set(cacheKey, {
+          file_id: uploaded.file_id,
+          name: uploaded.name || browserFile.name,
+          bytes: uploaded.bytes || browserFile.size,
+          mime_type: uploaded.mime_type || browserFile.type,
+        });
+        fileIds.push(uploaded.file_id);
+      }
+      onProgress?.("正在发送...");
+      await handleSendMessage(
+        {
+          target_entity_id: targetEntityId,
+          body: text,
+          in_reply_to: null,
+          file_ids: fileIds,
+          bundle_ref: null,
+        },
+        { immediate: true }
+      );
+      consumeAndroidPendingShare(batchId);
+      clearShareUploadedCacheForBatch(batchId);
+      setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
+      navigateToShareTarget(targetEntityId);
+    },
+    [clearShareUploadedCacheForBatch, handleSendMessage, handleUploadFile, navigateToShareTarget]
+  );
+
+  const handleFillIncomingShareToComposer = useCallback(
+    async (params: {
+      batchId: string;
+      targetEntityId: string;
+      text: string;
+      files: IncomingShareFileItem[];
+      onProgress?: (label: string) => void;
+    }) => {
+      const { batchId, targetEntityId, text, files, onProgress } = params;
+      const scope: "uploads" | "transfer" =
+        targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
+      const uploadedItems: Array<{
+        file_id: string;
+        name: string;
+        bytes: number;
+        mime_type: string;
+        previewUrl?: string;
+      }> = [];
+
+      if (files.length > 0) {
+        if (!clientRef.current) throw new Error("网关尚未连接，无法上传附件");
+        for (let idx = 0; idx < files.length; idx += 1) {
+          const item = files[idx];
+          const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
+          const cached = shareUploadedCacheRef.current.get(cacheKey);
+          if (cached) {
+            uploadedItems.push(cached);
+            continue;
+          }
+          onProgress?.(`正在载入附件 (${idx + 1}/${files.length})...`);
+          const browserFile = await fetchSingleSharedFileAsBrowserFile(item);
+          const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
+          const isPreviewableImage =
+            (browserFile.type.toLowerCase().startsWith("image/") &&
+              !browserFile.type.toLowerCase().includes("svg")) ||
+            /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(uploaded.name || browserFile.name || "");
+          const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
+          const entry = {
+            file_id: uploaded.file_id,
+            name: uploaded.name || browserFile.name,
+            bytes: uploaded.bytes || browserFile.size,
+            mime_type: uploaded.mime_type || browserFile.type,
+            previewUrl,
+          };
+          shareUploadedCacheRef.current.set(cacheKey, entry);
+          uploadedItems.push(entry);
+        }
+      }
+
+      // Commit pending uploads + draft atomically only after all files succeeded
+      if (uploadedItems.length > 0) {
+        setPendingUploadsByEntity((prev) => {
+          const existing = prev[targetEntityId] || [];
+          const existingIds = new Set(existing.map((u) => u.file_id));
+          const toAppend: PendingUpload[] = [];
+          for (const entry of uploadedItems) {
+            if (existingIds.has(entry.file_id)) continue;
+            existingIds.add(entry.file_id);
+            toAppend.push({
+              id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              name: entry.name,
+              bytes: entry.bytes,
+              file_id: entry.file_id,
+              mime_type: entry.mime_type,
+              previewUrl: entry.previewUrl,
+            });
+          }
+          if (toAppend.length === 0) return prev;
+          return {
+            ...prev,
+            [targetEntityId]: [...existing, ...toAppend],
+          };
+        });
+        const prefix = `${batchId}:`;
+        for (const [key] of shareUploadedCacheRef.current.entries()) {
+          if (key.startsWith(prefix)) {
+            shareUploadedCacheRef.current.delete(key);
+          }
+        }
+      }
+
+      if (text) {
+        handleUpdateDraft(targetEntityId, (prev) => {
+          const cleanPrev = prev.trim();
+          if (!cleanPrev) return text;
+          return `${cleanPrev}\n${text}`;
+        });
+      }
+
+      consumeAndroidPendingShare(batchId);
+      setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
+      navigateToShareTarget(targetEntityId);
+    },
+    [handleUploadFile, handleUpdateDraft, navigateToShareTarget]
   );
 
   const handleRemovePendingUpload = useCallback((targetEntityId: string, uploadId: string) => {
@@ -6354,6 +6569,22 @@ export function App() {
           openAndroidWirelessDebuggingSettings();
         }}
       />
+
+      {/* Android System Share Target Picker Modal */}
+      {pendingIncomingShare && (
+        <ShareTargetModal
+          payload={pendingIncomingShare}
+          entities={entities}
+          customAliases={personalization.entity_aliases}
+          resolvedTitles={personalization.resolved_titles}
+          pinnedEntities={personalization.pinned_entities}
+          defaultTargetEntityId={selectedEntityId}
+          connected={connected}
+          onClose={handleCloseIncomingShare}
+          onSendDirect={handleSendIncomingShareDirect}
+          onFillToComposer={handleFillIncomingShareToComposer}
+        />
+      )}
 
       {/* Automatic Centered In-App Update Modal (Instant 1-Click Update / Lightweight Web OTA) */}
       <UpdateModal

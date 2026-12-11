@@ -99,6 +99,8 @@ class AdbReverseRelayTunnel(
     @Volatile
     private var lastInboundAtMs: Long = System.currentTimeMillis()
 
+    private val lastLocalConnectWarnAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+
     @Volatile
     private var onClosedCallback: ((String) -> Unit)? = null
 
@@ -543,7 +545,16 @@ class AdbReverseRelayTunnel(
                 return
             }
             pumpLocalTcpToRelay(streamId, entry, localSock)
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            val nowMs = System.currentTimeMillis()
+            val prevWarn = lastLocalConnectWarnAtMs.get()
+            if (!closed.get() && nowMs - prevWarn >= 3_000L && lastLocalConnectWarnAtMs.compareAndSet(prevWarn, nowMs)) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "AdbTunnel",
+                    "Local ADB connect 127.0.0.1:${entry.targetPort} failed (stream=$streamId): ${e.javaClass.simpleName}: ${e.message}"
+                )
+            }
             try {
                 entry.socketRef.getAndSet(null)?.close()
             } catch (_: Exception) {

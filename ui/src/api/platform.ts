@@ -100,6 +100,8 @@ interface AndroidBridge {
   openWirelessDebuggingSettings?(): boolean;
   startPhoneDiagnosticProbeAsync?(requestId: string): boolean;
   runPhoneDiagnosticProbeJson?(): string;
+  getPendingShareJson?(): string;
+  consumePendingShare?(batchId: string): boolean;
 }
 
 declare global {
@@ -2177,4 +2179,52 @@ export function runAndroidPhoneDiagnosticProbe(): Record<string, unknown> | null
   } catch {
     return null;
   }
+}
+
+export function getAndroidPendingShareRaw(): unknown | null {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getPendingShareJson !== "function") {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getPendingShareJson();
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function consumeAndroidPendingShare(batchId: string): boolean {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.consumePendingShare !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.consumePendingShare(batchId));
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchSingleSharedFileAsBrowserFile(item: {
+  name: string;
+  mime_type: string;
+  url: string;
+}): Promise<File> {
+  const res = await fetch(item.url, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`读取分享文件「${item.name}」失败 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const mime = item.mime_type || blob.type || "application/octet-stream";
+  return new File([blob], item.name, { type: mime, lastModified: Date.now() });
+}
+
+export async function fetchSharedFilesAsBrowserFiles(
+  items: Array<{ name: string; mime_type: string; url: string }>
+): Promise<File[]> {
+  const out: File[] = [];
+  for (const item of items) {
+    out.push(await fetchSingleSharedFileAsBrowserFile(item));
+  }
+  return out;
 }

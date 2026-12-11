@@ -729,3 +729,63 @@ test("v0.5.11 desktop smooth compositing, MPO preservation, idle animation pause
   assert.ok(viteConfigTs.includes('return "vendor-katex"') && viteConfigTs.includes("katexWoff2OnlyPlugin"));
   assert.ok(katexLoaderTs.includes("trust: false") && katexLoaderTs.includes("throwOnError: false"));
 });
+
+test("v0.5.12 Android system share target (ShareIngressActivity trampoline, anti-confused-deputy, generation ordering), theme-safe modal, and zero-WakeLock contract", () => {
+  const manifestXml = readRepoFile("android/app/src/main/AndroidManifest.xml");
+  const shareMgrKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/files/IncomingShareManager.kt");
+  const shareIngressKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/files/ShareIngressActivity.kt");
+  const mainActKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/MainActivity.kt");
+  const adbTunnelKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/adb/AdbReverseRelayTunnel.kt");
+  const shareModalTsx = readRepoFile("ui/src/components/ShareTargetModal.tsx");
+  const appTsx = readRepoFile("ui/src/App.tsx");
+
+  assert.ok(!manifestXml.includes("WAKE_LOCK"), "AndroidManifest must maintain zero WAKE_LOCK");
+  assert.ok(
+    manifestXml.includes('android:name=".files.ShareIngressActivity"') &&
+      manifestXml.includes('android:noHistory="true"') &&
+      manifestXml.includes('android:excludeFromRecents="true"') &&
+      manifestXml.includes("android.intent.action.SEND") &&
+      manifestXml.includes("android.intent.action.SEND_MULTIPLE"),
+    "AndroidManifest must route ACTION_SEND/MULTIPLE through translucent noHistory ShareIngressActivity"
+  );
+  assert.ok(
+    shareIngressKt.includes("IncomingShareManager.handleIncomingIntent") &&
+      shareIngressKt.includes("FLAG_ACTIVITY_NEW_TASK") &&
+      shareIngressKt.includes("FLAG_ACTIVITY_SINGLE_TOP"),
+    "ShareIngressActivity must capture URI grant synchronously and launch single MainActivity task"
+  );
+  assert.ok(
+    shareMgrKt.includes('== "content"') &&
+      shareMgrKt.includes("isOwnPackageAuthority(") &&
+      shareMgrKt.includes("shareGeneration = AtomicLong(0L)") &&
+      shareMgrKt.includes("MAX_SINGLE_FILE_BYTES = 64L * 1024L * 1024L") &&
+      shareMgrKt.includes("MAX_BATCH_TOTAL_BYTES = 160L * 1024L * 1024L") &&
+      shareMgrKt.includes("FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY") &&
+      shareMgrKt.includes("buildNotFoundResponse()"),
+    "IncomingShareManager must enforce content://, own-package provider block, generation guard, 64/160 MiB caps, and 404 fallback"
+  );
+  assert.ok(
+    mainActKt.includes("EXTRA_FROM_SHARE_INGRESS") &&
+      mainActKt.includes("fun getPendingShareJson()") &&
+      mainActKt.includes("fun consumePendingShare("),
+    "MainActivity must wire ShareIngressActivity replay and JS bridge"
+  );
+  assert.ok(
+    adbTunnelKt.includes("Local ADB connect 127.0.0.1:") &&
+      adbTunnelKt.includes("AtomicLong(0L)"),
+    "AdbReverseRelayTunnel must atomically rate-limit local loopback connect failure logs"
+  );
+  assert.ok(
+    !shareModalTsx.includes("--surface-solid") &&
+      shareModalTsx.includes("var(--surface-elevated-rgb)") &&
+      shareModalTsx.includes("registerCatLinkBackHandler"),
+    "ShareTargetModal must use real theme surface tokens (readable in light/dark themes) and register Android back handler"
+  );
+  assert.ok(
+    appTsx.includes("<ShareTargetModal") &&
+      appTsx.includes('ev.type === "incoming_share"') &&
+      appTsx.includes("fetchSingleSharedFileAsBrowserFile") &&
+      appTsx.includes("{ immediate: true }"),
+    "App.tsx must stream share files one-by-one, skip burst merge on direct share, and consume strictly by batchId"
+  );
+});
