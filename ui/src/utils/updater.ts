@@ -1,4 +1,4 @@
-export const APP_FALLBACK_VERSION = "0.5.13";
+export const APP_FALLBACK_VERSION = "0.5.14";
 export const GITHUB_OWNER_REPO = "JuryBu/CatLink";
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_OWNER_REPO}/releases/latest`;
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER_REPO}/releases`;
