@@ -1,5 +1,6 @@
 import type { CleanMessageView, DirectoryEntity, NotifyMode, UiPersonalization } from "../api/types.ts";
 import { formatRelativeTimeSmart } from "./dateFormat.ts";
+import { cleanNativeConversationTitle } from "./nativeAgentFormat.ts";
 
 export const TRANSFER_ENTITY_ID = "owner:transfer";
 export const INBOX_ENTITY_ID = "owner:inbox";
@@ -178,11 +179,11 @@ export function getDisplayTitle(
   }
   const entityTitle = entity.title?.trim();
   if (entityTitle && !isGenericOrRawTitle(entityTitle, convId)) {
-    return entityTitle;
+    return cleanNativeConversationTitle(entityTitle) || entityTitle;
   }
   const resolved = personalization.resolved_titles?.[entity.entity_id]?.trim();
   if (resolved && !isGenericOrRawTitle(resolved, convId)) {
-    return resolved;
+    return cleanNativeConversationTitle(resolved) || resolved;
   }
   return buildFallbackEntityTitle(entity);
 }
@@ -268,10 +269,27 @@ export function resolveSafeMessageSenderTitle(
 }
 
 export function isOwnerMessage(
-  msg: Pick<CleanMessageView, "origin_kind" | "from_peer"> | null | undefined,
+  msg: Pick<CleanMessageView, "origin_kind" | "from_peer"> & {
+    body?: string;
+    meta?: Record<string, unknown>;
+  } | null | undefined,
   ownerPeerId?: string | null
 ): boolean {
   if (!msg) return false;
+  // Security boundary: never label forwarded agent messages or external events as direct owner input
+  const envMeta = msg.meta?.comm_core_envelope as { sourceKind?: string } | undefined;
+  if (envMeta?.sourceKind === "agent_message" || envMeta?.sourceKind === "external_event") {
+    return false;
+  }
+  if (typeof msg.body === "string" && msg.body.includes("[COMMUNICATION_CORE")) {
+    const head = msg.body.slice(0, 640);
+    if (
+      /来源类型[：:]\s*(?:agent_message|external_event)/i.test(head) ||
+      /来自「[^」]+」代理对话/.test(head)
+    ) {
+      return false;
+    }
+  }
   if (msg.origin_kind === "human_owner") return true;
   if (msg.origin_kind === "agent_peer" || msg.origin_kind === "external_event") {
     return false;

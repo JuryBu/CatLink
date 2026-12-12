@@ -2,7 +2,6 @@ mod desktop_remote;
 mod html_preview;
 mod solar_geo;
 
-#[cfg(target_os = "windows")]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1344,6 +1343,79 @@ async fn save_attachment_to_downloads<R: Runtime>(
     })
 }
 
+const MAX_LOCAL_FEEDBACK_ZIP_BYTES: usize = 8 * 1024 * 1024;
+
+fn decode_and_validate_feedback_zip_base64(base64_data: &str) -> Result<Vec<u8>, String> {
+    let compact: String = base64_data.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return Err("离线反馈包内容为空".to_string());
+    }
+    if compact.len() > (MAX_LOCAL_FEEDBACK_ZIP_BYTES * 4) / 3 + 16 {
+        return Err("离线反馈包超过 8 MiB 安全上限".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|_| "离线反馈包 Base64 解码失败".to_string())?;
+    if bytes.len() < 22 || bytes.len() > MAX_LOCAL_FEEDBACK_ZIP_BYTES {
+        return Err("离线反馈包大小无效".to_string());
+    }
+    if &bytes[0..4] != b"PK\x03\x04" {
+        return Err("离线反馈包缺少有效 ZIP 文件头".to_string());
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+async fn save_local_feedback_zip<R: Runtime>(
+    app: AppHandle<R>,
+    file_name: String,
+    base64_data: String,
+    reveal_in_folder: Option<bool>,
+) -> Result<DesktopAttachmentResult, String> {
+    let raw_bytes = decode_and_validate_feedback_zip_base64(&base64_data)?;
+    let mut safe_name = sanitize_attachment_filename(&file_name);
+    if !safe_name.to_ascii_lowercase().ends_with(".zip") {
+        safe_name.push_str(".zip");
+    }
+
+    let downloads_dir = match std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        Some(profile) => PathBuf::from(profile).join("Downloads").join("CatLink"),
+        None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(home) => PathBuf::from(home).join("Downloads").join("CatLink"),
+            None => app_data_dir(&app)?.join("downloads"),
+        },
+    };
+    fs::create_dir_all(&downloads_dir).map_err(|e| format!("无法创建下载目录：{e}"))?;
+
+    let saved_path = resolve_unique_save_path(&downloads_dir, &safe_name);
+    let tmp_path = saved_path.with_extension(format!(
+        "zip.tmp.{}",
+        ATTACHMENT_DL_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp_path).map_err(|e| format!("写入反馈包失败：{e}"))?;
+        f.write_all(&raw_bytes).map_err(|e| format!("写入反馈包失败：{e}"))?;
+        f.sync_all().ok();
+        drop(f);
+        fs::rename(&tmp_path, &saved_path).map_err(|e| format!("落盘反馈包失败：{e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if reveal_in_folder != Some(false) {
+        let _ = reveal_path_in_file_manager(&saved_path);
+    }
+
+    Ok(DesktopAttachmentResult {
+        ok: true,
+        local_path: saved_path.to_string_lossy().into_owned(),
+        bytes: raw_bytes.len() as u64,
+    })
+}
+
 fn validate_https_url(raw_url: &str) -> Result<String, String> {
     let url = raw_url.trim();
     if !url.starts_with("https://") {
@@ -2372,6 +2444,7 @@ pub fn run() {
             open_external_url,
             open_attachment_with_system,
             save_attachment_to_downloads,
+            save_local_feedback_zip,
             fetch_https_text,
             fetch_ip_geo_location,
             install_desktop_update,
@@ -2808,5 +2881,18 @@ mod tests {
         let body = fs::read_to_string(&marker).expect("script must execute and write marker file");
         let _ = fs::remove_file(&marker);
         assert_eq!(body, "ok");
+    }
+
+    #[test]
+    fn feedback_zip_base64_validation_accepts_valid_zip_and_rejects_bad_headers() {
+        let mut fake_zip = vec![0x50, 0x4b, 0x03, 0x04];
+        fake_zip.extend_from_slice(&[0u8; 24]);
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(&fake_zip);
+        let decoded = decode_and_validate_feedback_zip_base64(&valid_b64).expect("valid zip header");
+        assert_eq!(decoded.len(), 28);
+
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not a zip archive at all!!");
+        assert!(decode_and_validate_feedback_zip_base64(&bad_b64).is_err());
+        assert!(decode_and_validate_feedback_zip_base64("").is_err());
     }
 }

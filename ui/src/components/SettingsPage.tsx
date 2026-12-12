@@ -3,6 +3,7 @@ import {
   BatteryCharging,
   Bell,
   BellOff,
+  Bot,
   Camera,
   Check,
   CheckCheck,
@@ -84,7 +85,9 @@ import { AvatarCropModal } from "./AvatarCropModal";
 import { PairingQrModal, PairingQrSvg } from "./PairingQrModal";
 import { QrScannerModal } from "./QrScannerModal";
 import { SettingsStorageSection } from "./settings/SettingsStorageSection";
+import { SettingsAgentGuideSection } from "./settings/SettingsAgentGuideSection";
 import { SettingsUpdatesSection } from "./settings/SettingsUpdatesSection";
+import type { FeedbackEnvironmentSummary } from "../utils/offlineFeedback";
 import {
   summarizePhoneDiagProbe,
   type AndroidAdbStateSnapshot,
@@ -97,6 +100,7 @@ export type SettingsSectionId =
   | "general"
   | "profile"
   | "storage"
+  | "agent_guide"
   | "updates";
 
 export interface SettingsPageProps {
@@ -140,6 +144,9 @@ export interface SettingsPageProps {
   onStartSelfUpdate: (mirrorPrefixOverride?: string) => Promise<void>;
   onResumeAndroidInstall: () => void;
   onDismissUpdateProgress: () => void;
+  feedbackEnv?: FeedbackEnvironmentSummary;
+  onOpenFeedbackModal?: () => void;
+  onRefreshCapabilities?: () => Promise<void> | void;
 }
 
 const SECTIONS: Array<{
@@ -183,6 +190,13 @@ const SECTIONS: Array<{
     shortLabel: "存储管理",
     desc: "环形占用仪表盘与一键清理",
     icon: (cls) => <HardDrive className={cls} />,
+  },
+  {
+    id: "agent_guide",
+    label: "Agent 接入与反馈",
+    shortLabel: "Agent生态",
+    desc: "能力自检、对接指令与离线反馈",
+    icon: (cls) => <Bot className={cls} />,
   },
   {
     id: "updates",
@@ -340,6 +354,9 @@ export function SettingsPage({
   onStartSelfUpdate,
   onResumeAndroidInstall,
   onDismissUpdateProgress,
+  feedbackEnv,
+  onOpenFeedbackModal,
+  onRefreshCapabilities,
 }: SettingsPageProps) {
   const platform = detectPlatform();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
@@ -378,6 +395,7 @@ export function SettingsPage({
   const [syncingProfile, setSyncingProfile] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const customSoundInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileSectionBtnRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
 
   // Notifications & general feedback states
   const [chimePulse, setChimePulse] = useState(false);
@@ -393,6 +411,13 @@ export function SettingsPage({
   useEffect(() => {
     setActiveSection(initialSection);
   }, [initialSection, sectionNavNonce]);
+
+  useEffect(() => {
+    const btn = mobileSectionBtnRefs.current[activeSection];
+    if (btn && typeof btn.scrollIntoView === "function") {
+      btn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    }
+  }, [activeSection]);
 
   useEffect(() => {
     if (connection.endpoints.length > 0) {
@@ -887,44 +912,57 @@ export function SettingsPage({
           </div>
         )}
 
-        {/* Mobile Top Horizontal Pill Category Bar (< md) */}
-        <nav
-          aria-label="设置分类"
-          className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-1 -mx-1 px-1"
-        >
-          {SECTIONS.map((sec) => {
-            const active = activeSection === sec.id;
-            const showUpdateDot = sec.id === "updates" && hasUpdateAvailable;
-            return (
-              <button
-                key={sec.id}
-                type="button"
-                onClick={() => setActiveSection(sec.id)}
-                className="spring-btn relative shrink-0 flex items-center gap-1.5 px-3.5 py-2 rounded-full text-[12px] font-medium cursor-pointer"
-                style={{
-                  background: active ? "var(--accent)" : "rgba(var(--surface-elevated-rgb), var(--panel-alpha))",
-                  color: active ? "var(--accent-text)" : "var(--text-primary)",
-                  border: active ? "1px solid transparent" : "1px solid var(--border-color)",
-                }}
-              >
-                {sec.icon("w-3.5 h-3.5 shrink-0")}
-                <span>{sec.shortLabel}</span>
-                {showUpdateDot && (
-                  <span
-                    aria-label="发现新版本"
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{
-                      background: active ? "#e0f2fe" : "#38bdf8",
-                      boxShadow: active
-                        ? "0 0 6px rgba(255, 255, 255, 0.7)"
-                        : "0 0 0 2px rgba(56, 189, 248, 0.25), 0 0 8px rgba(56, 189, 248, 0.65)",
-                    }}
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        {/* Mobile Top Horizontal Pill Category Bar (< md) with subtle right-edge scroll hint */}
+        <div className="md:hidden relative -mx-1">
+          <nav
+            aria-label="设置分类"
+            className="flex items-center gap-1.5 overflow-x-auto pb-1 px-1 pr-6"
+          >
+            {SECTIONS.map((sec) => {
+              const active = activeSection === sec.id;
+              const showUpdateDot = sec.id === "updates" && hasUpdateAvailable;
+              return (
+                <button
+                  key={sec.id}
+                  ref={(el) => {
+                    mobileSectionBtnRefs.current[sec.id] = el;
+                  }}
+                  type="button"
+                  onClick={() => setActiveSection(sec.id)}
+                  className="spring-btn relative shrink-0 flex items-center gap-1.5 px-3.5 py-2 rounded-full text-[12px] font-medium cursor-pointer"
+                  style={{
+                    background: active ? "var(--accent)" : "rgba(var(--surface-elevated-rgb), var(--panel-alpha))",
+                    color: active ? "var(--accent-text)" : "var(--text-primary)",
+                    border: active ? "1px solid transparent" : "1px solid var(--border-color)",
+                  }}
+                >
+                  {sec.icon("w-3.5 h-3.5 shrink-0")}
+                  <span>{sec.shortLabel}</span>
+                  {showUpdateDot && (
+                    <span
+                      aria-label="发现新版本"
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{
+                        background: active ? "#e0f2fe" : "#38bdf8",
+                        boxShadow: active
+                          ? "0 0 6px rgba(255, 255, 255, 0.7)"
+                          : "0 0 0 2px rgba(56, 189, 248, 0.25), 0 0 8px rgba(56, 189, 248, 0.65)",
+                      }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 right-0 bottom-1 w-6"
+            style={{
+              background:
+                "linear-gradient(90deg, transparent 0%, rgba(var(--surface-rgb), 0.72) 100%)",
+            }}
+          />
+        </div>
 
         {/* Main Responsive Layout: Left Category Sidebar (md+) + Right Detail Content */}
         <div className="flex flex-col md:flex-row gap-4 items-start min-w-0">
@@ -2734,7 +2772,29 @@ export function SettingsPage({
               />
             )}
 
-            {/* ==================== 6. ABOUT & APP UPDATES ==================== */}
+            {/* ==================== 6. AGENT INTEGRATION & FEEDBACK ==================== */}
+            {activeSection === "agent_guide" && (
+              <SettingsAgentGuideSection
+                env={
+                  feedbackEnv || {
+                    version: appRuntimeInfo.version,
+                    platform: appRuntimeInfo.platform,
+                    connected,
+                    connectionDetail,
+                    endpointCount: connection.endpoints.length,
+                    capabilities: {},
+                  }
+                }
+                onOpenFeedbackModal={
+                  onOpenFeedbackModal ||
+                  (() => setTip("请从左侧对话列表顶部 + 菜单打开意见反馈中心"))
+                }
+                onRefreshCapabilities={onRefreshCapabilities}
+                onNotifyTip={setTip}
+              />
+            )}
+
+            {/* ==================== 7. ABOUT & APP UPDATES ==================== */}
             {activeSection === "updates" && (
               <SettingsUpdatesSection
                 appRuntimeInfo={appRuntimeInfo}

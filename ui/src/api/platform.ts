@@ -226,6 +226,33 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
       typeof raw.custom_sound_name === "string" ? raw.custom_sound_name : null,
     update_mirror_prefix:
       typeof raw.update_mirror_prefix === "string" ? raw.update_mirror_prefix : "",
+    list_view_mode:
+      raw.list_view_mode === "folder_recent" || raw.list_view_mode === "folder_fixed"
+        ? raw.list_view_mode
+        : "timeline",
+    collapsed_folders: Array.isArray(raw.collapsed_folders)
+      ? raw.collapsed_folders.filter((v): v is string => typeof v === "string")
+      : [],
+    folder_order: Array.isArray(raw.folder_order)
+      ? raw.folder_order.filter((v): v is string => typeof v === "string")
+      : [],
+    folder_item_order:
+      raw.folder_item_order && typeof raw.folder_item_order === "object" && !Array.isArray(raw.folder_item_order)
+        ? Object.fromEntries(
+            Object.entries(raw.folder_item_order).filter(
+              ([, list]) => Array.isArray(list)
+            ).map(([k, list]) => [
+              k,
+              (list as unknown[]).filter((id): id is string => typeof id === "string"),
+            ])
+          )
+        : {},
+    custom_slash_commands: Array.isArray(raw.custom_slash_commands)
+      ? raw.custom_slash_commands.filter(
+          (item): item is { command: string; description: string } =>
+            Boolean(item && typeof item === "object" && typeof item.command === "string")
+        )
+      : [],
   };
 }
 
@@ -1604,6 +1631,164 @@ export async function shareAttachmentToApps(params: {
     fileName,
     mimeHint: resolvedMime,
   });
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+}
+
+export interface ExportOfflineZipResult {
+  ok: boolean;
+  cancelled?: boolean;
+  method: "android_native" | "tauri_native" | "web_share" | "blob_download" | "unsupported";
+  localPath?: string;
+  message: string;
+  error?: string;
+}
+
+/**
+ * Exports a locally generated offline ZIP archive across Android (MediaStore dual-save + FileProvider share),
+ * Tauri desktop (Downloads/CatLink + reveal in explorer), and Web (Web Share API / Blob download).
+ * Never fakes success on Android WebView when native export is unavailable.
+ */
+export async function exportOfflineZipFile(
+  bytes: Uint8Array,
+  fileName: string
+): Promise<ExportOfflineZipResult> {
+  const safeFileName = (fileName || "catlink-feedback.zip").trim() || "catlink-feedback.zip";
+  const sizeKb = Math.max(0.1, bytes.byteLength / 1024).toFixed(bytes.byteLength >= 100 * 1024 ? 0 : 1);
+  const platform = detectPlatform();
+
+  if (platform === "android" && window.CatLinkAndroid) {
+    if (typeof window.CatLinkAndroid.shareAttachment === "function") {
+      try {
+        const b64 = uint8ArrayToBase64(bytes);
+        const dataUri = `data:application/zip;base64,${b64}`;
+        const raw = window.CatLinkAndroid.shareAttachment(dataUri, safeFileName, "application/zip");
+        const parsed = parseAndroidActionJson(raw, "");
+        if (parsed.ok) {
+          return {
+            ok: true,
+            method: "android_native",
+            message: `已同步保存到 Downloads/CatLink/${safeFileName}（${sizeKb} KB）并拉起系统分享（可直接发 QQ / 微信）`,
+          };
+        }
+        return {
+          ok: false,
+          method: "unsupported",
+          message: "",
+          error:
+            parsed.error ||
+            "当前安卓客户端外壳版本较旧，请先升级最新版 APK 后一键导出，或改用下方「复制脱敏报告」",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          method: "unsupported",
+          message: "",
+          error:
+            err instanceof Error
+              ? err.message
+              : "调起安卓原生导出失败，可改用下方「复制脱敏报告」",
+        };
+      }
+    }
+    return {
+      ok: false,
+      method: "unsupported",
+      message: "",
+      error: "当前安卓客户端外壳不支持离线 ZIP 导出，请先升级最新版 APK 或改用「复制脱敏报告」",
+    };
+  }
+
+  if (platform === "tauri") {
+    try {
+      const b64 = uint8ArrayToBase64(bytes);
+      const res = await tauriInvoke<TauriAttachmentResult>("save_local_feedback_zip", {
+        fileName: safeFileName,
+        base64Data: b64,
+        revealInFolder: true,
+      });
+      if (res?.ok) {
+        return {
+          ok: true,
+          method: "tauri_native",
+          localPath: res.local_path,
+          message: `已保存至 Downloads/CatLink/${safeFileName}（${sizeKb} KB）并打开所在文件夹，可直接发给作者或拖入 GitHub Issue`,
+        };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (!/not found|unknown command/i.test(msg)) {
+        return {
+          ok: false,
+          method: "tauri_native",
+          message: "",
+          error: msg || "桌面端保存离线反馈包失败",
+        };
+      }
+      // Fall through to Blob download on legacy desktop shell without save_local_feedback_zip
+    }
+  }
+
+  const copyBuf = new Uint8Array(bytes.byteLength);
+  copyBuf.set(bytes);
+  const zipBlob = new Blob([copyBuf.buffer], { type: "application/zip" });
+
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.share === "function" &&
+    typeof File !== "undefined"
+  ) {
+    try {
+      const shareFile = new File([zipBlob], safeFileName, { type: "application/zip" });
+      if (typeof navigator.canShare === "function" && navigator.canShare({ files: [shareFile] })) {
+        await navigator.share({
+          title: safeFileName,
+          text: "CatLink 本地脱敏离线反馈包",
+          files: [shareFile],
+        });
+        return {
+          ok: true,
+          method: "web_share",
+          message: `已调起系统分享 ${safeFileName}（${sizeKb} KB）`,
+        };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return {
+          ok: true,
+          cancelled: true,
+          method: "web_share",
+          message: "已取消系统分享，可随时再次点击打包或复制脱敏报告",
+        };
+      }
+    }
+  }
+
+  const url = URL.createObjectURL(zipBlob);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = safeFileName;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+  return {
+    ok: true,
+    method: "blob_download",
+    message: `已打包下载 ${safeFileName}（${sizeKb} KB），可直接发送给作者（QQ / 微信 / 猫猫连线）或拖入 GitHub Issue`,
+  };
 }
 
 export function queryAndroidCachedAttachments(

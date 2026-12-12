@@ -1,0 +1,158 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  CAPABILITY_CATALOG,
+  applyMessageDeltaToList,
+  applyMessageUpsertToList,
+  formatInteractivePromptFallbackAnswer,
+  mergeAndFilterSlashCommands,
+  normalizeMessageDeltaEvent,
+  normalizeRunStateEvent,
+  parseInteractivePrompt,
+  resolveEffectiveCapabilities,
+  runStateToPresence,
+} from "./agentProtocol.ts";
+
+describe("agentProtocol — open desktop agent compatibility layer", () => {
+  it("merges global gateway capabilities with per-entity overrides cleanly", () => {
+    const eff = resolveEffectiveCapabilities(
+      { streaming_delta: false, stop_generation: true, communication_core: true },
+      { capabilities: { streaming_delta: true, slash_commands: true } }
+    );
+    assert.equal(eff.streaming_delta, true);
+    assert.equal(eff.stop_generation, true);
+    assert.equal(eff.slash_commands, true);
+    assert.equal(eff.communication_core, true);
+  });
+
+  it("streams append/replace deltas into one bubble and guards against stale delta_seq", () => {
+    const d1 = normalizeMessageDeltaEvent({
+      message_id: "stream_1",
+      target_entity: "conv:local:codex:t1",
+      mode: "append",
+      delta: "你好，",
+      delta_seq: 1,
+      status: "streaming",
+    });
+    assert.ok(d1);
+
+    const step1 = applyMessageDeltaToList([], d1!);
+    assert.equal(step1.applied, true);
+    assert.equal(step1.nextList.length, 1);
+    assert.equal(step1.nextList[0].body, "你好，");
+
+    // Duplicate/out-of-order seq=1 must be ignored
+    const dup = applyMessageDeltaToList(step1.nextList, d1!);
+    assert.equal(dup.applied, false);
+    assert.equal(dup.nextList[0].body, "你好，");
+
+    // Seq=2 appends cleanly
+    const d2 = normalizeMessageDeltaEvent({
+      msg_id: "stream_1",
+      entity_id: "conv:local:codex:t1",
+      mode: "append",
+      delta: "世界！",
+      delta_seq: 2,
+      status: "final",
+    })!;
+    const step2 = applyMessageDeltaToList(step1.nextList, d2);
+    assert.equal(step2.applied, true);
+    assert.equal(step2.nextList[0].body, "你好，世界！");
+    assert.equal(step2.nextList[0].meta.stream_status, "final");
+
+    // Upsert updates existing bubble without duplication
+    const upserted = applyMessageUpsertToList(step2.nextList, {
+      ...step2.nextList[0],
+      body: "你好，世界！（最终校对版）",
+    });
+    assert.equal(upserted.length, 1);
+    assert.equal(upserted[0].body, "你好，世界！（最终校对版）");
+  });
+
+  it("maps conversation_run_state into presence cleanly", () => {
+    const ev = normalizeRunStateEvent({
+      entity_id: "conv:local:codex:t1",
+      phase: "tool_running",
+      detail: "正在运行 pytest",
+      can_stop: true,
+    });
+    assert.ok(ev);
+    const presence = runStateToPresence(ev!);
+    assert.equal(presence.phase, "thinking");
+    assert.equal(presence.text, "正在运行 pytest");
+  });
+
+  it("parses interactive prompts and formats fallback answers accurately", () => {
+    const prompt = parseInteractivePrompt({
+      prompt_id: "q_1",
+      question: "默认列表视图怎么选？",
+      multi_select: false,
+      options: [
+        { id: "timeline", label: "保持时间流", recommended: true },
+        { id: "folder", label: "按文件夹分组" },
+      ],
+    });
+    assert.ok(prompt);
+    assert.equal(prompt!.options.length, 2);
+    assert.equal(
+      formatInteractivePromptFallbackAnswer(prompt!, ["timeline"], "以后可随时切换"),
+      "选择：保持时间流\n补充：以后可随时切换"
+    );
+  });
+
+  it("merges remote, custom, and host builtin slash commands with dedup and prefix search", () => {
+    const list = mergeAndFilterSlashCommands({
+      hostTag: "Codex",
+      remoteCommands: [
+        { command: "/plan", label: "/plan", description: "远端自定义规划", category: "host" },
+        { command: "my-skill", label: "/my-skill", description: "自定义技能", category: "skill" },
+      ],
+      query: "sk",
+    });
+    assert.equal(list.length, 1);
+    assert.equal(list[0].command, "/my-skill");
+  });
+
+  it("exposes all 12 protocol capabilities including boards and guards terminal deltas against replay/resurrection", () => {
+    assert.equal(CAPABILITY_CATALOG.length, 12);
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "boards"));
+
+    const dFinal = normalizeMessageDeltaEvent({
+      message_id: "stream_term",
+      target_entity: "conv:local:codex:t1",
+      mode: "append",
+      delta: "最终答案",
+      delta_seq: 1,
+      status: "final",
+    })!;
+    const first = applyMessageDeltaToList([], dFinal);
+    assert.equal(first.applied, true);
+    assert.equal(first.nextList[0].body, "最终答案");
+
+    // Late streaming chunk with higher seq must NOT resurrect terminal state
+    const lateStreaming = normalizeMessageDeltaEvent({
+      message_id: "stream_term",
+      target_entity: "conv:local:codex:t1",
+      mode: "append",
+      delta: "迟到碎片",
+      delta_seq: 2,
+      status: "streaming",
+    })!;
+    const blocked = applyMessageDeltaToList(first.nextList, lateStreaming);
+    assert.equal(blocked.applied, false);
+    assert.equal(blocked.nextList[0].body, "最终答案");
+    assert.equal(blocked.nextList[0].meta.stream_status, "final");
+
+    // Duplicate final append without seq must NOT double-concatenate
+    const dupFinalNoSeq = normalizeMessageDeltaEvent({
+      message_id: "stream_term",
+      target_entity: "conv:local:codex:t1",
+      mode: "append",
+      delta: "最终答案",
+      status: "final",
+    })!;
+    const noDouble = applyMessageDeltaToList(first.nextList, dupFinalNoSeq);
+    assert.equal(noDouble.applied, false);
+    assert.equal(noDouble.nextList[0].body, "最终答案");
+  });
+});

@@ -1,0 +1,617 @@
+import type {
+  CleanMessageView,
+  DirectoryEntity,
+  EntityPresenceState,
+  PresencePhase,
+} from "../api/types.ts";
+
+/**
+ * Open capability flags declared by either the gateway (`/api/v1/bootstrap`, `/api/v1/health`)
+ * or an individual entity in `/api/v1/directory`. Unknown boolean keys are preserved gracefully.
+ */
+export interface GatewayCapabilities {
+  streaming_delta?: boolean;
+  live_run_state?: boolean;
+  stop_generation?: boolean;
+  explicit_interrupt?: boolean;
+  interactive_questions?: boolean;
+  slash_commands?: boolean;
+  hybrid_dedup?: boolean;
+  communication_core?: boolean;
+  boards?: boolean;
+  remote_control?: boolean;
+  remote_terminal?: boolean;
+  wireless_adb?: boolean;
+  [extra: string]: boolean | undefined;
+}
+
+export interface GatewayBootstrapPayload {
+  protocol_version?: string;
+  bridge_name?: string;
+  bridge_version?: string;
+  machine_id?: string;
+  capabilities?: GatewayCapabilities;
+  feedback_endpoint?: string;
+  docs_url?: string;
+}
+
+export type ConversationRunPhase =
+  | "idle"
+  | "queued"
+  | "thinking"
+  | "streaming"
+  | "tool_running"
+  | "waiting_input"
+  | "done"
+  | "error";
+
+export interface ConversationRunStateEvent {
+  entity_id: string;
+  phase: ConversationRunPhase;
+  detail?: string;
+  turn_id?: string;
+  can_stop?: boolean;
+  updated_at_ms: number;
+}
+
+export interface MessageDeltaPayload {
+  msg_id: string;
+  entity_id: string;
+  mode: "append" | "replace";
+  delta: string;
+  delta_seq?: number;
+  status?: "streaming" | "final" | "aborted";
+  turn_id?: string;
+  updated_at_ms?: number;
+  sender_display?: CleanMessageView["sender_display"];
+  meta?: Record<string, unknown>;
+}
+
+export interface InteractivePromptOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface InteractivePromptSpec {
+  prompt_id: string;
+  entity_id?: string;
+  msg_id?: string;
+  question: string;
+  multi_select: boolean;
+  allow_custom_text: boolean;
+  options: InteractivePromptOption[];
+  status: "pending" | "answered" | "expired" | "cancelled";
+  selected_ids?: string[];
+  custom_text?: string;
+  expires_at_ms?: number;
+}
+
+export interface SlashCommandItem {
+  command: string;
+  label: string;
+  description: string;
+  category: "host" | "skill" | "custom" | "builtin";
+  /** Optional hint appended after command (e.g. "<topic>") */
+  args_hint?: string;
+  /** Whether clicking inserts into draft or submits immediately */
+  submit_immediately?: boolean;
+}
+
+export type MessageDeliveryMode = "auto" | "interrupt" | "queue";
+
+export interface CapabilityDisplayDescriptor {
+  key: keyof GatewayCapabilities;
+  label: string;
+  description: string;
+  category: "agent" | "ecosystem";
+}
+
+export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
+  {
+    key: "streaming_delta",
+    label: "流式增量回复",
+    description: "支持同一消息气泡边生成边追加渲染 Markdown 与代码块",
+    category: "agent",
+  },
+  {
+    key: "live_run_state",
+    label: "实时运行状态",
+    description: "实时展示思考中、工具执行中、等待决策等精细阶段",
+    category: "agent",
+  },
+  {
+    key: "stop_generation",
+    label: "停止生成控制",
+    description: "运行中显示停止按钮，主动中断当前模型回合",
+    category: "agent",
+  },
+  {
+    key: "explicit_interrupt",
+    label: "一键插队 / 排队",
+    description: "发送栏直接切换中途直插（steer）与空闲排队模式",
+    category: "agent",
+  },
+  {
+    key: "interactive_questions",
+    label: "交互式选择题卡片",
+    description: "将 AI 决策提问渲染为可点击单选/多选卡片并回调结果",
+    category: "agent",
+  },
+  {
+    key: "slash_commands",
+    label: "斜杠命令 / Skill 面板",
+    description: "输入 `/` 唤起宿主内置命令与自定义 Skill 列表",
+    category: "agent",
+  },
+  {
+    key: "hybrid_dedup",
+    label: "混合聚合去重",
+    description: "支持交流核心与原生直连双源汇聚时按主键自动合并去重",
+    category: "agent",
+  },
+  {
+    key: "communication_core",
+    label: "交流核心生态",
+    description: "跨机多宿主互联、协作交流板、事件引擎与五段持久化追踪",
+    category: "ecosystem",
+  },
+  {
+    key: "boards",
+    label: "多方协作交流板",
+    description: "跨机器多 Agent 群组协作、@唤醒穿透与楼层历史同步",
+    category: "ecosystem",
+  },
+  {
+    key: "remote_control",
+    label: "高刷原画远控",
+    description: "局域网直连或 443 加密通道控制电脑屏幕与双向剪贴板",
+    category: "ecosystem",
+  },
+  {
+    key: "remote_terminal",
+    label: "零显存 ConPTY 终端",
+    description: "跨机远程命令行交互与受控运维",
+    category: "ecosystem",
+  },
+  {
+    key: "wireless_adb",
+    label: "穿云无线 ADB",
+    description: "手机前台弹窗授权的一次性只读诊断与调试隧道",
+    category: "ecosystem",
+  },
+];
+
+export const BUILTIN_HOST_SLASH_COMMANDS: Record<string, SlashCommandItem[]> = {
+  AG: [
+    { command: "/plan", label: "/plan", description: "先做分步规划再执行", category: "builtin" },
+    { command: "/compact", label: "/compact", description: "压缩整理当前对话上下文", category: "builtin" },
+    { command: "/goal", label: "/goal", description: "持续长任务深度攻坚模式", category: "builtin" },
+    { command: "/grill-me", label: "/grill-me", description: "交互追问对齐设计决策", category: "builtin" },
+    { command: "/browser", label: "/browser", description: "启用网页浏览与交互检查", category: "builtin" },
+    { command: "/schedule", label: "/schedule", description: "设置一次性定时或周期巡检", category: "builtin" },
+  ],
+  Codex: [
+    { command: "/plan", label: "/plan", description: "进入规划模式先出方案", category: "builtin" },
+    { command: "/review", label: "/review", description: "审查当前改动与潜在缺陷", category: "builtin" },
+    { command: "/compact", label: "/compact", description: "压缩长对话上下文", category: "builtin" },
+    { command: "/diff", label: "/diff", description: "查看当前工作区代码差异", category: "builtin" },
+    { command: "/status", label: "/status", description: "查看会话与模型状态", category: "builtin" },
+  ],
+  CC: [
+    { command: "/compact", label: "/compact", description: "压缩上下文窗口", category: "builtin" },
+    { command: "/clear", label: "/clear", description: "清理当前上下文", category: "builtin" },
+    { command: "/review", label: "/review", description: "代码审查", category: "builtin" },
+  ],
+  WSF: [
+    { command: "/plan", label: "/plan", description: "制定执行计划", category: "builtin" },
+    { command: "/review", label: "/review", description: "审查改动", category: "builtin" },
+  ],
+};
+
+export function normalizeCapabilitiesMap(raw: unknown): GatewayCapabilities {
+  const out: GatewayCapabilities = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "boolean") {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Merges global gateway capabilities with per-entity overrides (per-entity wins when specified).
+ */
+export function resolveEffectiveCapabilities(
+  gatewayCaps: GatewayCapabilities | null | undefined,
+  entity?: Pick<DirectoryEntity, "capabilities"> | null
+): GatewayCapabilities {
+  return {
+    ...(gatewayCaps || {}),
+    ...(entity?.capabilities ? normalizeCapabilitiesMap(entity.capabilities) : {}),
+  };
+}
+
+/**
+ * Normalizes a raw `message_delta` WS payload (accepting both `msg_id`/`message_id` and `target_entity`/`entity_id`).
+ */
+export function normalizeMessageDeltaEvent(raw: unknown): MessageDeltaPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const msgId = String(r.msg_id ?? r.message_id ?? "").trim();
+  const entityId = String(r.entity_id ?? r.target_entity ?? "").trim();
+  if (!msgId || !entityId) return null;
+
+  const mode = r.mode === "replace" ? "replace" : "append";
+  const delta = typeof r.delta === "string" ? r.delta : typeof r.body === "string" ? r.body : "";
+  const deltaSeq =
+    typeof r.delta_seq === "number" && Number.isFinite(r.delta_seq)
+      ? r.delta_seq
+      : typeof r.seq === "number" && Number.isFinite(r.seq)
+        ? r.seq
+        : undefined;
+  const status =
+    r.status === "final" || r.status === "aborted" || r.status === "streaming"
+      ? r.status
+      : "streaming";
+
+  return {
+    msg_id: msgId,
+    entity_id: entityId,
+    mode,
+    delta,
+    delta_seq: deltaSeq,
+    status,
+    turn_id: typeof r.turn_id === "string" ? r.turn_id : undefined,
+    updated_at_ms:
+      typeof r.updated_at_ms === "number" && Number.isFinite(r.updated_at_ms)
+        ? r.updated_at_ms
+        : Date.now(),
+    sender_display:
+      r.sender_display && typeof r.sender_display === "object"
+        ? (r.sender_display as CleanMessageView["sender_display"])
+        : undefined,
+    meta: r.meta && typeof r.meta === "object" ? (r.meta as Record<string, unknown>) : undefined,
+  };
+}
+
+/**
+ * Applies a streaming delta or upsert frame to a conversation's message list with monotonic `delta_seq` guard
+ * so out-of-order or duplicated chunks never corrupt or duplicate bubbles.
+ */
+export function applyMessageDeltaToList(
+  list: CleanMessageView[],
+  delta: MessageDeltaPayload,
+  fallbackEntity?: Pick<DirectoryEntity, "title" | "host" | "machine_id"> | null
+): { nextList: CleanMessageView[]; applied: boolean } {
+  const idx = list.findIndex((m) => m.msg_id === delta.msg_id);
+  const nowMs = delta.updated_at_ms || Date.now();
+
+  if (idx >= 0) {
+    const prev = list[idx];
+    const prevStatus =
+      typeof prev.meta?.stream_status === "string" ? prev.meta.stream_status : undefined;
+    const prevIsTerminal = prevStatus === "final" || prevStatus === "aborted";
+    const incomingStatus = delta.status || "streaming";
+    const prevSeq =
+      typeof prev.meta?.delta_seq === "number" && Number.isFinite(prev.meta.delta_seq)
+        ? (prev.meta.delta_seq as number)
+        : -1;
+
+    // Never resurrect a finalized/aborted bubble with late streaming frames
+    if (prevIsTerminal && incomingStatus === "streaming") {
+      return { nextList: list, applied: false };
+    }
+
+    // Monotonic sequence guard: drop stale/duplicate delta_seq chunks; allow pure status convergence only when delta is empty
+    if (delta.delta_seq !== undefined && prevSeq >= 0 && delta.delta_seq <= prevSeq) {
+      const isPureStatusFinalizer =
+        !prevIsTerminal &&
+        (incomingStatus === "final" || incomingStatus === "aborted") &&
+        delta.delta === "";
+      if (!isPureStatusFinalizer) {
+        return { nextList: list, applied: false };
+      }
+    }
+
+    // Also guard duplicate terminal append without delta_seq (e.g. replayed identical final frame)
+    if (prevIsTerminal && delta.mode === "append") {
+      return { nextList: list, applied: false };
+    }
+
+    const nextBody =
+      delta.mode === "replace"
+        ? delta.delta
+        : `${prev.body || ""}${delta.delta}`;
+    const nextMeta: Record<string, unknown> = {
+      ...(prev.meta || {}),
+      ...(delta.meta || {}),
+      stream_status: incomingStatus,
+      ...(delta.delta_seq !== undefined ? { delta_seq: Math.max(prevSeq, delta.delta_seq) } : {}),
+      ...(delta.turn_id ? { turn_id: delta.turn_id } : {}),
+      stream_updated_at_ms: nowMs,
+    };
+
+    const updated: CleanMessageView = {
+      ...prev,
+      body: nextBody,
+      meta: nextMeta,
+      sender_display: delta.sender_display || prev.sender_display,
+    };
+    const nextList = [...list];
+    nextList[idx] = updated;
+    return { nextList, applied: true };
+  }
+
+  // Create a brand new streaming message bubble
+  const created: CleanMessageView = {
+    msg_id: delta.msg_id,
+    target_entity: delta.entity_id,
+    from_peer: "agent_stream",
+    from_machine: delta.sender_display?.machine_id || fallbackEntity?.machine_id || "local",
+    origin_kind: "agent_peer",
+    created_at_ms: nowMs,
+    op: "chat",
+    source: "direct_agent",
+    recipients: [],
+    body: delta.delta,
+    meta: {
+      ...(delta.meta || {}),
+      stream_status: delta.status || "streaming",
+      ...(delta.delta_seq !== undefined ? { delta_seq: delta.delta_seq } : {}),
+      ...(delta.turn_id ? { turn_id: delta.turn_id } : {}),
+      stream_updated_at_ms: nowMs,
+    },
+    sender_display: delta.sender_display || {
+      title: fallbackEntity?.title || "Agent",
+      host: fallbackEntity?.host || "",
+      machine_id: fallbackEntity?.machine_id || "local",
+    },
+    states: [],
+  };
+
+  return {
+    nextList: [...list, created].sort((a, b) => a.created_at_ms - b.created_at_ms),
+    applied: true,
+  };
+}
+
+/**
+ * Applies a full `message_upsert` event (replaces existing message with same `msg_id`, or appends if new).
+ */
+export function applyMessageUpsertToList(
+  list: CleanMessageView[],
+  incoming: CleanMessageView
+): CleanMessageView[] {
+  const idx = list.findIndex((m) => m.msg_id === incoming.msg_id);
+  if (idx < 0) {
+    return [...list, incoming].sort((a, b) => a.created_at_ms - b.created_at_ms);
+  }
+  const prev = list[idx];
+  const merged: CleanMessageView = {
+    ...prev,
+    ...incoming,
+    meta: {
+      ...(prev.meta || {}),
+      ...(incoming.meta || {}),
+      ...(incoming.meta?.stream_status ? {} : { stream_status: "final" }),
+    },
+    states: incoming.states && incoming.states.length > 0 ? incoming.states : prev.states,
+  };
+  const next = [...list];
+  next[idx] = merged;
+  return next;
+}
+
+export function normalizeRunStateEvent(raw: unknown): ConversationRunStateEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const entityId = String(r.entity_id ?? r.target_entity ?? "").trim();
+  if (!entityId) return null;
+
+  const rawPhase = String(r.phase ?? r.state ?? r.status ?? "").trim().toLowerCase();
+  const validPhases: ConversationRunPhase[] = [
+    "idle",
+    "queued",
+    "thinking",
+    "streaming",
+    "tool_running",
+    "waiting_input",
+    "done",
+    "error",
+  ];
+  const phase: ConversationRunPhase = validPhases.includes(rawPhase as ConversationRunPhase)
+    ? (rawPhase as ConversationRunPhase)
+    : rawPhase === "running" || rawPhase === "in_progress" || rawPhase === "inprogress"
+      ? "thinking"
+      : rawPhase === "typing"
+        ? "streaming"
+        : "idle";
+
+  return {
+    entity_id: entityId,
+    phase,
+    detail: typeof r.detail === "string" && r.detail.trim() ? r.detail.trim() : undefined,
+    turn_id: typeof r.turn_id === "string" ? r.turn_id : undefined,
+    can_stop: typeof r.can_stop === "boolean" ? r.can_stop : undefined,
+    updated_at_ms:
+      typeof r.updated_at_ms === "number" && Number.isFinite(r.updated_at_ms)
+        ? r.updated_at_ms
+        : Date.now(),
+  };
+}
+
+/**
+ * Converts a rich `conversation_run_state` event into CatLink's `EntityPresenceState`
+ * so legacy presence views and new run-state views never fight or show duplicate badges.
+ */
+export function runStateToPresence(ev: ConversationRunStateEvent): EntityPresenceState {
+  let phase: PresencePhase = "idle";
+  let defaultText = "";
+
+  switch (ev.phase) {
+    case "thinking":
+      phase = "thinking";
+      defaultText = "正在思考...";
+      break;
+    case "streaming":
+      phase = "typing";
+      defaultText = "正在流式回复...";
+      break;
+    case "tool_running":
+      phase = "thinking";
+      defaultText = "正在执行工具...";
+      break;
+    case "waiting_input":
+      phase = "queued";
+      defaultText = "等待你的选择或回复...";
+      break;
+    case "queued":
+      phase = "queued";
+      defaultText = "已入队等待执行...";
+      break;
+    case "error":
+      phase = "idle";
+      defaultText = ev.detail || "回合异常中止";
+      break;
+    default:
+      phase = "idle";
+      defaultText = "";
+      break;
+  }
+
+  return {
+    phase,
+    text: ev.detail || defaultText || undefined,
+    updated_at_ms: ev.updated_at_ms,
+    custom_note: Boolean(ev.detail),
+  };
+}
+
+export function isRunStateActive(ev: ConversationRunStateEvent | null | undefined): boolean {
+  if (!ev) return false;
+  return (
+    ev.phase === "thinking" ||
+    ev.phase === "streaming" ||
+    ev.phase === "tool_running" ||
+    ev.phase === "queued"
+  );
+}
+
+/**
+ * Extracts and validates an `InteractivePromptSpec` from either a WS event or `message.meta.interactive_prompt`.
+ */
+export function parseInteractivePrompt(raw: unknown, fallbackMsgId?: string): InteractivePromptSpec | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const question = String(r.question ?? r.title ?? r.prompt ?? "").trim();
+  const rawOptions = Array.isArray(r.options) ? r.options : [];
+  if (!question && rawOptions.length === 0) return null;
+
+  const options: InteractivePromptOption[] = [];
+  for (let i = 0; i < rawOptions.length; i++) {
+    const entry = rawOptions[i];
+    if (typeof entry === "string" && entry.trim()) {
+      options.push({ id: `opt_${i + 1}`, label: entry.trim() });
+    } else if (entry && typeof entry === "object") {
+      const rec = entry as Record<string, unknown>;
+      const label = String(rec.label ?? rec.title ?? rec.text ?? rec.id ?? "").trim();
+      if (!label) continue;
+      options.push({
+        id: String(rec.id ?? `opt_${i + 1}`).trim() || `opt_${i + 1}`,
+        label,
+        description:
+          typeof rec.description === "string" && rec.description.trim()
+            ? rec.description.trim()
+            : undefined,
+        recommended: Boolean(rec.recommended),
+      });
+    }
+  }
+  if (options.length === 0) return null;
+
+  const promptId = String(r.prompt_id ?? r.id ?? fallbackMsgId ?? `prompt_${Date.now()}`).trim();
+  const status =
+    r.status === "answered" || r.status === "expired" || r.status === "cancelled"
+      ? r.status
+      : "pending";
+
+  return {
+    prompt_id: promptId,
+    entity_id: typeof r.entity_id === "string" ? r.entity_id : typeof r.target_entity === "string" ? r.target_entity : undefined,
+    msg_id: typeof r.msg_id === "string" ? r.msg_id : fallbackMsgId,
+    question: question || "请选择一项继续：",
+    multi_select: Boolean(r.multi_select ?? r.is_multi_select),
+    allow_custom_text: r.allow_custom_text !== false,
+    options,
+    status,
+    selected_ids: Array.isArray(r.selected_ids)
+      ? r.selected_ids.filter((v): v is string => typeof v === "string")
+      : undefined,
+    custom_text: typeof r.custom_text === "string" ? r.custom_text : undefined,
+    expires_at_ms:
+      typeof r.expires_at_ms === "number" && Number.isFinite(r.expires_at_ms)
+        ? r.expires_at_ms
+        : undefined,
+  };
+}
+
+/**
+ * Formats a clean human-readable fallback message when a gateway does not implement `/prompt-response`.
+ */
+export function formatInteractivePromptFallbackAnswer(
+  prompt: InteractivePromptSpec,
+  selectedIds: string[],
+  customText?: string
+): string {
+  const labels = selectedIds
+    .map((id) => prompt.options.find((o) => o.id === id)?.label || id)
+    .filter(Boolean);
+  const parts: string[] = [];
+  if (labels.length > 0) {
+    parts.push(`选择：${labels.join("、")}`);
+  }
+  const trimmedCustom = (customText || "").trim();
+  if (trimmedCustom) {
+    parts.push(labels.length > 0 ? `补充：${trimmedCustom}` : trimmedCustom);
+  }
+  return parts.join("\n") || "确认继续";
+}
+
+/**
+ * Merges remote slash commands reported by the gateway with host builtins and user custom commands,
+ * then filters by the active `/` query prefix.
+ */
+export function mergeAndFilterSlashCommands(params: {
+  remoteCommands?: SlashCommandItem[];
+  hostTag?: string;
+  customCommands?: SlashCommandItem[];
+  query: string;
+}): SlashCommandItem[] {
+  const seen = new Set<string>();
+  const merged: SlashCommandItem[] = [];
+  const push = (item: SlashCommandItem) => {
+    const cmd = item.command.trim().startsWith("/") ? item.command.trim() : `/${item.command.trim()}`;
+    if (!cmd || cmd === "/") return;
+    const key = cmd.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({ ...item, command: cmd, label: item.label || cmd });
+  };
+
+  for (const r of params.remoteCommands || []) push(r);
+  for (const c of params.customCommands || []) push(c);
+  const hostBuiltins = params.hostTag ? BUILTIN_HOST_SLASH_COMMANDS[params.hostTag] || [] : [];
+  for (const b of hostBuiltins) push(b);
+
+  const q = params.query.trim().toLowerCase().replace(/^\/+/, "");
+  if (!q) return merged;
+  return merged.filter(
+    (item) =>
+      item.command.toLowerCase().includes(q) ||
+      item.label.toLowerCase().includes(q) ||
+      item.description.toLowerCase().includes(q)
+  );
+}

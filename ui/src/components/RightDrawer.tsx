@@ -60,6 +60,8 @@ import {
   getFriendlyDisplayTitle,
   looksLikeRawConversationId,
 } from "../utils/entityHelpers";
+import { normalizeWorkspaceLabel } from "../utils/conversationFolders";
+import { cleanNativeConversationTitle } from "../utils/nativeAgentFormat";
 import {
   estimateLocalStorageFootprintBytes,
   sanitizeRasterImageDataUrl,
@@ -591,13 +593,23 @@ export function RightDrawer({
 
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="font-semibold text-[13.5px] truncate">{resolvedDisplayTitle}</div>
-                      {entity.title?.trim() &&
-                        entity.title.trim() !== resolvedDisplayTitle &&
-                        !looksLikeRawConversationId(entity.title.trim(), entity.conversation_id) && (
-                          <div className="text-[10.5px] opacity-65 truncate" title={entity.title.trim()}>
-                            原对话：{entity.title.trim()}
+                      {(() => {
+                        const cleanOrigTitle = entity.title?.trim()
+                          ? cleanNativeConversationTitle(entity.title.trim())
+                          : "";
+                        if (
+                          !cleanOrigTitle ||
+                          cleanOrigTitle === resolvedDisplayTitle ||
+                          looksLikeRawConversationId(cleanOrigTitle, entity.conversation_id)
+                        ) {
+                          return null;
+                        }
+                        return (
+                          <div className="text-[10.5px] opacity-65 truncate" title={cleanOrigTitle}>
+                            原对话：{cleanOrigTitle}
                           </div>
-                        )}
+                        );
+                      })()}
                       <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
                         <button
                           type="button"
@@ -692,15 +704,19 @@ export function RightDrawer({
                         {formatHostName(entity.host)}
                       </span>
                     )}
-                    {entity.workspace && (
-                      <span
-                        className="px-2 py-0.5 rounded-lg text-[10.5px] max-w-[148px] truncate"
-                        style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
-                        title={entity.workspace}
-                      >
-                        {entity.workspace}
-                      </span>
-                    )}
+                    {(() => {
+                      const cleanWs = normalizeWorkspaceLabel(entity);
+                      if (!cleanWs) return null;
+                      return (
+                        <span
+                          className="px-2 py-0.5 rounded-lg text-[10.5px] max-w-[148px] truncate"
+                          style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
+                          title={entity.workspace || cleanWs}
+                        >
+                          {cleanWs}
+                        </span>
+                      );
+                    })()}
                     <span
                       className="px-2 py-0.5 rounded-lg text-[10.5px] opacity-75"
                       style={{ background: "rgba(var(--surface-rgb), 0.36)" }}

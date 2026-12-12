@@ -285,6 +285,10 @@ export interface DirectoryEntity {
   alias?: string;
   note?: string;
   source_kind?: DirectorySourceKind;
+  /** Optional open desktop-agent capabilities declared per entity (overrides gateway defaults) */
+  capabilities?: Record<string, boolean | undefined>;
+  /** Optional channel/source mode for hybrid bridges ("communication_core" | "direct_agent" | "hybrid") */
+  channel_mode?: "communication_core" | "direct_agent" | "hybrid" | string;
   online?: boolean;
   running?: boolean;
   muted?: boolean;
@@ -467,6 +471,16 @@ export interface UiPersonalization {
   voice_to_text_enabled: boolean;
   /** Optional HTTPS mirror prefix for GitHub release auto-update downloads (local only) */
   update_mirror_prefix?: string;
+  /** Conversation list view/order mode: classic timeline (default), fixed folders with recent items, or fixed folders with fixed items */
+  list_view_mode?: "timeline" | "folder_recent" | "folder_fixed";
+  /** Collapsed folder keys in workspace folder view */
+  collapsed_folders?: string[];
+  /** User-customized order of workspace folders */
+  folder_order?: string[];
+  /** User-customized order of conversation entity IDs inside each folder (used in folder_fixed mode) */
+  folder_item_order?: Record<string, string[]>;
+  /** User-defined custom slash commands available in the `/` command picker */
+  custom_slash_commands?: Array<{ command: string; description: string }>;
   profile_updated_at_ms: number;
 }
 
@@ -570,6 +584,11 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   auto_download_media: true,
   voice_to_text_enabled: false,
   update_mirror_prefix: "",
+  list_view_mode: "timeline",
+  collapsed_folders: [],
+  folder_order: [],
+  folder_item_order: {},
+  custom_slash_commands: [],
   profile_updated_at_ms: 0,
 };
 

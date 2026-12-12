@@ -37,7 +37,11 @@ const FORBIDDEN_PATTERNS = [
   { name: "GitHub PAT token", regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   {
     name: "Host user home path literal",
-    regex: /(?:[A-Za-z]:\\Users\\(?!demo|example|user|runner|public|default)[A-Za-z0-9._-]+\\|\/Users\/(?!demo|example|user|runner)[A-Za-z0-9._-]+\/)/i,
+    regex: /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!demo|example|user|runner|public|default|alice|bob|<USER>)[A-Za-z0-9._\s-]+\\{1,2}|\/Users\/(?!demo|example|user|runner|alice|bob|<USER>)[A-Za-z0-9._\s-]+\/)/i,
+  },
+  {
+    name: "Non-RFC3849 public IPv6 literal",
+    regex: /\b(?:240[0-9a-f]|2408|2001:(?!0?db8:)|260[0-9a-f]|2a0[0-9a-f]):[0-9a-f:]{4,}/i,
   },
   {
     name: "Hardcoded bearer token literal",

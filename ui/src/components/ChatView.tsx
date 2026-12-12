@@ -8,6 +8,7 @@ import {
   Camera,
   Check,
   ChevronDown,
+  Clock,
   FileText,
   FolderSync,
   Hash,
@@ -27,6 +28,7 @@ import {
   Square,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   Fragment,
@@ -71,6 +73,7 @@ import {
   isOwnerMessage,
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
+import { normalizeWorkspaceLabel } from "../utils/conversationFolders";
 import {
   stripAuthTokenFromUrl,
   type FileAttachmentDescriptor,
@@ -108,6 +111,16 @@ import { FileAttachmentModal } from "./FileAttachmentModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
 import { MentionContextPicker } from "./MentionContextPicker";
 import { MessageBubble } from "./MessageBubble";
+import { SlashCommandPicker } from "./SlashCommandPicker";
+import {
+  isRunStateActive,
+  mergeAndFilterSlashCommands,
+  type ConversationRunStateEvent,
+  type GatewayCapabilities,
+  type InteractivePromptSpec,
+  type MessageDeliveryMode,
+  type SlashCommandItem,
+} from "../utils/agentProtocol";
 import {
   SelectionQuoteBar,
   resolveCurrentQuoteSelection,
@@ -223,8 +236,22 @@ export interface ChatViewProps {
     bundle_ref: BundleRef | null;
     context_refs?: ContextReference[];
     mentions?: string[];
+    delivery_mode?: "interrupt" | "queue";
     meta?: Record<string, unknown>;
   }) => Promise<void>;
+  capabilities?: GatewayCapabilities;
+  runState?: ConversationRunStateEvent | null;
+  slashCommands?: SlashCommandItem[];
+  loadingSlashCommands?: boolean;
+  customSlashCommands?: SlashCommandItem[];
+  onStopGeneration?: (entityId: string) => Promise<void> | void;
+  onSubmitInteractivePrompt?: (payload: {
+    prompt_id: string;
+    selected_ids: string[];
+    custom_text?: string;
+    prompt: InteractivePromptSpec;
+  }) => Promise<void> | void;
+  submittingPromptId?: string | null;
 }
 
 export interface PendingUpload {
@@ -253,6 +280,41 @@ interface ActiveMentionTrigger {
   query: string;
   startIndex: number;
   endIndex: number;
+}
+
+interface ActiveSlashTrigger {
+  query: string;
+  startIndex: number;
+  endIndex: number;
+}
+
+function normalizeHostTagForSlash(host?: string | null): string | undefined {
+  const raw = (host || "").trim().toLowerCase();
+  if (!raw) return undefined;
+  if (raw.includes("codex")) return "Codex";
+  if (raw.includes("antigravity") || raw === "ag" || raw === "agy") return "AG";
+  if (raw.includes("claude") || raw === "cc") return "CC";
+  if (raw.includes("windsurf") || raw === "wsf" || raw.includes("devin")) return "WSF";
+  return undefined;
+}
+
+function detectSlashTrigger(
+  text: string,
+  cursorPos: number
+): ActiveSlashTrigger | null {
+  if (cursorPos <= 0 || cursorPos > text.length) return null;
+  const lineStart = text.lastIndexOf("\n", cursorPos - 1) + 1;
+  const prefix = text.slice(lineStart, cursorPos);
+  if (!prefix.startsWith("/")) return null;
+  // Require contiguous token without whitespace so normal paths or already-completed commands don't reopen picker
+  if (/\s/.test(prefix)) return null;
+  const query = prefix.slice(1);
+  if (query.length > 40) return null;
+  return {
+    query,
+    startIndex: lineStart,
+    endIndex: cursorPos,
+  };
 }
 
 const NOTIFY_MODES_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"];
@@ -590,6 +652,14 @@ export function ChatView({
   onLoadMore,
   onUploadFile,
   onSendMessage,
+  capabilities,
+  runState = null,
+  slashCommands,
+  loadingSlashCommands = false,
+  customSlashCommands,
+  onStopGeneration,
+  onSubmitInteractivePrompt,
+  submittingPromptId = null,
 }: ChatViewProps): JSX.Element {
   const activeEntityId = entity?.entity_id ?? null;
   const isTransferEntity = Boolean(
@@ -623,13 +693,17 @@ export function ChatView({
   const activeContextRefs = activeEntityId ? contextRefsByEntity[activeEntityId] || [] : [];
   const activeQuoteExcerpts = activeEntityId ? quoteExcerptsByEntity[activeEntityId] || [] : [];
 
-  // Mention / context picker state
+  // Mention / context picker & slash command state
   const [mentionTrigger, setMentionTrigger] = useState<ActiveMentionTrigger | null>(null);
+  const [slashTrigger, setSlashTrigger] = useState<ActiveSlashTrigger | null>(null);
+  const [deliveryMode, setDeliveryMode] = useState<MessageDeliveryMode>("interrupt");
+  const [stoppingGeneration, setStoppingGeneration] = useState(false);
   const [transferItems, setTransferItems] = useState<TransferItem[]>([]);
   const [loadingTransfer, setLoadingTransfer] = useState(false);
   const [boardMembersByEntity, setBoardMembersByEntity] = useState<Record<string, BoardMemberInfo[]>>({});
   const [loadingBoardMembers, setLoadingBoardMembers] = useState(false);
   const dismissedTriggerKeyRef = useRef<string | null>(null);
+  const dismissedSlashKeyRef = useRef<string | null>(null);
 
   const [errorTipByEntity, setErrorTipByEntity] = useState<Record<string, string>>({});
   const [expandedTrackMsgId, setExpandedTrackMsgId] = useState<string | null>(null);
@@ -1516,9 +1590,118 @@ export function ChatView({
     });
   }, [activeEntityId]);
 
+  const closeSlashPicker = useCallback(() => {
+    setSlashTrigger((prev) => {
+      if (prev && activeEntityId) {
+        dismissedSlashKeyRef.current = `${activeEntityId}:${prev.startIndex}`;
+      }
+      return null;
+    });
+  }, [activeEntityId]);
+
+  useEffect(() => {
+    setSlashTrigger(null);
+    setStoppingGeneration(false);
+    setDeliveryMode("interrupt");
+    dismissedSlashKeyRef.current = null;
+  }, [activeEntityId]);
+
+  const filteredSlashCommands = useMemo(() => {
+    if (!slashTrigger || isTransferEntity) return [];
+    const hostTag = normalizeHostTagForSlash(entity?.host);
+    return mergeAndFilterSlashCommands({
+      remoteCommands: slashCommands,
+      hostTag,
+      customCommands: customSlashCommands,
+      query: slashTrigger.query,
+    });
+  }, [customSlashCommands, entity?.host, isTransferEntity, slashCommands, slashTrigger]);
+
+  const slashPickerOpen = Boolean(
+    slashTrigger &&
+      !isTransferEntity &&
+      (!isBoardEntity || (slashCommands && slashCommands.length > 0)) &&
+      (filteredSlashCommands.length > 0 || loadingSlashCommands || slashTrigger.query.length > 0)
+  );
+
+  const handleSelectSlashCommand = useCallback(
+    (item: SlashCommandItem) => {
+      if (!activeEntityId) return;
+      const trig = slashTrigger;
+      const currentDraft = draftByEntity[activeEntityId] || "";
+      const hasPendingExtras =
+        (uploadsByEntityRef.current[activeEntityId]?.length || 0) > 0 ||
+        (contextRefsByEntityRef.current[activeEntityId]?.length || 0) > 0 ||
+        (mentionsByEntityRef.current[activeEntityId]?.length || 0) > 0 ||
+        (quoteExcerptsByEntityRef.current[activeEntityId]?.length || 0) > 0;
+      const remainingOutsideTrigger = trig
+        ? `${currentDraft.slice(0, Math.max(0, trig.startIndex))}${currentDraft.slice(Math.min(currentDraft.length, trig.endIndex))}`.trim()
+        : currentDraft.trim();
+
+      dismissedSlashKeyRef.current = null;
+      setSlashTrigger(null);
+
+      // Honor `submit_immediately` only when no extra draft prose/attachments are pending
+      if (item.submit_immediately && !remainingOutsideTrigger && !hasPendingExtras && !submittingEntitiesRef.current.has(activeEntityId)) {
+        updateDraftForEntity(activeEntityId, "");
+        void onSendMessage({
+          target_entity_id: activeEntityId,
+          body: item.command,
+          in_reply_to: null,
+          file_ids: [],
+          bundle_ref: null,
+        }).catch((err) => {
+          if (mountedRef.current) {
+            updateDraftForEntity(activeEntityId, `${item.command} `);
+            setEntityErrorTip(
+              activeEntityId,
+              err instanceof Error ? err.message : "指令发送失败"
+            );
+          }
+        });
+        return;
+      }
+
+      const replacement = `${item.command} `;
+      if (trig) {
+        updateDraftForEntity(activeEntityId, (prev) => {
+          if (trig.startIndex < 0 || trig.endIndex > prev.length) return replacement;
+          return `${prev.slice(0, trig.startIndex)}${replacement}${prev.slice(trig.endIndex)}`;
+        });
+        const nextPos = trig.startIndex + replacement.length;
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextPos, nextPos);
+          }
+        });
+      } else {
+        updateDraftForEntity(activeEntityId, (prev) => `${prev}${replacement}`);
+        window.requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    },
+    [activeEntityId, draftByEntity, onSendMessage, setEntityErrorTip, slashTrigger, updateDraftForEntity]
+  );
+
   const syncInlineMentionFromTextarea = useCallback(
     (value: string, cursorPos: number) => {
       if (!activeEntityId) return;
+      const detectedSlash = !isTransferEntity ? detectSlashTrigger(value, cursorPos) : null;
+      if (detectedSlash) {
+        const slashAnchor = `${activeEntityId}:${detectedSlash.startIndex}`;
+        if (dismissedSlashKeyRef.current !== slashAnchor) {
+          setMentionTrigger(null);
+          setStickerPanelOpen(false);
+          setComposerMoreOpen(false);
+          setSlashTrigger(detectedSlash);
+          return;
+        }
+      } else {
+        dismissedSlashKeyRef.current = null;
+        setSlashTrigger(null);
+      }
+
       const detected = detectMentionTrigger(value, cursorPos);
       if (!detected) {
         dismissedTriggerKeyRef.current = null;
@@ -1529,6 +1712,7 @@ export function ChatView({
       if (dismissedTriggerKeyRef.current === anchorKey) return;
       setStickerPanelOpen(false);
       setComposerMoreOpen(false);
+      setSlashTrigger(null);
       setMentionTrigger({
         mode: "inline",
         triggerChar: detected.triggerChar,
@@ -1537,7 +1721,7 @@ export function ChatView({
         endIndex: detected.endIndex,
       });
     },
-    [activeEntityId]
+    [activeEntityId, isTransferEntity]
   );
 
   const handleAddMention = useCallback(
@@ -1816,8 +2000,21 @@ export function ChatView({
 
     setEntityErrorTip(targetEntityId, null);
     setMentionTrigger(null);
+    setSlashTrigger(null);
     setComposerMoreOpen(false);
     onClearSendError?.(targetEntityId);
+    const isCurrentlyRunning =
+      !isTransferEntity &&
+      (isRunStateActive(runState) ||
+        (presence !== null &&
+          (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued")));
+    const shouldAttachDeliveryMode = Boolean(
+      !isTransferEntity &&
+        !isBoardEntity &&
+        capabilities?.explicit_interrupt &&
+        isCurrentlyRunning &&
+        (deliveryMode === "interrupt" || deliveryMode === "queue")
+    );
     try {
       await onSendMessage({
         target_entity_id: targetEntityId,
@@ -1828,6 +2025,9 @@ export function ChatView({
         bundle_ref: null,
         ...(submittedContextRefs.length > 0 ? { context_refs: submittedContextRefs } : {}),
         ...(mentionAliases.length > 0 ? { mentions: mentionAliases } : {}),
+        ...(shouldAttachDeliveryMode
+          ? { delivery_mode: deliveryMode === "queue" ? "queue" : "interrupt" }
+          : {}),
         ...(Object.keys(payloadMeta).length > 0 ? { meta: payloadMeta } : {}),
       });
 
@@ -2353,7 +2553,9 @@ export function ChatView({
       activeFileMenu ||
       stickerSaveModalState ||
       pendingAvatarCrop ||
-      boardMemberProfileActor
+      boardMemberProfileActor ||
+      slashPickerOpen ||
+      mentionPickerOpen
   );
 
   // Global Ctrl+L / Cmd+L shortcut: quote currently selected message excerpt and focus composer
@@ -2831,7 +3033,8 @@ export function ChatView({
     if (entity.machine_id) defaultSubtitleParts.push(formatMachineName(entity.machine_id));
     const hostLabel = formatHostName(entity.host);
     if (hostLabel) defaultSubtitleParts.push(hostLabel);
-    if (entity.workspace) defaultSubtitleParts.push(entity.workspace);
+    const cleanWsLabel = normalizeWorkspaceLabel(entity);
+    if (cleanWsLabel) defaultSubtitleParts.push(cleanWsLabel);
     if (isBoardEntity && effectiveBoardMemberCount > 0) {
       defaultSubtitleParts.push(`${effectiveBoardMemberCount} 位成员`);
     }
@@ -2930,9 +3133,22 @@ export function ChatView({
 
   const isPresenceWorking =
     !isTransferEntity &&
-    ((presence !== null &&
-      (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued")) ||
+    (isRunStateActive(runState) ||
+      (presence !== null &&
+        (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued")) ||
       (presence === null && trailingProcessingNote !== null));
+  const canStopCurrentRun = Boolean(
+    onStopGeneration &&
+      activeEntityId &&
+      !isTransferEntity &&
+      (runState?.can_stop || (isPresenceWorking && capabilities?.stop_generation))
+  );
+  const showExplicitDeliveryToggle = Boolean(
+    !isTransferEntity &&
+      !isBoardEntity &&
+      capabilities?.explicit_interrupt &&
+      isPresenceWorking
+  );
   const activeDoneBanner = (() => {
     if (isTransferEntity || isPresenceWorking) return null;
     if (isLatestMessageFromAgent(messages, ownerPeerId)) return null;
@@ -3292,7 +3508,7 @@ export function ChatView({
                   style={{ color: "var(--text-secondary)" }}
                 >
                   把手机照片、文档或剪贴板文字发到这里，电脑立刻收到；在任意 Agent 窗口输入 @
-                  还能随时把这里的文件喂给它读喵～
+                  还能随时把这里的文件引用给它阅读。
                 </p>
               </div>
             </div>
@@ -3386,6 +3602,8 @@ export function ChatView({
                 onOpenFileMenu={(file) => setActiveFileMenu(file)}
                 cachedFileKeys={cachedFileKeys}
                 fileProgressByKey={fileProgressByKey}
+                onSubmitInteractivePrompt={onSubmitInteractivePrompt}
+                submittingPromptId={submittingPromptId}
               />
               </Fragment>
             );
@@ -3501,6 +3719,16 @@ export function ChatView({
         style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
       >
         <div className="max-w-4xl mx-auto space-y-1.5 pointer-events-auto relative min-w-0">
+          {/* / Slash Command & Skill Picker */}
+          <SlashCommandPicker
+            open={slashPickerOpen}
+            query={slashTrigger?.query || ""}
+            commands={filteredSlashCommands}
+            loading={loadingSlashCommands}
+            onSelect={handleSelectSlashCommand}
+            onClose={closeSlashPicker}
+          />
+
           {/* @ / # Cross-window Context & Board Member Mention Picker */}
           <MentionContextPicker
             open={mentionPickerOpen}
@@ -3795,6 +4023,100 @@ export function ChatView({
               >
                 {subscribingBoard ? "加入中..." : "一键加入"}
               </button>
+            </div>
+          )}
+
+          {/* Active Agent Run Control Bar (Stop Generation & Explicit Interrupt/Queue Switch) */}
+          {(canStopCurrentRun || showExplicitDeliveryToggle) && (
+            <div className="anim-pop glass-header-pill px-2.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 flex-wrap text-[11px]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {showExplicitDeliveryToggle ? (
+                  <div
+                    className="inline-flex items-center p-0.5 rounded-full"
+                    style={{
+                      background: "rgba(var(--surface-muted-rgb), 0.72)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                    role="group"
+                    aria-label="运行中发信投递策略"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMode("interrupt")}
+                      title="中途直插（steer）：在当前步骤边界立刻把消息递给正在运行的模型"
+                      className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                      style={
+                        deliveryMode !== "queue"
+                          ? { background: "var(--accent)", color: "var(--accent-text)" }
+                          : { color: "var(--text-secondary)" }
+                      }
+                    >
+                      <Zap className="w-3 h-3 shrink-0" />
+                      <span>插队直插</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMode("queue")}
+                      title="空闲排队（when_idle）：等当前回合执行结束后再按序发送"
+                      className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                      style={
+                        deliveryMode === "queue"
+                          ? { background: "var(--warn)", color: "#ffffff" }
+                          : { color: "var(--text-secondary)" }
+                      }
+                    >
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span>空闲排队</span>
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    className="inline-flex items-center gap-1.5 text-[11px] font-medium truncate"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full animate-pulse shrink-0"
+                      style={{ background: "var(--accent)" }}
+                    />
+                    <span className="truncate">{runState?.detail || "Agent 正在运行当前回合..."}</span>
+                  </span>
+                )}
+              </div>
+
+              {canStopCurrentRun && activeEntityId && onStopGeneration && (
+                <button
+                  type="button"
+                  disabled={stoppingGeneration}
+                  onClick={async () => {
+                    if (!activeEntityId || stoppingGeneration) return;
+                    setStoppingGeneration(true);
+                    try {
+                      await onStopGeneration(activeEntityId);
+                      showFileToast("已发送停止生成指令", "info");
+                    } catch (err) {
+                      showFileToast(
+                        err instanceof Error ? err.message : "停止生成失败",
+                        "error"
+                      );
+                    } finally {
+                      if (mountedRef.current) setStoppingGeneration(false);
+                    }
+                  }}
+                  className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-55"
+                  style={{
+                    background: "rgba(229, 72, 77, 0.16)",
+                    color: "var(--danger)",
+                    border: "1px solid rgba(229, 72, 77, 0.36)",
+                  }}
+                >
+                  {stoppingGeneration ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                  )}
+                  <span>{stoppingGeneration ? "正在停止..." : "停止生成"}</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -4270,6 +4592,7 @@ export function ChatView({
                   type="button"
                   onClick={() => {
                     setMentionTrigger(null);
+                    setSlashTrigger(null);
                     setStickerPanelOpen(false);
                     setComposerMoreOpen((v) => !v);
                   }}
@@ -4299,6 +4622,7 @@ export function ChatView({
                   onClick={() => {
                     setStickerPanelOpen(false);
                     setComposerMoreOpen(false);
+                    setSlashTrigger(null);
                     dismissedTriggerKeyRef.current = null;
                     setMentionTrigger((prev) =>
                       prev
@@ -4337,6 +4661,7 @@ export function ChatView({
                   type="button"
                   onClick={() => {
                     setMentionTrigger(null);
+                    setSlashTrigger(null);
                     setComposerMoreOpen(false);
                     setStickerPanelOpen((v) => !v);
                   }}
@@ -4357,6 +4682,7 @@ export function ChatView({
                   onClick={() => {
                     setStickerPanelOpen(false);
                     setComposerMoreOpen(false);
+                    setSlashTrigger(null);
                     dismissedTriggerKeyRef.current = null;
                     setMentionTrigger((prev) =>
                       prev
@@ -4467,6 +4793,20 @@ export function ChatView({
                 onPaste={handlePaste}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || isComposingRef.current) return;
+                  if (slashPickerOpen) {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      closeSlashPicker();
+                      return;
+                    }
+                    if (
+                      filteredSlashCommands.length > 0 &&
+                      (e.key === "Enter" || e.key === "ArrowUp" || e.key === "ArrowDown")
+                    ) {
+                      e.preventDefault();
+                      return;
+                    }
+                  }
                   if (e.key === "Escape" && mentionPickerOpen) {
                     e.preventDefault();
                     closeMentionPicker();

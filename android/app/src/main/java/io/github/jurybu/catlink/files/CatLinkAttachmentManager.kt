@@ -526,7 +526,70 @@ object CatLinkAttachmentManager {
 
     private val INLINE_IMAGE_DATA_URI_RE =
         Regex("^data:(image/(?:png|jpe?g|webp|gif|bmp|avif));base64,([A-Za-z0-9+/=\\s]+)$", RegexOption.IGNORE_CASE)
+    private val INLINE_ZIP_DATA_URI_RE =
+        Regex("^data:(application/zip|application/x-zip-compressed|application/octet-stream);base64,([A-Za-z0-9+/=\\s]+)$", RegexOption.IGNORE_CASE)
     private const val MAX_INLINE_SHARE_IMAGE_BYTES = 8 * 1024 * 1024
+
+    private fun handleInlineZipDataUriAsync(
+        context: Context,
+        dataUrl: String,
+        fileName: String,
+        alsoShare: Boolean,
+    ): JSONObject {
+        val appCtx = context.applicationContext
+        val match = INLINE_ZIP_DATA_URI_RE.matchEntire(dataUrl.trim())
+            ?: return JSONObject().put("ok", false).put("error", "不支持的离线反馈包格式")
+        val b64 = match.groupValues[2].replace(Regex("\\s+"), "")
+        if (b64.length > (MAX_INLINE_SHARE_IMAGE_BYTES * 4) / 3 + 16) {
+            return JSONObject().put("ok", false).put("error", "离线反馈包超过 8 MiB 上限")
+        }
+        val sanitizedBase = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
+        val finalName = if (sanitizedBase.lowercase(java.util.Locale.ROOT).endsWith(".zip")) {
+            sanitizedBase
+        } else {
+            "$sanitizedBase.zip"
+        }
+        downloadExecutor.execute {
+            try {
+                val rawBytes = Base64.decode(b64, Base64.DEFAULT)
+                val validZipHeader = rawBytes.size >= 22 &&
+                    rawBytes[0] == 0x50.toByte() &&
+                    rawBytes[1] == 0x4B.toByte() &&
+                    rawBytes[2] == 0x03.toByte() &&
+                    rawBytes[3] == 0x04.toByte()
+                if (!validZipHeader || rawBytes.size > MAX_INLINE_SHARE_IMAGE_BYTES) {
+                    showToast(appCtx, "离线反馈包内容校验失败，请重试", Toast.LENGTH_LONG)
+                    return@execute
+                }
+                val bucketId = AttachmentFileHelpers.computeCacheBucketId("inline-zip:${rawBytes.size}:${b64.take(64)}", finalName)
+                val bucketDir = File(cacheRootDir(appCtx), bucketId)
+                if (!bucketDir.exists()) bucketDir.mkdirs()
+                val outFile = File(bucketDir, finalName)
+                FileOutputStream(outFile).use { it.write(rawBytes) }
+
+                // Always dual-save a visible copy in Downloads/CatLink so users never lose the bundle if a ROM share sheet drops it
+                val savedNote = try {
+                    saveLocalFileToPhoneDownloads(appCtx, outFile, finalName, "application/zip")
+                } catch (saveErr: Throwable) {
+                    CatLinkDiagLogger.log("WARN", "Attachment", "Dual-save feedback zip failed: ${saveErr.message}")
+                    null
+                }
+                if (alsoShare) {
+                    if (!savedNote.isNullOrBlank()) {
+                        showToast(appCtx, "$savedNote，正在拉起系统分享...", Toast.LENGTH_SHORT)
+                    }
+                    shareLocalFileToApps(context, outFile, "application/zip")
+                } else {
+                    showToast(appCtx, savedNote ?: "已保存离线反馈包：$finalName", Toast.LENGTH_LONG)
+                }
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                CatLinkDiagLogger.log("WARN", "Attachment", "handleInlineZipDataUriAsync failed: ${t.message}")
+                showToast(appCtx, "导出离线反馈包失败：${t.message ?: "请稍后重试"}", Toast.LENGTH_LONG)
+            }
+        }
+        return JSONObject().put("ok", true).put("started", true)
+    }
 
     private fun shareInlineDataImageAsync(
         context: Context,
@@ -584,8 +647,15 @@ object CatLinkAttachmentManager {
         mimeHint: String?,
         onProgress: ((DownloadProgress) -> Unit)? = null,
     ): JSONObject {
-        if (rawUrl.trim().startsWith("data:image/", ignoreCase = true)) {
-            return shareInlineDataImageAsync(context, rawUrl, fileName)
+        val trimmedUrl = rawUrl.trim()
+        if (trimmedUrl.startsWith("data:image/", ignoreCase = true)) {
+            return shareInlineDataImageAsync(context, trimmedUrl, fileName)
+        }
+        if (trimmedUrl.startsWith("data:application/zip", ignoreCase = true) ||
+            trimmedUrl.startsWith("data:application/x-zip-compressed", ignoreCase = true) ||
+            trimmedUrl.startsWith("data:application/octet-stream", ignoreCase = true)
+        ) {
+            return handleInlineZipDataUriAsync(context, trimmedUrl, fileName, alsoShare = true)
         }
         val appCtx = context.applicationContext
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
@@ -694,6 +764,13 @@ object CatLinkAttachmentManager {
         mimeHint: String?,
         onProgress: ((DownloadProgress) -> Unit)? = null,
     ): JSONObject {
+        val trimmedUrl = rawUrl.trim()
+        if (trimmedUrl.startsWith("data:application/zip", ignoreCase = true) ||
+            trimmedUrl.startsWith("data:application/x-zip-compressed", ignoreCase = true) ||
+            trimmedUrl.startsWith("data:application/octet-stream", ignoreCase = true)
+        ) {
+            return handleInlineZipDataUriAsync(context, trimmedUrl, fileName, alsoShare = false)
+        }
         val appCtx = context.applicationContext
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
         val resolvedMime = AttachmentFileHelpers.resolveMimeType(safeName, mimeHint)

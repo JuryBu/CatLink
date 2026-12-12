@@ -78,6 +78,9 @@ import {
 } from "../utils/themeSchedule";
 import type { LightboxImageItem } from "./ImageLightboxModal";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { InteractivePromptCard } from "./InteractivePromptCard";
+import { parseNativeAgentMessage } from "../utils/nativeAgentFormat";
+import { parseInteractivePrompt, type InteractivePromptSpec } from "../utils/agentProtocol";
 
 export interface MessageBubbleProps {
   message: CleanMessageView;
@@ -125,6 +128,13 @@ export interface MessageBubbleProps {
   onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
   cachedFileKeys?: Record<string, boolean>;
   fileProgressByKey?: Record<string, { phase: string; percent: number; message?: string }>;
+  onSubmitInteractivePrompt?: (payload: {
+    prompt_id: string;
+    selected_ids: string[];
+    custom_text?: string;
+    prompt: InteractivePromptSpec;
+  }) => Promise<void> | void;
+  submittingPromptId?: string | null;
 }
 
 interface UnifiedAttachment {
@@ -437,6 +447,8 @@ export function MessageBubble({
   onOpenFileMenu,
   cachedFileKeys,
   fileProgressByKey,
+  onSubmitInteractivePrompt,
+  submittingPromptId,
 }: MessageBubbleProps): JSX.Element {
   const isBackfill = useMemo(() => isBackfilledMessage(message), [message]);
   const stageSummary = useMemo(
@@ -676,14 +688,33 @@ export function MessageBubble({
     return filtered.join("\n").trim();
   }, [message.body, quoteExcerpts, sticker, voices.length]);
 
-  const hasEffectiveBody = effectiveBody.length > 0;
+  const nativeParsed = useMemo(() => parseNativeAgentMessage(effectiveBody), [effectiveBody]);
+  const [expandedSystemIdx, setExpandedSystemIdx] = useState<Record<number, boolean>>({});
+  const interactivePrompt = useMemo(
+    () => parseInteractivePrompt(message.meta?.interactive_prompt, message.msg_id),
+    [message.meta?.interactive_prompt, message.msg_id]
+  );
+  const streamStatus =
+    message.meta?.stream_status === "streaming" || message.meta?.stream_status === "aborted"
+      ? (message.meta.stream_status as "streaming" | "aborted")
+      : null;
+
+  const displayMarkdownBody = nativeParsed.body;
+  const hasEffectiveBody = displayMarkdownBody.length > 0;
+  const hasNativeCards =
+    nativeParsed.annotations.length > 0 ||
+    nativeParsed.contextChips.length > 0 ||
+    nativeParsed.collapsedBlocks.length > 0 ||
+    Boolean(nativeParsed.commCoreEnvelope) ||
+    Boolean(interactivePrompt);
 
   // Pure sticker mode: borderless clean sticker presentation when there is no reply quote, extra body, attachments, or refs
   const isPureSticker =
     Boolean(sticker) &&
     !repliedMessage &&
     quoteExcerpts.length === 0 &&
-    !effectiveBody &&
+    !hasEffectiveBody &&
+    !hasNativeCards &&
     images.length === 0 &&
     voices.length === 0 &&
     files.length === 0 &&
@@ -695,7 +726,8 @@ export function MessageBubble({
     !sticker &&
     !repliedMessage &&
     quoteExcerpts.length === 0 &&
-    !effectiveBody &&
+    !hasEffectiveBody &&
+    !hasNativeCards &&
     images.length === 0 &&
     voices.length === 0 &&
     files.length > 0 &&
@@ -1382,6 +1414,163 @@ export function MessageBubble({
             </div>
           )}
 
+          {/* Native hybrid envelope origin badge (never mislabels agent_message/external_event as direct owner input) */}
+          {(() => {
+            const metaEnv = message.meta?.comm_core_envelope as
+              | { sourceKind?: string; sourceLabel?: string; machineId?: string }
+              | undefined;
+            const env =
+              nativeParsed.commCoreEnvelope ||
+              (metaEnv && typeof metaEnv.sourceLabel === "string"
+                ? {
+                    sourceKind: metaEnv.sourceKind || "unknown",
+                    sourceLabel: metaEnv.sourceLabel,
+                    machineId: metaEnv.machineId,
+                  }
+                : message.origin_kind === "external_event"
+                  ? {
+                      sourceKind: "external_event",
+                      sourceLabel: "外部事件转送",
+                      machineId: message.from_machine,
+                    }
+                  : null);
+            if (!env) return null;
+            return (
+              <div className="mb-1.5 flex items-center gap-1.5 flex-wrap max-w-full min-w-0">
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold max-w-full min-w-0"
+                  style={{
+                    background:
+                      env.sourceKind === "human_message"
+                        ? "var(--accent-soft)"
+                        : "rgba(245, 158, 11, 0.16)",
+                    color:
+                      env.sourceKind === "human_message"
+                        ? "var(--accent-strong)"
+                        : "var(--warn)",
+                  }}
+                >
+                  <span className="truncate">{env.sourceLabel}</span>
+                  {env.machineId && (
+                    <span className="opacity-75 shrink-0">· {formatMachineName(env.machineId)}</span>
+                  )}
+                </span>
+              </div>
+            );
+          })()}
+
+          {/* Collapsed native host system blocks (Codex XML / AGENTS.md / AGY CONTEXT_SUMMARY / CC task-notification) */}
+          {nativeParsed.collapsedBlocks.length > 0 && (
+            <div className="mb-2 space-y-1 max-w-full min-w-0">
+              {nativeParsed.collapsedBlocks.map((blk, idx) => {
+                const isOpen = Boolean(expandedSystemIdx[idx]);
+                return (
+                  <div
+                    key={`sys_${idx}`}
+                    className="rounded-xl overflow-hidden text-[11px]"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.42)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedSystemIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                      }
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left cursor-pointer hover:bg-black/5"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="px-1.5 py-[0.5px] rounded-md text-[9.5px] font-semibold shrink-0"
+                          style={{
+                            background: "rgba(var(--surface-rgb), 0.7)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          {blk.label}
+                        </span>
+                        <span className="truncate opacity-75">{blk.summary || "点击展开查看原始上下文"}</span>
+                      </div>
+                      {isOpen ? (
+                        <ChevronUp className="w-3.5 h-3.5 shrink-0 opacity-65" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-65" />
+                      )}
+                    </button>
+                    {isOpen && (
+                      <pre
+                        className="px-2.5 py-2 text-[10.5px] leading-relaxed whitespace-pre-wrap break-all max-h-[220px] overflow-y-auto border-t border-[var(--border-subtle)] font-mono opacity-85"
+                        style={{ background: "rgba(0, 0, 0, 0.06)" }}
+                      >
+                        {blk.raw}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Extracted Codex / IDE context file chips */}
+          {nativeParsed.contextChips.length > 0 && (
+            <div className="mb-2 flex items-center gap-1.5 flex-wrap max-w-full min-w-0">
+              {nativeParsed.contextChips.map((chip, idx) => (
+                <span
+                  key={`ctx_${idx}`}
+                  title={chip.detail}
+                  className="inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.52)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <FileCode2 className="w-3 h-3 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                  <span className="truncate max-w-[180px]">{chip.name}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Structured Codex Response Annotations / AGY Quote cards */}
+          {nativeParsed.annotations.length > 0 && (
+            <div className="mb-2 space-y-1.5 max-w-full min-w-0">
+              {nativeParsed.annotations.map((ann) => (
+                <div
+                  key={ann.id}
+                  className="rounded-xl px-2.5 py-2 border-l-[3px] space-y-1.5 max-w-full min-w-0 overflow-hidden"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.50)",
+                    borderColor: "var(--accent)",
+                  }}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                    >
+                      {ann.sourceLabel || "片段批注"}
+                    </span>
+                  </div>
+                  {ann.quote && (
+                    <div
+                      className="text-[11.5px] leading-relaxed opacity-80 whitespace-pre-wrap [overflow-wrap:anywhere] pl-2 border-l border-[var(--border-subtle)]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {ann.quote}
+                    </div>
+                  )}
+                  {ann.comment && (
+                    <div className="text-[12.5px] font-medium leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {ann.comment}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Clean Safe Markdown body (annotated as single-message partial quote root) */}
           {hasEffectiveBody && (
             <div
@@ -1392,13 +1581,48 @@ export function MessageBubble({
               className="selectable-text min-w-0 max-w-full"
             >
               <MarkdownMessage
-                content={effectiveBody}
+                content={displayMarkdownBody}
                 compact={compactBubbles}
                 className="catlink-scaled-msg"
                 onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
                 onOpenLightbox={onOpenLightbox}
                 resolveImageSrc={resolveMarkdownImageSrc}
                 loadCachedImageUrl={loadCachedImageUrl}
+              />
+            </div>
+          )}
+
+          {/* Streaming / aborted live indicator */}
+          {streamStatus === "streaming" && (
+            <div
+              className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-medium"
+              style={{ color: "var(--accent-strong)" }}
+            >
+              <span
+                className="w-1.5 h-3.5 rounded-full animate-pulse inline-block"
+                style={{ background: "var(--accent)" }}
+              />
+              <span>正在流式生成…</span>
+            </div>
+          )}
+          {streamStatus === "aborted" && (
+            <div
+              className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium"
+              style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
+            >
+              <span>已停止生成</span>
+            </div>
+          )}
+
+          {/* Interactive desktop-agent multiple-choice decision card */}
+          {interactivePrompt && (
+            <div className={hasEffectiveBody || hasNativeCards ? "mt-2" : ""}>
+              <InteractivePromptCard
+                prompt={interactivePrompt}
+                submitting={submittingPromptId === interactivePrompt.prompt_id}
+                onSubmit={(payload) =>
+                  onSubmitInteractivePrompt?.({ ...payload, prompt: interactivePrompt })
+                }
               />
             </div>
           )}

@@ -1,6 +1,18 @@
 # 猫猫连线 · CatLink
 
-轻量、低内存、全区域可个性化的跨设备即时消息、协作板与高刷原画远控协同客户端。
+轻量、低内存、全区域可个性化的跨设备 AI Agent 协同消息、多方协作板与高刷原画远控客户端。
+
+CatLink 采用**双模态兼容架构**：
+- **生态全景模式**：无缝接入开源 [交流核心（MCP-SKILL-RULES_packages）](https://github.com/JuryBu/MCP-SKILL-RULES_packages)，开箱即享跨机多宿主互联、多 Agent 协作交流板、万能事件与定时引擎、五段持久化送达追踪、高刷原画远控与零显存远程终端。
+- **开放直连模式**：内置 **CatLink 开放客户端协议 v1**，无需 fork 或重新编译官方客户端（Android APK / Windows EXE），任何外部桌面 Agent（Codex / Antigravity / Windsurf / Claude Code 等）按能力声明接入本地桥接即可自动点亮原生交互体验。
+
+## v0.6.0 核心新特性
+
+- **三档会话列表视图**：支持在经典**时间流**、**固定文件夹 · 内部时间流**、**固定文件夹 · 内部固定序**之间一键切换；文件夹与固定序支持手动调整且新消息到达不乱跳。
+- **宿主严格隔离工作区**：动态呈现活跃宿主标签，采用 `${host}::${workspace}` 复合隔离策略，同名工作区在不同宿主间清晰区分、互不混叠。
+- **五端原生格式清洗与 Codex 批注卡片**：原生解析美化 Codex `<response-annotations>` 划词批注卡片、`# Files pasted/mentioned by the user:` 附件芯片，折叠 26 类系统 XML 注入块并自动清洗脏标题；支持交流核心与原生直连双源 O(1) 主键去重。
+- **开放桌面 Agent 控制协议 v1**：通过 `GET /api/v1/bootstrap` 与实体级 `capabilities` 自动点亮流式增量回复（`message_delta`）、精细运行态指示、运行中一键停止、一键插队/排队（`interrupt` / `queue`）、交互式选择题卡片与 `/` 斜杠命令 / Skill 面板。
+- **免外网离线图文反馈与 Agent 引导**：内置零依赖标准 `.zip` 离线反馈包导出（Canvas 自动压缩截图 + 严格白名单脱敏）与 AI Agent 快捷引导 Prompt，无外网也可高效定位问题。
 
 ## 核心特点
 
@@ -10,6 +22,17 @@
 - **极致低内存 & 零磁盘垃圾**：配置单文件持久化、壁纸客户端压缩、图片内存 LRU 严格封顶自动释放、桌面最小化托盘极低驻留。
 - **双端统一**：Windows 桌面（Tauri v2）与通用 Android 8.0+（`arm64-v8a` Kotlin 原生保活通知壳 + 自定义 SNI/SHA-256 证书固定桥 + 原生硬件零拷贝远控）共享一套极轻 React 19 + Vite 7 + Tailwind v4 前端。
 - **高刷原画远控（无会员墙）**：内置基于 Moonlight 协议与 Android `MediaCodec` 零拷贝 `SurfaceView` 的原生远控引擎，解锁 30/60/90/120/144fps 与最高 80 Mbps 码率；三层坐标数学精准映射 + 0 误差悬浮虚拟鼠标 + 横屏自动避开系统三大导航键防误触边栏 + 三标签完整电脑键盘（含截图键与自定义组合键）+ 拖选划字复制粘贴轻气泡与双向剪贴板。
+
+## AI Agent 接入指南与开源生态
+
+CatLink 不提供脆弱的一键黑盒魔改脚本，而是将 AI Agent 视为一等接入公民——让你的 AI Agent 阅读接入手册即可按本机环境安全完成搭建与验收：
+
+| 资源与生态项目 | 说明 | 入口 |
+|---|---|---|
+| **CatLink Agent 接入指南与协议规范** | 安全与防风控红线、开放协议 v1 Schema、主流桌面 Agent 接入范式、自建 443 中继、混合去重与 3 步真验收清单 | [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) |
+| **开源交流核心生态** | 纯 Rust 单二进制（~20–30 MB 内存）：跨机多宿主互联、协作交流板、跨重启事件/定时引擎、分级通讯录与五段送达追踪 | [JuryBu/MCP-SKILL-RULES_packages](https://github.com/JuryBu/MCP-SKILL-RULES_packages) |
+| **猫猫云梯 · CatCloud** | 开源智能分流代理客户端：AI 域名独立选路、国内 443 提速、三档零干扰测速与无头 Agent 排障 CLI | [JuryBu/CatCloud](https://github.com/JuryBu/CatCloud) |
+| **问题反馈与接入讨论** | 支持客户端内一键预填脱敏报告，或导入免外网 `.zip` 脱敏图文反馈包 | [GitHub Issues](https://github.com/JuryBu/CatLink/issues/new) |
 
 ## 开源组件致谢
 

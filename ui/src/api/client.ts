@@ -44,6 +44,13 @@ import {
 } from "../utils/remotePrefs";
 import { normalizeTransferItem } from "../utils/multiMachineSync";
 import {
+  normalizeCapabilitiesMap,
+  type GatewayBootstrapPayload,
+  type GatewayCapabilities,
+  type SlashCommandItem,
+} from "../utils/agentProtocol";
+import { cleanNativeConversationTitle } from "../utils/nativeAgentFormat";
+import {
   isTerminalSessionClosedError,
   isTerminalUnsupportedError,
 } from "../utils/remoteTerminal";
@@ -95,6 +102,10 @@ export interface GatewayRealtimeEvent {
   type:
     | "hello"
     | "message"
+    | "message_delta"
+    | "message_upsert"
+    | "conversation_run_state"
+    | "interactive_prompt"
     | "owner_notification"
     | "state_update"
     | "presence_update"
@@ -192,6 +203,10 @@ function normalizeDirectoryItem(
   ) {
     title = lastMsg.sender_display.title;
   }
+  const cleanedTitle = cleanNativeConversationTitle(title);
+  if (cleanedTitle) {
+    title = cleanedTitle;
+  }
 
   const rawMembers = Array.isArray(raw.members) ? (raw.members as BoardMemberInfo[]) : undefined;
   const rawMemberCount = raw.member_count !== undefined ? Number(raw.member_count) : undefined;
@@ -220,6 +235,10 @@ function normalizeDirectoryItem(
     alias: raw.alias ? String(raw.alias) : undefined,
     note: raw.note ? String(raw.note) : undefined,
     source_kind: inferSourceKind(raw, fallbackKind),
+    capabilities: raw.capabilities && typeof raw.capabilities === "object"
+      ? normalizeCapabilitiesMap(raw.capabilities)
+      : undefined,
+    channel_mode: typeof raw.channel_mode === "string" ? raw.channel_mode : undefined,
     online: raw.online !== undefined && raw.online !== null ? Boolean(raw.online) : Boolean(raw.running),
     running: raw.running !== undefined && raw.running !== null ? Boolean(raw.running) : undefined,
     muted: Boolean(raw.muted),
@@ -277,6 +296,8 @@ export class CatLinkGatewayClient {
   private listeners = new Set<(ev: GatewayRealtimeEvent) => void>();
   private statusListeners = new Set<(connected: boolean, detail: string) => void>();
   private boundNativeHandler: ((rawJson: string) => void) | null = null;
+  private bootstrapProbeCache: GatewayBootstrapPayload | null = null;
+  private bootstrapUnsupported = false;
 
   constructor(profile: ConnectionProfile) {
     this.profile = profile;
@@ -292,6 +313,10 @@ export class CatLinkGatewayClient {
     const nextEndpointsSig = JSON.stringify(this.profile.endpoints);
     const transportChanged =
       prevBase !== nextBase || prevToken !== nextToken || prevEndpointsSig !== nextEndpointsSig;
+    if (transportChanged || options?.forceReconnect) {
+      this.bootstrapProbeCache = null;
+      this.bootstrapUnsupported = false;
+    }
     if (options?.forceReconnect) {
       this.forceReconnect("profile_updated");
       return;
@@ -572,6 +597,7 @@ export class CatLinkGatewayClient {
       timeoutMs?: number;
       skipAuth?: boolean;
       signal?: AbortSignal;
+      silentStatusCodes?: number[];
     } = {}
   ): Promise<T> {
     const base = this.getEffectiveBaseUrl();
@@ -625,7 +651,9 @@ export class CatLinkGatewayClient {
           json?.error_message ||
           json?.error_code ||
           (resp.status === 401 ? "HTTP 401 UNAUTHORIZED" : `HTTP ${resp.status}`);
-        appendDiagLog("WARN", "HTTP", `${options.method ?? "GET"} ${path.split("?")[0]} -> ${resp.status} ${msg}`);
+        if (!options.silentStatusCodes?.includes(resp.status)) {
+          appendDiagLog("WARN", "HTTP", `${options.method ?? "GET"} ${path.split("?")[0]} -> ${resp.status} ${msg}`);
+        }
         throw new GatewayHttpError(msg, resp.status, json?.error_code);
       }
       return json.data !== undefined ? json.data : (json as unknown as T);
@@ -647,8 +675,101 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async checkHealth(): Promise<{ ok: boolean; service?: string; version?: string; epoch?: number }> {
+  async checkHealth(): Promise<{
+    ok: boolean;
+    service?: string;
+    version?: string;
+    bridge_version?: string;
+    epoch?: number;
+    capabilities?: GatewayCapabilities;
+  }> {
     return this.requestJson("/api/v1/health", { skipAuth: true, timeoutMs: 5000 });
+  }
+
+  /**
+   * Probes optional open desktop-agent capabilities following the v0.6.0 fallback chain:
+   * `GET /api/v1/bootstrap` (404/403/501 silently cached & ignored on legacy bridges) -> `GET /api/v1/health`.
+   */
+  async fetchBootstrapCapabilities(forceRefresh = false): Promise<GatewayBootstrapPayload> {
+    if (!forceRefresh && this.bootstrapProbeCache) {
+      return this.bootstrapProbeCache;
+    }
+
+    let bootstrapData: Record<string, unknown> | null = null;
+    if (forceRefresh || !this.bootstrapUnsupported) {
+      try {
+        bootstrapData = await this.requestJson<Record<string, unknown>>("/api/v1/bootstrap", {
+          timeoutMs: 4500,
+          silentStatusCodes: [403, 404, 405, 501],
+        });
+        this.bootstrapUnsupported = false;
+      } catch (err) {
+        const status = err instanceof GatewayHttpError ? err.status : undefined;
+        if (status === 403 || status === 404 || status === 405 || status === 501) {
+          this.bootstrapUnsupported = true;
+        }
+        bootstrapData = null;
+      }
+    }
+
+    const hasBootstrapCaps =
+      bootstrapData !== null &&
+      typeof bootstrapData.capabilities === "object" &&
+      bootstrapData.capabilities !== null;
+    const hasBootstrapIdentity =
+      typeof bootstrapData?.bridge_name === "string" && bootstrapData.bridge_name.trim().length > 0;
+
+    let healthData: Record<string, unknown> | null = null;
+    if (!hasBootstrapCaps || !hasBootstrapIdentity) {
+      try {
+        healthData = (await this.checkHealth()) as unknown as Record<string, unknown>;
+      } catch {
+        healthData = null;
+      }
+    }
+
+    const caps: GatewayCapabilities = {
+      ...normalizeCapabilitiesMap(healthData?.capabilities),
+      ...normalizeCapabilitiesMap(bootstrapData?.capabilities),
+    };
+
+    const bridgeName =
+      typeof bootstrapData?.bridge_name === "string"
+        ? bootstrapData.bridge_name
+        : typeof healthData?.service === "string"
+          ? healthData.service
+          : undefined;
+    const bridgeVersion =
+      typeof bootstrapData?.bridge_version === "string"
+        ? bootstrapData.bridge_version
+        : typeof healthData?.bridge_version === "string"
+          ? healthData.bridge_version
+          : typeof healthData?.version === "string"
+            ? healthData.version
+            : undefined;
+
+    // Infer baseline ecosystem capabilities on official CatLink bridges that predate `/api/v1/bootstrap`
+    if (caps.communication_core === undefined && bridgeName && /catlink/i.test(bridgeName)) {
+      caps.communication_core = true;
+      if (caps.boards === undefined) caps.boards = true;
+    }
+
+    const result: GatewayBootstrapPayload = {
+      protocol_version:
+        typeof bootstrapData?.protocol_version === "string" ? bootstrapData.protocol_version : undefined,
+      bridge_name: bridgeName,
+      bridge_version: bridgeVersion,
+      machine_id: typeof bootstrapData?.machine_id === "string" ? bootstrapData.machine_id : undefined,
+      capabilities: caps,
+      feedback_endpoint:
+        typeof bootstrapData?.feedback_endpoint === "string" ? bootstrapData.feedback_endpoint : undefined,
+      docs_url: typeof bootstrapData?.docs_url === "string" ? bootstrapData.docs_url : undefined,
+    };
+
+    if (bootstrapData || healthData) {
+      this.bootstrapProbeCache = result;
+    }
+    return result;
   }
 
   async fetchStatus(): Promise<GatewayStatusSnapshot> {
@@ -684,6 +805,11 @@ export class CatLinkGatewayClient {
                   : item.source_kind === "recent_live"
                     ? "recent_live"
                     : prev.source_kind || item.source_kind,
+              capabilities:
+                prev.capabilities || item.capabilities
+                  ? { ...(prev.capabilities || {}), ...(item.capabilities || {}) }
+                  : undefined,
+              channel_mode: item.channel_mode || prev.channel_mode,
               last_preview: item.last_preview || prev.last_preview,
               last_message_at_ms: Math.max(prev.last_message_at_ms ?? 0, item.last_message_at_ms ?? 0) || undefined,
               last_activity_ms: Math.max(prev.last_activity_ms ?? 0, item.last_activity_ms ?? 0) || undefined,
@@ -1308,6 +1434,7 @@ export class CatLinkGatewayClient {
     file_ids?: string[];
     context_refs?: ContextReference[];
     bundle_ref?: BundleRef | null;
+    delivery_mode?: "auto" | "interrupt" | "queue";
     meta?: Record<string, unknown>;
   }): Promise<{ message: CleanMessageView; node_id?: string }> {
     return this.requestJson("/api/v1/messages", {
@@ -1317,6 +1444,119 @@ export class CatLinkGatewayClient {
         origin_kind: "human_owner",
       },
     });
+  }
+
+  /**
+   * Optional v0.6.0 open protocol action: requests active desktop-agent bridge to stop current turn.
+   */
+  async stopConversation(
+    entityId: string,
+    turnId?: string
+  ): Promise<{ supported: boolean; ok: boolean; message?: string }> {
+    try {
+      const data = await this.requestJson<{ stopped?: boolean; message?: string }>(
+        `/api/v1/conversations/${encodeURIComponent(entityId)}/stop`,
+        {
+          method: "POST",
+          body: turnId
+            ? { turn_id: turnId, reason: "user_requested" }
+            : { reason: "user_requested" },
+          timeoutMs: 8000,
+          silentStatusCodes: [403, 404, 405, 501],
+        }
+      );
+      return {
+        supported: true,
+        ok: data?.stopped !== false,
+        message: data?.message || "已发送停止生成指令",
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      if (status === 403 || status === 404 || status === 405 || status === 501) {
+        return { supported: false, ok: false, message: "当前网关未实现停止生成接口" };
+      }
+      return {
+        supported: true,
+        ok: false,
+        message: err instanceof Error ? err.message : "停止请求失败",
+      };
+    }
+  }
+
+  /**
+   * Optional v0.6.0 open protocol action: submits user selection to an interactive question card.
+   * Returns `supported: false` on 403/404/405/501 so callers can transparently fall back to a regular reply.
+   */
+  async submitPromptResponse(
+    entityId: string,
+    payload: { prompt_id: string; selected_ids: string[]; custom_text?: string }
+  ): Promise<{ supported: boolean; ok: boolean; message?: string }> {
+    try {
+      const data = await this.requestJson<{ accepted?: boolean; message?: string }>(
+        `/api/v1/conversations/${encodeURIComponent(entityId)}/prompt-response`,
+        {
+          method: "POST",
+          body: payload,
+          timeoutMs: 10_000,
+          silentStatusCodes: [403, 404, 405, 501],
+        }
+      );
+      return {
+        supported: true,
+        ok: data?.accepted !== false,
+        message: data?.message,
+      };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      if (status === 403 || status === 404 || status === 405 || status === 501) {
+        return { supported: false, ok: false };
+      }
+      return {
+        supported: true,
+        ok: false,
+        message: err instanceof Error ? err.message : "提交选项失败",
+      };
+    }
+  }
+
+  /**
+   * Optional v0.6.0 open protocol query: fetches dynamic slash commands / skills for an entity.
+   */
+  async fetchSlashCommands(entityId: string): Promise<SlashCommandItem[]> {
+    try {
+      const data = await this.requestJson<{
+        commands?: Array<Record<string, unknown>>;
+        items?: Array<Record<string, unknown>>;
+      }>(`/api/v1/commands?entity_id=${encodeURIComponent(entityId)}`, {
+        timeoutMs: 5000,
+        silentStatusCodes: [403, 404, 405, 501],
+      });
+      const rawList = Array.isArray(data?.commands)
+        ? data.commands
+        : Array.isArray(data?.items)
+          ? data.items
+          : [];
+      const out: SlashCommandItem[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== "object") continue;
+        const cmd = String(item.command ?? item.name ?? "").trim();
+        if (!cmd) continue;
+        const rawCat = String(item.category ?? "host").toLowerCase();
+        const category: SlashCommandItem["category"] =
+          rawCat === "skill" || rawCat === "custom" || rawCat === "builtin" ? rawCat : "host";
+        out.push({
+          command: cmd.startsWith("/") ? cmd : `/${cmd}`,
+          label: String(item.label ?? cmd),
+          description: String(item.description ?? ""),
+          category,
+          args_hint: typeof item.args_hint === "string" ? item.args_hint : undefined,
+          submit_immediately: Boolean(item.submit_immediately),
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
   }
 
   async markRead(entityId: string, readCursorSeq: number): Promise<void> {

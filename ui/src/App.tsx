@@ -125,7 +125,26 @@ import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { AdbActiveBanner } from "./components/AdbActiveBanner";
 import { AdbAuthModal } from "./components/AdbAuthModal";
+import { FeedbackModal } from "./components/FeedbackModal";
 import { ShareTargetModal } from "./components/ShareTargetModal";
+import {
+  applyMessageDeltaToList,
+  applyMessageUpsertToList,
+  formatInteractivePromptFallbackAnswer,
+  isRunStateActive,
+  normalizeMessageDeltaEvent,
+  normalizeRunStateEvent,
+  parseInteractivePrompt,
+  resolveEffectiveCapabilities,
+  runStateToPresence,
+  type ConversationRunStateEvent,
+  type GatewayBootstrapPayload,
+  type GatewayCapabilities,
+  type InteractivePromptSpec,
+  type SlashCommandItem,
+} from "./utils/agentProtocol";
+import { deduplicateHybridMessages } from "./utils/nativeAgentFormat";
+import type { FeedbackEnvironmentSummary } from "./utils/offlineFeedback";
 import {
   normalizeIncomingSharePayload,
   type IncomingShareFileItem,
@@ -219,6 +238,7 @@ interface QueuedBurstItem {
   bundle_ref: BundleRef | null;
   context_refs?: ContextReference[];
   mentions?: string[];
+  delivery_mode?: "auto" | "interrupt" | "queue";
   meta?: Record<string, unknown>;
 }
 
@@ -458,6 +478,18 @@ export function App() {
     cursorSeq?: number;
     nonce: number;
   } | null>(null);
+  const [gatewayBootstrap, setGatewayBootstrap] = useState<GatewayBootstrapPayload | null>(null);
+  const [gatewayCapabilities, setGatewayCapabilities] = useState<GatewayCapabilities>({});
+  const [runStateByEntity, setRunStateByEntity] = useState<Record<string, ConversationRunStateEvent>>({});
+  const [slashCommandsByEntity, setSlashCommandsByEntity] = useState<Record<string, SlashCommandItem[]>>({});
+  const [loadingSlashCommands, setLoadingSlashCommands] = useState(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [submittingPromptId, setSubmittingPromptId] = useState<string | null>(null);
+  const submittingPromptIdsRef = useRef<Set<string>>(new Set());
+  const gatewayCapabilitiesRef = useRef<GatewayCapabilities>(gatewayCapabilities);
+  gatewayCapabilitiesRef.current = gatewayCapabilities;
+  const runStateByEntityRef = useRef<Record<string, ConversationRunStateEvent>>(runStateByEntity);
+  runStateByEntityRef.current = runStateByEntity;
 
   const clientRef = useRef<CatLinkGatewayClient | null>(null);
   const imageCacheRef = useRef<BoundedObjectUrlCache>(new BoundedObjectUrlCache(64, 24 * 1024 * 1024));
@@ -997,6 +1029,23 @@ export function App() {
             changed = true;
           } else {
             next[eid] = st;
+          }
+        }
+        return changed ? next : prev;
+      });
+      // Auto-reclaim stale active run states so stop controls never lock forever after a bridge crash
+      setRunStateByEntity((prev) => {
+        let changed = false;
+        const next: Record<string, ConversationRunStateEvent> = {};
+        for (const [eid, rs] of Object.entries(prev)) {
+          const age = now - rs.updated_at_ms;
+          if (isRunStateActive(rs) && age > 120_000) {
+            changed = true;
+            next[eid] = { ...rs, phase: "idle", can_stop: false, updated_at_ms: now };
+          } else if (!isRunStateActive(rs) && age > 180_000) {
+            changed = true;
+          } else {
+            next[eid] = rs;
           }
         }
         return changed ? next : prev;
@@ -1610,6 +1659,12 @@ export function App() {
         prev.auth_token.trim() !== next.auth_token.trim() ||
         (prev.cluster_secret || "").trim() !== (next.cluster_secret || "").trim() ||
         JSON.stringify(prev.endpoints) !== JSON.stringify(next.endpoints);
+      if (transportChanged) {
+        setGatewayBootstrap(null);
+        setGatewayCapabilities({});
+        setRunStateByEntity({});
+        setSlashCommandsByEntity({});
+      }
       setConnection(next);
       await saveStoredState(
         { connection: next, personalization: personalizationRef.current },
@@ -1731,7 +1786,7 @@ export function App() {
       let task: Promise<void> | null = null;
       task = (async () => {
         try {
-          const [st, dir, storage, syncRes] = await Promise.all([
+          const [st, dir, storage, syncRes, bootRes] = await Promise.all([
             client.fetchStatus().catch(async (err) => {
               if (
                 detectPlatform() === "tauri" &&
@@ -1764,8 +1819,13 @@ export function App() {
             client.fetchDirectory(forceDirRefresh).catch(() => []),
             client.fetchStorageStats().catch(() => null),
             client.fetchOwnerProfileSync().catch(() => ({ supported: false, profile: null })),
+            client.fetchBootstrapCapabilities().catch(() => null),
           ]);
           if (st) setGatewayStatus(st);
+          if (bootRes) {
+            setGatewayBootstrap(bootRes);
+            setGatewayCapabilities(bootRes.capabilities || {});
+          }
           if (storage) setBackendStorage(storage);
           if (syncRes.supported) {
             setProfileSyncStatus("synced");
@@ -2179,6 +2239,14 @@ export function App() {
               delete copy[entityId];
               return copy;
             });
+            setRunStateByEntity((rPrev) => {
+              const cur = rPrev[entityId];
+              if (!cur || !isRunStateActive(cur)) return rPrev;
+              return {
+                ...rPrev,
+                [entityId]: { ...cur, phase: "idle", can_stop: false, updated_at_ms: Date.now() },
+              };
+            });
           }
         }
         const maxCursor = rawFetched.reduce(
@@ -2293,6 +2361,12 @@ export function App() {
     const offConn = client.onConnectionChange((isOk, detail) => {
       setConnected(isOk);
       setConnectionDetail(detail);
+      if (!isOk) {
+        setRunStateByEntity((prev) => {
+          const hasActive = Object.values(prev).some((r) => isRunStateActive(r));
+          return hasActive ? {} : prev;
+        });
+      }
       if (isOk) {
         void refreshDirectoryAndStatus(client);
         const curEid = selectedEntityRef.current;
@@ -2424,6 +2498,14 @@ export function App() {
             const copy = { ...prev };
             delete copy[eid];
             return copy;
+          });
+          setRunStateByEntity((prev) => {
+            const cur = prev[eid];
+            if (!cur || !isRunStateActive(cur)) return prev;
+            return {
+              ...prev,
+              [eid]: { ...cur, phase: "idle", can_stop: false, updated_at_ms: Date.now() },
+            };
           });
         }
 
@@ -2632,6 +2714,15 @@ export function App() {
         };
         if (d.entity_id && d.entity_id !== TRANSFER_ENTITY_ID && d.phase) {
           const eid = d.entity_id;
+          // When rich `conversation_run_state` is active for this entity, avoid legacy `presence_update` clobbering it
+          const activeRun = runStateByEntityRef.current[eid];
+          if (
+            activeRun &&
+            isRunStateActive(activeRun) &&
+            Date.now() - activeRun.updated_at_ms < 20_000
+          ) {
+            return;
+          }
           const effectivePhase =
             d.phase === "done_no_reply" &&
             isLatestMessageFromAgent(messagesByEntityRef.current[eid], connectionRef.current.owner_peer_id)
@@ -2672,6 +2763,216 @@ export function App() {
               [eid]: nextState,
             };
           });
+        }
+      } else if (ev.type === "message_delta" && ev.data) {
+        const delta = normalizeMessageDeltaEvent(ev.data);
+        if (delta && delta.entity_id) {
+          const eid = delta.entity_id === "P_owner" ? "owner:inbox" : delta.entity_id;
+          const matchedEntity = entitiesRef.current.find((e) => e.entity_id === eid) || null;
+          const prevList = messagesByEntityRef.current[eid] || [];
+          const { nextList, applied } = applyMessageDeltaToList(prevList, delta, matchedEntity);
+          if (applied) {
+            messagesByEntityRef.current = { ...messagesByEntityRef.current, [eid]: nextList };
+            const updatedMsg = nextList.find((m) => m.msg_id === delta.msg_id);
+            const latestPreviewText = updatedMsg?.body || "";
+            setMessagesByEntity((prev) => {
+              const cur = prev[eid] || [];
+              const res = applyMessageDeltaToList(cur, delta, matchedEntity);
+              return res.applied ? { ...prev, [eid]: res.nextList } : prev;
+            });
+            if (latestPreviewText) {
+              setEntities((prev) =>
+                prev.map((e) =>
+                  e.entity_id === eid
+                    ? {
+                        ...e,
+                        last_preview: latestPreviewText.slice(0, 160),
+                        last_message_at_ms: Math.max(
+                          e.last_message_at_ms ?? 0,
+                          delta.updated_at_ms || Date.now()
+                        ),
+                        last_activity_ms: Math.max(
+                          e.last_activity_ms ?? 0,
+                          delta.updated_at_ms || Date.now()
+                        ),
+                      }
+                    : e
+                )
+              );
+            }
+          }
+          if (delta.status === "final" || delta.status === "aborted") {
+            setRunStateByEntity((prev) => {
+              const cur = prev[eid];
+              if (!cur || !isRunStateActive(cur)) return prev;
+              return {
+                ...prev,
+                [eid]: {
+                  ...cur,
+                  phase: "idle",
+                  can_stop: false,
+                  updated_at_ms: Date.now(),
+                },
+              };
+            });
+            setPresenceByEntity((prev) => {
+              if (!prev[eid]) return prev;
+              const copy = { ...prev };
+              delete copy[eid];
+              return copy;
+            });
+          }
+        }
+      } else if (ev.type === "message_upsert" && ev.data) {
+        const raw = ev.data as Partial<CleanMessageView> & {
+          message_id?: string;
+          entity_id?: string;
+        };
+        const msgId = String(raw.msg_id || raw.message_id || "").trim();
+        const rawEid = String(raw.target_entity || raw.entity_id || "").trim();
+        if (msgId && rawEid) {
+          const eid = rawEid === "P_owner" ? "owner:inbox" : rawEid;
+          const normalizedMsg: CleanMessageView = {
+            msg_id: msgId,
+            target_entity: eid,
+            from_peer: raw.from_peer || "agent_peer",
+            from_machine: raw.from_machine || "local",
+            origin_kind: raw.origin_kind || "agent_peer",
+            created_at_ms: raw.created_at_ms || Date.now(),
+            local_cursor_seq: raw.local_cursor_seq,
+            op: raw.op || "chat",
+            source: raw.source,
+            recipients: Array.isArray(raw.recipients) ? raw.recipients : [],
+            in_reply_to: raw.in_reply_to,
+            floor_number: raw.floor_number,
+            body: typeof raw.body === "string" ? raw.body : "",
+            meta: raw.meta && typeof raw.meta === "object" ? raw.meta : {},
+            sender_display: raw.sender_display || {
+              title: raw.from_peer || "Agent",
+              host: "",
+              machine_id: raw.from_machine || "local",
+            },
+            states: Array.isArray(raw.states) ? raw.states : [],
+          };
+          if (!isInternalControlOrStagingLeakMessage(normalizedMsg)) {
+            const nextListSnap = applyMessageUpsertToList(
+              messagesByEntityRef.current[eid] || [],
+              normalizedMsg
+            );
+            messagesByEntityRef.current = { ...messagesByEntityRef.current, [eid]: nextListSnap };
+            setMessagesByEntity((prev) => ({
+              ...prev,
+              [eid]: applyMessageUpsertToList(prev[eid] || [], normalizedMsg),
+            }));
+            setEntities((prev) =>
+              prev.map((e) =>
+                e.entity_id === eid
+                  ? {
+                      ...e,
+                      last_preview: normalizedMsg.body || "[附件]",
+                      last_message_at_ms: Math.max(
+                        e.last_message_at_ms ?? 0,
+                        normalizedMsg.created_at_ms
+                      ),
+                      last_activity_ms: Math.max(
+                        e.last_activity_ms ?? 0,
+                        normalizedMsg.created_at_ms
+                      ),
+                    }
+                  : e
+              )
+            );
+            const streamSt = normalizedMsg.meta?.stream_status;
+            if (
+              normalizedMsg.origin_kind !== "human_owner" &&
+              streamSt !== "streaming"
+            ) {
+              setRunStateByEntity((prev) => {
+                const cur = prev[eid];
+                if (!cur || !isRunStateActive(cur)) return prev;
+                return {
+                  ...prev,
+                  [eid]: { ...cur, phase: "idle", can_stop: false, updated_at_ms: Date.now() },
+                };
+              });
+            }
+          }
+        }
+      } else if (ev.type === "conversation_run_state" && ev.data) {
+        const rs = normalizeRunStateEvent(ev.data);
+        if (rs && rs.entity_id && rs.entity_id !== TRANSFER_ENTITY_ID) {
+          const eid = rs.entity_id === "P_owner" ? "owner:inbox" : rs.entity_id;
+          const normalizedRs: ConversationRunStateEvent = { ...rs, entity_id: eid };
+          setRunStateByEntity((prev) => ({ ...prev, [eid]: normalizedRs }));
+          setPresenceByEntity((prev) => ({
+            ...prev,
+            [eid]: runStateToPresence(normalizedRs),
+          }));
+        }
+      } else if (ev.type === "interactive_prompt" && ev.data) {
+        const prompt = parseInteractivePrompt(ev.data);
+        if (prompt) {
+          const eid =
+            (prompt.entity_id === "P_owner" ? "owner:inbox" : prompt.entity_id) ||
+            selectedEntityRef.current;
+          if (eid) {
+            const upsertPrompt = (cur: CleanMessageView[]): CleanMessageView[] => {
+              // 1. Match by explicit msg_id first
+              if (prompt.msg_id) {
+                const idx = cur.findIndex((m) => m.msg_id === prompt.msg_id);
+                if (idx >= 0) {
+                  const next = [...cur];
+                  next[idx] = {
+                    ...cur[idx],
+                    meta: { ...(cur[idx].meta || {}), interactive_prompt: prompt },
+                  };
+                  return next;
+                }
+              }
+              // 2. Match any existing message already carrying this prompt_id (prevents duplicate cards when msg_id is omitted on update)
+              const byPromptIdx = cur.findIndex((m) => {
+                const existing = parseInteractivePrompt(m.meta?.interactive_prompt, m.msg_id);
+                return Boolean(existing && existing.prompt_id === prompt.prompt_id);
+              });
+              if (byPromptIdx >= 0) {
+                const next = [...cur];
+                next[byPromptIdx] = {
+                  ...cur[byPromptIdx],
+                  meta: { ...(cur[byPromptIdx].meta || {}), interactive_prompt: prompt },
+                };
+                return next;
+              }
+              // 3. Create synthetic prompt card bubble
+              const syntheticId = prompt.msg_id || `prompt_${prompt.prompt_id}`;
+              const matchedEnt = entitiesRef.current.find((e) => e.entity_id === eid);
+              const syntheticMsg: CleanMessageView = {
+                msg_id: syntheticId,
+                target_entity: eid,
+                from_peer: "agent_prompt",
+                from_machine: matchedEnt?.machine_id || "local",
+                origin_kind: "agent_peer",
+                created_at_ms: Date.now(),
+                op: "chat",
+                source: "direct_agent",
+                recipients: [],
+                body: "",
+                meta: { interactive_prompt: prompt },
+                sender_display: {
+                  title: matchedEnt?.title || "Agent",
+                  host: matchedEnt?.host || "",
+                  machine_id: matchedEnt?.machine_id || "local",
+                },
+                states: [],
+              };
+              return [...cur, syntheticMsg];
+            };
+            const nextSnap = upsertPrompt(messagesByEntityRef.current[eid] || []);
+            messagesByEntityRef.current = { ...messagesByEntityRef.current, [eid]: nextSnap };
+            setMessagesByEntity((prev) => ({
+              ...prev,
+              [eid]: upsertPrompt(prev[eid] || []),
+            }));
+          }
         }
       } else if (ev.type === "profile_sync" && ev.data) {
         const raw = ev.data as { profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>;
@@ -4577,7 +4878,64 @@ export function App() {
     () => entities.find((e) => e.entity_id === selectedEntityId) || null,
     [entities, selectedEntityId]
   );
-  const currentMessages = selectedEntityId ? messagesByEntity[selectedEntityId] || [] : [];
+  const currentMessages = useMemo(() => {
+    const raw = selectedEntityId ? messagesByEntity[selectedEntityId] || [] : [];
+    return raw.length > 1 ? deduplicateHybridMessages(raw) : raw;
+  }, [messagesByEntity, selectedEntityId]);
+
+  const effectiveGlobalCapabilities = useMemo<GatewayCapabilities>(() => {
+    const inferred: GatewayCapabilities = {};
+    if (gatewayStatus?.peer_id || entities.some((e) => e.kind === "board")) {
+      inferred.communication_core = true;
+      inferred.boards = true;
+    }
+    if (remoteDevices.length > 0) {
+      inferred.remote_control = true;
+    }
+    if (remoteDevices.some((d) => Boolean(d.terminal_supported))) {
+      inferred.remote_terminal = true;
+    }
+    if (detectPlatform() === "android" || Boolean(gatewayStatus?.peer_id)) {
+      inferred.wireless_adb = true;
+    }
+    // Always advertise client-side hybrid deduplication readiness
+    inferred.hybrid_dedup = true;
+    return { ...inferred, ...gatewayCapabilities };
+  }, [entities, gatewayCapabilities, gatewayStatus?.peer_id, remoteDevices]);
+
+  const selectedEntityEffectiveCaps = useMemo(
+    () => resolveEffectiveCapabilities(effectiveGlobalCapabilities, selectedEntity),
+    [effectiveGlobalCapabilities, selectedEntity]
+  );
+
+  // Lazily fetch entity slash commands / skills when backend declares `slash_commands`
+  useEffect(() => {
+    if (!selectedEntityId || !connected || !selectedEntityEffectiveCaps.slash_commands) {
+      setLoadingSlashCommands(false);
+      return;
+    }
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    let alive = true;
+    setLoadingSlashCommands(true);
+    void client
+      .fetchSlashCommands(selectedEntityId)
+      .then((cmds) => {
+        if (!alive) return;
+        if (Array.isArray(cmds) && cmds.length > 0) {
+          setSlashCommandsByEntity((prev) => ({
+            ...prev,
+            [selectedEntityId]: cmds,
+          }));
+        }
+      })
+      .finally(() => {
+        if (alive) setLoadingSlashCommands(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [connected, selectedEntityEffectiveCaps.slash_commands, selectedEntityId]);
 
   const myContactEntityIds = useMemo(() => {
     const set = new Set<string>();
@@ -4845,6 +5203,10 @@ export function App() {
           return;
         }
 
+        const explicitDeliveryMode = [...items]
+          .reverse()
+          .find((i) => i.delivery_mode === "interrupt" || i.delivery_mode === "queue")?.delivery_mode;
+
         const res = await client.sendMessage({
           target_entity: entityId === "owner:inbox" ? "P_owner" : entityId,
           body: mergedBody,
@@ -4852,6 +5214,7 @@ export function App() {
           file_ids: mergedFileIds,
           context_refs: mergedContextRefs.length > 0 ? mergedContextRefs : undefined,
           bundle_ref: firstBundleRef,
+          delivery_mode: explicitDeliveryMode,
           meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
           dedupe_key: `catlink_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         });
@@ -5007,6 +5370,7 @@ export function App() {
       const mergeMs = personalizationRef.current.burst_merge_ms;
       const hasImmediateMedia =
         Boolean(options?.immediate) ||
+        Boolean(payload.delivery_mode) ||
         payload.file_ids.length > 0 ||
         Boolean(payload.context_refs && payload.context_refs.length > 0) ||
         Boolean(payload.mentions && payload.mentions.length > 0) ||
@@ -5084,6 +5448,208 @@ export function App() {
       burstQueuesRef.current.set(eid, q);
     },
     [dispatchSendBatch, restoreBurstItemsToDraft]
+  );
+
+  const handleStopGeneration = useCallback(async (eid: string) => {
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) {
+      throw new Error("当前尚未连接网关");
+    }
+    const turnId = runStateByEntityRef.current[eid]?.turn_id;
+    const res = await client.stopConversation(eid, turnId);
+    if (!res.supported) {
+      throw new Error("当前连接的网关暂未声明停止生成接口");
+    }
+    if (!res.ok) {
+      throw new Error(res.message || "停止生成失败");
+    }
+    setRunStateByEntity((prev) => ({
+      ...prev,
+      [eid]: {
+        entity_id: eid,
+        phase: "idle",
+        detail: "已主动停止生成",
+        can_stop: false,
+        updated_at_ms: Date.now(),
+      },
+    }));
+    setPresenceByEntity((prev) => {
+      if (!prev[eid]) return prev;
+      const copy = { ...prev };
+      delete copy[eid];
+      return copy;
+    });
+  }, []);
+
+  const handleSubmitInteractivePrompt = useCallback(
+    async (payload: {
+      prompt_id: string;
+      selected_ids: string[];
+      custom_text?: string;
+      prompt: InteractivePromptSpec;
+    }) => {
+      const eid = payload.prompt.entity_id || selectedEntityRef.current;
+      if (!eid) return;
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) {
+        throw new Error("当前尚未连接网关，请先确保连线正常后再提交选择");
+      }
+      if (submittingPromptIdsRef.current.has(payload.prompt_id)) {
+        return;
+      }
+      submittingPromptIdsRef.current.add(payload.prompt_id);
+      setSubmittingPromptId(payload.prompt_id);
+      try {
+        let usedDedicatedEndpoint = false;
+        const res = await client.submitPromptResponse(eid, {
+          prompt_id: payload.prompt_id,
+          selected_ids: payload.selected_ids,
+          custom_text: payload.custom_text,
+        });
+        if (res.supported) {
+          if (!res.ok) {
+            throw new Error(res.message || "提交选择失败");
+          }
+          usedDedicatedEndpoint = true;
+        }
+        if (!usedDedicatedEndpoint) {
+          const fallbackBody = formatInteractivePromptFallbackAnswer(
+            payload.prompt,
+            payload.selected_ids,
+            payload.custom_text
+          );
+          await handleSendMessage(
+            {
+              target_entity_id: eid,
+              body: fallbackBody,
+              in_reply_to: payload.prompt.msg_id || null,
+              file_ids: [],
+              bundle_ref: null,
+              meta: {
+                prompt_response: {
+                  prompt_id: payload.prompt_id,
+                  selected_ids: payload.selected_ids,
+                  ...(payload.custom_text ? { custom_text: payload.custom_text } : {}),
+                },
+              },
+            },
+            { immediate: true }
+          );
+        }
+
+        // Optimistically lock card as answered so user cannot double-submit
+        setMessagesByEntity((prev) => {
+          const cur = prev[eid];
+          if (!cur) return prev;
+          let changed = false;
+          const next = cur.map((m) => {
+            const rawPrompt = m.meta?.interactive_prompt;
+            const parsed = parseInteractivePrompt(rawPrompt, m.msg_id);
+            if (!parsed || parsed.prompt_id !== payload.prompt_id) return m;
+            changed = true;
+            return {
+              ...m,
+              meta: {
+                ...(m.meta || {}),
+                interactive_prompt: {
+                  ...parsed,
+                  status: "answered" as const,
+                  selected_ids: payload.selected_ids,
+                  custom_text: payload.custom_text,
+                },
+              },
+            };
+          });
+          return changed ? { ...prev, [eid]: next } : prev;
+        });
+      } finally {
+        submittingPromptIdsRef.current.delete(payload.prompt_id);
+        setSubmittingPromptId((prev) => (prev === payload.prompt_id ? null : prev));
+      }
+    },
+    [handleSendMessage]
+  );
+
+  const handleRefreshCapabilities = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    const [bootRes, remoteRes] = await Promise.all([
+      client.fetchBootstrapCapabilities(true).catch(() => null),
+      client.fetchRemoteDevices().catch(() => null),
+    ]);
+    if (bootRes) {
+      setGatewayBootstrap(bootRes);
+      setGatewayCapabilities(bootRes.capabilities || {});
+    }
+    if (remoteRes && remoteRes.supported && remoteRes.ok) {
+      setRemoteDevices(remoteRes.devices);
+    }
+  }, []);
+
+  const feedbackEnv = useMemo<FeedbackEnvironmentSummary>(() => {
+    let diagLogsText: string | undefined;
+    if (feedbackModalOpen) {
+      const parts: string[] = [];
+      if (detectPlatform() === "android") {
+        const nativeReport = getAndroidDiagnosticReport("offline_feedback");
+        if (nativeReport?.logs && nativeReport.logs.trim()) {
+          parts.push("=== ANDROID NATIVE LOGS ===\n" + nativeReport.logs.trim());
+        }
+      }
+      const feLogs = formatFrontendDiagLogs();
+      if (feLogs) {
+        parts.push("=== FRONTEND LOGS ===\n" + feLogs);
+      }
+      diagLogsText = parts.join("\n\n") || undefined;
+    }
+    return {
+      version: appRuntimeInfo.version || APP_FALLBACK_VERSION,
+      webOtaVersion: appRuntimeInfo.webOtaVersion,
+      platform: appRuntimeInfo.platform || detectPlatform(),
+      os: appRuntimeInfo.os,
+      arch: appRuntimeInfo.arch,
+      model: appRuntimeInfo.model,
+      sdk: appRuntimeInfo.sdk,
+      connected,
+      connectionDetail,
+      endpointCount: connection.endpoints.length,
+      bridgeName: gatewayBootstrap?.bridge_name,
+      bridgeVersion: gatewayBootstrap?.bridge_version,
+      protocolVersion: gatewayBootstrap?.protocol_version,
+      listViewMode: personalization.list_view_mode || "timeline",
+      capabilities: effectiveGlobalCapabilities,
+      diagLogsText,
+    };
+  }, [
+    appRuntimeInfo.arch,
+    appRuntimeInfo.model,
+    appRuntimeInfo.os,
+    appRuntimeInfo.platform,
+    appRuntimeInfo.sdk,
+    appRuntimeInfo.version,
+    appRuntimeInfo.webOtaVersion,
+    connected,
+    connection.endpoints.length,
+    connectionDetail,
+    effectiveGlobalCapabilities,
+    feedbackModalOpen,
+    gatewayBootstrap?.bridge_name,
+    gatewayBootstrap?.bridge_version,
+    gatewayBootstrap?.protocol_version,
+    personalization.list_view_mode,
+  ]);
+
+  const customSlashCommandItems = useMemo<SlashCommandItem[]>(
+    () =>
+      (personalization.custom_slash_commands || [])
+        .filter((c) => Boolean(c && typeof c.command === "string" && c.command.trim()))
+        .map((c) => ({
+          command: c.command.trim(),
+          label: c.command.trim(),
+          description: (c.description || "自定义指令").trim(),
+          category: "custom" as const,
+        })),
+    [personalization.custom_slash_commands]
   );
 
   const buildFileUrl = useCallback(
@@ -6253,6 +6819,8 @@ export function App() {
                   onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
                   onRenameAlias={handleRenameAlias}
                   onHideFromMessages={handleHideFromMessages}
+                  onUpdatePersonalization={updatePersonalization}
+                  onOpenFeedback={() => setFeedbackModalOpen(true)}
                 />
               </div>
 
@@ -6410,6 +6978,16 @@ export function App() {
                   }}
                   onUploadFile={handleUploadFile}
                   onSendMessage={handleSendMessage}
+                  capabilities={selectedEntityEffectiveCaps}
+                  runState={selectedEntityId ? runStateByEntity[selectedEntityId] || null : null}
+                  slashCommands={
+                    selectedEntityId ? slashCommandsByEntity[selectedEntityId] : undefined
+                  }
+                  loadingSlashCommands={loadingSlashCommands}
+                  customSlashCommands={customSlashCommandItems}
+                  onStopGeneration={handleStopGeneration}
+                  onSubmitInteractivePrompt={handleSubmitInteractivePrompt}
+                  submittingPromptId={submittingPromptId}
                 />
               </div>
 
@@ -6738,6 +7316,9 @@ export function App() {
               onStartSelfUpdate={handleStartSelfUpdate}
               onResumeAndroidInstall={handleResumeAndroidInstall}
               onDismissUpdateProgress={() => setUpdateProgress(null)}
+              feedbackEnv={feedbackEnv}
+              onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
+              onRefreshCapabilities={handleRefreshCapabilities}
             />
           )}
         </div>
@@ -6832,6 +7413,13 @@ export function App() {
           onFillToComposer={handleFillIncomingShareToComposer}
         />
       )}
+
+      {/* Offline-First Sanitized Feedback & Suggestion Modal */}
+      <FeedbackModal
+        open={feedbackModalOpen}
+        env={feedbackEnv}
+        onClose={() => setFeedbackModalOpen(false)}
+      />
 
       {/* Automatic Centered In-App Update Modal (Instant 1-Click Update / Lightweight Web OTA) */}
       <UpdateModal

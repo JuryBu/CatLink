@@ -1,17 +1,25 @@
 import {
   Archive,
+  ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
+  ArrowUp,
+  ArrowUpDown,
   Bell,
   BellOff,
   BookUser,
   Check,
+  ChevronDown,
   ChevronRight,
+  Clock,
   Edit3,
   EyeOff,
   Filter,
+  Folder,
+  FolderOpen,
   Hash,
   Inbox,
+  MessageSquarePlus,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -57,6 +65,16 @@ import {
 import { formatDraftPreview } from "../utils/drafts";
 import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
+import {
+  LIST_VIEW_MODE_META,
+  buildDynamicHostTabs,
+  buildScopedWorkspaceOptions,
+  groupConversationsIntoFolders,
+  matchesWorkspaceScopeFilter,
+  normalizeListViewMode,
+  reorderOrderedKeys,
+  type ConversationListViewMode,
+} from "../utils/conversationFolders";
 
 export type ListFilterKind = "all" | "board" | "inbox" | "direct";
 
@@ -95,6 +113,11 @@ export interface ConversationListProps {
   onChangeNotifyMode: (entityId: string, mode: NotifyMode) => void;
   onRenameAlias: (entityId: string, alias: string) => void;
   onHideFromMessages: (entityId: string) => void;
+  onUpdatePersonalization?: (
+    patch: Partial<UiPersonalization>,
+    opts?: { skipCloudSync?: boolean }
+  ) => void;
+  onOpenFeedback?: () => void;
 }
 
 const FILTER_TABS: Array<{ id: ListFilterKind; label: string }> = [
@@ -104,7 +127,6 @@ const FILTER_TABS: Array<{ id: ListFilterKind; label: string }> = [
   { id: "direct", label: "私聊" },
 ];
 
-const HOST_FILTER_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
 const NOTIFY_MODE_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"];
 
 function isTransferEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind">): boolean {
@@ -207,6 +229,8 @@ export function ConversationList({
   onChangeNotifyMode,
   onRenameAlias,
   onHideFromMessages,
+  onUpdatePersonalization,
+  onOpenFeedback,
 }: ConversationListProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ListFilterKind>(defaultFilter);
@@ -215,6 +239,49 @@ export function ConversationList({
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [localInAssistantView, setLocalInAssistantView] = useState(false);
+  const [folderReorderMode, setFolderReorderMode] = useState(false);
+  const [localListViewMode, setLocalListViewMode] = useState<ConversationListViewMode>(() =>
+    normalizeListViewMode(personalization.list_view_mode)
+  );
+  const [localCollapsedFolders, setLocalCollapsedFolders] = useState<string[]>(
+    () => personalization.collapsed_folders || []
+  );
+
+  const listViewMode: ConversationListViewMode = onUpdatePersonalization
+    ? normalizeListViewMode(personalization.list_view_mode)
+    : localListViewMode;
+  const collapsedFolders: string[] = onUpdatePersonalization
+    ? personalization.collapsed_folders || []
+    : localCollapsedFolders;
+  const collapsedFolderSet = useMemo(() => new Set(collapsedFolders), [collapsedFolders]);
+
+  const setListViewMode = useCallback(
+    (nextMode: ConversationListViewMode) => {
+      if (nextMode === "timeline") {
+        setFolderReorderMode(false);
+      }
+      if (onUpdatePersonalization) {
+        onUpdatePersonalization({ list_view_mode: nextMode }, { skipCloudSync: true });
+      } else {
+        setLocalListViewMode(nextMode);
+      }
+    },
+    [onUpdatePersonalization]
+  );
+
+  const toggleFolderCollapsed = useCallback(
+    (folderKey: string) => {
+      const next = collapsedFolderSet.has(folderKey)
+        ? collapsedFolders.filter((k) => k !== folderKey)
+        : [...collapsedFolders, folderKey];
+      if (onUpdatePersonalization) {
+        onUpdatePersonalization({ collapsed_folders: next }, { skipCloudSync: true });
+      } else {
+        setLocalCollapsedFolders(next);
+      }
+    },
+    [collapsedFolderSet, collapsedFolders, onUpdatePersonalization]
+  );
 
   const isAssistantControlled = inAssistantViewProp !== undefined;
   const inAssistantView = isAssistantControlled
@@ -339,20 +406,30 @@ export function ConversationList({
     return ["all", ...sorted];
   }, [entities]);
 
-  const workspaceOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of entities) {
-      const ws = (e.workspace || e.group || "").trim();
-      if (ws) set.add(ws);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-CN"));
-  }, [entities]);
-
   const effectiveMachineFilter = machineOptions.includes(machineFilter) ? machineFilter : "all";
+
+  const dynamicHostTabs = useMemo(
+    () => buildDynamicHostTabs(entities, effectiveMachineFilter),
+    [entities, effectiveMachineFilter]
+  );
+
+  const effectiveHostFilter =
+    hostFilter === "all" || dynamicHostTabs.some((t) => t.id === hostFilter) ? hostFilter : "all";
+
+  const scopedWorkspaceOptions = useMemo(
+    () => buildScopedWorkspaceOptions(entities, effectiveMachineFilter, effectiveHostFilter),
+    [entities, effectiveMachineFilter, effectiveHostFilter]
+  );
+
   const effectiveWorkspaceFilter =
-    workspaceFilter === "all" || workspaceOptions.includes(workspaceFilter)
+    workspaceFilter === "all" || scopedWorkspaceOptions.some((w) => w.key === workspaceFilter)
       ? workspaceFilter
       : "all";
+
+  const activeWorkspaceOption = useMemo(
+    () => scopedWorkspaceOptions.find((w) => w.key === effectiveWorkspaceFilter) || null,
+    [scopedWorkspaceOptions, effectiveWorkspaceFilter]
+  );
 
   useEffect(() => {
     if (machineFilter !== "all" && !machineOptions.includes(machineFilter)) {
@@ -361,14 +438,20 @@ export function ConversationList({
   }, [machineFilter, machineOptions]);
 
   useEffect(() => {
-    if (workspaceFilter !== "all" && !workspaceOptions.includes(workspaceFilter)) {
+    if (hostFilter !== "all" && !dynamicHostTabs.some((t) => t.id === hostFilter)) {
+      setHostFilter("all");
+    }
+  }, [hostFilter, dynamicHostTabs]);
+
+  useEffect(() => {
+    if (workspaceFilter !== "all" && !scopedWorkspaceOptions.some((w) => w.key === workspaceFilter)) {
       setWorkspaceFilter("all");
     }
-  }, [workspaceFilter, workspaceOptions]);
+  }, [workspaceFilter, scopedWorkspaceOptions]);
 
   const activeDimFilterCount =
     (effectiveMachineFilter !== "all" ? 1 : 0) +
-    (hostFilter !== "all" ? 1 : 0) +
+    (effectiveHostFilter !== "all" ? 1 : 0) +
     (effectiveWorkspaceFilter !== "all" ? 1 : 0);
 
   const matchesSearchAndDims = useMemo(() => {
@@ -380,12 +463,11 @@ export function ConversationList({
       ) {
         return false;
       }
-      if (hostFilter !== "all" && formatHostName(e.host) !== hostFilter) {
+      if (effectiveHostFilter !== "all" && formatHostName(e.host) !== effectiveHostFilter) {
         return false;
       }
-      if (effectiveWorkspaceFilter !== "all") {
-        const ws = (e.workspace || e.group || "").trim();
-        if (ws !== effectiveWorkspaceFilter) return false;
+      if (effectiveWorkspaceFilter !== "all" && !matchesWorkspaceScopeFilter(e, effectiveWorkspaceFilter)) {
+        return false;
       }
       if (!q) return true;
       const readable = getReadableEntityTitle(e, personalization).title.toLowerCase();
@@ -428,7 +510,7 @@ export function ConversationList({
   }, [
     query,
     effectiveMachineFilter,
-    hostFilter,
+    effectiveHostFilter,
     effectiveWorkspaceFilter,
     personalization,
     draftByEntity,
@@ -617,6 +699,470 @@ export function ConversationList({
 
   const isBoardOnlyTab = defaultFilter === "board";
   const visibleItems = inAssistantView ? assistantList : mainList;
+  const isFolderModeActive = !inAssistantView && !isBoardOnlyTab && listViewMode !== "timeline";
+  const folderPartition = useMemo(() => {
+    if (!isFolderModeActive) return null;
+    return groupConversationsIntoFolders(
+      visibleItems,
+      listViewMode === "folder_fixed" ? "folder_fixed" : "folder_recent",
+      personalization,
+      effectiveHostFilter,
+      mutedSet
+    );
+  }, [isFolderModeActive, visibleItems, listViewMode, personalization, effectiveHostFilter, mutedSet]);
+
+  const handleResetFolderOrders = useCallback(() => {
+    if (!onUpdatePersonalization) return;
+    onUpdatePersonalization(
+      { folder_order: [], folder_item_order: {} },
+      { skipCloudSync: true }
+    );
+    setFolderReorderMode(false);
+  }, [onUpdatePersonalization]);
+
+  const handleReorderFolder = useCallback(
+    (folderKey: string, direction: "up" | "down" | "top") => {
+      if (!folderPartition || !onUpdatePersonalization) return;
+      const displayedKeys = folderPartition.folders.map((f) => f.key);
+      const nextOrder = reorderOrderedKeys(
+        displayedKeys,
+        personalization.folder_order,
+        folderKey,
+        direction
+      );
+      onUpdatePersonalization({ folder_order: nextOrder }, { skipCloudSync: true });
+    },
+    [folderPartition, onUpdatePersonalization, personalization.folder_order]
+  );
+
+  const handleReorderFolderItem = useCallback(
+    (folderKey: string, itemIds: string[], targetEntityId: string, direction: "up" | "down") => {
+      if (!onUpdatePersonalization) return;
+      const curMap = personalization.folder_item_order || {};
+      const nextIds = reorderOrderedKeys(itemIds, curMap[folderKey], targetEntityId, direction);
+      onUpdatePersonalization(
+        {
+          folder_item_order: {
+            ...curMap,
+            [folderKey]: nextIds,
+          },
+        },
+        { skipCloudSync: true }
+      );
+    },
+    [onUpdatePersonalization, personalization.folder_item_order]
+  );
+
+  const renderConversationRow = (
+    item: DirectoryEntity,
+    rowOpts?: {
+      compactFolderRow?: boolean;
+      folderKey?: string;
+      folderItemIds?: string[];
+      itemIndex?: number;
+    }
+  ) => {
+    const selected = item.entity_id === selectedEntityId;
+    const transfer = isTransferEntity(item);
+    const inbox = isInboxEntity(item);
+    const rawNotifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
+    const notifyMode: NotifyMode =
+      transfer && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
+    const isPinned = pinnedSet.has(item.entity_id);
+    const mTag = item.machine_id ? formatMachineName(item.machine_id) : null;
+    const hTag = formatHostName(item.host);
+    const unread = item.unread_count ?? 0;
+    const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[item.entity_id]);
+    const { title: displayTitle } = getReadableEntityTitle(item, personalization);
+    const presenceInfo = transfer ? null : getPresenceDisplay(presenceByEntity[item.entity_id]);
+    const compactRow = Boolean(rowOpts?.compactFolderRow);
+    const canReorderItem =
+      compactRow &&
+      folderReorderMode &&
+      listViewMode === "folder_fixed" &&
+      Boolean(onUpdatePersonalization) &&
+      Boolean(rowOpts?.folderKey) &&
+      Array.isArray(rowOpts?.folderItemIds) &&
+      (rowOpts?.folderItemIds?.length || 0) > 1;
+
+    return (
+      <div
+        key={item.entity_id}
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelectEntity(item.entity_id)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelectEntity(item.entity_id);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openMenuAt(item.entity_id, e.clientX, e.clientY);
+        }}
+        className={`group spring-btn relative w-full text-left flex items-start cursor-pointer outline-none ${
+          compactRow ? "px-2 py-1.5 rounded-[13px] gap-2" : "px-2.5 py-2.5 rounded-[16px] gap-2.5"
+        }`}
+        style={{
+          background: selected
+            ? "rgba(var(--surface-rgb), calc(var(--bubble-alpha) * 0.92))"
+            : transfer
+              ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
+              : isPinned
+                ? "rgba(var(--surface-rgb), 0.24)"
+                : "transparent",
+          border: selected
+            ? transfer
+              ? "1px solid rgba(20, 184, 166, 0.52)"
+              : "1px solid var(--border-color)"
+            : transfer
+              ? "1px solid rgba(20, 184, 166, 0.24)"
+              : "1px solid transparent",
+          boxShadow: selected
+            ? transfer
+              ? "0 4px 16px rgba(16, 185, 129, 0.14)"
+              : "0 4px 14px rgba(10, 20, 40, 0.08)"
+            : "none",
+        }}
+      >
+        {/* Avatar circle */}
+        <div
+          className={`relative shrink-0 flex items-center justify-center font-semibold ${
+            compactRow ? "w-7 h-7 text-[11.5px] mt-0.5" : "w-10 h-10 text-[14px]"
+          } ${item.kind === "board" || inbox || transfer ? (compactRow ? "rounded-[10px]" : "rounded-[14px]") : "rounded-full"}`}
+          style={{
+            background: customAvatar
+              ? "transparent"
+              : transfer
+                ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
+                : item.kind === "board"
+                  ? "rgba(16, 185, 129, 0.18)"
+                  : inbox
+                    ? "rgba(245, 158, 11, 0.20)"
+                    : "var(--accent-soft)",
+            color: transfer
+              ? "#ffffff"
+              : item.kind === "board"
+                ? "var(--ok)"
+                : "var(--accent-strong)",
+            boxShadow:
+              !customAvatar && transfer
+                ? "0 4px 12px rgba(16, 185, 129, 0.26)"
+                : undefined,
+          }}
+        >
+          {customAvatar ? (
+            <img
+              src={customAvatar}
+              alt={displayTitle}
+              className={`${compactRow ? "w-7 h-7" : "w-10 h-10"} object-cover ${
+                item.kind === "board" || inbox || transfer ? (compactRow ? "rounded-[10px]" : "rounded-[14px]") : "rounded-full"
+              }`}
+            />
+          ) : transfer ? (
+            <ArrowLeftRight className={compactRow ? "w-3.5 h-3.5" : "w-[18px] h-[18px]"} strokeWidth={2.2} />
+          ) : item.kind === "board" ? (
+            <Hash className={compactRow ? "w-3.5 h-3.5" : "w-4 h-4"} />
+          ) : inbox ? (
+            <Inbox className={compactRow ? "w-3.5 h-3.5" : "w-4 h-4"} />
+          ) : (
+            displayTitle.slice(0, 1).toUpperCase()
+          )}
+
+          {presenceInfo?.active ? (
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 rounded-full border-2 animate-pulse ${
+                compactRow ? "w-2.5 h-2.5" : "w-3 h-3"
+              }`}
+              style={{
+                background: "var(--ok)",
+                borderColor: "rgba(var(--surface-rgb), 0.95)",
+              }}
+            />
+          ) : item.online ? (
+            <span
+              className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
+              style={{
+                background: "var(--ok)",
+                borderColor: "rgba(var(--surface-rgb), 0.9)",
+              }}
+            />
+          ) : null}
+        </div>
+
+        {/* Title, tags, preview & right actions */}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-1">
+            <div className="flex items-center gap-1 min-w-0">
+              {isPinned && (
+                <Pin
+                  className="w-3 h-3 shrink-0 opacity-75"
+                  style={{ color: "var(--accent-strong)" }}
+                />
+              )}
+              <span
+                className={`font-semibold truncate ${
+                  compactRow ? "text-[12.5px] leading-snug" : "catlink-scaled-title"
+                }`}
+              >
+                {displayTitle}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {canReorderItem && rowOpts?.folderKey && rowOpts?.folderItemIds ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={(rowOpts.itemIndex ?? 0) === 0}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "up");
+                    }}
+                    title="上移此会话（同置顶分组内）"
+                    aria-label="上移此会话"
+                    className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
+                    style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={(rowOpts.itemIndex ?? 0) >= rowOpts.folderItemIds.length - 1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "down");
+                    }}
+                    title="下移此会话（同置顶分组内）"
+                    aria-label="下移此会话"
+                    className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
+                    style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                  >
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              ) : (
+                <>
+                  {(() => {
+                    const displayTs = getConversationListDisplayTimestamp(item);
+                    return displayTs ? (
+                      <span className="text-[10.5px] opacity-60 tabular-nums">
+                        {formatRelativeTimeShort(displayTs)}
+                      </span>
+                    ) : null;
+                  })()}
+                  <button
+                    type="button"
+                    aria-label="更多操作"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      openMenuAt(item.entity_id, rect.right - 196, rect.bottom + 6);
+                    }}
+                    className="p-0.5 rounded-lg opacity-55 md:opacity-0 md:group-hover:opacity-85 hover:!opacity-100 hover:bg-black/10 transition-opacity cursor-pointer"
+                  >
+                    <MoreHorizontal className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Micro badges (compact folder mode omits redundant workspace tag to keep dense IDE tree feel) */}
+          {!compactRow && (
+            <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+              {transfer && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-semibold"
+                  style={{
+                    background:
+                      "linear-gradient(135deg, rgba(6, 182, 212, 0.18), rgba(16, 185, 129, 0.18))",
+                    color: "var(--ok)",
+                    border: "1px solid rgba(20, 184, 166, 0.24)",
+                  }}
+                >
+                  手机↔电脑
+                </span>
+              )}
+              {item.kind === "board" && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{ background: "rgba(16, 185, 129, 0.16)", color: "var(--ok)" }}
+                >
+                  交流板
+                </span>
+              )}
+              {item.kind === "board" &&
+                ((item.member_count && item.member_count > 0) || (item.members?.length || 0) > 0) && (
+                  <span
+                    className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-80"
+                    style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                  >
+                    {item.member_count && item.member_count > 0
+                      ? item.member_count
+                      : item.members?.length}
+                    人
+                  </span>
+                )}
+              {item.kind === "board" && !isOwnerSubscribedToBoard(item) && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
+                >
+                  旁观
+                </span>
+              )}
+              {item.kind === "board" && item.latest_floor ? (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-75"
+                  style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                >
+                  #{item.latest_floor}
+                </span>
+              ) : null}
+              {mTag && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  {mTag}
+                </span>
+              )}
+              {hTag && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-80"
+                  style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
+                >
+                  {hTag}
+                </span>
+              )}
+              {item.workspace && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] opacity-75 max-w-[92px] truncate"
+                  style={{ background: "rgba(var(--surface-rgb), 0.38)" }}
+                  title={item.workspace}
+                >
+                  {item.workspace}
+                </span>
+              )}
+              {notifyMode === "quiet" && (
+                <span title="提醒但免打扰" className="inline-flex items-center opacity-60 ml-0.5">
+                  <BellOff className="w-3 h-3" />
+                </span>
+              )}
+              {notifyMode === "mute" && (
+                <span
+                  title="已完全静音"
+                  className="inline-flex items-center opacity-70 ml-0.5"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <VolumeX className="w-3 h-3" />
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Draft, live presence indicator, or last message preview + unread badge */}
+          <div className={`flex items-center justify-between gap-2 ${compactRow ? "mt-0.5" : "mt-1"}`}>
+            {(() => {
+              const draftPreview = formatDraftPreview(draftByEntity?.[item.entity_id]);
+              const pendingUploadCount = pendingUploadsByEntity?.[item.entity_id]?.length || 0;
+              const replyTarget = replyTargetByEntity?.[item.entity_id];
+              const entityMentions = mentionsByEntity?.[item.entity_id] || [];
+              const entityContextRefs = contextRefsByEntity?.[item.entity_id] || [];
+              const hasDraftExtras =
+                pendingUploadCount > 0 ||
+                Boolean(replyTarget) ||
+                entityMentions.length > 0 ||
+                entityContextRefs.length > 0;
+              if (draftPreview || hasDraftExtras) {
+                const tags: string[] = [];
+                if (replyTarget) tags.push("[回复引用]");
+                if (entityMentions.length > 0) {
+                  tags.push(
+                    entityMentions.length > 1
+                      ? `[@提及×${entityMentions.length}]`
+                      : `[@${entityMentions[0].label || entityMentions[0].alias}]`
+                  );
+                }
+                if (entityContextRefs.length > 0) {
+                  tags.push(
+                    entityContextRefs.length > 1
+                      ? `[上下文引用×${entityContextRefs.length}]`
+                      : "[上下文引用]"
+                  );
+                }
+                if (pendingUploadCount > 0) {
+                  tags.push(
+                    pendingUploadCount > 1 ? `[待发附件×${pendingUploadCount}]` : "[待发附件]"
+                  );
+                }
+                if (draftPreview) tags.push(draftPreview);
+                const combinedPreview = tags.join(" ");
+                return (
+                  <div className="flex items-center gap-1 catlink-scaled-preview min-w-0">
+                    <Pencil className="w-3 h-3 shrink-0" style={{ color: "#f97316" }} />
+                    <span className="font-semibold shrink-0" style={{ color: "#f97316" }}>
+                      [草稿]
+                    </span>
+                    <span className="truncate" style={{ color: "var(--text-secondary)" }}>
+                      {combinedPreview}
+                    </span>
+                  </div>
+                );
+              }
+              if (presenceInfo?.active) {
+                return (
+                  <div
+                    className="flex items-center gap-1.5 catlink-scaled-preview font-medium truncate min-w-0"
+                    style={{ color: "var(--ok)" }}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0 animate-pulse"
+                      style={{ background: "var(--ok)" }}
+                    />
+                    <span className="truncate">{presenceInfo.text}</span>
+                  </div>
+                );
+              }
+              return (
+                <p
+                  className={`${compactRow ? "text-[11px]" : "catlink-scaled-preview"} truncate`}
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {compactRow && mTag && machineOptions.length > 2 ? `${mTag} · ` : ""}
+                  {item.last_preview ||
+                    (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
+                </p>
+              );
+            })()}
+
+            {unread > 0 && notifyMode === "notify" && (
+              <span
+                className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10.5px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                {unread > 99 ? "99+" : unread}
+              </span>
+            )}
+            {unread > 0 && (notifyMode === "quiet" || notifyMode === "assistant") && (
+              <span
+                className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
+                style={{
+                  background: "rgba(128, 148, 178, 0.36)",
+                  color: "var(--text-secondary)",
+                }}
+                title={notifyMode === "quiet" ? "免打扰未读提示" : "消息助手未读数"}
+              >
+                {unread > 99 ? "99+" : unread}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <section
@@ -807,6 +1353,19 @@ export function ConversationList({
                     <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
                     <span>文件传输助手</span>
                   </button>
+                  {onOpenFeedback && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenFeedback();
+                      }}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                    >
+                      <MessageSquarePlus className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                      <span>提交建议 / 反馈</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -834,8 +1393,76 @@ export function ConversationList({
             </div>
           )}
 
-          {/* Compact single-row quick filter strip (machine pills + expandable host/workspace) */}
+          {/* Compact quick strip: list view mode toggle (timeline / folder_recent / folder_fixed) + direct host tabs + filters */}
           <div className="space-y-1.5">
+            {!isBoardOnlyTab && (
+              <div className="flex items-center justify-between gap-1">
+                <div
+                  className="inline-flex items-center p-0.5 rounded-full min-w-0 flex-1"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.34)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {(["timeline", "folder_recent", "folder_fixed"] as const).map((mode) => {
+                    const active = listViewMode === mode;
+                    const meta = LIST_VIEW_MODE_META[mode];
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setListViewMode(mode)}
+                        title={meta.description}
+                        className="spring-btn flex-1 min-w-0 flex items-center justify-center gap-0.5 px-1 py-0.5 rounded-full text-[10px] font-medium cursor-pointer whitespace-nowrap"
+                        style={{
+                          background: active ? "var(--accent)" : "transparent",
+                          color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {mode === "timeline" ? (
+                          <Clock className="w-2.5 h-2.5 shrink-0 hidden sm:inline md:hidden lg:inline" />
+                        ) : (
+                          <Folder className="w-2.5 h-2.5 shrink-0 hidden sm:inline md:hidden lg:inline" />
+                        )}
+                        <span className="truncate">
+                          {mode === "timeline" ? (
+                            meta.shortLabel
+                          ) : (
+                            <>
+                              <span className="md:hidden lg:inline">{meta.shortLabel}</span>
+                              <span className="hidden md:inline lg:hidden">
+                                {mode === "folder_recent" ? "组·最近" : "组·固定"}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {isFolderModeActive && onUpdatePersonalization && (
+                  <button
+                    type="button"
+                    onClick={() => setFolderReorderMode((v) => !v)}
+                    title={folderReorderMode ? "完成排序调整" : "调整文件夹与会话固定顺序"}
+                    className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-1 rounded-full text-[10px] font-medium cursor-pointer"
+                    style={{
+                      background: folderReorderMode
+                        ? "var(--accent-soft)"
+                        : "rgba(var(--surface-rgb), 0.36)",
+                      color: folderReorderMode ? "var(--accent-strong)" : "var(--text-secondary)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <ArrowUpDown className="w-2.5 h-2.5" />
+                    <span>{folderReorderMode ? "完成" : "调序"}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Direct one-tap host tabs ("one software per page") + expandable machine/workspace filter */}
             <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
               <button
                 type="button"
@@ -865,47 +1492,67 @@ export function ConversationList({
                 )}
               </button>
 
-              {machineOptions.map((m) => {
-                const active = effectiveMachineFilter === m;
-                const label = m === "all" ? "全机" : formatMachineName(m);
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setMachineFilter(m)}
-                    className="spring-btn shrink-0 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
-                    style={{
-                      background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.3)",
-                      color: active ? "var(--accent-text)" : "var(--text-secondary)",
-                    }}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+              {dynamicHostTabs.length > 2 &&
+                dynamicHostTabs.map((h) => {
+                  const active = effectiveHostFilter === h.id;
+                  return (
+                    <button
+                      key={`host_${h.id}`}
+                      type="button"
+                      onClick={() => setHostFilter(h.id)}
+                      className="spring-btn shrink-0 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                      style={{
+                        background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.3)",
+                        color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {h.label}
+                    </button>
+                  );
+                })}
 
-              {hostFilter !== "all" && !filtersExpanded && (
+              {dynamicHostTabs.length <= 2 &&
+                machineOptions.map((m) => {
+                  const active = effectiveMachineFilter === m;
+                  const label = m === "all" ? "全机" : formatMachineName(m);
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setMachineFilter(m)}
+                      className="spring-btn shrink-0 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                      style={{
+                        background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.3)",
+                        color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+
+              {effectiveMachineFilter !== "all" && dynamicHostTabs.length > 2 && !filtersExpanded && (
                 <button
                   type="button"
-                  onClick={() => setHostFilter("all")}
-                  title="取消宿主筛选"
+                  onClick={() => setMachineFilter("all")}
+                  title="取消机器筛选"
                   className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
                   style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                 >
-                  <span>{hostFilter}</span>
+                  <span>{formatMachineName(effectiveMachineFilter)}</span>
                   <X className="w-2.5 h-2.5" />
                 </button>
               )}
 
-              {effectiveWorkspaceFilter !== "all" && !filtersExpanded && (
+              {activeWorkspaceOption && !filtersExpanded && (
                 <button
                   type="button"
                   onClick={() => setWorkspaceFilter("all")}
-                  title={`取消工作区筛选：${effectiveWorkspaceFilter}`}
-                  className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium max-w-[96px] cursor-pointer"
+                  title={`取消工作区筛选：${activeWorkspaceOption.label}`}
+                  className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium max-w-[116px] cursor-pointer"
                   style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                 >
-                  <span className="truncate">{effectiveWorkspaceFilter}</span>
+                  <span className="truncate">{activeWorkspaceOption.label}</span>
                   <X className="w-2.5 h-2.5 shrink-0" />
                 </button>
               )}
@@ -931,32 +1578,62 @@ export function ConversationList({
                   border: "1px solid var(--border-subtle)",
                 }}
               >
+                {machineOptions.length > 2 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium opacity-65 px-0.5">设备 / 机器</div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {machineOptions.map((m) => {
+                        const active = effectiveMachineFilter === m;
+                        return (
+                          <button
+                            key={`exp_m_${m}`}
+                            type="button"
+                            onClick={() => setMachineFilter(m)}
+                            className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                            style={{
+                              background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
+                              color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {m === "all" ? "全机" : formatMachineName(m)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-1">
-                  <div className="text-[10px] font-medium opacity-65 px-0.5">宿主端</div>
+                  <div className="text-[10px] font-medium opacity-65 px-0.5">宿主端（按软件隔离工作区）</div>
                   <div className="flex items-center gap-1 flex-wrap">
-                    {HOST_FILTER_OPTIONS.map((h) => {
-                      const active = hostFilter === h;
+                    {dynamicHostTabs.map((h) => {
+                      const active = effectiveHostFilter === h.id;
                       return (
                         <button
-                          key={h}
+                          key={h.id}
                           type="button"
-                          onClick={() => setHostFilter(h)}
+                          onClick={() => setHostFilter(h.id)}
                           className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
                           style={{
                             background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
                             color: active ? "var(--accent-text)" : "var(--text-secondary)",
                           }}
                         >
-                          {h === "all" ? "全部端" : h}
+                          {h.label}
+                          {h.id !== "all" ? ` (${h.count})` : ""}
                         </button>
                       );
                     })}
                   </div>
                 </div>
 
-                {workspaceOptions.length > 0 && (
+                {scopedWorkspaceOptions.length > 0 && (
                   <div className="space-y-1">
-                    <div className="text-[10px] font-medium opacity-65 px-0.5">工作区 / 分组</div>
+                    <div className="text-[10px] font-medium opacity-65 px-0.5">
+                      {effectiveHostFilter === "all"
+                        ? "工作区 / 分组（已按软件区分同名目录）"
+                        : `${effectiveHostFilter} 工作区 / 分组`}
+                    </div>
                     <select
                       value={effectiveWorkspaceFilter}
                       onChange={(e) => setWorkspaceFilter(e.target.value)}
@@ -967,10 +1644,12 @@ export function ConversationList({
                         border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      <option value="all">全部工作区（{workspaceOptions.length}）</option>
-                      {workspaceOptions.map((ws) => (
-                        <option key={ws} value={ws}>
-                          {ws}
+                      <option value="all">
+                        全部工作区（{scopedWorkspaceOptions.length}）
+                      </option>
+                      {scopedWorkspaceOptions.map((ws) => (
+                        <option key={ws.key} value={ws.key}>
+                          {ws.label}（{ws.count}）
                         </option>
                       ))}
                     </select>
@@ -1144,365 +1823,173 @@ export function ConversationList({
               )}
             </div>
           </div>
-        ) : (
-          visibleItems.map((item) => {
-            const selected = item.entity_id === selectedEntityId;
-            const transfer = isTransferEntity(item);
-            const inbox = isInboxEntity(item);
-            const rawNotifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
-            const notifyMode: NotifyMode =
-              transfer && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
-            const isPinned = pinnedSet.has(item.entity_id);
-            const mTag = item.machine_id ? formatMachineName(item.machine_id) : null;
-            const hTag = formatHostName(item.host);
-            const unread = item.unread_count ?? 0;
-            const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[item.entity_id]);
-            const { title: displayTitle } = getReadableEntityTitle(item, personalization);
-            const presenceInfo = transfer ? null : getPresenceDisplay(presenceByEntity[item.entity_id]);
-
-            return (
+        ) : isFolderModeActive && folderPartition ? (
+          <div className="space-y-1.5">
+            {folderReorderMode && onUpdatePersonalization && (
               <div
-                key={item.entity_id}
-                role="button"
-                tabIndex={0}
-                onClick={() => onSelectEntity(item.entity_id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onSelectEntity(item.entity_id);
-                  }
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  openMenuAt(item.entity_id, e.clientX, e.clientY);
-                }}
-                className="group spring-btn relative w-full text-left px-2.5 py-2.5 rounded-[16px] flex items-start gap-2.5 cursor-pointer outline-none"
+                className="anim-pop flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-2xl text-[10.5px]"
                 style={{
-                  background: selected
-                    ? "rgba(var(--surface-rgb), calc(var(--bubble-alpha) * 0.92))"
-                    : transfer
-                      ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
-                      : isPinned
-                        ? "rgba(var(--surface-rgb), 0.24)"
-                        : "transparent",
-                  border: selected
-                    ? transfer
-                      ? "1px solid rgba(20, 184, 166, 0.52)"
-                      : "1px solid var(--border-color)"
-                    : transfer
-                      ? "1px solid rgba(20, 184, 166, 0.24)"
-                      : "1px solid transparent",
-                  boxShadow: selected
-                    ? transfer
-                      ? "0 4px 16px rgba(16, 185, 129, 0.14)"
-                      : "0 4px 14px rgba(10, 20, 40, 0.08)"
-                    : "none",
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--border-color)",
+                  color: "var(--accent-strong)",
                 }}
               >
-                {/* Avatar circle (matches AvatarCropModal live preview) */}
-                <div
-                  className={`relative w-10 h-10 shrink-0 flex items-center justify-center font-semibold text-[14px] ${
-                    item.kind === "board" || inbox || transfer ? "rounded-[14px]" : "rounded-full"
-                  }`}
-                  style={{
-                    background: customAvatar
-                      ? "transparent"
-                      : transfer
-                        ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
-                        : item.kind === "board"
-                          ? "rgba(16, 185, 129, 0.18)"
-                          : inbox
-                            ? "rgba(245, 158, 11, 0.20)"
-                            : "var(--accent-soft)",
-                    color: transfer
-                      ? "#ffffff"
-                      : item.kind === "board"
-                        ? "var(--ok)"
-                        : "var(--accent-strong)",
-                    boxShadow:
-                      !customAvatar && transfer
-                        ? "0 4px 12px rgba(16, 185, 129, 0.26)"
-                        : undefined,
-                  }}
-                >
-                  {customAvatar ? (
-                    <img
-                      src={customAvatar}
-                      alt={displayTitle}
-                      className={`w-10 h-10 object-cover ${
-                        item.kind === "board" || inbox || transfer ? "rounded-[14px]" : "rounded-full"
-                      }`}
-                    />
-                  ) : transfer ? (
-                    <ArrowLeftRight className="w-[18px] h-[18px]" strokeWidth={2.2} />
-                  ) : item.kind === "board" ? (
-                    <Hash className="w-4 h-4" />
-                  ) : inbox ? (
-                    <Inbox className="w-4 h-4" />
-                  ) : (
-                    displayTitle.slice(0, 1).toUpperCase()
-                  )}
-
-                  {/* Active thinking/typing pulse dot takes priority over plain online dot */}
-                  {presenceInfo?.active ? (
-                    <span
-                      className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 animate-pulse"
-                      style={{
-                        background: "var(--ok)",
-                        borderColor: "rgba(var(--surface-rgb), 0.95)",
-                      }}
-                    />
-                  ) : item.online ? (
-                    <span
-                      className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
-                      style={{
-                        background: "var(--ok)",
-                        borderColor: "rgba(var(--surface-rgb), 0.9)",
-                      }}
-                    />
-                  ) : null}
-                </div>
-
-                {/* Title, tags, preview & right actions */}
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-1 min-w-0">
-                      {isPinned && (
-                        <Pin
-                          className="w-3 h-3 shrink-0 opacity-75"
-                          style={{ color: "var(--accent-strong)" }}
-                        />
-                      )}
-                      <span className="font-semibold catlink-scaled-title truncate">{displayTitle}</span>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {(() => {
-                        const displayTs = getConversationListDisplayTimestamp(item);
-                        return displayTs ? (
-                          <span className="text-[10.5px] opacity-60 tabular-nums">
-                            {formatRelativeTimeShort(displayTs)}
-                          </span>
-                        ) : null;
-                      })()}
-                      <button
-                        type="button"
-                        aria-label="更多操作"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          openMenuAt(item.entity_id, rect.right - 196, rect.bottom + 6);
-                        }}
-                        className="p-0.5 rounded-lg opacity-55 md:opacity-0 md:group-hover:opacity-85 hover:!opacity-100 hover:bg-black/10 transition-opacity cursor-pointer"
-                      >
-                        <MoreHorizontal className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Micro badges + prominent notify mode indicator */}
-                  <div className="flex items-center gap-1 mt-0.5 flex-wrap">
-                    {transfer && (
-                      <span
-                        className="px-1.5 py-[1px] rounded-md text-[10px] font-semibold"
-                        style={{
-                          background:
-                            "linear-gradient(135deg, rgba(6, 182, 212, 0.18), rgba(16, 185, 129, 0.18))",
-                          color: "var(--ok)",
-                          border: "1px solid rgba(20, 184, 166, 0.24)",
-                        }}
-                      >
-                        手机↔电脑
-                      </span>
-                    )}
-                    {item.kind === "board" && (
-                      <span
-                        className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                        style={{ background: "rgba(16, 185, 129, 0.16)", color: "var(--ok)" }}
-                      >
-                        交流板
-                      </span>
-                    )}
-                    {item.kind === "board" &&
-                      ((item.member_count && item.member_count > 0) || (item.members?.length || 0) > 0) && (
-                        <span
-                          className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-80"
-                          style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
-                        >
-                          {item.member_count && item.member_count > 0
-                            ? item.member_count
-                            : item.members?.length}
-                          人
-                        </span>
-                      )}
-                    {item.kind === "board" && !isOwnerSubscribedToBoard(item) && (
-                        <span
-                          className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                          style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
-                        >
-                          旁观
-                        </span>
-                      )}
-                    {item.kind === "board" && item.latest_floor ? (
-                      <span
-                        className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-75"
-                        style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
-                      >
-                        #{item.latest_floor}
-                      </span>
-                    ) : null}
-                    {mTag && (
-                      <span
-                        className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
-                      >
-                        {mTag}
-                      </span>
-                    )}
-                    {hTag && (
-                      <span
-                        className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-80"
-                        style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
-                      >
-                        {hTag}
-                      </span>
-                    )}
-                    {item.workspace && (
-                      <span
-                        className="px-1.5 py-[1px] rounded-md text-[10px] opacity-75 max-w-[92px] truncate"
-                        style={{ background: "rgba(var(--surface-rgb), 0.38)" }}
-                        title={item.workspace}
-                      >
-                        {item.workspace}
-                      </span>
-                    )}
-                    {notifyMode === "quiet" && (
-                      <span
-                        title="提醒但免打扰"
-                        className="inline-flex items-center opacity-60 ml-0.5"
-                      >
-                        <BellOff className="w-3 h-3" />
-                      </span>
-                    )}
-                    {notifyMode === "mute" && (
-                      <span
-                        title="已完全静音"
-                        className="inline-flex items-center opacity-70 ml-0.5"
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        <VolumeX className="w-3 h-3" />
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Draft, live presence indicator, or last message preview + unread badge */}
-                  <div className="flex items-center justify-between gap-2 mt-1">
-                    {(() => {
-                      const draftPreview = formatDraftPreview(draftByEntity?.[item.entity_id]);
-                      const pendingUploadCount = pendingUploadsByEntity?.[item.entity_id]?.length || 0;
-                      const replyTarget = replyTargetByEntity?.[item.entity_id];
-                      const entityMentions = mentionsByEntity?.[item.entity_id] || [];
-                      const entityContextRefs = contextRefsByEntity?.[item.entity_id] || [];
-                      const hasDraftExtras =
-                        pendingUploadCount > 0 ||
-                        Boolean(replyTarget) ||
-                        entityMentions.length > 0 ||
-                        entityContextRefs.length > 0;
-                      if (draftPreview || hasDraftExtras) {
-                        const tags: string[] = [];
-                        if (replyTarget) {
-                          tags.push("[回复引用]");
-                        }
-                        if (entityMentions.length > 0) {
-                          tags.push(
-                            entityMentions.length > 1
-                              ? `[@提及×${entityMentions.length}]`
-                              : `[@${entityMentions[0].label || entityMentions[0].alias}]`
-                          );
-                        }
-                        if (entityContextRefs.length > 0) {
-                          tags.push(
-                            entityContextRefs.length > 1
-                              ? `[上下文引用×${entityContextRefs.length}]`
-                              : "[上下文引用]"
-                          );
-                        }
-                        if (pendingUploadCount > 0) {
-                          tags.push(
-                            pendingUploadCount > 1
-                              ? `[待发附件×${pendingUploadCount}]`
-                              : "[待发附件]"
-                          );
-                        }
-                        if (draftPreview) {
-                          tags.push(draftPreview);
-                        }
-                        const combinedPreview = tags.join(" ");
-                        return (
-                          <div className="flex items-center gap-1 catlink-scaled-preview min-w-0">
-                            <Pencil className="w-3 h-3 shrink-0" style={{ color: "#f97316" }} />
-                            <span className="font-semibold shrink-0" style={{ color: "#f97316" }}>
-                              [草稿]
-                            </span>
-                            <span className="truncate" style={{ color: "var(--text-secondary)" }}>
-                              {combinedPreview}
-                            </span>
-                          </div>
-                        );
-                      }
-                      if (presenceInfo?.active) {
-                        return (
-                          <div
-                            className="flex items-center gap-1.5 catlink-scaled-preview font-medium truncate min-w-0"
-                            style={{ color: "var(--ok)" }}
-                          >
-                            <span
-                              className="w-1.5 h-1.5 rounded-full shrink-0 animate-pulse"
-                              style={{ background: "var(--ok)" }}
-                            />
-                            <span className="truncate">{presenceInfo.text}</span>
-                          </div>
-                        );
-                      }
-                      return (
-                        <p
-                          className="catlink-scaled-preview truncate"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          {item.last_preview ||
-                            (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
-                        </p>
-                      );
-                    })()}
-
-                    {/* Unread indicator respects 4-tier notify mode */}
-                    {unread > 0 && notifyMode === "notify" && (
-                      <span
-                        className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10.5px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
-                        style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                      >
-                        {unread > 99 ? "99+" : unread}
-                      </span>
-                    )}
-                    {unread > 0 && (notifyMode === "quiet" || notifyMode === "assistant") && (
-                      <span
-                        className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
-                        style={{
-                          background: "rgba(128, 148, 178, 0.36)",
-                          color: "var(--text-secondary)",
-                        }}
-                        title={
-                          notifyMode === "quiet" ? "免打扰未读提示" : "消息助手未读数"
-                        }
-                      >
-                        {unread > 99 ? "99+" : unread}
-                      </span>
-                    )}
-                  </div>
+                <span className="truncate font-medium">
+                  {listViewMode === "folder_fixed"
+                    ? "调整文件夹与组内顺序"
+                    : "调整文件夹固定顺序"}
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleResetFolderOrders}
+                    title="恢复文件夹与会话默认排序"
+                    className="spring-btn px-2 py-0.5 rounded-full text-[10px] font-medium cursor-pointer hover:bg-black/10"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    恢复默认
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFolderReorderMode(false)}
+                    className="spring-btn px-2 py-0.5 rounded-full text-[10px] font-semibold cursor-pointer"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    完成
+                  </button>
                 </div>
               </div>
-            );
-          })
+            )}
+
+            {folderPartition.pinnedUtilities.map((utilItem) => renderConversationRow(utilItem))}
+
+            {folderPartition.folders.map((folder, folderIdx) => {
+              const isCollapsed = collapsedFolderSet.has(folder.key);
+              const pinnedGroupIds = folder.items
+                .filter((it) => pinnedSet.has(it.entity_id))
+                .map((it) => it.entity_id);
+              const unpinnedGroupIds = folder.items
+                .filter((it) => !pinnedSet.has(it.entity_id))
+                .map((it) => it.entity_id);
+              const showHostPill =
+                folder.kind === "workspace" &&
+                effectiveHostFilter === "all" &&
+                folder.hostTag &&
+                folder.hostTag !== "通用" &&
+                !folder.label.startsWith(`${folder.hostTag} ·`);
+
+              return (
+                <div
+                  key={folder.key}
+                  className="rounded-[16px] overflow-hidden"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.26)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 select-none">
+                    <button
+                      type="button"
+                      onClick={() => toggleFolderCollapsed(folder.key)}
+                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-65" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-65" />
+                      )}
+                      {folder.kind === "board" ? (
+                        <Hash className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      ) : isCollapsed ? (
+                        <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                      ) : (
+                        <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                      )}
+                      <span className="text-[12px] font-semibold truncate">{folder.label}</span>
+                      {showHostPill && (
+                        <span
+                          className="px-1.5 py-[0.5px] rounded-md text-[9.5px] font-medium shrink-0 opacity-75"
+                          style={{ background: "rgba(var(--surface-rgb), 0.5)" }}
+                        >
+                          {folder.hostTag}
+                        </span>
+                      )}
+                      <span className="text-[10px] opacity-55 shrink-0 tabular-nums">
+                        {folder.items.length}
+                      </span>
+                    </button>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {folderReorderMode && onUpdatePersonalization && folderPartition.folders.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={folderIdx === 0}
+                            onClick={() => handleReorderFolder(folder.key, "up")}
+                            title="上移文件夹"
+                            aria-label={`上移文件夹 ${folder.label}`}
+                            className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
+                            style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={folderIdx >= folderPartition.folders.length - 1}
+                            onClick={() => handleReorderFolder(folder.key, "down")}
+                            title="下移文件夹"
+                            aria-label={`下移文件夹 ${folder.label}`}
+                            className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
+                            style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                      {isCollapsed && folder.unreadNotifyTotal > 0 && (
+                        <span
+                          className="min-w-[16px] h-[16px] px-1 rounded-full text-[9.5px] font-semibold flex items-center justify-center tabular-nums"
+                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                        >
+                          {folder.unreadNotifyTotal > 99 ? "99+" : folder.unreadNotifyTotal}
+                        </span>
+                      )}
+                      {isCollapsed && folder.unreadNotifyTotal === 0 && folder.unreadQuietTotal > 0 && (
+                        <span
+                          className="min-w-[16px] h-[16px] px-1 rounded-full text-[9.5px] font-medium flex items-center justify-center tabular-nums"
+                          style={{
+                            background: "rgba(148, 163, 184, 0.28)",
+                            color: "var(--text-secondary)",
+                          }}
+                          title="组内有免打扰未读消息"
+                        >
+                          {folder.unreadQuietTotal > 99 ? "99+" : folder.unreadQuietTotal}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isCollapsed && (
+                    <div className="px-1.5 pb-1.5 space-y-0.5 border-t border-[var(--border-subtle)] pt-1">
+                      {folder.items.map((item) => {
+                        const isItemPinned = pinnedSet.has(item.entity_id);
+                        const groupIds = isItemPinned ? pinnedGroupIds : unpinnedGroupIds;
+                        const groupIdx = groupIds.indexOf(item.entity_id);
+                        return renderConversationRow(item, {
+                          compactFolderRow: true,
+                          folderKey: folder.key,
+                          folderItemIds: groupIds,
+                          itemIndex: groupIdx,
+                        });
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          visibleItems.map((item) => renderConversationRow(item))
         )}
 
         {/* Elegant discovery footer CTA to ContactsView */}
