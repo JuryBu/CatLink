@@ -14,6 +14,7 @@ import {
   getAndroidWirelessAdbStateRaw,
   getAppRuntimeInfo,
   getDesktopRemoteRuntimeStatus,
+  isAndroidSystemNotificationSilenced,
   launchAndroidRemoteSession,
   launchDesktopRemoteSession,
   listenDesktopTrayActions,
@@ -54,6 +55,7 @@ import {
   formatFrontendDiagLogs,
   installGlobalFrontendErrorHooks,
 } from "./utils/diagLog";
+import { shouldPlayForegroundMessageSound } from "./utils/soundEffects";
 import {
   DEFAULT_CONNECTION_PROFILE,
   DEFAULT_PERSONALIZATION,
@@ -2553,7 +2555,15 @@ export function App() {
           const bodyText = personalizationRef.current.show_notif_preview
             ? msg.body || "收到一条新附件消息"
             : "收到一条新消息";
-          if (personalizationRef.current.sound_enabled) {
+          if (
+            shouldPlayForegroundMessageSound({
+              soundEnabled: personalizationRef.current.sound_enabled,
+              documentVisible:
+                typeof document === "undefined" || document.visibilityState === "visible",
+              systemAudioSilenced: isAndroidSystemNotificationSilenced(),
+              messageCreatedAtMs: msg.created_at_ms,
+            })
+          ) {
             playSoftNotificationChime(
               personalizationRef.current.sound_preset,
               personalizationRef.current.custom_sound_data_url
@@ -2971,8 +2981,16 @@ export function App() {
           const nowMs = Date.now();
           if (nowMs - lastForegroundSyncRef.current >= 2000) {
             lastForegroundSyncRef.current = nowMs;
+            if (clientRef.current?.hasCredentials()) {
+              void refreshDirectoryAndStatus(clientRef.current);
+            }
             const curEid = selectedEntityRef.current;
             if (curEid) {
+              if (isActivelyViewingEntity(curEid)) {
+                setEntities((prev) =>
+                  prev.map((e) => (e.entity_id === curEid ? { ...e, unread_count: 0 } : e))
+                );
+              }
               void loadMessagesForEntity(curEid);
             }
           }

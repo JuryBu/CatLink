@@ -1178,6 +1178,10 @@ class MainActivity : ComponentActivity() {
         fun getNotificationSoundStyle(): String = store.loadSoundStyle()
 
         @JavascriptInterface
+        fun getNotificationAudioStatusJson(): String =
+            RelayPushService.getNotificationAudioStatusJson(this@MainActivity, store)
+
+        @JavascriptInterface
         fun setNotificationSoundStyle(style: String): String {
             val saved = if (CatLinkNativeHelpers.isValidSoundStyle(style)) {
                 store.saveSoundStyle(style)

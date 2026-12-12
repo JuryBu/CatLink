@@ -47,12 +47,14 @@ import {
   detectPlatform,
   getAndroidBackgroundKeepAlive,
   getAndroidConnectionState,
+  getAndroidNotificationAudioStatus,
   openAndroidNotificationSettings,
   playSoftNotificationChime,
   readLocalGatewayBootstrap,
   readNativeClipboardText,
   setAndroidBackgroundKeepAlive,
   syncAndroidNotificationSound,
+  type AndroidNotificationAudioStatus,
   type AppRuntimeInfo,
 } from "../api/platform";
 import type {
@@ -625,6 +627,24 @@ export function SettingsPage({
   };
 
   const activeSoundPreset: NotificationSoundPreset = personalization.sound_preset || "classic";
+  const [androidAudioStatus, setAndroidAudioStatus] = useState<AndroidNotificationAudioStatus | null>(
+    () => (platform === "android" ? getAndroidNotificationAudioStatus() : null)
+  );
+
+  useEffect(() => {
+    if (platform !== "android") return;
+    const refresh = () => setAndroidAudioStatus(getAndroidNotificationAudioStatus());
+    refresh();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [platform, activeSoundPreset]);
 
   const handleTestChime = (overridePreset?: NotificationSoundPreset, overrideCustomUrl?: string | null) => {
     const targetPreset = overridePreset ?? activeSoundPreset;
@@ -2032,18 +2052,36 @@ export function SettingsPage({
                           )}
 
                           {platform === "android" && (
-                            <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                              <span className="text-[11px] opacity-75">
-                                锁屏/后台通知铃声也可直接去系统通知频道单独微调音量与震动
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => openAndroidNotificationSettings()}
-                                className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
-                                style={{ color: "var(--accent-strong)" }}
-                              >
-                                系统通知铃声设置
-                              </button>
+                            <div className="space-y-1.5 pt-0.5">
+                              {androidAudioStatus?.silenced && (
+                                <div
+                                  className="px-2.5 py-1.5 rounded-xl text-[11px] leading-snug"
+                                  style={{
+                                    background: "rgba(var(--surface-rgb), 0.45)",
+                                    border: "1px solid var(--border-subtle)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  {androidAudioStatus.dnd_silenced
+                                    ? "手机当前开启了系统勿扰模式，应用内与锁屏消息提示音会跟随系统保持静音。"
+                                    : androidAudioStatus.ringer_mode === "vibrate"
+                                      ? "手机当前为振动模式，应用内与锁屏消息提示音会跟随系统保持静音。"
+                                      : "手机当前为静音或通知音量为 0，应用内与锁屏消息提示音会跟随系统保持静音。"}
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-[11px] opacity-75">
+                                  锁屏/后台通知铃声也可直接去系统通知频道单独微调音量与震动
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => openAndroidNotificationSettings()}
+                                  className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+                                  style={{ color: "var(--accent-strong)" }}
+                                >
+                                  系统通知铃声设置
+                                </button>
+                              </div>
                             </div>
                           )}
                         </>

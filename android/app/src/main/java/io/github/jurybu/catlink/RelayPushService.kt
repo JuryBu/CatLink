@@ -1,5 +1,6 @@
 package io.github.jurybu.catlink
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -16,9 +19,11 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import java.net.Inet4Address
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import okhttp3.MediaType.Companion.toMediaType
@@ -47,7 +52,6 @@ class RelayPushService : Service() {
     private var activeEndpointIndex = 0
     private var backoffMs = 1000L
     private var isDestroyedFlag = false
-    private val notifCounter = AtomicInteger(2000)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private data class NetworkSnapshot(
         val handle: Long = 0L,
@@ -1185,7 +1189,17 @@ class RelayPushService : Service() {
                     return
                 }
             }
-            if (CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(isAppForeground, realtimeListeners.isNotEmpty())) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val isInteractive = pm?.isInteractive ?: true
+            val isKeyguardLocked = km?.isKeyguardLocked ?: false
+            if (CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(
+                    isAppForeground = isAppForeground,
+                    hasRealtimeListeners = realtimeListeners.isNotEmpty(),
+                    isScreenInteractive = isInteractive,
+                    isKeyguardLocked = isKeyguardLocked,
+                )
+            ) {
                 return
             }
             val cfg = store.loadConnectionConfig()
@@ -1196,10 +1210,16 @@ class RelayPushService : Service() {
             val fromPeer = data.optString("from_peer", "")
             if (originKind == "human_owner" || fromPeer == cfg.ownerPeerId) return
 
-            val entityId = data.optString("target_entity", "")
+            val entityId = CatLinkNativeHelpers.normalizeNotificationEntityId(
+                targetEntity = data.optString("target_entity", ""),
+                fallbackMetaEntity = data.optJSONObject("meta")?.optString("conversation_entity", ""),
+            )
             if (entityId == "owner:transfer") return
             if (entityId.isNotEmpty() && cfg.mutedEntities.contains(entityId)) return
-            if (isAppForeground && activeEntityInUi == entityId) return
+            val activeNormalized = CatLinkNativeHelpers.normalizeNotificationEntityId(activeEntityInUi)
+            if (isAppForeground && isInteractive && !isKeyguardLocked && entityId.isNotEmpty() && activeNormalized == entityId) {
+                return
+            }
 
             // Read lightweight cached notification preferences without parsing multi-MB wallpaper ui_prefs JSON
             val lightPrefs = store.loadLightNotifyPrefs()
@@ -1223,37 +1243,87 @@ class RelayPushService : Service() {
                 "收到一条新消息"
             }
 
+            val rawCreatedAtMs = data.optLong("created_at_ms", 0L)
+            val msgWhenMs = if (rawCreatedAtMs > 1_600_000_000_000L) rawCreatedAtMs else System.currentTimeMillis()
+
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_TARGET_ENTITY, entityId)
             }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val notifId = if (soundEnabled) {
+                // Cancel any unswiped prior notification for this entity and post with a fresh ID so
+                // Android 15 does not treat rapid messages in the same conversation as silent in-place updates.
+                if (entityId.isNotEmpty()) {
+                    clearNotificationsForEntity(this, entityId)
+                }
+                nextDynamicNotificationId().also { freshId ->
+                    if (entityId.isNotEmpty()) {
+                        activeEntityNotifIds[entityId] = freshId
+                    }
+                }
+            } else if (entityId.isNotEmpty()) {
+                activeEntityNotifIds[entityId] ?: notificationIdForEntity(entityId).also {
+                    activeEntityNotifIds[entityId] = it
+                }
+            } else {
+                nextDynamicNotificationId()
+            }
             val pi = PendingIntent.getActivity(
                 this,
-                entityId.hashCode(),
+                if (entityId.isNotEmpty()) entityId.hashCode() else notifId,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val channelId = CatLinkNativeHelpers.channelIdForSoundStyle(store.loadSoundStyle())
+            val notifExtras = Bundle().apply {
+                if (entityId.isNotEmpty()) {
+                    putString(EXTRA_NOTIF_ENTITY_ID, entityId)
+                }
+            }
             val builder = NotificationCompat.Builder(this, channelId)
                 .setSmallIcon(R.drawable.ic_notif_catlink)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(
+                    if (showPreview) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE
+                )
                 .setPriority(if (soundEnabled) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
+                .setOnlyAlertOnce(!soundEnabled)
+                .setWhen(msgWhenMs)
+                .setShowWhen(true)
                 .setAutoCancel(true)
+                .addExtras(notifExtras)
                 .setContentIntent(pi)
             if (!soundEnabled) {
                 builder.setSilent(true)
             }
             val notif = builder.build()
 
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val notifId = if (entityId.isNotEmpty()) {
-                notificationIdForEntity(entityId)
-            } else {
-                notifCounter.incrementAndGet()
-            }
             nm.notify(notifId, notif)
+
+            try {
+                val ch = nm.getNotificationChannel(channelId)
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val ringerLabel = when (am?.ringerMode) {
+                    AudioManager.RINGER_MODE_NORMAL -> "normal"
+                    AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+                    AudioManager.RINGER_MODE_SILENT -> "silent"
+                    else -> "unknown"
+                }
+                val notifVol = am?.getStreamVolume(AudioManager.STREAM_NOTIFICATION) ?: -1
+                val notifMuted = am?.isStreamMute(AudioManager.STREAM_NOTIFICATION) ?: false
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "PushSvc",
+                    "Notify posted id=$notifId ch=$channelId chImp=${ch?.importance ?: -1} soundOn=$soundEnabled " +
+                        "ringer=$ringerLabel notifVol=$notifVol notifMuted=$notifMuted " +
+                        "interactive=$isInteractive keyguard=$isKeyguardLocked"
+                )
+            } catch (_: Throwable) {
+            }
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("WARN", "PushSvc", "maybeNotifyIncoming failed: ${t.javaClass.simpleName}")
         }
@@ -1368,36 +1438,129 @@ class RelayPushService : Service() {
         private const val CHANNEL_SERVICE = "catlink_service"
         private const val NOTIF_ID_SERVICE = 1001
         private const val NOTIF_ID_ENTITY_BASE = 20000
+        private const val NOTIF_ID_DYNAMIC_BASE = 0x2000_0000
+        private const val NOTIF_ID_DYNAMIC_MAX = 0x7000_0000
+        private const val EXTRA_NOTIF_ENTITY_ID = "catlink_entity_id"
+
+        private val dynamicNotifCounter = AtomicInteger(NOTIF_ID_DYNAMIC_BASE)
+        private val activeEntityNotifIds = ConcurrentHashMap<String, Int>()
+
+        private fun nextDynamicNotificationId(): Int {
+            while (true) {
+                val cur = dynamicNotifCounter.get()
+                val next = if (cur >= NOTIF_ID_DYNAMIC_MAX || cur < NOTIF_ID_DYNAMIC_BASE) {
+                    NOTIF_ID_DYNAMIC_BASE + 1
+                } else {
+                    cur + 1
+                }
+                if (dynamicNotifCounter.compareAndSet(cur, next)) {
+                    return next
+                }
+            }
+        }
 
         fun notificationIdForEntity(entityId: String): Int {
-            val normalized = if (entityId == "P_owner") "owner:inbox" else entityId.trim()
+            val normalized = CatLinkNativeHelpers.normalizeNotificationEntityId(entityId)
             return NOTIF_ID_ENTITY_BASE + (normalized.hashCode() and 0x0fffffff)
         }
 
         fun clearNotificationsForEntity(context: Context, entityId: String) {
-            val clean = entityId.trim()
-            if (clean.isEmpty()) return
+            val normalized = CatLinkNativeHelpers.normalizeNotificationEntityId(entityId)
+            if (normalized.isEmpty()) return
             try {
                 val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                     ?: return
-                nm.cancel(notificationIdForEntity(clean))
-                if (clean == "owner:inbox") {
+                activeEntityNotifIds.remove(normalized)?.let { prevId ->
+                    nm.cancel(prevId)
+                }
+                nm.cancel(notificationIdForEntity(normalized))
+                if (normalized == "owner:inbox") {
                     nm.cancel(notificationIdForEntity("P_owner"))
-                } else if (clean == "P_owner") {
-                    nm.cancel(notificationIdForEntity("owner:inbox"))
+                }
+                // Also sweep active system notifications tagged with this entity ID (survives process restart)
+                try {
+                    for (sbn in nm.activeNotifications) {
+                        val tagged = sbn.notification?.extras?.getString(EXTRA_NOTIF_ENTITY_ID)
+                        if (tagged == normalized) {
+                            nm.cancel(sbn.tag, sbn.id)
+                        }
+                    }
+                } catch (_: Throwable) {
                 }
             } catch (_: Exception) {
             }
+        }
+
+        fun getNotificationAudioStatusJson(context: Context, store: RelayConfigStore): String {
+            val appCtx = context.applicationContext
+            val out = JSONObject()
+            try {
+                val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val ringerMode = am?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+                val ringerLabel = when (ringerMode) {
+                    AudioManager.RINGER_MODE_NORMAL -> "normal"
+                    AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+                    AudioManager.RINGER_MODE_SILENT -> "silent"
+                    else -> "unknown"
+                }
+                val notifVol = am?.getStreamVolume(AudioManager.STREAM_NOTIFICATION) ?: -1
+                val notifMaxVol = am?.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION) ?: -1
+                val notifMuted = am?.isStreamMute(AudioManager.STREAM_NOTIFICATION) ?: false
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                val channelId = CatLinkNativeHelpers.channelIdForSoundStyle(store.loadSoundStyle())
+                val ch = nm?.getNotificationChannel(channelId)
+                val interruptionFilter = try {
+                    nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+                } catch (_: Throwable) {
+                    NotificationManager.INTERRUPTION_FILTER_ALL
+                }
+                val canBypassDnd = try {
+                    ch?.canBypassDnd() ?: false
+                } catch (_: Throwable) {
+                    false
+                }
+                val dndSilenced = interruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE ||
+                    interruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALARMS ||
+                    (interruptionFilter == NotificationManager.INTERRUPTION_FILTER_PRIORITY && !canBypassDnd)
+                val silenced = CatLinkNativeHelpers.isSystemNotificationAudioSilenced(
+                    ringerMode = ringerMode,
+                    notifStreamVolume = notifVol,
+                    notifStreamMuted = notifMuted,
+                    interruptionFilter = interruptionFilter,
+                    channelCanBypassDnd = canBypassDnd,
+                )
+                out.put("ringer_mode", ringerLabel)
+                out.put("notif_volume", notifVol)
+                out.put("notif_max_volume", notifMaxVol)
+                out.put("notif_muted", notifMuted)
+                out.put("interruption_filter", interruptionFilter)
+                out.put("dnd_silenced", dndSilenced)
+                out.put("silenced", silenced)
+                out.put("notifications_enabled", nm?.areNotificationsEnabled() ?: true)
+                out.put("active_channel_id", channelId)
+                out.put("active_channel_importance", ch?.importance ?: -1)
+            } catch (_: Throwable) {
+                out.put("ringer_mode", "unknown")
+                out.put("silenced", false)
+            }
+            return out.toString()
         }
 
         fun ensureNotificationChannels(context: Context) {
             val appCtx = context.applicationContext
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-            // Remove legacy v1 channel so Android 8+ does not keep stale cached default sound
+            // Remove legacy v1 and v2 (integer resource-ID URI) channels so Android 8+ recreates
+            // clean v3 channels backed by release-stable resource-name URIs.
             try {
                 nm.deleteNotificationChannel(CatLinkNativeHelpers.LEGACY_CHANNEL_MESSAGES)
             } catch (_: Exception) {
+            }
+            for (legacyV2 in CatLinkNativeHelpers.LEGACY_V2_CHANNELS) {
+                try {
+                    nm.deleteNotificationChannel(legacyV2)
+                } catch (_: Exception) {
+                }
             }
 
             val serviceCh = NotificationChannel(
@@ -1413,8 +1576,20 @@ class RelayPushService : Service() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
 
-            fun buildCustomSoundChannel(channelId: String, nameResId: Int, rawResId: Int): NotificationChannel {
-                val soundUri = Uri.parse("android.resource://${appCtx.packageName}/$rawResId")
+            fun buildCustomSoundChannel(
+                channelId: String,
+                nameResId: Int,
+                rawName: String,
+                directRawResId: Int,
+            ): NotificationChannel {
+                val resolvedId = appCtx.resources.getIdentifier(rawName, "raw", appCtx.packageName)
+                val soundUri = when {
+                    resolvedId != 0 -> Uri.parse(
+                        CatLinkNativeHelpers.buildRawResourceSoundUriString(appCtx.packageName, rawName)
+                    )
+                    directRawResId != 0 -> Uri.parse("android.resource://${appCtx.packageName}/$directRawResId")
+                    else -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                }
                 return NotificationChannel(
                     channelId,
                     appCtx.getString(nameResId),
@@ -1422,6 +1597,7 @@ class RelayPushService : Service() {
                 ).apply {
                     enableVibration(true)
                     setShowBadge(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                     setSound(soundUri, audioAttrs)
                 }
             }
@@ -1429,16 +1605,19 @@ class RelayPushService : Service() {
             val classicCh = buildCustomSoundChannel(
                 CatLinkNativeHelpers.CHANNEL_MESSAGES_CLASSIC,
                 R.string.notif_channel_msg_classic,
+                CatLinkNativeHelpers.RAW_SOUND_CLASSIC,
                 R.raw.catlink_ding_classic,
             )
             val bubbleCh = buildCustomSoundChannel(
                 CatLinkNativeHelpers.CHANNEL_MESSAGES_BUBBLE,
                 R.string.notif_channel_msg_bubble,
+                CatLinkNativeHelpers.RAW_SOUND_BUBBLE,
                 R.raw.catlink_bubble,
             )
             val chimeCh = buildCustomSoundChannel(
                 CatLinkNativeHelpers.CHANNEL_MESSAGES_CHIME,
                 R.string.notif_channel_msg_chime,
+                CatLinkNativeHelpers.RAW_SOUND_CHIME,
                 R.raw.catlink_chime,
             )
             val systemCh = NotificationChannel(
@@ -1448,6 +1627,7 @@ class RelayPushService : Service() {
             ).apply {
                 enableVibration(true)
                 setShowBadge(true)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
             val adbAuthCh = NotificationChannel(
                 CatLinkNativeHelpers.CHANNEL_ADB_AUTH,

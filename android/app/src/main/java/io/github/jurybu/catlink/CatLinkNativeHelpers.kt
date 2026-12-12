@@ -28,10 +28,19 @@ object CatLinkNativeHelpers {
     )
 
     const val LEGACY_CHANNEL_MESSAGES = "catlink_messages"
-    const val CHANNEL_MESSAGES_CLASSIC = "catlink_msg_v2_classic"
-    const val CHANNEL_MESSAGES_BUBBLE = "catlink_msg_v2_bubble"
-    const val CHANNEL_MESSAGES_CHIME = "catlink_msg_v2_chime"
-    const val CHANNEL_MESSAGES_SYSTEM = "catlink_msg_v2_system"
+    val LEGACY_V2_CHANNELS: List<String> = listOf(
+        "catlink_msg_v2_classic",
+        "catlink_msg_v2_bubble",
+        "catlink_msg_v2_chime",
+        "catlink_msg_v2_system",
+    )
+    const val CHANNEL_MESSAGES_CLASSIC = "catlink_msg_v3_classic"
+    const val CHANNEL_MESSAGES_BUBBLE = "catlink_msg_v3_bubble"
+    const val CHANNEL_MESSAGES_CHIME = "catlink_msg_v3_chime"
+    const val CHANNEL_MESSAGES_SYSTEM = "catlink_msg_v3_system"
+    const val RAW_SOUND_CLASSIC = "catlink_ding_classic"
+    const val RAW_SOUND_BUBBLE = "catlink_bubble"
+    const val RAW_SOUND_CHIME = "catlink_chime"
     const val CHANNEL_ADB_AUTH = "catlink_adb_auth_v1"
     const val CHANNEL_ADB_ACTIVE = "catlink_adb_active_v1"
 
@@ -157,7 +166,9 @@ object CatLinkNativeHelpers {
     fun shouldSuppressNativeNotificationInForeground(
         isAppForeground: Boolean,
         hasRealtimeListeners: Boolean,
-    ): Boolean = isAppForeground && hasRealtimeListeners
+        isScreenInteractive: Boolean = true,
+        isKeyguardLocked: Boolean = false,
+    ): Boolean = isAppForeground && hasRealtimeListeners && isScreenInteractive && !isKeyguardLocked
 
     fun computeReconnectBackoffMs(
         currentBackoffMs: Long,
@@ -179,8 +190,14 @@ object CatLinkNativeHelpers {
     ): Boolean {
         if (isAppForeground || rawJson.isBlank()) return false
         return try {
-            val evType = JSONObject(rawJson).optString("type", "")
-            evType == "native_status"
+            when (JSONObject(rawJson).optString("type", "")) {
+                "native_status",
+                "message",
+                "owner_notification",
+                "state_update",
+                "presence_update" -> true
+                else -> false
+            }
         } catch (_: Exception) {
             false
         }
@@ -371,6 +388,51 @@ object CatLinkNativeHelpers {
         SOUND_STYLE_CHIME -> CHANNEL_MESSAGES_CHIME
         SOUND_STYLE_SYSTEM -> CHANNEL_MESSAGES_SYSTEM
         else -> CHANNEL_MESSAGES_CLASSIC
+    }
+
+    /**
+     * Build a release-stable resource-name URI (`android.resource://<pkg>/raw/<name>`)
+     * instead of embedding compile-time integer R.raw.* IDs that can drift across builds
+     * and leave existing Android 8+ NotificationChannels permanently silent.
+     */
+    fun buildRawResourceSoundUriString(packageName: String, rawName: String): String {
+        val cleanPkg = packageName.trim()
+        val cleanRaw = rawName.trim()
+        if (cleanPkg.isEmpty() || cleanRaw.isEmpty()) return ""
+        return "android.resource://$cleanPkg/raw/$cleanRaw"
+    }
+
+    fun normalizeNotificationEntityId(
+        targetEntity: String?,
+        fallbackMetaEntity: String? = null,
+    ): String {
+        val primary = targetEntity?.trim().orEmpty()
+        val candidate = primary.ifEmpty { fallbackMetaEntity?.trim().orEmpty() }
+        return if (candidate == "P_owner") "owner:inbox" else candidate
+    }
+
+    /**
+     * Returns true when system notification audio is currently silenced via silent/vibrate
+     * ringer mode, muted/zero notification stream, or active Do Not Disturb (unless the
+     * active notification channel is explicitly allowed to bypass DND).
+     *
+     * Constants match Android SDK values:
+     * - AudioManager: RINGER_MODE_SILENT=0, RINGER_MODE_VIBRATE=1, RINGER_MODE_NORMAL=2
+     * - NotificationManager: INTERRUPTION_FILTER_ALL=1, PRIORITY=2, NONE=3, ALARMS=4
+     */
+    fun isSystemNotificationAudioSilenced(
+        ringerMode: Int,
+        notifStreamVolume: Int,
+        notifStreamMuted: Boolean,
+        interruptionFilter: Int = 1,
+        channelCanBypassDnd: Boolean = false,
+    ): Boolean {
+        if (ringerMode == 0 || ringerMode == 1) return true
+        if (notifStreamMuted) return true
+        if (notifStreamVolume == 0) return true
+        if (interruptionFilter == 3 || interruptionFilter == 4) return true
+        if (interruptionFilter == 2 && !channelCanBypassDnd) return true
+        return false
     }
 
     fun computeViewportInsets(

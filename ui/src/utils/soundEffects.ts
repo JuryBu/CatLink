@@ -50,6 +50,7 @@ export const SOUND_PRESET_LIST: readonly SoundPresetMeta[] = [
 ];
 
 const THROTTLE_MS = 400;
+export const FOREGROUND_SOUND_MAX_AGE_MS = 15_000;
 const MAX_CUSTOM_AUDIO_DATA_URL_LEN = 2 * 1024 * 1024;
 const SAFE_AUDIO_DATA_URL_RE =
   /^data:audio\/(?:mpeg|mp3|wav|x-wav|wave|ogg|webm|mp4|aac|m4a|x-m4a|flac|opus);base64,[A-Za-z0-9+/=\s]+$/i;
@@ -202,6 +203,26 @@ function playChimeSynthesized(): void {
     osc.start(start);
     osc.stop(start + n.dur + 0.015);
   }
+}
+
+export function shouldPlayForegroundMessageSound(params: {
+  soundEnabled: boolean;
+  documentVisible: boolean;
+  systemAudioSilenced?: boolean;
+  messageCreatedAtMs?: number | null;
+  nowMs?: number;
+  maxAgeMs?: number;
+}): boolean {
+  if (!params.soundEnabled) return false;
+  if (!params.documentVisible) return false;
+  if (params.systemAudioSilenced) return false;
+  const createdAt = params.messageCreatedAtMs;
+  if (typeof createdAt === "number" && Number.isFinite(createdAt) && createdAt > 0) {
+    const now = params.nowMs ?? Date.now();
+    const limit = params.maxAgeMs ?? FOREGROUND_SOUND_MAX_AGE_MS;
+    if (now - createdAt > limit) return false;
+  }
+  return true;
 }
 
 export function playNotificationSound(

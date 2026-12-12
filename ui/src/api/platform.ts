@@ -73,6 +73,7 @@ interface AndroidBridge {
   resumePendingApkInstall?(): string;
   readClipboardText?(): string;
   getNotificationSoundStyle?(): string;
+  getNotificationAudioStatusJson?(): string;
   setNotificationSoundStyle?(style: string): string;
   openNotificationChannelSettings?(): void;
   getConnectionStateJson?(): string;
@@ -877,6 +878,64 @@ export function syncAndroidNotificationSound(style: string): void {
       // ignore
     }
   }
+}
+
+export interface AndroidNotificationAudioStatus {
+  ringer_mode: "normal" | "vibrate" | "silent" | "unknown";
+  notif_volume: number;
+  notif_max_volume: number;
+  notif_muted: boolean;
+  dnd_silenced: boolean;
+  silenced: boolean;
+  notifications_enabled: boolean;
+  active_channel_id?: string;
+  active_channel_importance?: number;
+}
+
+export function getAndroidNotificationAudioStatus(): AndroidNotificationAudioStatus | null {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.getNotificationAudioStatusJson !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getNotificationAudioStatusJson();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AndroidNotificationAudioStatus>;
+    const ringer =
+      parsed.ringer_mode === "normal" ||
+      parsed.ringer_mode === "vibrate" ||
+      parsed.ringer_mode === "silent"
+        ? parsed.ringer_mode
+        : "unknown";
+    const notifVol = typeof parsed.notif_volume === "number" ? parsed.notif_volume : -1;
+    const notifMuted = Boolean(parsed.notif_muted);
+    const dndSilenced = Boolean(parsed.dnd_silenced);
+    const silenced =
+      typeof parsed.silenced === "boolean"
+        ? parsed.silenced
+        : ringer === "silent" || ringer === "vibrate" || notifMuted || dndSilenced || notifVol === 0;
+    return {
+      ringer_mode: ringer,
+      notif_volume: notifVol,
+      notif_max_volume: typeof parsed.notif_max_volume === "number" ? parsed.notif_max_volume : -1,
+      notif_muted: notifMuted,
+      dnd_silenced: dndSilenced,
+      silenced,
+      notifications_enabled: parsed.notifications_enabled !== false,
+      active_channel_id: typeof parsed.active_channel_id === "string" ? parsed.active_channel_id : undefined,
+      active_channel_importance:
+        typeof parsed.active_channel_importance === "number" ? parsed.active_channel_importance : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isAndroidSystemNotificationSilenced(): boolean {
+  const st = getAndroidNotificationAudioStatus();
+  return Boolean(st?.silenced);
 }
 
 export function openAndroidNotificationSettings(): void {

@@ -56,19 +56,70 @@ class CatLinkNativeHelpersTest {
         assertEquals("chime", CatLinkNativeHelpers.normalizeSoundStyle("CHIME"))
         assertEquals("system", CatLinkNativeHelpers.normalizeSoundStyle("system"))
 
-        assertEquals("catlink_msg_v2_classic", CatLinkNativeHelpers.channelIdForSoundStyle("classic"))
-        assertEquals("catlink_msg_v2_bubble", CatLinkNativeHelpers.channelIdForSoundStyle("bubble"))
-        assertEquals("catlink_msg_v2_chime", CatLinkNativeHelpers.channelIdForSoundStyle("chime"))
-        assertEquals("catlink_msg_v2_system", CatLinkNativeHelpers.channelIdForSoundStyle("system"))
-        assertEquals("catlink_msg_v2_classic", CatLinkNativeHelpers.channelIdForSoundStyle("unknown"))
-        assertEquals("catlink_msg_v2_classic", CatLinkNativeHelpers.channelIdForSoundStyle(null))
+        assertEquals("catlink_msg_v3_classic", CatLinkNativeHelpers.channelIdForSoundStyle("classic"))
+        assertEquals("catlink_msg_v3_bubble", CatLinkNativeHelpers.channelIdForSoundStyle("bubble"))
+        assertEquals("catlink_msg_v3_chime", CatLinkNativeHelpers.channelIdForSoundStyle("chime"))
+        assertEquals("catlink_msg_v3_system", CatLinkNativeHelpers.channelIdForSoundStyle("system"))
+        assertEquals("catlink_msg_v3_classic", CatLinkNativeHelpers.channelIdForSoundStyle("unknown"))
+        assertEquals("catlink_msg_v3_classic", CatLinkNativeHelpers.channelIdForSoundStyle(null))
 
         for (style in CatLinkNativeHelpers.VALID_SOUND_STYLES) {
-            assertNotEquals(
-                CatLinkNativeHelpers.LEGACY_CHANNEL_MESSAGES,
-                CatLinkNativeHelpers.channelIdForSoundStyle(style),
-            )
+            val chId = CatLinkNativeHelpers.channelIdForSoundStyle(style)
+            assertNotEquals(CatLinkNativeHelpers.LEGACY_CHANNEL_MESSAGES, chId)
+            assertFalse(CatLinkNativeHelpers.LEGACY_V2_CHANNELS.contains(chId))
         }
+
+        // Release-stable resource-name sound URIs never embed compile-time integer R.raw.* IDs
+        assertEquals(
+            "android.resource://io.github.jurybu.catlink/raw/catlink_chime",
+            CatLinkNativeHelpers.buildRawResourceSoundUriString(
+                "io.github.jurybu.catlink",
+                CatLinkNativeHelpers.RAW_SOUND_CHIME,
+            ),
+        )
+        assertEquals("", CatLinkNativeHelpers.buildRawResourceSoundUriString("", "catlink_chime"))
+        assertEquals("", CatLinkNativeHelpers.buildRawResourceSoundUriString("io.github.jurybu.catlink", " "))
+
+        // Notification entity normalization falls back to meta.conversation_entity and maps P_owner
+        assertEquals("owner:inbox", CatLinkNativeHelpers.normalizeNotificationEntityId("P_owner"))
+        assertEquals("conv:abc", CatLinkNativeHelpers.normalizeNotificationEntityId("", "conv:abc"))
+        assertEquals("owner:inbox", CatLinkNativeHelpers.normalizeNotificationEntityId("  ", "P_owner"))
+        assertEquals("conv:primary", CatLinkNativeHelpers.normalizeNotificationEntityId("conv:primary", "conv:meta"))
+
+        // System notification audio silence policy covers silent, vibrate, zero-vol, muted stream, and DND
+        assertFalse(
+            CatLinkNativeHelpers.isSystemNotificationAudioSilenced(
+                ringerMode = 2, // NORMAL
+                notifStreamVolume = 5,
+                notifStreamMuted = false,
+                interruptionFilter = 1, // ALL
+                channelCanBypassDnd = false,
+            )
+        )
+        assertTrue(CatLinkNativeHelpers.isSystemNotificationAudioSilenced(0, 5, false)) // SILENT
+        assertTrue(CatLinkNativeHelpers.isSystemNotificationAudioSilenced(1, 5, false)) // VIBRATE
+        assertTrue(CatLinkNativeHelpers.isSystemNotificationAudioSilenced(2, 0, false)) // ZERO VOLUME
+        assertTrue(CatLinkNativeHelpers.isSystemNotificationAudioSilenced(2, 5, true)) // MUTED STREAM
+        assertTrue(CatLinkNativeHelpers.isSystemNotificationAudioSilenced(2, 5, false, interruptionFilter = 3)) // DND NONE
+        assertTrue(CatLinkNativeHelpers.isSystemNotificationAudioSilenced(2, 5, false, interruptionFilter = 4)) // DND ALARMS
+        assertTrue(
+            CatLinkNativeHelpers.isSystemNotificationAudioSilenced(
+                ringerMode = 2,
+                notifStreamVolume = 5,
+                notifStreamMuted = false,
+                interruptionFilter = 2, // PRIORITY
+                channelCanBypassDnd = false,
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isSystemNotificationAudioSilenced(
+                ringerMode = 2,
+                notifStreamVolume = 5,
+                notifStreamMuted = false,
+                interruptionFilter = 2, // PRIORITY
+                channelCanBypassDnd = true,
+            )
+        )
     }
 
     @Test
@@ -631,6 +682,23 @@ class CatLinkNativeHelpersTest {
         assertFalse(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(true, false))
         assertFalse(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(false, true))
         assertFalse(CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(false, false))
+        // Screen off or keyguard locked must NEVER suppress native notifications even if Activity pause lags
+        assertFalse(
+            CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(
+                isAppForeground = true,
+                hasRealtimeListeners = true,
+                isScreenInteractive = false,
+                isKeyguardLocked = false,
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(
+                isAppForeground = true,
+                hasRealtimeListeners = true,
+                isScreenInteractive = true,
+                isKeyguardLocked = true,
+            )
+        )
 
         val port = 43210
         assertTrue(CatLinkNativeHelpers.isLocalBridgeFileUrl("http://127.0.0.1:$port/api/v1/files/f_abc123?token=demo123", port))
@@ -691,14 +759,24 @@ class CatLinkNativeHelpersTest {
         assertEquals(180_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(120_000L, backgroundPowerSave = true))
         assertEquals(180_000L, CatLinkNativeHelpers.computeReconnectBackoffMs(180_000L, backgroundPowerSave = true))
 
-        // Background native_status updates are suppressed while real messages / control events pass through
+        // Background streaming UI events are skipped so a paused WebView never queues stale messages
+        // and bursts delayed WebAudio chimes upon screen unlock; control events still pass through.
         val statusJson = """{"type":"native_status","data":{"connected":false,"reason":"retry"}}"""
         val msgJson = """{"type":"message","data":{"body":"hello"}}"""
+        val ownerNotifJson = """{"type":"owner_notification","data":{"body":"ping"}}"""
+        val stateJson = """{"type":"state_update","data":{"stage":5}}"""
+        val presenceJson = """{"type":"presence_update","data":{"state":"idle"}}"""
         val diagJson = """{"type":"request_client_logs","data":{"request_id":"dlog_1"}}"""
+        val readSyncJson = """{"type":"read_sync","data":{"entity_id":"conv:1"}}"""
         assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = statusJson))
+        assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = msgJson))
+        assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = ownerNotifJson))
+        assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = stateJson))
+        assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = presenceJson))
         assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = true, rawJson = statusJson))
-        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = msgJson))
+        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = true, rawJson = msgJson))
         assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = diagJson))
+        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = readSyncJson))
 
         // Control events remain independent of notification toggle
         assertTrue(CatLinkNativeHelpers.isControlRealtimeEvent("read_sync"))
