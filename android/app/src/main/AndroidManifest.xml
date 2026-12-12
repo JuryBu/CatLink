@@ -72,6 +72,24 @@
             </intent-filter>
         </activity>
 
+        <!-- Dedicated "Open with" (ACTION_VIEW content://) entry so QQ/WeChat/file managers show "发送到猫猫连线" without hijacking http/https web links -->
+        <activity-alias
+            android:name=".files.OpenInCatLinkAlias"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_catlink"
+            android:label="发送到猫猫连线"
+            android:targetActivity=".files.ShareIngressActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:mimeType="*/*"
+                    android:scheme="content" />
+            </intent-filter>
+        </activity-alias>
+
         <activity
             android:name=".remote.RemoteSessionActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"

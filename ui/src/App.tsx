@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CatLinkGatewayClient, isAbortError, type GatewayRealtimeEvent } from "./api/client";
+import { CatLinkGatewayClient, GatewayHttpError, isAbortError, type GatewayRealtimeEvent } from "./api/client";
 import {
   approveAndroidWirelessAdb,
   consumeAndroidPendingShare,
@@ -403,6 +403,8 @@ export function App() {
   const [pendingIncomingShare, setPendingIncomingShare] = useState<IncomingSharePayload | null>(() =>
     normalizeIncomingSharePayload(getAndroidPendingShareRaw())
   );
+  const pendingIncomingShareRef = useRef<IncomingSharePayload | null>(pendingIncomingShare);
+  pendingIncomingShareRef.current = pendingIncomingShare;
   const [adbActionBusy, setAdbActionBusy] = useState(false);
   const [adbToastError, setAdbToastError] = useState<string | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
@@ -2491,6 +2493,7 @@ export function App() {
                 online: true,
                 unread_count: shouldCountUnread ? 1 : 0,
                 last_preview: msg.body || "[附件]",
+                last_message_at_ms: msg.created_at_ms,
                 last_activity_ms: msg.created_at_ms,
               },
               ...prev,
@@ -2501,7 +2504,8 @@ export function App() {
               ? {
                   ...e,
                   last_preview: msg.body || "[附件]",
-                  last_activity_ms: msg.created_at_ms,
+                  last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, msg.created_at_ms),
+                  last_activity_ms: Math.max(e.last_activity_ms ?? 0, msg.created_at_ms),
                   unread_count:
                     eid === TRANSFER_ENTITY_ID
                       ? 0
@@ -4661,7 +4665,12 @@ export function App() {
   );
 
   const dispatchSendBatch = useCallback(
-    async (entityId: string, items: QueuedBurstItem[], recoverOnError = false) => {
+    async (
+      entityId: string,
+      items: QueuedBurstItem[],
+      recoverOnError = false,
+      suppressEntityError = false
+    ) => {
       const client = clientRef.current;
       if (!client || items.length === 0) return;
       const mergedMeta: Record<string, unknown> = {};
@@ -4848,7 +4857,8 @@ export function App() {
                 ? {
                     ...e,
                     last_preview: finalMsg.body || "[附件]",
-                    last_activity_ms: finalMsg.created_at_ms,
+                    last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, finalMsg.created_at_ms),
+                    last_activity_ms: Math.max(e.last_activity_ms ?? 0, finalMsg.created_at_ms),
                   }
                 : e
             )
@@ -4889,7 +4899,9 @@ export function App() {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "消息发送失败，请检查网络连接";
-        setSendErrorByEntity((prev) => ({ ...prev, [entityId]: `发送失败：${msg}` }));
+        if (!suppressEntityError) {
+          setSendErrorByEntity((prev) => ({ ...prev, [entityId]: `发送失败：${msg}` }));
+        }
         if (recoverOnError) {
           restoreBurstItemsToDraft(entityId, items);
         }
@@ -4963,9 +4975,16 @@ export function App() {
   );
 
   const handleSendMessage = useCallback(
-    async (payload: QueuedBurstItem, options?: { immediate?: boolean }) => {
+    async (
+      payload: QueuedBurstItem,
+      options?: { immediate?: boolean; skipBurstFlush?: boolean; suppressEntityError?: boolean }
+    ) => {
       const eid = payload.target_entity_id || selectedEntityRef.current;
       if (!eid || !clientRef.current) return;
+      if (options?.skipBurstFlush) {
+        await dispatchSendBatch(eid, [payload], false, Boolean(options.suppressEntityError));
+        return;
+      }
       const mergeMs = personalizationRef.current.burst_merge_ms;
       const hasImmediateMedia =
         Boolean(options?.immediate) ||
@@ -5495,18 +5514,87 @@ export function App() {
 
   const clearShareUploadedCacheForBatch = useCallback((batchId: string) => {
     const prefix = `${batchId}:`;
-    for (const [key, val] of shareUploadedCacheRef.current.entries()) {
-      if (key.startsWith(prefix)) {
-        if (val.previewUrl) {
-          try {
-            URL.revokeObjectURL(val.previewUrl);
-          } catch {
-            // ignore
+      for (const [key, val] of shareUploadedCacheRef.current.entries()) {
+        if (key.startsWith(prefix)) {
+          if (val.previewUrl && val.previewUrl.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(val.previewUrl);
+            } catch {
+              // ignore
+            }
           }
+          shareUploadedCacheRef.current.delete(key);
         }
-        shareUploadedCacheRef.current.delete(key);
+      }
+  }, []);
+
+  const handleOpenInAppForward = useCallback((payload: IncomingSharePayload) => {
+    setPendingIncomingShare(payload);
+  }, []);
+
+  const resolveShareItemPreviewUrl = useCallback((file: IncomingShareFileItem): string | null => {
+    if (!file.is_image) return null;
+    if (
+      file.url.startsWith("/shared-inbox/") ||
+      file.url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
+      file.url.startsWith("data:image/")
+    ) {
+      return file.url;
+    }
+    const client = clientRef.current;
+    if (!client) return null;
+    if (file.file_id) {
+      return client.buildFileUrl(file.file_id, "thumb");
+    }
+    const rel = file.source_url || file.url;
+    if (rel.startsWith("/api/v1/")) {
+      return client.buildAuthenticatedPathUrl(rel);
+    }
+    return null;
+  }, []);
+
+  const fetchShareItemAsBrowserFile = useCallback(async (item: IncomingShareFileItem): Promise<File> => {
+    if (
+      item.url.startsWith("/shared-inbox/") ||
+      item.url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
+      item.url.startsWith("data:image/")
+    ) {
+      try {
+        return await fetchSingleSharedFileAsBrowserFile(item);
+      } catch (localErr) {
+        // If Android local viewer cache was cleared, fall through to gateway source_url if present
+        if (!item.source_url && !item.file_id) {
+          throw localErr;
+        }
       }
     }
+    const client = clientRef.current;
+    if (!client) {
+      throw new Error("网关尚未连接，无法读取待转发文件");
+    }
+    let fetchUrl: string | null = null;
+    if (item.source_url && item.source_url.startsWith("/api/v1/")) {
+      fetchUrl = client.buildAuthenticatedPathUrl(item.source_url);
+    }
+    if (!fetchUrl && item.file_id) {
+      fetchUrl = client.buildFileUrl(item.file_id, "original");
+    }
+    if (!fetchUrl && item.url.startsWith("/api/v1/")) {
+      fetchUrl = client.buildAuthenticatedPathUrl(item.url);
+    }
+    if (!fetchUrl) {
+      throw new Error(`无法解析待转发文件「${item.name}」的下载地址`);
+    }
+    const resp = await fetch(fetchUrl, { cache: "no-store" });
+    if (!resp.ok) {
+      if (resp.status === 404 || resp.status === 410) {
+        throw new Error(`文件「${item.name}」已被网关缓存清理，无法转发`);
+      }
+      throw new Error(`拉取文件「${item.name}」失败 (HTTP ${resp.status})`);
+    }
+    const blob = await resp.blob();
+    const mime = item.mime_type || blob.type || "application/octet-stream";
+    return new File([blob], item.name, { type: mime, lastModified: Date.now() });
   }, []);
 
   const handleCloseIncomingShare = useCallback(
@@ -5541,6 +5629,8 @@ export function App() {
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
       const fileIds: string[] = [];
+      const reusedIndices: number[] = [];
+
       for (let idx = 0; idx < files.length; idx += 1) {
         const item = files[idx];
         const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
@@ -5549,8 +5639,17 @@ export function App() {
           fileIds.push(cached.file_id);
           continue;
         }
+        // Never reuse file_id across the transfer domain (protects 512 MiB durability & isolates transfer tombstones)
+        const canReuseFileId = Boolean(
+          item.file_id && scope !== "transfer" && item.source_scope !== "transfer"
+        );
+        if (canReuseFileId && item.file_id) {
+          fileIds.push(item.file_id);
+          reusedIndices.push(idx);
+          continue;
+        }
         onProgress?.(`正在读取并上传 (${idx + 1}/${files.length})...`);
-        const browserFile = await fetchSingleSharedFileAsBrowserFile(item);
+        const browserFile = await fetchShareItemAsBrowserFile(item);
         const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
         shareUploadedCacheRef.current.set(cacheKey, {
           file_id: uploaded.file_id,
@@ -5560,23 +5659,87 @@ export function App() {
         });
         fileIds.push(uploaded.file_id);
       }
+
+      const activePayload = pendingIncomingShareRef.current;
+      const buildForwardMeta = (ids: string[]): Record<string, unknown> | undefined => {
+        if (activePayload?.batch_id === batchId && activePayload.voice_meta && ids.length === 1) {
+          return {
+            voice: {
+              ...activePayload.voice_meta,
+              file_id: ids[0],
+            },
+          };
+        }
+        return undefined;
+      };
+
       onProgress?.("正在发送...");
-      await handleSendMessage(
-        {
-          target_entity_id: targetEntityId,
-          body: text,
-          in_reply_to: null,
-          file_ids: fileIds,
-          bundle_ref: null,
-        },
-        { immediate: true }
-      );
+      try {
+        await handleSendMessage(
+          {
+            target_entity_id: targetEntityId,
+            body: text,
+            in_reply_to: null,
+            file_ids: fileIds,
+            bundle_ref: null,
+            meta: buildForwardMeta(fileIds),
+          },
+          { immediate: true, skipBurstFlush: true, suppressEntityError: true }
+        );
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err || "");
+        const isMissingUploadedFile =
+          reusedIndices.length > 0 &&
+          ((err instanceof GatewayHttpError && err.code === "UPLOADED_FILE_NOT_FOUND") ||
+            /UPLOADED_FILE_NOT_FOUND|Unknown(?: or evicted)? file_id/i.test(errText));
+        if (!isMissingUploadedFile) {
+          throw err;
+        }
+        // Fallback: re-fetch (from local viewer cache or gateway) & re-upload reused files if gateway LRU evicted file_id
+        const rebuiltIds = [...fileIds];
+        for (let r = 0; r < reusedIndices.length; r += 1) {
+          const idx = reusedIndices[r];
+          const item = files[idx];
+          const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
+          onProgress?.(`重新上传缓存文件 (${r + 1}/${reusedIndices.length})...`);
+          const browserFile = await fetchShareItemAsBrowserFile(item);
+          const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
+          shareUploadedCacheRef.current.set(cacheKey, {
+            file_id: uploaded.file_id,
+            name: uploaded.name || browserFile.name,
+            bytes: uploaded.bytes || browserFile.size,
+            mime_type: uploaded.mime_type || browserFile.type,
+          });
+          rebuiltIds[idx] = uploaded.file_id;
+        }
+        onProgress?.("正在发送...");
+        await handleSendMessage(
+          {
+            target_entity_id: targetEntityId,
+            body: text,
+            in_reply_to: null,
+            file_ids: rebuiltIds,
+            bundle_ref: null,
+            meta: buildForwardMeta(rebuiltIds),
+          },
+          { immediate: true, skipBurstFlush: true, suppressEntityError: true }
+        );
+      }
+      const stillActiveBatch = pendingIncomingShareRef.current?.batch_id === batchId;
       consumeAndroidPendingShare(batchId);
       clearShareUploadedCacheForBatch(batchId);
       setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
-      navigateToShareTarget(targetEntityId);
+      if (stillActiveBatch) {
+        navigateToShareTarget(targetEntityId);
+      }
     },
-    [clearShareUploadedCacheForBatch, handleSendMessage, handleUploadFile, navigateToShareTarget]
+    [
+      clearShareUploadedCacheForBatch,
+      fetchShareItemAsBrowserFile,
+      handleSendMessage,
+      handleUploadFile,
+      navigateToShareTarget,
+    ]
   );
 
   const handleFillIncomingShareToComposer = useCallback(
@@ -5599,7 +5762,8 @@ export function App() {
       }> = [];
 
       if (files.length > 0) {
-        if (!clientRef.current) throw new Error("网关尚未连接，无法上传附件");
+        const client = clientRef.current;
+        if (!client) throw new Error("网关尚未连接，无法上传附件");
         for (let idx = 0; idx < files.length; idx += 1) {
           const item = files[idx];
           const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
@@ -5608,8 +5772,24 @@ export function App() {
             uploadedItems.push(cached);
             continue;
           }
+          const canReuseFileId = Boolean(
+            item.file_id && scope !== "transfer" && item.source_scope !== "transfer"
+          );
+          if (canReuseFileId && item.file_id) {
+            const previewUrl = item.is_image ? client.buildFileUrl(item.file_id, "thumb") : undefined;
+            const entry = {
+              file_id: item.file_id,
+              name: item.name,
+              bytes: item.size_bytes,
+              mime_type: item.mime_type,
+              previewUrl,
+            };
+            shareUploadedCacheRef.current.set(cacheKey, entry);
+            uploadedItems.push(entry);
+            continue;
+          }
           onProgress?.(`正在载入附件 (${idx + 1}/${files.length})...`);
-          const browserFile = await fetchSingleSharedFileAsBrowserFile(item);
+          const browserFile = await fetchShareItemAsBrowserFile(item);
           const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
           const isPreviewableImage =
             (browserFile.type.toLowerCase().startsWith("image/") &&
@@ -5635,7 +5815,16 @@ export function App() {
           const existingIds = new Set(existing.map((u) => u.file_id));
           const toAppend: PendingUpload[] = [];
           for (const entry of uploadedItems) {
-            if (existingIds.has(entry.file_id)) continue;
+            if (existingIds.has(entry.file_id)) {
+              if (entry.previewUrl && entry.previewUrl.startsWith("blob:")) {
+                try {
+                  URL.revokeObjectURL(entry.previewUrl);
+                } catch {
+                  // ignore
+                }
+              }
+              continue;
+            }
             existingIds.add(entry.file_id);
             toAppend.push({
               id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -5668,18 +5857,21 @@ export function App() {
         });
       }
 
+      const stillActiveBatch = pendingIncomingShareRef.current?.batch_id === batchId;
       consumeAndroidPendingShare(batchId);
       setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
-      navigateToShareTarget(targetEntityId);
+      if (stillActiveBatch) {
+        navigateToShareTarget(targetEntityId);
+      }
     },
-    [handleUploadFile, handleUpdateDraft, navigateToShareTarget]
+    [fetchShareItemAsBrowserFile, handleUploadFile, handleUpdateDraft, navigateToShareTarget]
   );
 
   const handleRemovePendingUpload = useCallback((targetEntityId: string, uploadId: string) => {
     const target = (pendingUploadsByEntityRef.current[targetEntityId] || []).find(
       (u) => u.id === uploadId
     );
-    if (target?.previewUrl) {
+    if (target?.previewUrl && target.previewUrl.startsWith("blob:")) {
       URL.revokeObjectURL(target.previewUrl);
     }
     setPendingUploadsByEntity((prev) => {
@@ -5700,7 +5892,7 @@ export function App() {
     const idSet = new Set(uploadIds);
     const currentList = pendingUploadsByEntityRef.current[targetEntityId] || [];
     for (const item of currentList) {
-      if (idSet.has(item.id) && item.previewUrl) {
+      if (idSet.has(item.id) && item.previewUrl && item.previewUrl.startsWith("blob:")) {
         URL.revokeObjectURL(item.previewUrl);
       }
     }
@@ -6103,6 +6295,7 @@ export function App() {
                   onFetchBoardMembers={handleFetchBoardMembers}
                   onFetchConversationMessages={handleFetchConversationMessages}
                   onJumpToEntity={handleJumpToEntity}
+                  onOpenInAppForward={handleOpenInAppForward}
                   onUpdateEntityAvatar={(eid, dataUrl) => {
                     const nextMap = { ...(personalization.entity_avatars || {}) };
                     const safe = sanitizeRasterImageDataUrl(dataUrl);
@@ -6570,7 +6763,7 @@ export function App() {
         }}
       />
 
-      {/* Android System Share Target Picker Modal */}
+      {/* Android System Share / In-App Forward Target Picker Modal */}
       {pendingIncomingShare && (
         <ShareTargetModal
           payload={pendingIncomingShare}
@@ -6580,6 +6773,7 @@ export function App() {
           pinnedEntities={personalization.pinned_entities}
           defaultTargetEntityId={selectedEntityId}
           connected={connected}
+          resolvePreviewUrl={resolveShareItemPreviewUrl}
           onClose={handleCloseIncomingShare}
           onSendDirect={handleSendIncomingShareDirect}
           onFillToComposer={handleFillIncomingShareToComposer}

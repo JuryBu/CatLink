@@ -11,12 +11,14 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  Forward,
   Loader2,
   Presentation,
   Share2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, type JSX } from "react";
+import { createPortal } from "react-dom";
 import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 import {
   classifyFileAttachment,
@@ -32,6 +34,7 @@ export interface FileActionSheetProps {
   busyAction?: string | null;
   onClose: () => void;
   onOpenInApp: (file: FileAttachmentDescriptor) => void;
+  onForwardInApp?: (file: FileAttachmentDescriptor) => void;
   onOpenExternal: (file: FileAttachmentDescriptor) => void;
   onSaveToDevice: (file: FileAttachmentDescriptor) => void;
   onShareOrReveal: (file: FileAttachmentDescriptor) => void;
@@ -70,6 +73,7 @@ export function FileActionSheet({
   busyAction = null,
   onClose,
   onOpenInApp,
+  onForwardInApp,
   onOpenExternal,
   onSaveToDevice,
   onShareOrReveal,
@@ -126,12 +130,12 @@ export function FileActionSheet({
   const saveSubLabel = isAndroid ? "手机下载目录" : "下载/CatLink";
 
   const shareTitle = isAndroid
-    ? "转发分享"
+    ? "分享到外部"
     : isDesktop
       ? "打开位置"
       : "转发下载";
   const shareSubLabel = isAndroid
-    ? "微信 / QQ 好友"
+    ? "微信 / QQ 等应用"
     : isDesktop
       ? "保存并定位"
       : "分享或保存";
@@ -169,6 +173,20 @@ export function FileActionSheet({
           },
         ]
       : []),
+    ...(onForwardInApp
+      ? [
+          {
+            id: "forward_in_app",
+            title: "转发到对话",
+            subLabel: "猫猫连线内转发",
+            icon: <Forward className="w-5 h-5" />,
+            iconBg: "rgba(18, 184, 134, 0.16)",
+            iconColor: "var(--ok)",
+            highlight: inPreviewModal,
+            onClick: () => onForwardInApp(file),
+          },
+        ]
+      : []),
     {
       id: "external",
       title: "其他应用",
@@ -176,7 +194,7 @@ export function FileActionSheet({
       icon: <ExternalLink className="w-5 h-5" />,
       iconBg: "rgba(14, 165, 233, 0.16)",
       iconColor: "#0284c7",
-      highlight: inPreviewModal,
+      highlight: inPreviewModal && !onForwardInApp,
       onClick: () => onOpenExternal(file),
     },
     {
@@ -208,7 +226,7 @@ export function FileActionSheet({
     },
   ];
 
-  return (
+  const sheetNode = (
     <div
       className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center sm:p-4"
       style={{ background: "rgba(9, 13, 24, 0.54)", backdropFilter: "blur(6px)" }}
@@ -361,4 +379,5 @@ export function FileActionSheet({
       </div>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(sheetNode, document.body) : sheetNode;
 }

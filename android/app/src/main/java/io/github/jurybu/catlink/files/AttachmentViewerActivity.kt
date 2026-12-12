@@ -237,6 +237,7 @@ class AttachmentViewerActivity : ComponentActivity() {
     private var mimeType: String = "application/octet-stream"
     private var expectedBytes: Long = 0L
     private var bucketId: String = ""
+    private var sourceEntityId: String = ""
 
     @Volatile
     private var cachedFile: File? = null
@@ -262,6 +263,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         )
         mimeType = AttachmentFileHelpers.resolveMimeType(fileName, intent.getStringExtra(EXTRA_MIME))
         expectedBytes = intent.getLongExtra(EXTRA_BYTES, 0L).coerceAtLeast(0L)
+        sourceEntityId = io.github.jurybu.catlink.RelayPushService.activeEntityInUi.trim()
 
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
         bucketId = AttachmentFileHelpers.computeCacheBucketId(cleanUrl, fileName)
@@ -470,7 +472,14 @@ class AttachmentViewerActivity : ComponentActivity() {
             topBar.addView(fsIconBtn)
         }
 
-        val externalQuickBtn = makeTopBarPill("外部", Color.parseColor("#38bdf8"), isDarkMode) {
+        val forwardColor = if (isDarkMode) Color.parseColor("#34d399") else Color.parseColor("#047857")
+        val forwardQuickBtn = makeTopBarPill("转发", forwardColor, isDarkMode) {
+            triggerInAppForward()
+        }
+        topBar.addView(forwardQuickBtn)
+
+        val externalColor = if (isDarkMode) Color.parseColor("#38bdf8") else Color.parseColor("#0369a1")
+        val externalQuickBtn = makeTopBarPill("外部", externalColor, isDarkMode) {
             val file = cachedFile
             if (file != null && file.isFile) {
                 CatLinkAttachmentManager.openLocalFileWithExternalApp(this, file, mimeType)
@@ -685,6 +694,10 @@ class AttachmentViewerActivity : ComponentActivity() {
             }
         }
         val externalShortHint = AttachmentFileHelpers.resolveExternalAppShortHint(fileName, mimeType)
+        row1.addView(makeSheetActionTile("↪", "转发到对话", "猫猫连线内转发", cardBg, fgColor, mutedColor) {
+            hideActionSheet()
+            triggerInAppForward()
+        })
         row1.addView(makeSheetActionTile("↗", "其他应用", externalShortHint, cardBg, fgColor, mutedColor) {
             hideActionSheet()
             val f = cachedFile
@@ -703,7 +716,18 @@ class AttachmentViewerActivity : ComponentActivity() {
                 CatLinkAttachmentManager.saveToDownloadsAsync(this, rawUrl, fileName, mimeType)
             }
         })
-        row1.addView(makeSheetActionTile("⇄", "转发分享", "微信 / QQ 好友", cardBg, fgColor, mutedColor) {
+        sheetPanel.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        row2.addView(makeSheetActionTile("⇄", "分享到外部", "微信 / QQ 等应用", cardBg, fgColor, mutedColor) {
             hideActionSheet()
             val f = cachedFile
             if (f != null && f.isFile) {
@@ -712,15 +736,6 @@ class AttachmentViewerActivity : ComponentActivity() {
                 CatLinkAttachmentManager.shareAsync(this, rawUrl, fileName, mimeType)
             }
         })
-        sheetPanel.addView(row1)
-
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
         val fsSubLabel = when (AttachmentFileHelpers.resolveViewerMode(fileName, mimeType)) {
             AttachmentFileHelpers.ViewerMode.HTML_WEBGL -> "纯净看展台"
             AttachmentFileHelpers.ViewerMode.VIDEO -> "沉浸看视频"
@@ -743,18 +758,68 @@ class AttachmentViewerActivity : ComponentActivity() {
             hideActionSheet()
             startLoadAndRender(forceRedownload = true)
         })
-        row2.addView(makeSheetActionTile("⧉", "复制文件名", "复制到剪贴板", cardBg, fgColor, mutedColor) {
-            hideActionSheet()
-            try {
-                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("filename", fileName))
-                Toast.makeText(this, "已复制文件名", Toast.LENGTH_SHORT).show()
-            } catch (_: Exception) {
-            }
-        })
         sheetPanel.addView(row2)
 
+        val copyNameRow = TextView(this).apply {
+            text = "⧉  复制文件名"
+            setTextColor(fgColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = GradientDrawable().apply {
+                setColor(cardBg)
+                cornerRadius = dp(14).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+            setOnClickListener {
+                hideActionSheet()
+                try {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("filename", fileName))
+                    Toast.makeText(this@AttachmentViewerActivity, "已复制文件名", Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        sheetPanel.addView(copyNameRow)
+
         sheetScrim.addView(sheetPanel)
+    }
+
+    private fun triggerInAppForward() {
+        val staged = IncomingShareManager.stageInAppForwardFromViewer(
+            context = this,
+            rawUrl = rawUrl,
+            displayName = fileName,
+            mimeType = mimeType,
+            expectedBytes = cachedFile?.length() ?: expectedBytes,
+            cachedFile = cachedFile,
+            sourceEntityId = sourceEntityId.ifBlank { null },
+        )
+        if (!staged) {
+            Toast.makeText(this, "当前文件暂不支持应用内转发，请等待加载完成", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val launchMain = Intent(this, io.github.jurybu.catlink.MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+            putExtra(io.github.jurybu.catlink.MainActivity.EXTRA_FROM_SHARE_INGRESS, true)
+        }
+        try {
+            startActivity(launchMain)
+        } catch (_: Throwable) {
+        }
+        finish()
     }
 
     private fun makeSheetActionTile(
@@ -2387,19 +2452,23 @@ class AttachmentViewerActivity : ComponentActivity() {
         }
 
         val externalAppHint = AttachmentFileHelpers.resolveExternalAppHint(file.name, mimeType)
+        val forwardInAppBtn = makeActionButton("转发到猫猫连线其他对话", Color.parseColor("#059669"), Color.WHITE) {
+            triggerInAppForward()
+        }
         val primaryBtn = makeActionButton("使用其他应用打开（$externalAppHint）", Color.parseColor("#0284c7"), Color.WHITE) {
             CatLinkAttachmentManager.openLocalFileWithExternalApp(this, file, mimeType)
         }
         val saveBtn = makeActionButton("保存到手机（Downloads/CatLink）", if (isDarkMode) Color.parseColor("#263042") else Color.parseColor("#e2e8f0"), fgColor) {
             CatLinkAttachmentManager.saveLocalFileToDownloadsAsync(this, file, fileName, mimeType)
         }
-        val shareBtn = makeActionButton("转发 / 分享给微信或 QQ 好友", if (isDarkMode) Color.parseColor("#263042") else Color.parseColor("#e2e8f0"), fgColor) {
+        val shareBtn = makeActionButton("分享到外部（微信 / QQ 等应用）", if (isDarkMode) Color.parseColor("#263042") else Color.parseColor("#e2e8f0"), fgColor) {
             CatLinkAttachmentManager.shareLocalFileToApps(this, file, mimeType)
         }
 
         box.addView(badge)
         box.addView(nameTv)
         box.addView(infoTv)
+        box.addView(forwardInAppBtn)
         box.addView(primaryBtn)
         box.addView(saveBtn)
         box.addView(shareBtn)

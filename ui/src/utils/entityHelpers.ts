@@ -315,6 +315,32 @@ export function formatRelativeTimeShort(ts?: number, nowMs?: number): string {
   return formatRelativeTimeSmart(ts, nowMs);
 }
 
+/**
+ * Returns the timestamp to show on a conversation row in the Messages list.
+ * Conversations/transfer/inbox strictly display real chat message time (`last_message_at_ms`)
+ * so background IDE activity heartbeats (`last_activity_ms`) never stamp stale chats as "刚刚".
+ * Boards fall back to `last_activity_ms` because board activity represents actual board posts.
+ */
+export function getConversationListDisplayTimestamp(entity: DirectoryEntity): number | undefined {
+  if (typeof entity.last_message_at_ms === "number" && entity.last_message_at_ms > 0) {
+    return entity.last_message_at_ms;
+  }
+  if (entity.kind === "board" && typeof entity.last_activity_ms === "number" && entity.last_activity_ms > 0) {
+    return entity.last_activity_ms;
+  }
+  return undefined;
+}
+
+export function compareConversationListByRecency(a: DirectoryEntity, b: DirectoryEntity): number {
+  const aMsgTs = getConversationListDisplayTimestamp(a) || 0;
+  const bMsgTs = getConversationListDisplayTimestamp(b) || 0;
+  const aHasMsg = aMsgTs > 0;
+  const bHasMsg = bMsgTs > 0;
+  if (aHasMsg !== bHasMsg) return aHasMsg ? -1 : 1;
+  if (aMsgTs !== bMsgTs) return bMsgTs - aMsgTs;
+  return (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+}
+
 export function getEffectiveNotifyMode(
   entityId: string,
   personalization: Pick<UiPersonalization, "entity_notify_modes">,

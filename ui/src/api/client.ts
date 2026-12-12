@@ -247,6 +247,14 @@ function normalizeDirectoryItem(
         : typeof lastMsg?.body === "string"
           ? lastMsg.body
           : undefined,
+    last_message_at_ms:
+      typeof lastMsg?.created_at_ms === "number" && Number.isFinite(lastMsg.created_at_ms) && lastMsg.created_at_ms > 0
+        ? lastMsg.created_at_ms
+        : typeof raw.last_message_at_ms === "number" && Number.isFinite(raw.last_message_at_ms) && raw.last_message_at_ms > 0
+          ? raw.last_message_at_ms
+          : typeof raw.last_created_at_ms === "number" && Number.isFinite(raw.last_created_at_ms) && raw.last_created_at_ms > 0
+            ? raw.last_created_at_ms
+            : undefined,
     last_activity_ms:
       typeof raw.last_activity_ms === "number"
         ? raw.last_activity_ms
@@ -677,6 +685,7 @@ export class CatLinkGatewayClient {
                     ? "recent_live"
                     : prev.source_kind || item.source_kind,
               last_preview: item.last_preview || prev.last_preview,
+              last_message_at_ms: Math.max(prev.last_message_at_ms ?? 0, item.last_message_at_ms ?? 0) || undefined,
               last_activity_ms: Math.max(prev.last_activity_ms ?? 0, item.last_activity_ms ?? 0) || undefined,
               unread_count: Math.max(prev.unread_count ?? 0, item.unread_count ?? 0),
               members:
@@ -773,6 +782,12 @@ export class CatLinkGatewayClient {
               source_kind: "transfer",
               unread_count: 0,
               last_preview: typeof lastMsg?.body === "string" ? lastMsg.body : undefined,
+              last_message_at_ms:
+                typeof lastMsg?.created_at_ms === "number"
+                  ? lastMsg.created_at_ms
+                  : typeof sum.last_created_at_ms === "number"
+                    ? sum.last_created_at_ms
+                    : undefined,
               last_activity_ms: typeof lastMsg?.created_at_ms === "number" ? lastMsg.created_at_ms : undefined,
             });
             continue;
@@ -796,6 +811,12 @@ export class CatLinkGatewayClient {
                 kind: "inbox",
                 source_kind: "inbox",
                 last_preview: typeof lastMsg?.body === "string" ? lastMsg.body : undefined,
+                last_message_at_ms:
+                  typeof lastMsg?.created_at_ms === "number"
+                    ? lastMsg.created_at_ms
+                    : typeof sum.last_created_at_ms === "number"
+                      ? sum.last_created_at_ms
+                      : undefined,
                 last_activity_ms: typeof lastMsg?.created_at_ms === "number" ? lastMsg.created_at_ms : undefined,
               });
             }
@@ -1262,6 +1283,20 @@ export class CatLinkGatewayClient {
     const base = this.getEffectiveBaseUrl();
     const tok = encodeURIComponent(this.profile.auth_token.trim());
     return `${base}/api/v1/bundles/${encodeURIComponent(bundleId)}/entries/${encodeURIComponent(entryName)}?token=${tok}`;
+  }
+
+  buildAuthenticatedPathUrl(relativePath: string): string | null {
+    const clean = relativePath.trim();
+    if (!clean || clean.includes("..") || clean.includes("\\") || clean.includes("?")) {
+      return null;
+    }
+    if (!clean.startsWith("/api/v1/files/") && !clean.startsWith("/api/v1/bundles/")) {
+      return null;
+    }
+    const base = this.getEffectiveBaseUrl().trim();
+    if (!base) return null;
+    const tok = encodeURIComponent(this.profile.auth_token.trim());
+    return `${base}${clean}?token=${tok}`;
   }
 
   async sendMessage(payload: {

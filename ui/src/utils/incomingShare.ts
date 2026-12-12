@@ -1,4 +1,4 @@
-import type { DirectoryEntity } from "../api/types.ts";
+import type { CleanMessageView, DirectoryEntity } from "../api/types.ts";
 import {
   TRANSFER_ENTITY_ID,
   formatHostName,
@@ -13,15 +13,30 @@ export interface IncomingShareFileItem {
   size_bytes: number;
   is_image: boolean;
   url: string;
+  /** Gateway uploaded file_id when forwarding an existing CatLink file (enables zero-reupload fast forward) */
+  file_id?: string;
+  /** Safe relative gateway path (/api/v1/files/... or /api/v1/bundles/...) without query token */
+  source_url?: string;
+  /** Origin storage domain of file_id so transfer-assistant forwards preserve durable 512 MiB storage */
+  source_scope?: "uploads" | "transfer";
 }
 
 export interface IncomingSharePayload {
   batch_id: string;
   created_at_ms: number;
+  mode?: "share" | "forward";
+  source_entity_id?: string;
   text: string;
   subject: string;
   files: IncomingShareFileItem[];
   skipped_reasons: string[];
+  /** Preserved voice metadata when forwarding a voice message */
+  voice_meta?: {
+    duration_ms?: number;
+    transcript?: string;
+    mime_type?: string;
+    name?: string;
+  };
 }
 
 export interface ShareTargetCandidate {
@@ -40,11 +55,110 @@ const ALLOWED_SHARED_URL_PREFIXES = [
   "/shared-inbox/",
 ];
 
+const GATEWAY_FILE_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
+const GATEWAY_FILE_PATH_RE = /^\/api\/v1\/files\/([A-Za-z0-9_-]{6,80})(?:\/.*)?$/;
+const GATEWAY_BUNDLE_PATH_RE = /^\/api\/v1\/bundles\/[^\s"'<>?#]+$/;
+const SAFE_RASTER_DATA_URL_RE = /^data:image\/(png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+const MAX_FORWARD_FILES = 10;
+
+const EXT_TO_MIME: Record<string, string> = {
+  md: "text/markdown",
+  markdown: "text/markdown",
+  txt: "text/plain",
+  log: "text/plain",
+  json: "application/json",
+  csv: "text/csv",
+  html: "text/html",
+  htm: "text/html",
+  pdf: "application/pdf",
+  zip: "application/zip",
+  apk: "application/vnd.android.package-archive",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  webm: "audio/webm",
+  ogg: "audio/ogg",
+  m4a: "audio/mp4",
+  mp4: "video/mp4",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+function inferMimeFromFileName(name: string, explicitMime?: string): string {
+  const cleanExplicit = explicitMime?.split(";")[0]?.trim().toLowerCase() || "";
+  if (cleanExplicit && cleanExplicit !== "*/*" && cleanExplicit !== "application/octet-stream") {
+    return cleanExplicit;
+  }
+  const dot = name.lastIndexOf(".");
+  if (dot > 0 && dot < name.length - 1) {
+    const ext = name.slice(dot + 1).toLowerCase();
+    if (EXT_TO_MIME[ext]) return EXT_TO_MIME[ext];
+  }
+  return cleanExplicit || "application/octet-stream";
+}
+
+function isPreviewableRasterImage(mimeType: string, name: string): boolean {
+  const lowerMime = mimeType.toLowerCase();
+  if (lowerMime.startsWith("image/") && !lowerMime.includes("svg")) return true;
+  return IMAGE_EXT_RE.test(name);
+}
+
+/**
+ * Extracts a safe relative gateway path (`/api/v1/files/...` or `/api/v1/bundles/...`)
+ * stripping host, query token, and fragment while blocking path traversal.
+ */
+export function extractSafeGatewayRelativePath(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let pathOnly = "";
+  if (trimmed.startsWith("/")) {
+    pathOnly = trimmed.split(/[?#]/, 1)[0] || "";
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      pathOnly = new URL(trimmed).pathname || "";
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  if (!pathOnly || pathOnly.includes("..") || pathOnly.includes("\\")) return null;
+  if (GATEWAY_FILE_PATH_RE.test(pathOnly) || GATEWAY_BUNDLE_PATH_RE.test(pathOnly)) {
+    return pathOnly;
+  }
+  return null;
+}
+
+export function extractGatewayFileIdFromUrl(rawUrl: unknown): string | null {
+  const rel = extractSafeGatewayRelativePath(rawUrl);
+  if (!rel) return null;
+  const match = GATEWAY_FILE_PATH_RE.exec(rel);
+  return match && match[1] ? match[1] : null;
+}
+
 export function isValidIncomingShareUrl(rawUrl: unknown): rawUrl is string {
   if (typeof rawUrl !== "string") return false;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.includes("..") || trimmed.includes("\\")) return false;
-  return ALLOWED_SHARED_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  if (ALLOWED_SHARED_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+    return true;
+  }
+  if (trimmed.startsWith("/api/v1/files/") || trimmed.startsWith("/api/v1/bundles/")) {
+    return extractSafeGatewayRelativePath(trimmed) === trimmed;
+  }
+  return false;
 }
 
 export function normalizeIncomingSharePayload(raw: unknown): IncomingSharePayload | null {
@@ -72,6 +186,11 @@ export function normalizeIncomingSharePayload(raw: unknown): IncomingSharePayloa
     typeof obj.created_at_ms === "number" && Number.isFinite(obj.created_at_ms)
       ? obj.created_at_ms
       : Date.now();
+  const mode: "share" | "forward" = obj.mode === "forward" ? "forward" : "share";
+  const sourceEntityId =
+    typeof obj.source_entity_id === "string" && obj.source_entity_id.trim()
+      ? obj.source_entity_id.trim()
+      : undefined;
   const text = typeof obj.text === "string" ? obj.text.trim() : "";
   const subject = typeof obj.subject === "string" ? obj.subject.trim() : "";
 
@@ -83,27 +202,54 @@ export function normalizeIncomingSharePayload(raw: unknown): IncomingSharePayloa
     const rec = item as Record<string, unknown>;
     const id = typeof rec.id === "string" ? rec.id.trim() : "";
     const name = typeof rec.name === "string" ? rec.name.trim() : "";
-    const mimeType =
-      typeof rec.mime_type === "string" && rec.mime_type.trim()
-        ? rec.mime_type.trim()
-        : "application/octet-stream";
+    const mimeType = inferMimeFromFileName(
+      name,
+      typeof rec.mime_type === "string" ? rec.mime_type : undefined
+    );
     const sizeBytes =
       typeof rec.size_bytes === "number" && Number.isFinite(rec.size_bytes) && rec.size_bytes > 0
         ? Math.floor(rec.size_bytes)
         : 0;
-    if (!id || !name || seenIds.has(id) || !isValidIncomingShareUrl(rec.url)) continue;
+    const safeSourceUrl = extractSafeGatewayRelativePath(rec.source_url) || undefined;
+    const rawUrlCandidate =
+      typeof rec.url === "string" && rec.url.trim()
+        ? rec.url.trim()
+        : safeSourceUrl || "";
+    if (!id || !name || seenIds.has(id) || !isValidIncomingShareUrl(rawUrlCandidate)) continue;
     seenIds.add(id);
+    const explicitFileId =
+      typeof rec.file_id === "string" && GATEWAY_FILE_ID_RE.test(rec.file_id.trim())
+        ? rec.file_id.trim()
+        : undefined;
+    const resolvedFileId =
+      explicitFileId ||
+      extractGatewayFileIdFromUrl(safeSourceUrl) ||
+      extractGatewayFileIdFromUrl(rawUrlCandidate) ||
+      undefined;
+    const resolvedSourceUrl =
+      safeSourceUrl ||
+      extractSafeGatewayRelativePath(rawUrlCandidate) ||
+      (resolvedFileId ? `/api/v1/files/${resolvedFileId}` : undefined);
+    const sourceScope: "uploads" | "transfer" | undefined =
+      rec.source_scope === "transfer"
+        ? "transfer"
+        : rec.source_scope === "uploads"
+          ? "uploads"
+          : undefined;
     const isImage =
       typeof rec.is_image === "boolean"
         ? rec.is_image
-        : mimeType.toLowerCase().startsWith("image/") && !mimeType.toLowerCase().includes("svg");
+        : isPreviewableRasterImage(mimeType, name);
     files.push({
       id,
       name,
       mime_type: mimeType,
       size_bytes: sizeBytes,
       is_image: isImage,
-      url: rec.url.trim(),
+      url: rawUrlCandidate,
+      ...(resolvedFileId ? { file_id: resolvedFileId } : {}),
+      ...(resolvedSourceUrl ? { source_url: resolvedSourceUrl } : {}),
+      ...(sourceScope ? { source_scope: sourceScope } : {}),
     });
   }
 
@@ -120,11 +266,334 @@ export function normalizeIncomingSharePayload(raw: unknown): IncomingSharePayloa
   return {
     batch_id: batchId,
     created_at_ms: createdAtMs,
+    mode,
+    ...(sourceEntityId ? { source_entity_id: sourceEntityId } : {}),
     text,
     subject,
     files,
     skipped_reasons: skippedReasons,
   };
+}
+
+export function buildInAppForwardPayloadFromFile(params: {
+  name: string;
+  mime?: string;
+  bytes?: number;
+  fileId?: string;
+  url?: string;
+  rawUrl?: string;
+  isImage?: boolean;
+  sourceEntityId?: string;
+}): IncomingSharePayload | null {
+  const cleanName = params.name.trim() || (params.isImage ? "image.png" : "附件");
+  const rawCandidate = (params.rawUrl || params.url || "").trim();
+  const safeRelPath =
+    extractSafeGatewayRelativePath(params.rawUrl) ||
+    extractSafeGatewayRelativePath(params.url) ||
+    null;
+  const explicitFileId =
+    params.fileId && GATEWAY_FILE_ID_RE.test(params.fileId.trim())
+      ? params.fileId.trim()
+      : null;
+  const resolvedFileId =
+    explicitFileId ||
+    extractGatewayFileIdFromUrl(safeRelPath) ||
+    extractGatewayFileIdFromUrl(rawCandidate) ||
+    null;
+  const resolvedSourceUrl =
+    safeRelPath || (resolvedFileId ? `/api/v1/files/${resolvedFileId}` : null);
+  const safeDataUrl = SAFE_RASTER_DATA_URL_RE.test(rawCandidate) ? rawCandidate : null;
+  const effectiveUrl = resolvedSourceUrl || safeDataUrl || "";
+  if (!effectiveUrl) return null;
+
+  let mimeType = inferMimeFromFileName(cleanName, params.mime);
+  let finalName = cleanName;
+  if (safeDataUrl) {
+    const dataMimeMatch = /^data:(image\/([a-z0-9+.-]+));base64,/i.exec(safeDataUrl);
+    if (dataMimeMatch && dataMimeMatch[1]) {
+      mimeType = dataMimeMatch[1].toLowerCase();
+      const rawExt = (dataMimeMatch[2] || "png").toLowerCase();
+      const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+      if (!IMAGE_EXT_RE.test(finalName)) {
+        finalName = `${finalName}.${ext}`;
+      }
+    }
+  }
+  const isImage =
+    typeof params.isImage === "boolean"
+      ? params.isImage
+      : isPreviewableRasterImage(mimeType, finalName);
+  const sizeBytes =
+    typeof params.bytes === "number" && Number.isFinite(params.bytes) && params.bytes > 0
+      ? Math.floor(params.bytes)
+      : 0;
+  const sourceScope: "uploads" | "transfer" =
+    params.sourceEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
+  const now = Date.now();
+  const nonce = Math.random().toString(36).slice(2, 8);
+
+  return {
+    batch_id: `fw_${now.toString(36)}_${nonce}`,
+    created_at_ms: now,
+    mode: "forward",
+    ...(params.sourceEntityId ? { source_entity_id: params.sourceEntityId } : {}),
+    text: "",
+    subject: "",
+    files: [
+      {
+        id: `f_1_${nonce}`,
+        name: finalName,
+        mime_type: mimeType,
+        size_bytes: sizeBytes,
+        is_image: isImage,
+        url: effectiveUrl,
+        ...(resolvedFileId ? { file_id: resolvedFileId } : {}),
+        ...(resolvedSourceUrl ? { source_url: resolvedSourceUrl } : {}),
+        source_scope: sourceScope,
+      },
+    ],
+    skipped_reasons: [],
+  };
+}
+
+export function buildInAppForwardPayloadFromMessage(params: {
+  message: CleanMessageView;
+  sourceEntityId?: string;
+}): IncomingSharePayload | null {
+  const { message, sourceEntityId } = params;
+  const effectiveSourceEntityId = sourceEntityId || message.target_entity || undefined;
+  const sourceScope: "uploads" | "transfer" =
+    effectiveSourceEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
+
+  const files: IncomingShareFileItem[] = [];
+  const skippedReasons: string[] = [];
+  const seenFileIds = new Set<string>();
+  const seenNameSizes = new Set<string>();
+  const nonce = Math.random().toString(36).slice(2, 7);
+
+  const rawAttachments = Array.isArray((message.meta as { attachments?: unknown[] })?.attachments)
+    ? ((message.meta as { attachments: Array<Record<string, unknown>> }).attachments || [])
+    : [];
+
+  for (const att of rawAttachments) {
+    if (!att || typeof att !== "object") continue;
+    const fid = typeof att.file_id === "string" ? att.file_id.trim() : "";
+    if (!fid || !GATEWAY_FILE_ID_RE.test(fid) || seenFileIds.has(fid)) continue;
+    seenFileIds.add(fid);
+    const name = typeof att.name === "string" && att.name.trim() ? att.name.trim() : "附件";
+    const bytes =
+      typeof att.bytes === "number" && Number.isFinite(att.bytes) && att.bytes > 0
+        ? Math.floor(att.bytes)
+        : 0;
+    if (bytes > 0) {
+      seenNameSizes.add(`${name}|${bytes}`);
+    }
+    const mimeType = inferMimeFromFileName(
+      name,
+      typeof att.mime_type === "string" ? att.mime_type : undefined
+    );
+    const isImage =
+      att.kind === "image" ||
+      (att.kind !== "voice" && att.kind !== "file" && isPreviewableRasterImage(mimeType, name));
+    const relPath = `/api/v1/files/${fid}`;
+    files.push({
+      id: `f_${files.length + 1}_${nonce}`,
+      name,
+      mime_type: mimeType,
+      size_bytes: bytes,
+      is_image: isImage,
+      url: relPath,
+      file_id: fid,
+      source_url: relPath,
+      source_scope: sourceScope,
+    });
+  }
+
+  if (message.bundle_ref && Array.isArray(message.bundle_ref.entries)) {
+    const bundleId = message.bundle_ref.bundle_id?.trim();
+    if (bundleId) {
+      const seenBundleEntries = new Set<string>();
+      for (const entry of message.bundle_ref.entries) {
+        const name = entry?.name?.trim() || "";
+        if (!name || seenBundleEntries.has(name)) continue;
+        const bytes =
+          typeof entry.raw_bytes === "number" && Number.isFinite(entry.raw_bytes) && entry.raw_bytes > 0
+            ? Math.floor(entry.raw_bytes)
+            : 0;
+        if (bytes > 0 && seenNameSizes.has(`${name}|${bytes}`)) continue;
+        seenBundleEntries.add(name);
+        const relPath = `/api/v1/bundles/${encodeURIComponent(bundleId)}/entries/${encodeURIComponent(name)}`;
+        if (!extractSafeGatewayRelativePath(relPath)) continue;
+        const mimeType = inferMimeFromFileName(name, entry.mime);
+        files.push({
+          id: `b_${files.length + 1}_${nonce}`,
+          name,
+          mime_type: mimeType,
+          size_bytes: bytes,
+          is_image: isPreviewableRasterImage(mimeType, name),
+          url: relPath,
+          source_url: relPath,
+          source_scope: sourceScope,
+        });
+      }
+    }
+  }
+
+  const rawVoice =
+    message.meta && typeof message.meta.voice === "object" && message.meta.voice !== null
+      ? (message.meta.voice as Record<string, unknown>)
+      : null;
+  const voiceFileId =
+    rawVoice && typeof rawVoice.file_id === "string" ? rawVoice.file_id.trim() : "";
+  if (voiceFileId && GATEWAY_FILE_ID_RE.test(voiceFileId) && !seenFileIds.has(voiceFileId)) {
+    seenFileIds.add(voiceFileId);
+    const name =
+      typeof rawVoice?.name === "string" && rawVoice.name.trim()
+        ? rawVoice.name.trim()
+        : "语音消息.webm";
+    const mimeType = inferMimeFromFileName(
+      name,
+      typeof rawVoice?.mime_type === "string" ? rawVoice.mime_type : "audio/webm"
+    );
+    const relPath = `/api/v1/files/${voiceFileId}`;
+    files.push({
+      id: `v_${files.length + 1}_${nonce}`,
+      name,
+      mime_type: mimeType,
+      size_bytes: 0,
+      is_image: false,
+      url: relPath,
+      file_id: voiceFileId,
+      source_url: relPath,
+      source_scope: sourceScope,
+    });
+  }
+
+  const rawSticker =
+    message.meta && typeof message.meta.sticker === "object" && message.meta.sticker !== null
+      ? (message.meta.sticker as Record<string, unknown>)
+      : null;
+  const stickerDataUrlRaw =
+    rawSticker && typeof rawSticker.data_url === "string"
+      ? rawSticker.data_url.trim()
+      : rawSticker && typeof rawSticker.dataUrl === "string"
+        ? rawSticker.dataUrl.trim()
+        : "";
+  const stickerLabel =
+    rawSticker && typeof rawSticker.label === "string" && rawSticker.label.trim()
+      ? rawSticker.label.trim()
+      : "表情包";
+  const hasSafeStickerImage = SAFE_RASTER_DATA_URL_RE.test(stickerDataUrlRaw);
+  if (hasSafeStickerImage) {
+    const mimeMatch = /^data:(image\/([a-z0-9+.-]+));base64,/i.exec(stickerDataUrlRaw);
+    const mimeType = mimeMatch?.[1]?.toLowerCase() || "image/png";
+    const rawExt = (mimeMatch?.[2] || "png").toLowerCase();
+    const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+    const cleanStickerName = stickerLabel.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 48) || "sticker";
+    files.push({
+      id: `stk_${files.length + 1}_${nonce}`,
+      name: /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(cleanStickerName)
+        ? cleanStickerName
+        : `${cleanStickerName}.${ext}`,
+      mime_type: mimeType,
+      size_bytes: 0,
+      is_image: true,
+      url: stickerDataUrlRaw,
+      source_scope: sourceScope,
+    });
+  }
+
+  let finalFiles = files;
+  if (files.length > MAX_FORWARD_FILES) {
+    finalFiles = files.slice(0, MAX_FORWARD_FILES);
+    skippedReasons.push(`单次转发最多附带 ${MAX_FORWARD_FILES} 个文件，已自动截取前 ${MAX_FORWARD_FILES} 个`);
+  }
+
+  let cleanText = (message.body || "").trim();
+  if (cleanText) {
+    const lines = cleanText.split(/\r?\n/).filter((line) => {
+      const normalized = line.trim().replace(/\s+/g, " ");
+      if (
+        hasSafeStickerImage &&
+        (normalized === `[表情包: ${stickerLabel}]` ||
+          normalized === `[表情包:${stickerLabel}]` ||
+          normalized === "[表情包]")
+      ) {
+        return false;
+      }
+      if (voiceFileId && (normalized === "[语音消息]" || normalized === "[语音]")) {
+        return false;
+      }
+      return true;
+    });
+    cleanText = lines.join("\n").trim();
+  }
+
+  if (!cleanText && finalFiles.length === 0) {
+    return null;
+  }
+
+  const preservedVoiceMeta =
+    rawVoice && voiceFileId
+      ? {
+          ...(typeof rawVoice.duration_ms === "number" && Number.isFinite(rawVoice.duration_ms)
+            ? { duration_ms: rawVoice.duration_ms }
+            : {}),
+          ...(typeof rawVoice.transcript === "string" && rawVoice.transcript.trim()
+            ? { transcript: rawVoice.transcript.trim() }
+            : {}),
+          ...(typeof rawVoice.mime_type === "string" && rawVoice.mime_type.trim()
+            ? { mime_type: rawVoice.mime_type.trim() }
+            : {}),
+          ...(typeof rawVoice.name === "string" && rawVoice.name.trim()
+            ? { name: rawVoice.name.trim() }
+            : {}),
+        }
+      : undefined;
+
+  const now = Date.now();
+  return {
+    batch_id: `fw_${now.toString(36)}_${nonce}`,
+    created_at_ms: now,
+    mode: "forward",
+    ...(effectiveSourceEntityId ? { source_entity_id: effectiveSourceEntityId } : {}),
+    text: cleanText,
+    subject: "",
+    files: finalFiles,
+    skipped_reasons: skippedReasons,
+    ...(preservedVoiceMeta ? { voice_meta: preservedVoiceMeta } : {}),
+  };
+}
+
+export function pickDefaultShareTargetEntityId(params: {
+  candidates: ShareTargetCandidate[];
+  mode?: "share" | "forward";
+  defaultTargetEntityId?: string | null;
+  sourceEntityId?: string | null;
+}): string {
+  const { candidates, mode = "share", defaultTargetEntityId, sourceEntityId } = params;
+  if (candidates.length === 0) {
+    if (defaultTargetEntityId && defaultTargetEntityId !== "owner:inbox") {
+      return defaultTargetEntityId;
+    }
+    return TRANSFER_ENTITY_ID;
+  }
+  if (mode === "forward") {
+    const other = sourceEntityId
+      ? candidates.find((c) => c.entity_id !== sourceEntityId)
+      : candidates[0];
+    if (other) return other.entity_id;
+    return candidates[0].entity_id;
+  }
+  if (
+    defaultTargetEntityId &&
+    defaultTargetEntityId !== "owner:inbox" &&
+    candidates.some((c) => c.entity_id === defaultTargetEntityId)
+  ) {
+    return defaultTargetEntityId;
+  }
+  const transfer = candidates.find((c) => c.entity_id === TRANSFER_ENTITY_ID);
+  return transfer ? transfer.entity_id : candidates[0].entity_id;
 }
 
 export function buildInitialShareComposerText(payload: IncomingSharePayload): string {
@@ -180,7 +649,8 @@ export function buildShareTargetCandidates(params: {
     if (q && !searchable.includes(q)) continue;
 
     const pinnedBoost = pinnedSet.has(e.entity_id) ? 100 : 0;
-    const recentBoost = e.last_activity_ms ? 20 : 0;
+    const hasRealMsgTs = typeof e.last_message_at_ms === "number" && e.last_message_at_ms > 0;
+    const recentBoost = hasRealMsgTs ? 25 : e.last_activity_ms ? 20 : 0;
     const titleMatchBoost = q && title.toLowerCase().includes(q) ? 50 : 0;
 
     others.push({
@@ -194,7 +664,7 @@ export function buildShareTargetCandidates(params: {
         entity: e,
       },
       score: pinnedBoost + recentBoost + titleMatchBoost,
-      ts: e.last_activity_ms || 0,
+      ts: (hasRealMsgTs ? e.last_message_at_ms : e.last_activity_ms) || 0,
     });
   }
 

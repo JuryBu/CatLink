@@ -295,6 +295,8 @@ export interface DirectoryEntity {
   members?: BoardMemberInfo[];
   latest_floor?: number;
   last_preview?: string;
+  /** Timestamp of the latest real CatLink chat message (distinct from IDE host heartbeat activity) */
+  last_message_at_ms?: number;
   last_activity_ms?: number;
   pin_protected?: boolean;
   subscribed?: boolean;

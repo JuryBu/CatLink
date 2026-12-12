@@ -10,6 +10,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.WebResourceResponse
 import androidx.webkit.WebViewAssetLoader
 import io.github.jurybu.catlink.CatLinkDiagLogger
+import io.github.jurybu.catlink.CatLinkNativeHelpers
 import io.github.jurybu.catlink.RelayPushService
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,6 +18,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -25,7 +27,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Pure JVM-testable security validation, filename sanitization, and payload serialization
- * for incoming Android system Share intents (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`).
+ * for incoming Android system Share / Open-With intents (`ACTION_SEND`, `ACTION_SEND_MULTIPLE`,
+ * `ACTION_VIEW` with `content://`) as well as in-app attachment forwarding.
  */
 object IncomingShareProtocol {
 
@@ -39,6 +42,8 @@ object IncomingShareProtocol {
 
     private val SAFE_ID_SEGMENT_RE = Regex("^[A-Za-z0-9_-]{4,64}$")
     private val INVALID_FILENAME_CHARS_RE = Regex("[\\\\/:*?\"<>|\\u0000-\\u001F\\u007F]+")
+    private val GATEWAY_FILE_ID_PATH_RE = Regex("^/api/v1/files/([A-Za-z0-9_-]{6,80})(?:/.*)?$")
+    private val GATEWAY_BUNDLE_PATH_RE = Regex("^/api/v1/bundles/[^\\s\"'<>]+$")
 
     private val MIME_TO_EXT = mapOf(
         "text/plain" to "txt",
@@ -70,12 +75,17 @@ object IncomingShareProtocol {
         val mimeType: String,
         val sizeBytes: Long,
         val isImage: Boolean,
-        val diskFile: File,
+        val diskFile: File?,
+        val fileId: String? = null,
+        val sourceUrl: String? = null,
+        val sourceScope: String? = null,
     )
 
     data class StagedShareBatch(
         val batchId: String,
         val createdAtMs: Long,
+        val mode: String = "share",
+        val sourceEntityId: String? = null,
         val text: String,
         val subject: String,
         val files: List<StagedShareFile>,
@@ -83,9 +93,16 @@ object IncomingShareProtocol {
         val batchDir: File?,
     )
 
+    fun isSupportedShareAction(action: String?): Boolean {
+        return action == Intent.ACTION_SEND ||
+            action == Intent.ACTION_SEND_MULTIPLE ||
+            action == Intent.ACTION_VIEW
+    }
+
     /**
      * Strictly allows only `content://` URIs so malicious apps can never trick CatLink into
-     * reading private `file:///data/data/...` config or token files.
+     * reading private `file:///data/data/...` config or token files, and `ACTION_VIEW` never
+     * accepts `http://` / `https://` web URLs.
      */
     fun isAllowedShareUriScheme(scheme: String?): Boolean {
         return scheme?.trim()?.lowercase(Locale.ROOT) == "content"
@@ -121,6 +138,35 @@ object IncomingShareProtocol {
             return second
         }
         return "application/octet-stream"
+    }
+
+    /**
+     * Extracts safe relative gateway path (`/api/v1/files/...` or `/api/v1/bundles/...`) from
+     * a local bridge attachment URL, stripping host and token query parameters.
+     */
+    fun extractSafeGatewayRelativePath(rawUrl: String?): String? {
+        if (rawUrl.isNullOrBlank()) return null
+        val stripped = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl).trim()
+        val pathOnly = try {
+            if (stripped.startsWith("/")) {
+                stripped.substringBefore('?').substringBefore('#')
+            } else {
+                URI(stripped).rawPath.orEmpty()
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (pathOnly.contains("..") || pathOnly.contains('\\')) return null
+        if (GATEWAY_FILE_ID_PATH_RE.matches(pathOnly) || GATEWAY_BUNDLE_PATH_RE.matches(pathOnly)) {
+            return pathOnly
+        }
+        return null
+    }
+
+    fun extractGatewayFileId(rawUrl: String?): String? {
+        val rel = extractSafeGatewayRelativePath(rawUrl) ?: return null
+        val m = GATEWAY_FILE_ID_PATH_RE.matchEntire(rel) ?: return null
+        return m.groupValues[1].takeIf { it.isNotBlank() }
     }
 
     fun isValidShareIdSegment(segment: String?): Boolean {
@@ -224,44 +270,51 @@ object IncomingShareProtocol {
     fun buildSharePayloadJson(batch: StagedShareBatch): String {
         val filesArr = JSONArray()
         for (f in batch.files) {
-            filesArr.put(
-                JSONObject()
-                    .put("id", f.id)
-                    .put("name", f.name)
-                    .put("mime_type", f.mimeType)
-                    .put("size_bytes", f.sizeBytes)
-                    .put("is_image", f.isImage)
-                    .put("url", "${SHARED_ASSET_ORIGIN_URL}${batch.batchId}/${f.id}")
-            )
+            val assetUrl = if (f.diskFile != null) {
+                "${SHARED_ASSET_ORIGIN_URL}${batch.batchId}/${f.id}"
+            } else {
+                f.sourceUrl.orEmpty()
+            }
+            val itemObj = JSONObject()
+                .put("id", f.id)
+                .put("name", f.name)
+                .put("mime_type", f.mimeType)
+                .put("size_bytes", f.sizeBytes)
+                .put("is_image", f.isImage)
+                .put("url", assetUrl)
+            if (!f.fileId.isNullOrBlank()) {
+                itemObj.put("file_id", f.fileId)
+            }
+            if (!f.sourceUrl.isNullOrBlank()) {
+                itemObj.put("source_url", f.sourceUrl)
+            }
+            if (!f.sourceScope.isNullOrBlank()) {
+                itemObj.put("source_scope", f.sourceScope)
+            }
+            filesArr.put(itemObj)
         }
         val skippedArr = JSONArray()
         for (reason in batch.skippedReasons) {
             skippedArr.put(reason)
         }
-        return JSONObject()
+        val rootObj = JSONObject()
             .put("batch_id", batch.batchId)
             .put("created_at_ms", batch.createdAtMs)
+            .put("mode", if (batch.mode == "forward") "forward" else "share")
             .put("text", batch.text)
             .put("subject", batch.subject)
             .put("files", filesArr)
             .put("skipped_reasons", skippedArr)
-            .toString()
+        if (!batch.sourceEntityId.isNullOrBlank()) {
+            rootObj.put("source_entity_id", batch.sourceEntityId)
+        }
+        return rootObj.toString()
     }
 }
 
 /**
- * Runtime coordinator for Android system Share Target (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`).
- *
- * Security & lifecycle invariants:
- * - Synchronously opens `ParcelFileDescriptor` handles while the temporary
- *   `FLAG_GRANT_READ_URI_PERMISSION` grant is guaranteed active, then copies streams off
- *   the UI thread into private `cacheDir/shared_inbox/<batchId>/`.
- * - Enforces generation ordering (`shareGeneration`) so a slower background file copy can never
- *   overwrite a newer incoming text or file share.
- * - Rejects `file://` URIs and any `content://` URI owned by CatLink's own package/providers.
- * - Enforces strict streaming byte caps (64 MiB/file, 160 MiB/batch, max 10 files).
- * - Serves staged files strictly to CatLink's own WebView via same-origin `WebViewAssetLoader`
- *   under `/shared-inbox/<batchId>/<fileId>` (zero loopback TCP exposure; missing paths return 404).
+ * Runtime coordinator for Android system Share / Open-With intents (`ACTION_SEND`,
+ * `ACTION_SEND_MULTIPLE`, `ACTION_VIEW` with `content://`) and in-app attachment forwarding.
  */
 object IncomingShareManager {
 
@@ -288,32 +341,46 @@ object IncomingShareManager {
             return false
         }
         val action = intent.action ?: return false
-        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+        if (!IncomingShareProtocol.isSupportedShareAction(action)) {
             return false
         }
 
         val appCtx = context.applicationContext
-        val rawText = try {
-            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-        } catch (_: Throwable) {
+        val rawText = if (action == Intent.ACTION_VIEW) {
             null
+        } else {
+            try {
+                intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
         }
-        val rawSubject = try {
-            intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
-        } catch (_: Throwable) {
+        val rawSubject = if (action == Intent.ACTION_VIEW) {
             null
+        } else {
+            try {
+                intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
         }
         val (sharedText, sharedSubject) = IncomingShareProtocol.normalizeSharedText(rawText, rawSubject)
         val intentMime = intent.type?.trim().orEmpty()
 
         val rawUris = LinkedHashSet<Uri>()
         try {
-            if (action == Intent.ACTION_SEND) {
-                extractSingleStreamUri(intent)?.let { rawUris.add(it) }
-            } else {
-                extractMultipleStreamUris(intent).forEach { rawUris.add(it) }
+            when (action) {
+                Intent.ACTION_VIEW -> {
+                    intent.data?.let { rawUris.add(it) }
+                }
+                Intent.ACTION_SEND -> {
+                    extractSingleStreamUri(intent)?.let { rawUris.add(it) }
+                }
+                else -> {
+                    extractMultipleStreamUris(intent).forEach { rawUris.add(it) }
+                }
             }
-            // Fallback: some apps attach shared URIs via ClipData even when EXTRA_STREAM is omitted
+            // Fallback: some apps attach shared URIs via ClipData even when EXTRA_STREAM / data is omitted
             if (rawUris.isEmpty()) {
                 val clip = intent.clipData
                 if (clip != null) {
@@ -345,11 +412,12 @@ object IncomingShareManager {
             val resolver = appCtx.contentResolver
             val ownPkg = appCtx.packageName
             var estimatedTotalBytes = 0L
+            var ownAuthorityBlockedCount = 0
 
             for ((idx, uri) in uriList.take(IncomingShareProtocol.MAX_SHARED_FILES).withIndex()) {
                 if (!IncomingShareProtocol.isAllowedShareUriScheme(uri.scheme)) {
                     skipped.add("已拦截不安全的本地路径来源（仅支持标准系统内容分享）")
-                    CatLinkDiagLogger.log("WARN", "ShareIn", "Rejected disallowed share URI scheme=${uri.scheme}")
+                    CatLinkDiagLogger.log("WARN", "ShareIn", "Rejected disallowed share URI scheme=${uri.scheme} action=$action")
                     continue
                 }
 
@@ -365,6 +433,7 @@ object IncomingShareManager {
                     null
                 }
                 if (IncomingShareProtocol.isOwnPackageAuthority(authority, ownPkg, resolvedProviderPkg)) {
+                    ownAuthorityBlockedCount++
                     skipped.add("已拦截指向应用内部私有目录的分享来源")
                     CatLinkDiagLogger.log("WARN", "ShareIn", "Blocked self-provider share authority=$authority")
                     continue
@@ -377,10 +446,10 @@ object IncomingShareManager {
                     CatLinkDiagLogger.log("WARN", "ShareIn", "resolver.getType failed: ${t.javaClass.simpleName}: ${t.message}")
                     null
                 }
-                val resolvedMime = IncomingShareProtocol.normalizeMimeType(queriedMime, intentMime)
+                val rawResolvedMime = IncomingShareProtocol.normalizeMimeType(queriedMime, intentMime)
                 val cleanName = IncomingShareProtocol.sanitizeSharedFileName(
                     rawName = queriedName,
-                    mimeType = resolvedMime,
+                    mimeType = rawResolvedMime,
                     fallbackIndex = idx + 1,
                     systemMimeExtFallback = { mime ->
                         try {
@@ -390,6 +459,11 @@ object IncomingShareManager {
                         }
                     },
                 )
+                val resolvedMime = if (rawResolvedMime == "application/octet-stream") {
+                    AttachmentFileHelpers.resolveMimeType(cleanName, rawResolvedMime)
+                } else {
+                    rawResolvedMime
+                }
                 if (queriedSize > IncomingShareProtocol.MAX_SINGLE_FILE_BYTES) {
                     skipped.add("「$cleanName」超过 64 MiB 单文件上限，已跳过")
                     continue
@@ -423,10 +497,18 @@ object IncomingShareManager {
 
             if (openDescriptors.isEmpty() && sharedText.isEmpty() && sharedSubject.isEmpty()) {
                 CatLinkDiagLogger.log("WARN", "ShareIn", "Share intent yielded no readable files or text (skipped=${skipped.size})")
+                if (ownAuthorityBlockedCount > 0 && ownAuthorityBlockedCount == skipped.size) {
+                    CatLinkAttachmentManager.showToast(
+                        appCtx,
+                        "该文件已在猫猫连线内，请直接使用预览页或消息的「转发」按钮",
+                    )
+                    return false
+                }
                 if (skipped.isNotEmpty()) {
                     val errBatch = IncomingShareProtocol.StagedShareBatch(
                         batchId = batchId,
                         createdAtMs = System.currentTimeMillis(),
+                        mode = "share",
                         text = "",
                         subject = "",
                         files = emptyList(),
@@ -444,6 +526,7 @@ object IncomingShareManager {
                 val textBatch = IncomingShareProtocol.StagedShareBatch(
                     batchId = batchId,
                     createdAtMs = System.currentTimeMillis(),
+                    mode = "share",
                     text = sharedText,
                     subject = sharedSubject,
                     files = emptyList(),
@@ -457,6 +540,8 @@ object IncomingShareManager {
 
             val initialSkipped = skipped.toList()
             val descriptorsToStage = openDescriptors.toList()
+            // Clear any stale previous batch immediately so resuming MainActivity never flashes an older share modal
+            clearPendingBatchBeforeAsyncStage()
 
             // Stage files asynchronously off the main thread using already-opened ParcelFileDescriptors
             stagingExecutor.execute {
@@ -566,6 +651,7 @@ object IncomingShareManager {
                     val batch = IncomingShareProtocol.StagedShareBatch(
                         batchId = batchId,
                         createdAtMs = System.currentTimeMillis(),
+                        mode = "share",
                         text = sharedText,
                         subject = sharedSubject,
                         files = stagedFiles.toList(),
@@ -577,7 +663,7 @@ object IncomingShareManager {
                         CatLinkDiagLogger.log(
                             "INFO",
                             "ShareIn",
-                            "Staged share batch=$batchId gen=$generation files=${stagedFiles.size} skipped=${workerSkipped.size} textChars=${sharedText.length}"
+                            "Staged share action=$action batch=$batchId gen=$generation files=${stagedFiles.size} skipped=${workerSkipped.size} textChars=${sharedText.length}"
                         )
                     }
                 } catch (t: Throwable) {
@@ -596,6 +682,146 @@ object IncomingShareManager {
                 try { desc.pfd.close() } catch (_: Exception) {}
             }
             return false
+        }
+    }
+
+    /**
+     * Stages an in-app attachment opened inside `AttachmentViewerActivity` so the user can
+     * forward it to any CatLink conversation, board, or File Transfer Helper without leaving the app.
+     */
+    fun stageInAppForwardFromViewer(
+        context: Context,
+        rawUrl: String,
+        displayName: String,
+        mimeType: String,
+        expectedBytes: Long,
+        cachedFile: File?,
+        sourceEntityId: String? = null,
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val safeRelPath = IncomingShareProtocol.extractSafeGatewayRelativePath(rawUrl)
+        val gatewayFileId = IncomingShareProtocol.extractGatewayFileId(rawUrl)
+        val rawCleanMime = IncomingShareProtocol.normalizeMimeType(mimeType)
+        val cleanName = IncomingShareProtocol.sanitizeSharedFileName(
+            rawName = displayName,
+            mimeType = rawCleanMime,
+            fallbackIndex = 1,
+            systemMimeExtFallback = { mime ->
+                try {
+                    MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                } catch (_: Throwable) {
+                    null
+                }
+            },
+        )
+        val cleanMime = if (rawCleanMime == "application/octet-stream") {
+            AttachmentFileHelpers.resolveMimeType(cleanName, rawCleanMime)
+        } else {
+            rawCleanMime
+        }
+        val validCached = cachedFile?.takeIf { it.isFile && it.length() > 0L && it.length() <= IncomingShareProtocol.MAX_SINGLE_FILE_BYTES }
+        if (safeRelPath == null && validCached == null) {
+            return false
+        }
+
+        val cleanSourceEntityId = sourceEntityId?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedSourceScope = when (cleanSourceEntityId) {
+            "owner:transfer" -> "transfer"
+            null -> null
+            else -> "uploads"
+        }
+
+        val generation = shareGeneration.incrementAndGet()
+        val batchId = "fw_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val itemId = "f_1_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+
+        // Zero-copy fast path: expose gateway file_id + source_url for zero-reupload forwarding,
+        // and if validCached exists, also bind diskFile (with batchDir=null so consume never deletes download cache)
+        // so frontend can transparently fall back to local cached upload if gateway LRU evicted file_id.
+        if (safeRelPath != null) {
+            val sizeBytes = validCached?.length() ?: expectedBytes.coerceAtLeast(0L)
+            val batch = IncomingShareProtocol.StagedShareBatch(
+                batchId = batchId,
+                createdAtMs = System.currentTimeMillis(),
+                mode = "forward",
+                sourceEntityId = cleanSourceEntityId,
+                text = "",
+                subject = "",
+                files = listOf(
+                    IncomingShareProtocol.StagedShareFile(
+                        id = itemId,
+                        name = cleanName,
+                        mimeType = cleanMime,
+                        sizeBytes = sizeBytes,
+                        isImage = IncomingShareProtocol.isPreviewableImage(cleanMime, cleanName),
+                        diskFile = validCached,
+                        fileId = gatewayFileId,
+                        sourceUrl = safeRelPath,
+                        sourceScope = resolvedSourceScope,
+                    )
+                ),
+                skippedReasons = emptyList(),
+                batchDir = null,
+            )
+            installPendingBatchAndNotify(batch, generation)
+            CatLinkDiagLogger.log("INFO", "ShareIn", "Queued in-app viewer forward batch=$batchId fileId=${gatewayFileId ?: "-"} src=${cleanSourceEntityId ?: "-"}")
+            return true
+        }
+
+        // Local cached fallback if rawUrl had no gateway path
+        val srcFile = validCached ?: return false
+        clearPendingBatchBeforeAsyncStage()
+        stagingExecutor.execute {
+            val batchDir = File(File(appCtx.cacheDir, INBOX_DIR_NAME), batchId)
+            try {
+                if (generation != shareGeneration.get()) return@execute
+                if (!batchDir.exists()) batchDir.mkdirs()
+                val outFile = File(batchDir, "$itemId.bin")
+                srcFile.copyTo(outFile, overwrite = true)
+                if (generation != shareGeneration.get()) {
+                    deleteDirQuietly(batchDir)
+                    return@execute
+                }
+                val batch = IncomingShareProtocol.StagedShareBatch(
+                    batchId = batchId,
+                    createdAtMs = System.currentTimeMillis(),
+                    mode = "forward",
+                    sourceEntityId = cleanSourceEntityId,
+                    text = "",
+                    subject = "",
+                    files = listOf(
+                        IncomingShareProtocol.StagedShareFile(
+                            id = itemId,
+                            name = cleanName,
+                            mimeType = cleanMime,
+                            sizeBytes = outFile.length(),
+                            isImage = IncomingShareProtocol.isPreviewableImage(cleanMime, cleanName),
+                            diskFile = outFile,
+                            fileId = null,
+                            sourceUrl = null,
+                            sourceScope = resolvedSourceScope,
+                        )
+                    ),
+                    skippedReasons = emptyList(),
+                    batchDir = batchDir,
+                )
+                installPendingBatchAndNotify(batch, generation)
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "ShareIn", "stageInAppForwardFromViewer copy failed: ${t.message}")
+                deleteDirQuietly(batchDir)
+            }
+        }
+        return true
+    }
+
+    private fun clearPendingBatchBeforeAsyncStage() {
+        val prevToDelete: File?
+        synchronized(batchLock) {
+            val prev = pendingBatchRef.getAndSet(null)
+            prevToDelete = prev?.batchDir
+        }
+        if (prevToDelete != null) {
+            stagingExecutor.execute { deleteDirQuietly(prevToDelete) }
         }
     }
 
@@ -693,11 +919,12 @@ object IncomingShareManager {
             val batch = pendingBatchRef.get() ?: return@PathHandler buildNotFoundResponse()
             if (batch.batchId != batchId) return@PathHandler buildNotFoundResponse()
             val entry = batch.files.firstOrNull { it.id == fileId } ?: return@PathHandler buildNotFoundResponse()
-            if (!entry.diskFile.isFile) return@PathHandler buildNotFoundResponse()
+            val diskFile = entry.diskFile ?: return@PathHandler buildNotFoundResponse()
+            if (!diskFile.isFile) return@PathHandler buildNotFoundResponse()
             try {
                 val headers = hashMapOf(
                     "Cache-Control" to "no-store",
-                    "Content-Length" to entry.diskFile.length().toString(),
+                    "Content-Length" to diskFile.length().toString(),
                     "X-Content-Type-Options" to "nosniff",
                 )
                 WebResourceResponse(
@@ -706,7 +933,7 @@ object IncomingShareManager {
                     200,
                     "OK",
                     headers,
-                    FileInputStream(entry.diskFile),
+                    FileInputStream(diskFile),
                 )
             } catch (_: Throwable) {
                 buildNotFoundResponse()

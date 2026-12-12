@@ -785,7 +785,98 @@ test("v0.5.12 Android system share target (ShareIngressActivity trampoline, anti
     appTsx.includes("<ShareTargetModal") &&
       appTsx.includes('ev.type === "incoming_share"') &&
       appTsx.includes("fetchSingleSharedFileAsBrowserFile") &&
-      appTsx.includes("{ immediate: true }"),
+      appTsx.includes("immediate: true"),
     "App.tsx must stream share files one-by-one, skip burst merge on direct share, and consume strictly by batchId"
+  );
+});
+
+test("v0.5.13 Android Open-With content:// receiver (no web URL hijack), anti-self-loop chooser, and full in-app forwarding contract", () => {
+  const manifestXml = readRepoFile("android/app/src/main/AndroidManifest.xml");
+  const attachMgrKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/files/CatLinkAttachmentManager.kt");
+  const viewerKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/files/AttachmentViewerActivity.kt");
+  const shareMgrKt = readRepoFile("android/app/src/main/java/io/github/jurybu/catlink/files/IncomingShareManager.kt");
+  const shareModalTsx = readRepoFile("ui/src/components/ShareTargetModal.tsx");
+  const bubbleTsx = readRepoFile("ui/src/components/MessageBubble.tsx");
+  const fileSheetTsx = readRepoFile("ui/src/components/FileActionSheet.tsx");
+  const fileModalTsx = readRepoFile("ui/src/components/FileAttachmentModal.tsx");
+  const lightboxTsx = readRepoFile("ui/src/components/ImageLightboxModal.tsx");
+  const chatViewTsx = readRepoFile("ui/src/components/ChatView.tsx");
+  const appTsx = readRepoFile("ui/src/App.tsx");
+  const buildGradle = readRepoFile("android/app/build.gradle.kts");
+
+  assert.ok(!manifestXml.includes("WAKE_LOCK"), "AndroidManifest must stay strictly 0 WAKE_LOCK");
+  assert.ok(
+    manifestXml.includes('android:name=".files.OpenInCatLinkAlias"') &&
+      manifestXml.includes('android:targetActivity=".files.ShareIngressActivity"') &&
+      manifestXml.includes("android.intent.action.VIEW") &&
+      manifestXml.includes("android.intent.category.BROWSABLE") &&
+      manifestXml.includes('android:scheme="content"'),
+    "AndroidManifest must register OpenInCatLinkAlias for content:// ACTION_VIEW with BROWSABLE (QQ/WeChat Open-With)"
+  );
+  // Ensure OpenInCatLinkAlias does not hijack http/https web links
+  const aliasStart = manifestXml.indexOf(".files.OpenInCatLinkAlias");
+  const aliasEnd = manifestXml.indexOf("</activity-alias>", aliasStart);
+  const aliasBlock = aliasStart >= 0 && aliasEnd > aliasStart ? manifestXml.slice(aliasStart, aliasEnd) : "";
+  assert.ok(
+    aliasBlock.length > 0 &&
+      !aliasBlock.includes('scheme="http"') &&
+      !aliasBlock.includes('scheme="https"') &&
+      !aliasBlock.includes('scheme="file"'),
+    "OpenInCatLinkAlias must never register http/https/file schemes"
+  );
+  assert.ok(
+    attachMgrKt.includes("EXTRA_EXCLUDE_COMPONENTS") &&
+      attachMgrKt.includes("OpenInCatLinkAlias") &&
+      attachMgrKt.includes("ShareIngressActivity") &&
+      attachMgrKt.includes("info.activityInfo?.packageName != appCtx.packageName") &&
+      attachMgrKt.includes("shareInlineDataImageAsync"),
+    "CatLinkAttachmentManager must exclude CatLink self-targets in both */* fallback probe and chooser, and support inline data:image external share"
+  );
+  assert.ok(
+    viewerKt.includes("triggerInAppForward") &&
+      viewerKt.includes("stageInAppForwardFromViewer") &&
+      viewerKt.includes("activeEntityInUi") &&
+      shareMgrKt.includes("fun stageInAppForwardFromViewer") &&
+      shareMgrKt.includes("sourceEntityId"),
+    "AttachmentViewerActivity must provide in-app forwarding with sourceEntityId via IncomingShareManager"
+  );
+  assert.ok(
+    shareModalTsx.includes('payload.mode === "forward"') &&
+      shareModalTsx.includes("pickDefaultShareTargetEntityId") &&
+      shareModalTsx.includes("resolvePreviewUrl"),
+    "ShareTargetModal must support forward mode, skip source entity by default, and resolve authenticated thumbnails"
+  );
+  assert.ok(
+    bubbleTsx.includes("onForwardMessage") &&
+      bubbleTsx.includes("onForwardImage") &&
+      bubbleTsx.includes("onShareImageExternal") &&
+      fileSheetTsx.includes("onForwardInApp") &&
+      fileModalTsx.includes("onForwardInApp") &&
+      lightboxTsx.includes("onForwardImage") &&
+      lightboxTsx.includes("onShareImageExternal") &&
+      chatViewTsx.includes("onOpenInAppForward") &&
+      chatViewTsx.includes("handleShareImageExternal"),
+    "All in-app forwarding & external image sharing entry points (bubble, image menu, file sheet, file preview modal, lightbox) must be wired"
+  );
+  const platformTs = readRepoFile("ui/src/api/platform.ts");
+  const convListTsx = readRepoFile("ui/src/components/ConversationList.tsx");
+  assert.ok(
+    platformTs.includes("decodeSafeDataImageToFile") &&
+      appTsx.includes("handleOpenInAppForward") &&
+      appTsx.includes("GatewayHttpError") &&
+      appTsx.includes("UPLOADED_FILE_NOT_FOUND") &&
+      appTsx.includes("skipBurstFlush: true") &&
+      appTsx.includes('source_scope !== "transfer"'),
+    "App.tsx & platform.ts must decode data:image without violating Tauri CSP, detect GatewayHttpError UPLOADED_FILE_NOT_FOUND, isolate transfer tombstones, and skip burst flush"
+  );
+  assert.ok(
+    convListTsx.includes("getConversationListDisplayTimestamp") &&
+      convListTsx.includes("compareConversationListByRecency"),
+    "ConversationList must display and sort by real chat last_message_at_ms instead of IDE background heartbeat"
+  );
+  assert.ok(
+    buildGradle.includes("org.bouncycastle:bcutil-jdk18on:1.80") &&
+      buildGradle.includes("resolutionStrategy.eachDependency"),
+    "build.gradle.kts must pin BouncyCastle 1.80 via eachDependency to prevent Maven Central dynamic-range 429 failures"
   );
 });

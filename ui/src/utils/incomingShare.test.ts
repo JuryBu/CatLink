@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { DirectoryEntity } from "../api/types.ts";
+import type { CleanMessageView, DirectoryEntity } from "../api/types.ts";
 import {
+  buildInAppForwardPayloadFromFile,
+  buildInAppForwardPayloadFromMessage,
   buildInitialShareComposerText,
   buildShareTargetCandidates,
+  extractGatewayFileIdFromUrl,
+  extractSafeGatewayRelativePath,
   isValidIncomingShareUrl,
   normalizeIncomingSharePayload,
+  pickDefaultShareTargetEntityId,
 } from "./incomingShare.ts";
 import { TRANSFER_ENTITY_ID } from "./entityHelpers.ts";
 
@@ -172,4 +177,152 @@ test("buildShareTargetCandidates pins transfer helper first, excludes inbox, and
   });
   assert.equal(aliasHit.length, 1);
   assert.equal(aliasHit[0].entity_id, "conv:mac-studio:claude-code:newer_conv");
+});
+
+test("v0.5.13 gateway path extraction, forward payload normalization, and file_id parsing block traversal and strip tokens", () => {
+  assert.equal(
+    extractSafeGatewayRelativePath("http://127.0.0.1:19800/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7?token=secret123"),
+    "/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7"
+  );
+  assert.equal(
+    extractGatewayFileIdFromUrl("https://198.51.100.42:19843/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7?token=secret&variant=thumb"),
+    "f_mxk8jgln_accbc65a9b94d1a7"
+  );
+  assert.equal(
+    extractSafeGatewayRelativePath("http://127.0.0.1:19800/api/v1/bundles/b_123/entries/sandbox.md?token=secret"),
+    "/api/v1/bundles/b_123/entries/sandbox.md"
+  );
+  assert.equal(extractSafeGatewayRelativePath("/api/v1/files/../../etc/passwd"), null);
+  assert.equal(extractSafeGatewayRelativePath("file:///data/data/io.github.jurybu.catlink/a.txt"), null);
+
+  assert.equal(isValidIncomingShareUrl("/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7"), true);
+  assert.equal(isValidIncomingShareUrl("/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7?token=leak"), false);
+  assert.equal(isValidIncomingShareUrl("javascript:alert(1)"), false);
+
+  const normalizedForward = normalizeIncomingSharePayload({
+    batch_id: "fw_native_1",
+    mode: "forward",
+    text: "",
+    subject: "",
+    files: [
+      {
+        id: "f_1",
+        name: "sandbox.md",
+        mime_type: "text/markdown",
+        size_bytes: 12048,
+        is_image: false,
+        url: "/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7",
+        file_id: "f_mxk8jgln_accbc65a9b94d1a7",
+        source_url: "/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7",
+      },
+    ],
+    skipped_reasons: [],
+  });
+  assert.ok(normalizedForward);
+  assert.equal(normalizedForward.mode, "forward");
+  assert.equal(normalizedForward.files.length, 1);
+  assert.equal(normalizedForward.files[0].file_id, "f_mxk8jgln_accbc65a9b94d1a7");
+  assert.equal(normalizedForward.files[0].source_url, "/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7");
+});
+
+test("v0.5.13 buildInAppForwardPayloadFromFile and FromMessage preserve file_id, bundle entries, and default target skips source entity", () => {
+  const filePayload = buildInAppForwardPayloadFromFile({
+    name: "sandbox.md",
+    bytes: 4096,
+    url: "http://127.0.0.1:19800/api/v1/files/f_sandbox_123456?token=tok",
+    sourceEntityId: "conv:development:antigravity:a",
+  });
+  assert.ok(filePayload);
+  assert.equal(filePayload.mode, "forward");
+  assert.equal(filePayload.source_entity_id, "conv:development:antigravity:a");
+  assert.equal(filePayload.files[0].file_id, "f_sandbox_123456");
+  assert.equal(filePayload.files[0].source_url, "/api/v1/files/f_sandbox_123456");
+  assert.equal(filePayload.files[0].mime_type, "text/markdown");
+  assert.equal(filePayload.files[0].source_scope, "uploads");
+
+  const msg: CleanMessageView = {
+    msg_id: "m_fwd_1",
+    target_entity: TRANSFER_ENTITY_ID,
+    from_peer: "P_owner",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: 1797040000000,
+    op: "msg",
+    recipients: [],
+    body: "这是一条带附件与bundle的测试消息",
+    meta: {
+      attachments: [
+        {
+          file_id: "f_doc_123456",
+          name: "report.md",
+          bytes: 2048,
+          mime_type: "text/markdown",
+        },
+      ],
+    },
+    bundle_ref: {
+      bundle_id: "bnd_999",
+      total_bytes: 512,
+      entries: [{ name: "notes.txt", raw_bytes: 512, mime: "text/plain" }],
+    },
+    sender_display: { title: "主人", host: "owner", machine_id: "development" },
+    states: [],
+  };
+
+  const msgPayload = buildInAppForwardPayloadFromMessage({
+    message: msg,
+    sourceEntityId: TRANSFER_ENTITY_ID,
+  });
+  assert.ok(msgPayload);
+  assert.equal(msgPayload.mode, "forward");
+  assert.equal(msgPayload.text, "这是一条带附件与bundle的测试消息");
+  assert.equal(msgPayload.files.length, 2);
+  assert.equal(msgPayload.files[0].file_id, "f_doc_123456");
+  assert.equal(msgPayload.files[0].source_scope, "transfer");
+  assert.equal(msgPayload.files[1].source_url, "/api/v1/bundles/bnd_999/entries/notes.txt");
+
+  const candidates = buildShareTargetCandidates({
+    entities: [
+      {
+        entity_id: TRANSFER_ENTITY_ID,
+        kind: "transfer",
+        title: "文件传输助手",
+        unread_count: 0,
+      },
+      {
+        entity_id: "conv:development:antigravity:a",
+        kind: "conversation",
+        machine_id: "development",
+        host: "antigravity",
+        title: "目标对话A",
+        last_activity_ms: 2000,
+        unread_count: 0,
+      },
+    ],
+    customAliases: {},
+    resolvedTitles: {},
+    pinnedEntities: [],
+    query: "",
+  });
+
+  // Forwarding from transfer helper skips transfer and defaults to conversation A
+  assert.equal(
+    pickDefaultShareTargetEntityId({
+      candidates,
+      mode: "forward",
+      defaultTargetEntityId: TRANSFER_ENTITY_ID,
+      sourceEntityId: TRANSFER_ENTITY_ID,
+    }),
+    "conv:development:antigravity:a"
+  );
+  // Forwarding from conversation A defaults to transfer helper (first non-source candidate)
+  assert.equal(
+    pickDefaultShareTargetEntityId({
+      candidates,
+      mode: "forward",
+      defaultTargetEntityId: "conv:development:antigravity:a",
+      sourceEntityId: "conv:development:antigravity:a",
+    }),
+    TRANSFER_ENTITY_ID
+  );
 });

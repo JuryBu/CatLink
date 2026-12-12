@@ -9,6 +9,7 @@ import {
   ExternalLink,
   FileCode2,
   FileText,
+  Forward,
   Loader2,
   MoreHorizontal,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { createPortal } from "react-dom";
 import { createHtmlPreviewSource, revokeDesktopHtmlPreview } from "../api/desktopPreview";
 import { copyTextToClipboard, detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 import {
@@ -32,6 +34,7 @@ export interface FileAttachmentModalProps {
   hasOverlayAbove?: boolean;
   busyAction?: string | null;
   onClose: () => void;
+  onForwardInApp?: (file: FileAttachmentDescriptor) => void;
   onOpenExternal: (file: FileAttachmentDescriptor) => void;
   onSaveToDevice: (file: FileAttachmentDescriptor) => void;
   onOpenMenu: (file: FileAttachmentDescriptor) => void;
@@ -174,6 +177,7 @@ export function FileAttachmentModal({
   hasOverlayAbove = false,
   busyAction = null,
   onClose,
+  onForwardInApp,
   onOpenExternal,
   onSaveToDevice,
   onOpenMenu,
@@ -474,7 +478,7 @@ export function FileAttachmentModal({
           ? "压缩包文件建议保存到下载目录后使用系统解压工具查看内部内容。"
           : "该格式暂不支持应用内直接预览，可使用系统默认应用打开或保存到本地。";
 
-  return (
+  const modalNode = (
     <div
       className="fixed inset-0 z-[65] flex flex-col overflow-hidden"
       style={{
@@ -540,8 +544,26 @@ export function FileAttachmentModal({
           </div>
         </div>
 
-        {/* Right: External open, Save, More */}
+        {/* Right: In-app forward, External open, Save, More */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {onForwardInApp && (
+            <button
+              type="button"
+              disabled={Boolean(busyAction)}
+              onClick={() => onForwardInApp(file)}
+              title="转发给猫猫连线其他对话或文件传输助手"
+              aria-label="转发到其他对话"
+              className="spring-btn h-8 px-2.5 sm:px-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              style={{
+                background: "rgba(18, 184, 134, 0.16)",
+                border: "1px solid rgba(18, 184, 134, 0.34)",
+                color: "var(--ok)",
+              }}
+            >
+              <Forward className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">转发</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={Boolean(busyAction)}
@@ -682,6 +704,22 @@ export function FileAttachmentModal({
                 </p>
               </div>
               <div className="flex flex-col gap-2 pt-1">
+                {onForwardInApp && (
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => onForwardInApp(file)}
+                    className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    style={{
+                      background: "rgba(18, 184, 134, 0.16)",
+                      border: "1px solid rgba(18, 184, 134, 0.34)",
+                      color: "var(--ok)",
+                    }}
+                  >
+                    <Forward className="w-4 h-4 shrink-0" />
+                    <span>转发到猫猫连线其他对话</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={Boolean(busyAction)}
@@ -784,6 +822,22 @@ export function FileAttachmentModal({
                 </p>
               </div>
               <div className="flex flex-col gap-2 pt-1">
+                {onForwardInApp && (
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => onForwardInApp(file)}
+                    className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    style={{
+                      background: "rgba(18, 184, 134, 0.16)",
+                      border: "1px solid rgba(18, 184, 134, 0.34)",
+                      color: "var(--ok)",
+                    }}
+                  >
+                    <Forward className="w-4 h-4 shrink-0" />
+                    <span>转发到猫猫连线其他对话</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={Boolean(busyAction)}
@@ -957,6 +1011,22 @@ export function FileAttachmentModal({
               </div>
 
               <div className="flex flex-col gap-2.5 pt-1">
+                {onForwardInApp && (
+                  <button
+                    type="button"
+                    onClick={() => onForwardInApp(file)}
+                    className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                    style={{
+                      background: "rgba(18, 184, 134, 0.16)",
+                      border: "1px solid rgba(18, 184, 134, 0.34)",
+                      color: "var(--ok)",
+                    }}
+                  >
+                    <Forward className="w-4 h-4 shrink-0" />
+                    <span>转发到猫猫连线其他对话</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => onOpenExternal(file)}
@@ -1016,7 +1086,22 @@ export function FileAttachmentModal({
                   {preview.message}
                 </div>
               </div>
-              <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1 flex-wrap">
+                {onForwardInApp && (
+                  <button
+                    type="button"
+                    onClick={() => onForwardInApp(file)}
+                    className="spring-btn w-full sm:w-auto px-4 py-2 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{
+                      background: "rgba(18, 184, 134, 0.16)",
+                      border: "1px solid rgba(18, 184, 134, 0.34)",
+                      color: "var(--ok)",
+                    }}
+                  >
+                    <Forward className="w-3.5 h-3.5" />
+                    <span>转发给其他对话</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setReloadNonce((n) => n + 1)}
@@ -1046,4 +1131,5 @@ export function FileAttachmentModal({
       </div>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
 }

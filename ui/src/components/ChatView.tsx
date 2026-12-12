@@ -76,6 +76,11 @@ import {
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
 import {
+  buildInAppForwardPayloadFromFile,
+  buildInAppForwardPayloadFromMessage,
+  type IncomingSharePayload,
+} from "../utils/incomingShare";
+import {
   MAX_CUSTOM_STICKERS,
   compressStickerFileToDataUrl,
   sanitizeRasterImageDataUrl,
@@ -195,6 +200,7 @@ export interface ChatViewProps {
   onFetchBoardMembers?: (machineId: string, boardId: string) => Promise<BoardMemberInfo[]>;
   onFetchConversationMessages?: (entityId: string) => Promise<CleanMessageView[]>;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
+  onOpenInAppForward?: (payload: IncomingSharePayload) => void;
   onUpdateEntityAvatar: (entityId: string, dataUrl: string | null) => void;
   onChangeNotifyMode: (entityId: string, mode: NotifyMode) => void;
   onAddCustomSticker: (sticker: CustomSticker) => void;
@@ -559,6 +565,7 @@ export function ChatView({
   onFetchBoardMembers,
   onFetchConversationMessages,
   onJumpToEntity,
+  onOpenInAppForward,
   onUpdateEntityAvatar,
   onChangeNotifyMode,
   onAddCustomSticker,
@@ -1854,10 +1861,11 @@ export function ChatView({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setEntityErrorTip(
-          targetEntityId,
-          err instanceof Error ? err.message : "发送失败，请检查链路状态"
-        );
+        const rawErr = err instanceof Error ? err.message : "发送失败，请检查链路状态";
+        const friendlyErr = /UPLOADED_FILE_NOT_FOUND|Unknown(?: or evicted)? file_id/i.test(rawErr)
+          ? "部分待发附件已从缓存清理，请先移除该附件再重新选择或转发"
+          : rawErr;
+        setEntityErrorTip(targetEntityId, friendlyErr);
       }
     } finally {
       submittingEntitiesRef.current.delete(targetEntityId);
@@ -2355,6 +2363,100 @@ export function ChatView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeEntityId, handleAddQuoteExcerpt, hasBlockingOverlay, isActiveChatVisible]);
+
+  const handleForwardMessageInApp = useCallback(
+    (target: CleanMessageView) => {
+      if (!onOpenInAppForward) return;
+      const payload = buildInAppForwardPayloadFromMessage({
+        message: target,
+        sourceEntityId: activeEntityIdRef.current || undefined,
+      });
+      if (!payload) {
+        showFileToast("该消息暂无可转发的文字或附件", "info");
+        return;
+      }
+      onOpenInAppForward(payload);
+    },
+    [onOpenInAppForward, showFileToast]
+  );
+
+  const handleForwardFileInApp = useCallback(
+    (file: FileAttachmentDescriptor) => {
+      if (!onOpenInAppForward) return;
+      const payload = buildInAppForwardPayloadFromFile({
+        name: file.name,
+        mime: file.mime,
+        bytes: file.bytes,
+        fileId: file.fileId,
+        url: file.url,
+        rawUrl: file.rawUrl,
+        sourceEntityId: activeEntityIdRef.current || undefined,
+      });
+      if (!payload) {
+        showFileToast("当前文件暂不支持直接转发，请先下载后分享", "info");
+        return;
+      }
+      setActiveFileMenu(null);
+      setPreviewFile(null);
+      onOpenInAppForward(payload);
+    },
+    [onOpenInAppForward, showFileToast]
+  );
+
+  const handleForwardImageInApp = useCallback(
+    (src: { url: string; rawUrl?: string; name?: string }) => {
+      if (!onOpenInAppForward) return;
+      const payload = buildInAppForwardPayloadFromFile({
+        name: src.name || "image.png",
+        url: src.url,
+        rawUrl: src.rawUrl,
+        isImage: true,
+        sourceEntityId: activeEntityIdRef.current || undefined,
+      });
+      if (!payload) {
+        showFileToast("当前图片暂不支持直接转发", "info");
+        return;
+      }
+      setLightboxState(null);
+      onOpenInAppForward(payload);
+    },
+    [onOpenInAppForward, showFileToast]
+  );
+
+  const handleShareImageExternal = useCallback(
+    async (src: { url: string; rawUrl?: string; name?: string }) => {
+      const targetUrl = (src.rawUrl || src.url || "").trim();
+      if (!targetUrl) {
+        showFileToast("未找到可分享的图片地址", "error");
+        return;
+      }
+      const baseName = (src.name || "image").trim() || "image";
+      let inferredExt = "png";
+      let inferredMime: string | undefined;
+      const mimeMatch = /^data:(image\/([a-z0-9+.-]+));/i.exec(targetUrl);
+      if (mimeMatch) {
+        inferredMime = mimeMatch[1].toLowerCase();
+        const sub = mimeMatch[2].toLowerCase();
+        inferredExt = sub === "jpeg" ? "jpg" : sub;
+      }
+      const fileName = /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(baseName)
+        ? baseName
+        : `${baseName}.${inferredExt}`;
+      const res = await shareAttachmentToApps({
+        url: targetUrl,
+        fileName,
+        mimeHint: inferredMime,
+      });
+      if (res.ok) {
+        if (res.message) {
+          showFileToast(res.message, detectPlatform() === "android" ? "info" : "success");
+        }
+      } else {
+        showFileToast(res.error || "分享图片失败", "error");
+      }
+    },
+    [showFileToast]
+  );
 
   const handleSaveImageToDevice = useCallback(
     async (source: { url: string; rawUrl?: string; name?: string }) => {
@@ -3243,6 +3345,7 @@ export function ChatView({
                 onReply={(target) => {
                   if (activeEntityId) setReplyTargetForEntity(activeEntityId, target);
                 }}
+                onForwardMessage={onOpenInAppForward ? handleForwardMessageInApp : undefined}
                 onToggleExpandTrack={(id) =>
                   setExpandedTrackMsgId((prev) => (prev === id ? null : id))
                 }
@@ -3250,6 +3353,8 @@ export function ChatView({
                 onOpenLightbox={(imgs, idx) =>
                   setLightboxState({ images: imgs, initialIndex: idx })
                 }
+                onForwardImage={onOpenInAppForward ? handleForwardImageInApp : undefined}
+                onShareImageExternal={(src) => void handleShareImageExternal(src)}
                 onSaveImageAsSticker={(src) =>
                   setStickerSaveModalState({
                     mode: "add",
@@ -4437,6 +4542,7 @@ export function ChatView({
           hasOverlayAbove={Boolean(activeFileMenu)}
           busyAction={fileActionBusy}
           onClose={handleClosePreviewFile}
+          onForwardInApp={onOpenInAppForward ? handleForwardFileInApp : undefined}
           onOpenExternal={(file) => void handleOpenFileExternal(file)}
           onSaveToDevice={(file) => void handleSaveFileToDevice(file)}
           onOpenMenu={handleOpenFileMenuFromPreview}
@@ -4453,6 +4559,7 @@ export function ChatView({
           busyAction={fileActionBusy}
           onClose={handleCloseFileMenu}
           onOpenInApp={(file) => void handleOpenFileInApp(file)}
+          onForwardInApp={onOpenInAppForward ? handleForwardFileInApp : undefined}
           onOpenExternal={(file) => void handleOpenFileExternal(file)}
           onSaveToDevice={(file) => void handleSaveFileToDevice(file)}
           onShareOrReveal={(file) => void handleShareOrRevealFile(file)}
@@ -4480,6 +4587,8 @@ export function ChatView({
           initialIndex={lightboxState.initialIndex}
           hasOverlayAbove={Boolean(stickerSaveModalState)}
           loadOriginalImageUrl={loadOriginalImageUrl}
+          onForwardImage={onOpenInAppForward ? handleForwardImageInApp : undefined}
+          onShareImageExternal={(item) => void handleShareImageExternal(item)}
           onSaveAsSticker={(item) =>
             setStickerSaveModalState({
               mode: "add",

@@ -2,8 +2,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Forward,
   Loader2,
   RotateCcw,
+  Share2,
   SmilePlus,
   Sparkles,
   X,
@@ -11,6 +13,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import { createPortal } from "react-dom";
 import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 
 export interface LightboxImageItem {
@@ -24,6 +27,8 @@ export interface ImageLightboxModalProps {
   initialIndex: number;
   hasOverlayAbove?: boolean;
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
+  onForwardImage?: (item: LightboxImageItem) => void;
+  onShareImageExternal?: (item: LightboxImageItem) => void;
   onSaveAsSticker?: (item: LightboxImageItem) => void;
   onClose: () => void;
 }
@@ -54,6 +59,8 @@ export function ImageLightboxModal({
   initialIndex,
   hasOverlayAbove = false,
   loadOriginalImageUrl,
+  onForwardImage,
+  onShareImageExternal,
   onSaveAsSticker,
   onClose,
 }: ImageLightboxModalProps): JSX.Element {
@@ -601,7 +608,7 @@ export function ImageLightboxModal({
     return <></>;
   }
 
-  return (
+  const lightboxNode = (
     <div
       className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-md flex flex-col select-none"
       onClick={() => {
@@ -655,17 +662,61 @@ export function ImageLightboxModal({
             onClick={resetTransform}
             title="1:1 重置"
             aria-label="1:1 重置"
-            className="spring-btn p-1.5 rounded-full hover:bg-white/15 cursor-pointer"
+            className="spring-btn hidden sm:inline-flex p-1.5 rounded-full hover:bg-white/15 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* Sticker save, download & close actions */}
+        {/* Forward, External share, Sticker save, download & close actions */}
         <div
-          className="pointer-events-auto flex items-center gap-1.5"
+          className="pointer-events-auto flex items-center gap-1 sm:gap-1.5"
           onClick={(e) => e.stopPropagation()}
         >
+          {onForwardImage && (
+            <button
+              type="button"
+              onClick={() =>
+                onForwardImage({
+                  url: displayUrl || current.url,
+                  rawUrl: current.rawUrl,
+                  name: current.name,
+                })
+              }
+              title="将当前图片转发给猫猫连线其他对话或文件传输助手"
+              aria-label="转发图片到其他对话"
+              className="spring-btn flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/22 cursor-pointer shrink-0"
+            >
+              <Forward className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">转发</span>
+            </button>
+          )}
+          {onShareImageExternal && (
+            <button
+              type="button"
+              onClick={() =>
+                onShareImageExternal({
+                  url: displayUrl || current.url,
+                  rawUrl: current.rawUrl,
+                  name: current.name,
+                })
+              }
+              title={
+                detectPlatform() === "android"
+                  ? "直接分享给 QQ / 微信等外部应用"
+                  : detectPlatform() === "tauri"
+                    ? "保存并打开文件夹（便于直接发给 QQ / 微信）"
+                    : "分享或保存图片"
+              }
+              aria-label="分享图片到其他应用"
+              className="spring-btn flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/22 cursor-pointer shrink-0"
+            >
+              <Share2 className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">
+                {detectPlatform() === "android" ? "分享外部" : "分享"}
+              </span>
+            </button>
+          )}
           {onSaveAsSticker && (
             <button
               type="button"
@@ -678,7 +729,7 @@ export function ImageLightboxModal({
               }
               title="将当前图片加入我的表情包（可自定义标记）"
               aria-label="加入表情包"
-              className="spring-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/22 cursor-pointer shrink-0"
+              className="spring-btn flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/22 cursor-pointer shrink-0"
             >
               <SmilePlus className="w-4 h-4 shrink-0" />
               <span className="hidden sm:inline">加入表情包</span>
@@ -690,7 +741,7 @@ export function ImageLightboxModal({
             onClick={() => void handleDownload()}
             title={offlineOriginalHint ? "来源设备离线，尝试拉取或保存高清缩略图" : "下载保存原图"}
             aria-label={offlineOriginalHint ? "保存缩略图" : "下载原图"}
-            className="spring-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/20 cursor-pointer disabled:opacity-50 shrink-0"
+            className="spring-btn flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/20 cursor-pointer disabled:opacity-50 shrink-0"
           >
             <Download className="w-4 h-4" />
             <span className="hidden sm:inline">{downloading ? "保存中..." : "下载"}</span>
@@ -700,7 +751,7 @@ export function ImageLightboxModal({
             onClick={onClose}
             title="关闭 (Esc)"
             aria-label="关闭灯箱"
-            className="spring-btn w-9 h-9 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white flex items-center justify-center hover:bg-white/20 cursor-pointer"
+            className="spring-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white flex items-center justify-center hover:bg-white/20 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -896,4 +947,5 @@ export function ImageLightboxModal({
       </div>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(lightboxNode, document.body) : lightboxNode;
 }

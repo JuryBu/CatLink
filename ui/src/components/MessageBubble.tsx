@@ -13,6 +13,7 @@ import {
   FileCode2,
   FileText,
   FolderSync,
+  Forward,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -21,6 +22,7 @@ import {
   Pause,
   Play,
   Reply,
+  Share2,
   SmilePlus,
   Volume2,
   X,
@@ -106,9 +108,12 @@ export interface MessageBubbleProps {
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   onClickEntityAvatar: () => void;
   onReply: (msg: CleanMessageView) => void;
+  onForwardMessage?: (msg: CleanMessageView) => void;
   onToggleExpandTrack: (msgId: string) => void;
   onCopyCode: (key: string, text: string) => void;
   onOpenLightbox: (images: LightboxImageItem[], initialIndex: number) => void;
+  onForwardImage?: (source: { url: string; rawUrl?: string; name?: string }) => void;
+  onShareImageExternal?: (source: { url: string; rawUrl?: string; name?: string }) => void;
   onSaveImageAsSticker?: (source: { url: string; rawUrl?: string; name?: string }) => void;
   onSaveImageToDevice?: (source: { url: string; rawUrl?: string; name?: string }) => void;
   onImageActionToast?: (text: string, tone?: "info" | "success" | "error") => void;
@@ -413,9 +418,12 @@ export function MessageBubble({
   loadCachedImageUrl,
   onClickEntityAvatar,
   onReply,
+  onForwardMessage,
   onToggleExpandTrack,
   onCopyCode,
   onOpenLightbox,
+  onForwardImage,
+  onShareImageExternal,
   onSaveImageAsSticker,
   onSaveImageToDevice,
   onImageActionToast,
@@ -1458,7 +1466,7 @@ export function MessageBubble({
           <div
             className={`mt-1.5 flex items-center gap-1.5 sm:gap-2 catlink-scaled-preview flex-wrap ${
               isPureSticker
-                ? `glass-chrome px-2 py-0.5 rounded-full ${isOut ? "justify-end" : "justify-start"}`
+                ? `glass-chrome px-2 py-0.5 rounded-2xl ${isOut ? "justify-end" : "justify-start"}`
                 : "justify-end opacity-85"
             }`}
           >
@@ -1479,12 +1487,24 @@ export function MessageBubble({
             <button
               type="button"
               onClick={() => onReply(message)}
-              className="opacity-65 md:opacity-0 md:group-hover:opacity-95 focus:opacity-95 flex items-center gap-0.5 cursor-pointer text-[0.92em]"
+              className="opacity-65 md:opacity-0 md:group-hover:opacity-95 focus:opacity-95 flex items-center gap-0.5 cursor-pointer text-[0.92em] whitespace-nowrap shrink-0"
               title="引用回复"
             >
-              <Reply className="w-3 h-3" />
+              <Reply className="w-3 h-3 shrink-0" />
               <span>回复</span>
             </button>
+
+            {onForwardMessage && (
+              <button
+                type="button"
+                onClick={() => onForwardMessage(message)}
+                className="opacity-65 md:opacity-0 md:group-hover:opacity-95 focus:opacity-95 flex items-center gap-0.5 cursor-pointer text-[0.92em] whitespace-nowrap shrink-0"
+                title="转发给其他对话或文件传输助手"
+              >
+                <Forward className="w-3 h-3 shrink-0" />
+                <span>转发</span>
+              </button>
+            )}
 
             <span
               className="opacity-80 text-[0.92em] whitespace-nowrap"
@@ -1655,6 +1675,32 @@ export function MessageBubble({
         <ImageActionMenu
           menu={imageMenu}
           onClose={() => setImageMenu(null)}
+          onForwardImage={
+            onForwardImage
+              ? () => {
+                  const target = imageMenu;
+                  setImageMenu(null);
+                  onForwardImage({
+                    url: target.url,
+                    rawUrl: target.rawUrl,
+                    name: target.name,
+                  });
+                }
+              : undefined
+          }
+          onShareExternal={
+            onShareImageExternal
+              ? () => {
+                  const target = imageMenu;
+                  setImageMenu(null);
+                  onShareImageExternal({
+                    url: target.url,
+                    rawUrl: target.rawUrl,
+                    name: target.name,
+                  });
+                }
+              : undefined
+          }
           onSaveAsSticker={
             onSaveImageAsSticker
               ? () => {
@@ -1700,12 +1746,16 @@ export function MessageBubble({
 function ImageActionMenu({
   menu,
   onClose,
+  onForwardImage,
+  onShareExternal,
   onSaveAsSticker,
   onSaveToDevice,
   onCopyImage,
 }: {
   menu: ImageContextMenuState;
   onClose: () => void;
+  onForwardImage?: () => void;
+  onShareExternal?: () => void;
   onSaveAsSticker?: () => void;
   onSaveToDevice: () => void;
   onCopyImage: () => Promise<void>;
@@ -1802,6 +1852,34 @@ function ImageActionMenu({
           </div>
 
           <div className="space-y-1.5">
+            {onForwardImage && (
+              <button
+                type="button"
+                onClick={onForwardImage}
+                className="spring-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-left text-[13.5px] font-semibold cursor-pointer"
+                style={{
+                  background: "rgba(18, 184, 134, 0.16)",
+                  color: "var(--ok)",
+                }}
+              >
+                <Forward className="w-4 h-4 shrink-0" />
+                <span>转发到其他对话</span>
+              </button>
+            )}
+            {onShareExternal && (
+              <button
+                type="button"
+                onClick={onShareExternal}
+                className="spring-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-left text-[13.5px] font-semibold cursor-pointer"
+                style={{
+                  background: "rgba(14, 165, 233, 0.16)",
+                  color: "var(--accent-strong)",
+                }}
+              >
+                <Share2 className="w-4 h-4 shrink-0" />
+                <span>分享到 QQ / 微信等应用</span>
+              </button>
+            )}
             {onSaveAsSticker && (
               <button
                 type="button"
@@ -1853,7 +1931,11 @@ function ImageActionMenu({
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
   const estW = 216;
-  const estH = onSaveAsSticker ? 176 : 136;
+  const estH =
+    136 +
+    (onSaveAsSticker ? 40 : 0) +
+    (onForwardImage ? 40 : 0) +
+    (onShareExternal ? 40 : 0);
   const left = clampMenuCoord(menu.x, 12, vw - estW - 12);
   const top = clampMenuCoord(menu.y, 12, vh - estH - 12);
 
@@ -1871,6 +1953,32 @@ function ImageActionMenu({
         color: "var(--text-primary)",
       }}
     >
+      {onForwardImage && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={onForwardImage}
+          className="spring-btn w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[12px] text-left text-[12.5px] font-semibold cursor-pointer hover:brightness-95"
+          style={{
+            background: "rgba(18, 184, 134, 0.16)",
+            color: "var(--ok)",
+          }}
+        >
+          <Forward className="w-4 h-4 shrink-0" />
+          <span className="truncate">转发到其他对话</span>
+        </button>
+      )}
+      {onShareExternal && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={onShareExternal}
+          className="spring-btn w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[12px] text-left text-[12.5px] font-medium hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+        >
+          <Share2 className="w-4 h-4 shrink-0 opacity-75" />
+          <span className="truncate">分享 / 打开所在位置</span>
+        </button>
+      )}
       {onSaveAsSticker && (
         <button
           type="button"

@@ -41,9 +41,11 @@ import {
   INBOX_ENTITY_ID,
   NOTIFY_MODE_META,
   TRANSFER_ENTITY_ID,
+  compareConversationListByRecency,
   formatHostName,
   formatMachineName,
   formatRelativeTimeShort,
+  getConversationListDisplayTimestamp,
   getDisplayTitle,
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
@@ -448,7 +450,7 @@ export function ConversationList({
       [...list].sort((a, b) => {
         const tierDiff = getTier(a) - getTier(b);
         if (tierDiff !== 0) return tierDiff;
-        const tDiff = (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
+        const tDiff = compareConversationListByRecency(a, b);
         if (tDiff !== 0) return tDiff;
         const aTitle = getDisplayTitle(a, personalization);
         const bTitle = getDisplayTitle(b, personalization);
@@ -1275,11 +1277,14 @@ export function ConversationList({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {item.last_activity_ms ? (
-                        <span className="text-[10.5px] opacity-60 tabular-nums">
-                          {formatRelativeTimeShort(item.last_activity_ms)}
-                        </span>
-                      ) : null}
+                      {(() => {
+                        const displayTs = getConversationListDisplayTimestamp(item);
+                        return displayTs ? (
+                          <span className="text-[10.5px] opacity-60 tabular-nums">
+                            {formatRelativeTimeShort(displayTs)}
+                          </span>
+                        ) : null;
+                      })()}
                       <button
                         type="button"
                         aria-label="更多操作"

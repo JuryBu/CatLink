@@ -2,6 +2,7 @@ package io.github.jurybu.catlink.files
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Base64
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import io.github.jurybu.catlink.CatLinkDiagLogger
@@ -479,13 +481,17 @@ object CatLinkAttachmentManager {
                     clipData = clip
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                // Explicitly probe handlers first so unsupported exact MIME gracefully falls back to */*
+                // Explicitly probe external handlers first (excluding CatLink's own OpenInCatLinkAlias)
+                // so unsupported exact MIME types (e.g. text/markdown) still gracefully fall back to */*
                 val resolvedHandlers = try {
                     appCtx.packageManager.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
                 } catch (_: Throwable) {
                     emptyList()
                 }
-                if (resolvedHandlers.isEmpty() && resolvedMime != "*/*") {
+                val externalHandlers = resolvedHandlers.filter { info ->
+                    info.activityInfo?.packageName != appCtx.packageName
+                }
+                if (externalHandlers.isEmpty() && resolvedMime != "*/*") {
                     viewIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(contentUri, "*/*")
                         clipData = clip
@@ -496,6 +502,14 @@ object CatLinkAttachmentManager {
                     // Explicitly attach clipData on chooser too for strict OEM ResolverActivity URI grants
                     clipData = clip
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    // Exclude CatLink's own share/open-with receivers to avoid recursive self-open loop
+                    putExtra(
+                        Intent.EXTRA_EXCLUDE_COMPONENTS,
+                        arrayOf(
+                            ComponentName(appCtx, ShareIngressActivity::class.java),
+                            ComponentName(appCtx.packageName, "${appCtx.packageName}.files.OpenInCatLinkAlias"),
+                        )
+                    )
                 }
                 val usableActivity = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
                 if (usableActivity != null) {
@@ -510,6 +524,59 @@ object CatLinkAttachmentManager {
         }
     }
 
+    private val INLINE_IMAGE_DATA_URI_RE =
+        Regex("^data:(image/(?:png|jpe?g|webp|gif|bmp|avif));base64,([A-Za-z0-9+/=\\s]+)$", RegexOption.IGNORE_CASE)
+    private const val MAX_INLINE_SHARE_IMAGE_BYTES = 8 * 1024 * 1024
+
+    private fun shareInlineDataImageAsync(
+        context: Context,
+        dataUrl: String,
+        fileName: String,
+    ): JSONObject {
+        val appCtx = context.applicationContext
+        val match = INLINE_IMAGE_DATA_URI_RE.matchEntire(dataUrl.trim())
+            ?: return JSONObject().put("ok", false).put("error", "不支持的图片数据格式")
+        val mime = match.groupValues[1].lowercase(java.util.Locale.ROOT)
+        val b64 = match.groupValues[2].replace(Regex("\\s+"), "")
+        if (b64.length > (MAX_INLINE_SHARE_IMAGE_BYTES * 4) / 3 + 16) {
+            return JSONObject().put("ok", false).put("error", "图片超过 8 MiB 分享上限")
+        }
+        val ext = when (mime) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/bmp" -> "bmp"
+            "image/avif" -> "avif"
+            else -> "png"
+        }
+        val sanitizedBase = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
+        val finalName = if (Regex("\\.(png|jpe?g|webp|gif|bmp|avif)$", RegexOption.IGNORE_CASE).containsMatchIn(sanitizedBase)) {
+            sanitizedBase
+        } else {
+            "$sanitizedBase.$ext"
+        }
+        downloadExecutor.execute {
+            try {
+                val rawBytes = Base64.decode(b64, Base64.DEFAULT)
+                if (rawBytes.isEmpty() || rawBytes.size > MAX_INLINE_SHARE_IMAGE_BYTES) {
+                    showToast(appCtx, "图片内容无效或超出上限，无法分享", Toast.LENGTH_LONG)
+                    return@execute
+                }
+                val bucketId = AttachmentFileHelpers.computeCacheBucketId("inline:${rawBytes.size}:${b64.take(64)}", finalName)
+                val bucketDir = File(cacheRootDir(appCtx), bucketId)
+                if (!bucketDir.exists()) bucketDir.mkdirs()
+                val outFile = File(bucketDir, finalName)
+                FileOutputStream(outFile).use { it.write(rawBytes) }
+                shareLocalFileToApps(context, outFile, mime)
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                CatLinkDiagLogger.log("WARN", "Attachment", "shareInlineDataImageAsync failed: ${t.message}")
+                showToast(appCtx, "准备分享图片失败：${t.message ?: "请稍后重试"}", Toast.LENGTH_LONG)
+            }
+        }
+        return JSONObject().put("ok", true).put("started", true)
+    }
+
     fun shareAsync(
         context: Context,
         rawUrl: String,
@@ -517,6 +584,9 @@ object CatLinkAttachmentManager {
         mimeHint: String?,
         onProgress: ((DownloadProgress) -> Unit)? = null,
     ): JSONObject {
+        if (rawUrl.trim().startsWith("data:image/", ignoreCase = true)) {
+            return shareInlineDataImageAsync(context, rawUrl, fileName)
+        }
         val appCtx = context.applicationContext
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
         val resolvedMime = AttachmentFileHelpers.resolveMimeType(safeName, mimeHint)
@@ -576,6 +646,13 @@ object CatLinkAttachmentManager {
                 val chooser = Intent.createChooser(sendIntent, "转发或分享 ${file.name}").apply {
                     clipData = clip
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    putExtra(
+                        Intent.EXTRA_EXCLUDE_COMPONENTS,
+                        arrayOf(
+                            ComponentName(appCtx, ShareIngressActivity::class.java),
+                            ComponentName(appCtx.packageName, "${appCtx.packageName}.files.OpenInCatLinkAlias"),
+                        )
+                    )
                 }
                 val usableActivity = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
                 if (usableActivity != null) {

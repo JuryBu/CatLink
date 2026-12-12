@@ -2205,11 +2205,33 @@ export function consumeAndroidPendingShare(batchId: string): boolean {
   }
 }
 
+const SAFE_INLINE_DATA_IMAGE_RE =
+  /^data:(image\/(?:png|jpe?g|webp|gif|bmp|avif));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+function decodeSafeDataImageToFile(dataUrl: string, name: string, fallbackMime: string): File {
+  const match = SAFE_INLINE_DATA_IMAGE_RE.exec(dataUrl.trim());
+  if (!match) {
+    throw new Error(`不支持的内联图片格式：${name}`);
+  }
+  const mime = match[1].toLowerCase() || fallbackMime || "image/png";
+  const b64 = match[2].replace(/\s+/g, "");
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i += 1) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return new File([bytes], name, { type: mime, lastModified: Date.now() });
+}
+
 export async function fetchSingleSharedFileAsBrowserFile(item: {
   name: string;
   mime_type: string;
   url: string;
 }): Promise<File> {
+  // Pure JS decode for inline raster data:image/ URLs (never calls fetch("data:...") so Tauri strict connect-src CSP stays intact)
+  if (item.url.trim().toLowerCase().startsWith("data:image/")) {
+    return decodeSafeDataImageToFile(item.url, item.name, item.mime_type);
+  }
   const res = await fetch(item.url, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`读取分享文件「${item.name}」失败 (HTTP ${res.status})`);

@@ -3,6 +3,8 @@ import test from "node:test";
 import { DEFAULT_PERSONALIZATION, type DirectoryEntity } from "../api/types.ts";
 import {
   TRANSFER_ENTITY_ID,
+  compareConversationListByRecency,
+  getConversationListDisplayTimestamp,
   getDisplayTitle,
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
@@ -352,5 +354,55 @@ test("isOwnerMessage never misclassifies bridge-relayed agent messages as owner"
   assert.equal(
     isOwnerMessage({ origin_kind: undefined, from_peer: "P_owner" }, "P_owner"),
     true
+  );
+});
+
+test("v0.5.13 conversation list timestamps ignore IDE background heartbeats and rank real chat messages first", () => {
+  const staleChatWithRecentIdeHeartbeat: DirectoryEntity = {
+    entity_id: "conv:development:antigravity:stale_chat",
+    title: "反重力虚拟助手制作对话",
+    kind: "conversation",
+    last_message_at_ms: 1797038086000, // 09:14
+    last_activity_ms: 1797070474000, // 18:14 IDE heartbeat
+  };
+  const recentRealChat: DirectoryEntity = {
+    entity_id: "conv:development:antigravity:recent_chat",
+    title: "猫猫连线反重力",
+    kind: "conversation",
+    last_message_at_ms: 1797070200000, // 18:10
+    last_activity_ms: 1797070200000,
+  };
+  const neverChattedActiveIde: DirectoryEntity = {
+    entity_id: "conv:development:codex:never_chatted",
+    title: "未发消息活跃对话",
+    kind: "conversation",
+    last_activity_ms: 1797070500000, // 18:15
+  };
+  const boardWithActivityOnly: DirectoryEntity = {
+    entity_id: "board:development:b-123",
+    title: "维护交流板",
+    kind: "board",
+    last_activity_ms: 1797070235000,
+  };
+
+  assert.equal(
+    getConversationListDisplayTimestamp(staleChatWithRecentIdeHeartbeat),
+    1797038086000
+  );
+  assert.equal(getConversationListDisplayTimestamp(neverChattedActiveIde), undefined);
+  assert.equal(getConversationListDisplayTimestamp(boardWithActivityOnly), 1797070235000);
+
+  const sorted = [
+    neverChattedActiveIde,
+    staleChatWithRecentIdeHeartbeat,
+    recentRealChat,
+  ].sort(compareConversationListByRecency);
+  assert.deepEqual(
+    sorted.map((e) => e.entity_id),
+    [
+      "conv:development:antigravity:recent_chat",
+      "conv:development:antigravity:stale_chat",
+      "conv:development:codex:never_chatted",
+    ]
   );
 });

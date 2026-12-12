@@ -6,6 +6,7 @@ import {
   FileImage,
   FileText,
   FolderArchive,
+  Forward,
   Hash,
   Loader2,
   MessageSquare,
@@ -18,11 +19,11 @@ import {
 } from "lucide-react";
 import type { DirectoryEntity } from "../api/types";
 import { registerCatLinkBackHandler } from "../api/platform";
-import { TRANSFER_ENTITY_ID } from "../utils/entityHelpers";
 import { formatBytes } from "../utils/themeSchedule";
 import {
   buildInitialShareComposerText,
   buildShareTargetCandidates,
+  pickDefaultShareTargetEntityId,
   type IncomingShareFileItem,
   type IncomingSharePayload,
 } from "../utils/incomingShare";
@@ -37,6 +38,7 @@ export interface ShareTargetModalProps {
   pinnedEntities: string[];
   defaultTargetEntityId?: string | null;
   connected: boolean;
+  resolvePreviewUrl?: (file: IncomingShareFileItem) => string | null;
   onClose: (batchId: string) => void;
   onSendDirect: (params: {
     batchId: string;
@@ -77,38 +79,79 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   pinnedEntities,
   defaultTargetEntityId,
   connected,
+  resolvePreviewUrl,
   onClose,
   onSendDirect,
   onFillToComposer,
 }) => {
+  const isForward = payload.mode === "forward";
+  const sourceEntityId = payload.source_entity_id || null;
+
   const [noteText, setNoteText] = useState(() => buildInitialShareComposerText(payload));
   const [keptFiles, setKeptFiles] = useState<IncomingShareFileItem[]>(() => payload.files);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedEntityId, setSelectedEntityId] = useState<string>(() => {
-    if (defaultTargetEntityId && defaultTargetEntityId !== "owner:inbox") {
-      return defaultTargetEntityId;
-    }
-    return TRANSFER_ENTITY_ID;
-  });
+  const [brokenThumbIds, setBrokenThumbIds] = useState<Record<string, boolean>>({});
+  const allCandidates = useMemo(
+    () =>
+      buildShareTargetCandidates({
+        entities,
+        customAliases,
+        resolvedTitles,
+        pinnedEntities,
+        query: "",
+      }),
+    [entities, customAliases, resolvedTitles, pinnedEntities]
+  );
+  const [selectedEntityId, setSelectedEntityId] = useState<string>(() =>
+    pickDefaultShareTargetEntityId({
+      candidates: allCandidates,
+      mode: isForward ? "forward" : "share",
+      defaultTargetEntityId,
+      sourceEntityId,
+    })
+  );
   const [busyMode, setBusyMode] = useState<"send" | "fill" | null>(null);
   const [progressLabel, setProgressLabel] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const activeBatchIdRef = useRef(payload.batch_id);
   activeBatchIdRef.current = payload.batch_id;
+  const userPickedTargetRef = useRef(false);
   const busyModeRef = useRef(busyMode);
   busyModeRef.current = busyMode;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
+    userPickedTargetRef.current = false;
     setNoteText(buildInitialShareComposerText(payload));
     setKeptFiles(payload.files);
     setSearchQuery("");
+    setBrokenThumbIds({});
     setErrorMsg(null);
     setProgressLabel("");
     setBusyMode(null);
+    setSelectedEntityId(
+      pickDefaultShareTargetEntityId({
+        candidates: allCandidates,
+        mode: payload.mode === "forward" ? "forward" : "share",
+        defaultTargetEntityId,
+        sourceEntityId: payload.source_entity_id || null,
+      })
+    );
+    // Intentionally reset selection only when a new batch payload arrives
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [payload]);
+
+  // If cold-start directory loaded asynchronously after modal opened, auto-skip sourceEntityId once other targets arrive
+  useEffect(() => {
+    if (userPickedTargetRef.current || !isForward || !sourceEntityId) return;
+    if (selectedEntityId !== sourceEntityId) return;
+    const firstOther = allCandidates.find((c) => c.entity_id !== sourceEntityId);
+    if (firstOther) {
+      setSelectedEntityId(firstOther.entity_id);
+    }
+  }, [allCandidates, isForward, selectedEntityId, sourceEntityId]);
 
   // Register Android back button / edge-swipe handler (priority 85, between UpdateModal 80 and AdbAuthModal 90)
   useEffect(() => {
@@ -188,7 +231,13 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
     setBusyMode(mode);
     setErrorMsg(null);
-    setProgressLabel(mode === "send" ? "正在准备分享内容..." : "正在载入目标输入框...");
+    setProgressLabel(
+      mode === "send"
+        ? isForward
+          ? "正在准备转发..."
+          : "正在准备分享内容..."
+        : "正在载入目标输入框..."
+    );
     try {
       const guardedProgress = (label: string) => {
         if (activeBatchIdRef.current === batchId) {
@@ -214,7 +263,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       }
     } catch (err) {
       if (activeBatchIdRef.current !== batchId) return;
-      const msg = err instanceof Error ? err.message : "分享发送失败，请重试";
+      const msg =
+        err instanceof Error
+          ? err.message
+          : isForward
+            ? "转发失败，请重试"
+            : "分享发送失败，请重试";
       setErrorMsg(msg);
       setBusyMode(null);
       setProgressLabel("");
@@ -232,7 +286,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       }}
       role="dialog"
       aria-modal="true"
-      aria-label="分享到猫猫连线"
+      aria-label={isForward ? "转发到其他对话" : "分享到猫猫连线"}
       onClick={(e) => {
         if (e.target === e.currentTarget && !busyMode) onClose(payload.batch_id);
       }}
@@ -264,18 +318,22 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             <div
               className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
               style={{
-                background: "var(--accent-soft)",
-                color: "var(--accent-strong)",
+                background: isForward ? "rgba(18, 184, 134, 0.16)" : "var(--accent-soft)",
+                color: isForward ? "var(--ok)" : "var(--accent-strong)",
               }}
             >
-              <Share2 className="w-4 h-4" />
+              {isForward ? <Forward className="w-4 h-4" /> : <Share2 className="w-4 h-4" />}
             </div>
             <div className="min-w-0">
-              <div className="text-[15px] font-semibold truncate">分享到猫猫连线</div>
+              <div className="text-[15px] font-semibold truncate">
+                {isForward ? "转发到其他对话" : "分享到猫猫连线"}
+              </div>
               <div className="text-[11px] truncate" style={{ color: "var(--text-secondary)" }}>
                 {keptFiles.length > 0
-                  ? `${keptFiles.length} 个文件 · 共 ${formatBytes(totalBytes)}`
-                  : "分享文本与链接"}
+                  ? `${keptFiles.length} 个文件${totalBytes > 0 ? ` · 共 ${formatBytes(totalBytes)}` : ""}`
+                  : isForward
+                    ? "转发消息文字"
+                    : "分享文本与链接"}
               </div>
             </div>
           </div>
@@ -288,7 +346,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
               background: "rgba(var(--surface-muted-rgb), 0.85)",
               color: "var(--text-secondary)",
             }}
-            aria-label="取消分享"
+            aria-label={isForward ? "取消转发" : "取消分享"}
           >
             <X className="w-4 h-4" />
           </button>
@@ -317,59 +375,72 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             </div>
           )}
 
-          {/* Shared files preview */}
+          {/* Shared / forwarded files preview */}
           {keptFiles.length > 0 && (
             <div className="space-y-1.5">
               <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                待分享文件（点击 × 可剔除）
+                {isForward ? "待转发文件（点击 × 可剔除）" : "待分享文件（点击 × 可剔除）"}
               </div>
               <div className="flex flex-col gap-1.5">
-                {keptFiles.map((file) => (
-                  <div
-                    key={file.id}
-                    className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 border"
-                    style={{
-                      background: "rgba(var(--surface-rgb), 0.72)",
-                      borderColor: "var(--border-subtle)",
-                    }}
-                  >
-                    {file.is_image ? (
-                      <img
-                        src={file.url}
-                        alt={file.name}
-                        decoding="async"
-                        loading="lazy"
-                        className="w-9 h-9 rounded-lg object-cover shrink-0"
-                        style={{ background: "rgba(var(--surface-muted-rgb), 0.9)" }}
-                      />
-                    ) : (
-                      <div
-                        className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
-                        style={{ background: "rgba(var(--surface-muted-rgb), 0.85)" }}
-                      >
-                        {renderFileKindIcon(file)}
-                      </div>
-                    )}
-                    <div className="flex-1 min-w-0">
-                      <div className="text-[13px] font-medium truncate">{file.name}</div>
-                      <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
-                        {formatBytes(file.size_bytes)} · {file.mime_type}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(busyMode)}
-                      onClick={() =>
-                        setKeptFiles((prev) => prev.filter((item) => item.id !== file.id))
-                      }
-                      className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 opacity-70 hover:opacity-100 disabled:opacity-35 cursor-pointer"
-                      style={{ color: "var(--text-secondary)" }}
-                      aria-label={`移除 ${file.name}`}
+                {keptFiles.map((file) => {
+                  const thumbUrl = file.is_image
+                    ? resolvePreviewUrl?.(file) ?? (file.url.startsWith("/api/") ? null : file.url)
+                    : null;
+                  const showThumbImg = Boolean(thumbUrl && !brokenThumbIds[file.id]);
+                  return (
+                    <div
+                      key={file.id}
+                      className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 border"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.72)",
+                        borderColor: "var(--border-subtle)",
+                      }}
                     >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      {showThumbImg && thumbUrl ? (
+                        <img
+                          src={thumbUrl}
+                          alt={file.name}
+                          decoding="async"
+                          loading="lazy"
+                          onError={() =>
+                            setBrokenThumbIds((prev) =>
+                              prev[file.id] ? prev : { ...prev, [file.id]: true }
+                            )
+                          }
+                          className="w-9 h-9 rounded-lg object-cover shrink-0"
+                          style={{ background: "rgba(var(--surface-muted-rgb), 0.9)" }}
+                        />
+                      ) : (
+                        <div
+                          className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
+                          style={{ background: "rgba(var(--surface-muted-rgb), 0.85)" }}
+                        >
+                          {renderFileKindIcon(file)}
+                        </div>
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[13px] font-medium truncate">{file.name}</div>
+                        <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                          {file.size_bytes > 0
+                            ? `${formatBytes(file.size_bytes)} · ${file.mime_type}`
+                            : file.mime_type}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(busyMode)}
+                        onClick={() =>
+                          setKeptFiles((prev) => prev.filter((item) => item.id !== file.id))
+                        }
+                        className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 opacity-70 hover:opacity-100 disabled:opacity-35 cursor-pointer"
+                        style={{ color: "var(--text-secondary)" }}
+                        aria-label={`移除 ${file.name}`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -383,8 +454,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
               rows={keptFiles.length > 0 ? 2 : 3}
               placeholder={
                 keptFiles.length > 0
-                  ? "附带一句说明（可选，留空也可直接发送文件）..."
-                  : "编辑要发送的分享文字或链接..."
+                  ? isForward
+                    ? "附带一句转发说明（可选，留空直接转发文件）..."
+                    : "附带一句说明（可选，留空也可直接发送文件）..."
+                  : isForward
+                    ? "编辑要转发的消息文字..."
+                    : "编辑要发送的分享文字或链接..."
               }
               className="w-full rounded-xl px-3 py-2 text-[13px] resize-none outline-none border"
               style={{
@@ -404,7 +479,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="text-[12px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                选择发送目标
+                {isForward ? "选择转发目标" : "选择发送目标"}
               </div>
               {selectedCandidate && (
                 <div
@@ -467,7 +542,10 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                       key={cand.entity_id}
                       type="button"
                       disabled={Boolean(busyMode)}
-                      onClick={() => setSelectedEntityId(cand.entity_id)}
+                      onClick={() => {
+                        userPickedTargetRef.current = true;
+                        setSelectedEntityId(cand.entity_id);
+                      }}
                       className="w-full text-left flex items-center gap-2.5 rounded-xl px-3 py-2.5 border transition-colors cursor-pointer disabled:opacity-60"
                       style={{
                         background: selected
@@ -515,6 +593,17 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                               }}
                             >
                               快捷直传
+                            </span>
+                          )}
+                          {isForward && sourceEntityId && cand.entity_id === sourceEntityId && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-full shrink-0 font-medium"
+                              style={{
+                                background: "rgba(var(--surface-muted-rgb), 0.9)",
+                                color: "var(--text-muted)",
+                              }}
+                            >
+                              当前对话
                             </span>
                           )}
                         </div>
@@ -598,12 +687,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             {busyMode === "send" ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                <span className="truncate">{progressLabel || "发送中..."}</span>
+                <span className="truncate">{progressLabel || (isForward ? "转发中..." : "发送中...")}</span>
               </>
             ) : (
               <>
-                <Send className="w-4 h-4 shrink-0" />
-                <span className="truncate">立即发送</span>
+                {isForward ? <Forward className="w-4 h-4 shrink-0" /> : <Send className="w-4 h-4 shrink-0" />}
+                <span className="truncate">{isForward ? "立即转发" : "立即发送"}</span>
               </>
             )}
           </button>

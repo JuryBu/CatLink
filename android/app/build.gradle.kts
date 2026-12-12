@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.jurybu.catlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "0.5.12"
+        versionCode = 34
+        versionName = "0.5.13"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -124,8 +124,23 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    implementation("org.bouncycastle:bcutil-jdk18on:1.80")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+}
+
+configurations.all {
+    resolutionStrategy.eachDependency {
+        if (
+            requested.group == "org.bouncycastle" &&
+            (requested.name == "bcprov-jdk18on" ||
+                requested.name == "bcutil-jdk18on" ||
+                requested.name == "bcpkix-jdk18on")
+        ) {
+            useVersion("1.80")
+            because("Pin BouncyCastle 1.80 to avoid dynamic range metadata lookups on Maven Central (429)")
+        }
+    }
 }

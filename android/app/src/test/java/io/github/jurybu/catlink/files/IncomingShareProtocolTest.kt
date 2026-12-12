@@ -136,6 +136,58 @@ class IncomingShareProtocolTest {
         assertEquals(2048L, f0.getLong("size_bytes"))
         assertFalse(f0.getBoolean("is_image"))
         assertEquals(1, parsed.getJSONArray("skipped_reasons").length())
+        assertEquals("share", parsed.getString("mode"))
         assertTrue(IncomingShareProtocol.MAX_BATCH_TOTAL_BYTES >= IncomingShareProtocol.MAX_SINGLE_FILE_BYTES)
+    }
+
+    @Test
+    fun extractSafeGatewayRelativePathAndFileIdStripTokensAndBlockTraversal() {
+        assertEquals(
+            "/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7",
+            IncomingShareProtocol.extractSafeGatewayRelativePath(
+                "http://127.0.0.1:45678/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7?token=secret123"
+            )
+        )
+        assertEquals(
+            "f_mxk8jgln_accbc65a9b94d1a7",
+            IncomingShareProtocol.extractGatewayFileId(
+                "http://127.0.0.1:45678/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7?token=secret123"
+            )
+        )
+        assertEquals(
+            "/api/v1/bundles/b_123/entries/sandbox.md",
+            IncomingShareProtocol.extractSafeGatewayRelativePath(
+                "http://127.0.0.1:45678/api/v1/bundles/b_123/entries/sandbox.md?token=abc"
+            )
+        )
+        assertNull(IncomingShareProtocol.extractSafeGatewayRelativePath("http://127.0.0.1:45678/api/v1/files/../../etc/passwd"))
+        assertNull(IncomingShareProtocol.extractSafeGatewayRelativePath("https://evil.example/other/path"))
+
+        val fwBatch = IncomingShareProtocol.StagedShareBatch(
+            batchId = "fw_test9999",
+            createdAtMs = 1797031000000L,
+            mode = "forward",
+            text = "",
+            subject = "",
+            files = listOf(
+                IncomingShareProtocol.StagedShareFile(
+                    id = "f_1_11223344",
+                    name = "sandbox.md",
+                    mimeType = "text/markdown",
+                    sizeBytes = 4400L,
+                    isImage = false,
+                    diskFile = null,
+                    fileId = "f_mxk8jgln_accbc65a9b94d1a7",
+                    sourceUrl = "/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7",
+                )
+            ),
+            skippedReasons = emptyList(),
+            batchDir = null,
+        )
+        val fwJson = JSONObject(IncomingShareProtocol.buildSharePayloadJson(fwBatch))
+        assertEquals("forward", fwJson.getString("mode"))
+        val fwFile0 = fwJson.getJSONArray("files").getJSONObject(0)
+        assertEquals("f_mxk8jgln_accbc65a9b94d1a7", fwFile0.getString("file_id"))
+        assertEquals("/api/v1/files/f_mxk8jgln_accbc65a9b94d1a7", fwFile0.getString("url"))
     }
 }
