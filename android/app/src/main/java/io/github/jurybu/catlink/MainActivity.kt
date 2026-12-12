@@ -1064,7 +1064,11 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun fetchHttpsText(urlsJson: String): String {
             val urls = AppSelfUpdater.parseHttpsUrlList(urlsJson)
-            return AppSelfUpdater.fetchHttpsText(urls).toString()
+            val plan = AppSelfUpdater.partitionCandidatesForNetwork(
+                candidateUrls = urls,
+                vpnActive = AppSelfUpdater.isProcessRoutedThroughVpn(this@MainActivity),
+            )
+            return AppSelfUpdater.fetchHttpsText(plan.primaryCandidates + plan.deferredFallbackCandidates).toString()
         }
 
         @JavascriptInterface

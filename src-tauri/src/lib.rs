@@ -1527,9 +1527,9 @@ fn probe_fastest_desktop_channels(candidates: &[String]) -> Vec<String> {
                     "--location",
                     "--silent",
                     "--connect-timeout",
-                    "3",
-                    "--max-time",
                     "4",
+                    "--max-time",
+                    "6",
                     "--proto",
                     "=https",
                     "--proto-redir",
@@ -1552,7 +1552,7 @@ fn probe_fastest_desktop_channels(candidates: &[String]) -> Vec<String> {
                         original_index: idx,
                         reachable: false,
                         bytes_read: 0,
-                        elapsed_ms: 4000,
+                        elapsed_ms: 6000,
                         throughput_bps: 0,
                     };
                 }
@@ -1621,7 +1621,7 @@ fn probe_fastest_desktop_channels(candidates: &[String]) -> Vec<String> {
                 original_index: idx,
                 reachable: false,
                 bytes_read: 0,
-                elapsed_ms: 4000,
+                elapsed_ms: 6000,
                 throughput_bps: 0,
             }),
         }

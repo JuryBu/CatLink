@@ -809,4 +809,237 @@ class AppSelfUpdaterTest {
         // Last candidate (index 7) had the highest throughput and must be probed concurrently and ranked first
         assertEquals(candidates.last(), ordered.first())
     }
+
+    @Test
+    fun partitionCandidatesForNetworkPrioritizesGithubDirectAndDefersBuiltinMirrorsWhenVpnActive() {
+        val urls = listOf(
+            "https://custom.mirror.example/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            "https://cdn.gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            "https://gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            "https://gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            "https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+        )
+
+        // Direct physical network (e.g. CatCloud protectCatLinkDirect bypass): keep all candidates in primary probe
+        val directPlan = AppSelfUpdater.partitionCandidatesForNetwork(urls, vpnActive = false)
+        assertEquals(urls, directPlan.primaryCandidates)
+        assertTrue(directPlan.deferredFallbackCandidates.isEmpty())
+
+        // VPN active: direct GitHub first, custom mirror next, built-in domestic gh-proxy mirrors deferred as fallback
+        val vpnPlan = AppSelfUpdater.partitionCandidatesForNetwork(urls, vpnActive = true)
+        assertEquals(
+            listOf(
+                "https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+                "https://custom.mirror.example/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            ),
+            vpnPlan.primaryCandidates,
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+                "https://gh-proxy.com/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+                "https://gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            ),
+            vpnPlan.deferredFallbackCandidates,
+        )
+
+        // Mirror-only list (no direct GitHub): never produce empty primaryCandidates
+        val mirrorsOnly = listOf(urls[1], urls[2])
+        val mirrorOnlyPlan = AppSelfUpdater.partitionCandidatesForNetwork(mirrorsOnly, vpnActive = true)
+        assertEquals(mirrorsOnly, mirrorOnlyPlan.primaryCandidates)
+        assertTrue(mirrorOnlyPlan.deferredFallbackCandidates.isEmpty())
+    }
+
+    @Test
+    fun resolveParallelRangeTotalBytesRecovers4WayDownloadOnTimedOutFallbackChannel() {
+        val apkSize = 8_045_578L
+        val probedDirect = AppSelfUpdater.ChannelProbeResult(
+            url = "https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            originalIndex = 5,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 1_764L,
+            elapsedMs = 2_100L,
+            throughputBytesPerSec = 31_200L,
+            supportsRange = true,
+            totalContentLength = apkSize,
+        )
+        val timedOutMirror = AppSelfUpdater.ChannelProbeResult(
+            url = "https://cdn.gh-proxy.org/https://github.com/JuryBu/CatLink/releases/download/v0.5.13/a.apk",
+            originalIndex = 0,
+            reachable = false,
+            bytesRead = 0L,
+            ttfbMs = Long.MAX_VALUE,
+            elapsedMs = 5_500L,
+            throughputBytesPerSec = 0L,
+            supportsRange = false,
+            totalContentLength = -1L,
+        )
+        val explicitNoRangeMirror = AppSelfUpdater.ChannelProbeResult(
+            url = "https://single-only.example/a.apk",
+            originalIndex = 1,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 300L,
+            elapsedMs = 500L,
+            throughputBytesPerSec = 131_072L,
+            supportsRange = false,
+            totalContentLength = -1L,
+        )
+
+        val knownTotal = AppSelfUpdater.resolveKnownTotalBytes(listOf(timedOutMirror, explicitNoRangeMirror, probedDirect))
+        assertEquals(apkSize, knownTotal)
+
+        // Timed-out fallback mirror inherits verified total size and recovers 4-way parallel Range
+        assertEquals(
+            apkSize,
+            AppSelfUpdater.resolveParallelRangeTotalBytesForChannel(timedOutMirror, knownTotal),
+        )
+        // Reachable mirror that explicitly did NOT return HTTP 206 stays single-stream
+        assertEquals(
+            -1L,
+            AppSelfUpdater.resolveParallelRangeTotalBytesForChannel(explicitNoRangeMirror, knownTotal),
+        )
+        // Own verified 206 length always wins
+        assertEquals(
+            apkSize,
+            AppSelfUpdater.resolveParallelRangeTotalBytesForChannel(probedDirect, -1L),
+        )
+        // Below min parallel size returns -1L
+        assertEquals(
+            -1L,
+            AppSelfUpdater.resolveParallelRangeTotalBytesForChannel(timedOutMirror, AppSelfUpdater.PARALLEL_RANGE_MIN_BYTES - 1L),
+        )
+    }
+
+    @Test
+    fun shouldEarlyStopChannelProbesWaitsForColdMirrorsButStopsEarlyWhenFastWinnerReady() {
+        val slowDirect = AppSelfUpdater.ChannelProbeResult(
+            url = "https://github.com/a.apk",
+            originalIndex = 5,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 1_764L,
+            elapsedMs = 2_100L,
+            throughputBytesPerSec = 30_000L,
+            supportsRange = true,
+            totalContentLength = 8_045_578L,
+        )
+        val slowMirror = AppSelfUpdater.ChannelProbeResult(
+            url = "https://cdn.gh-proxy.org/a.apk",
+            originalIndex = 0,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 2_000L,
+            elapsedMs = 2_300L,
+            throughputBytesPerSec = 28_000L,
+            supportsRange = true,
+            totalContentLength = 8_045_578L,
+        )
+        val goodMirror = AppSelfUpdater.ChannelProbeResult(
+            url = "https://gh-proxy.org/a.apk",
+            originalIndex = 2,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 500L,
+            elapsedMs = 700L,
+            throughputBytesPerSec = 93_000L,
+            supportsRange = true,
+            totalContentLength = 8_045_578L,
+        )
+        val fastWinner = AppSelfUpdater.ChannelProbeResult(
+            url = "https://gh-proxy.com/a.apk",
+            originalIndex = 1,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 120L,
+            elapsedMs = 200L,
+            throughputBytesPerSec = 327_680L,
+            supportsRange = true,
+            totalContentLength = 8_045_578L,
+        )
+
+        // Before min elapsed (2.2s): never early stop while probes are still running
+        assertFalse(
+            AppSelfUpdater.shouldEarlyStopChannelProbes(
+                completedResults = listOf(fastWinner, goodMirror),
+                totalCandidates = 6,
+                elapsedMs = 1_500L,
+            ),
+        )
+        // Cold cache scenario: only 1 slow channel (30 KB/s) or 2 slow channels (< 64 KB/s) -> keep waiting
+        assertFalse(
+            AppSelfUpdater.shouldEarlyStopChannelProbes(
+                completedResults = listOf(slowDirect),
+                totalCandidates = 6,
+                elapsedMs = 2_500L,
+            ),
+        )
+        assertFalse(
+            AppSelfUpdater.shouldEarlyStopChannelProbes(
+                completedResults = listOf(slowDirect, slowMirror),
+                totalCandidates = 6,
+                elapsedMs = 2_500L,
+            ),
+        )
+        // Fast 206 winner (>= 256 KB/s) after 2.2s -> early stop immediately
+        assertTrue(
+            AppSelfUpdater.shouldEarlyStopChannelProbes(
+                completedResults = listOf(fastWinner),
+                totalCandidates = 6,
+                elapsedMs = 2_300L,
+            ),
+        )
+        // 2 reachable with at least one good 206 channel (>= 64 KB/s) after 2.2s -> early stop
+        assertTrue(
+            AppSelfUpdater.shouldEarlyStopChannelProbes(
+                completedResults = listOf(slowDirect, goodMirror),
+                totalCandidates = 6,
+                elapsedMs = 2_300L,
+            ),
+        )
+        // 3 reachable even if modest speed -> early stop
+        assertTrue(
+            AppSelfUpdater.shouldEarlyStopChannelProbes(
+                completedResults = listOf(slowDirect, slowMirror, slowMirror.copy(url = "https://hk.gh-proxy.com/a.apk", originalIndex = 4)),
+                totalCandidates = 6,
+                elapsedMs = 2_300L,
+            ),
+        )
+    }
+
+    @Test
+    fun rankProbedCandidateResultsPrefers206ParallelCapableChannelOverSingleStreamWithin3xMargin() {
+        val singleStreamOnly = AppSelfUpdater.ChannelProbeResult(
+            url = "https://single.example/a.apk",
+            originalIndex = 0,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 400L,
+            elapsedMs = 600L,
+            throughputBytesPerSec = 110_000L,
+            supportsRange = false,
+            totalContentLength = -1L,
+        )
+        val rangeCapable = AppSelfUpdater.ChannelProbeResult(
+            url = "https://gh-proxy.org/a.apk",
+            originalIndex = 1,
+            reachable = true,
+            bytesRead = 65_536L,
+            ttfbMs = 600L,
+            elapsedMs = 1_100L,
+            throughputBytesPerSec = 60_000L,
+            supportsRange = true,
+            totalContentLength = 8_045_578L,
+        )
+
+        // 60 KB/s * 3 >= 110 KB/s, so 206-capable channel ranks first for 4-way acceleration
+        val ranked = AppSelfUpdater.rankProbedCandidateResults(listOf(singleStreamOnly, rangeCapable))
+        assertEquals(rangeCapable.url, ranked.first().url)
+
+        // When single-stream is dramatically (>3x) faster than 206 channel, single-stream still wins
+        val superFastSingle = singleStreamOnly.copy(throughputBytesPerSec = 500_000L)
+        val rankedFastSingle = AppSelfUpdater.rankProbedCandidateResults(listOf(superFastSingle, rangeCapable))
+        assertEquals(superFastSingle.url, rankedFastSingle.first().url)
+    }
 }

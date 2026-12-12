@@ -2,6 +2,8 @@ package io.github.jurybu.catlink
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -51,8 +53,12 @@ object AppSelfUpdater {
 
     const val PROBE_MAX_CONCURRENCY: Int = MAX_CANDIDATE_URLS
     const val PROBE_RANGE_BYTES: Int = 64 * 1024
-    const val PROBE_CHANNEL_TIMEOUT_MS: Long = 3_500L
-    const val PROBE_OVERALL_BUDGET_MS: Long = 4_200L
+    const val PROBE_CHANNEL_TIMEOUT_MS: Long = 5_500L
+    const val PROBE_OVERALL_BUDGET_MS: Long = 6_000L
+    const val PROBE_EARLY_STOP_MIN_ELAPSED_MS: Long = 2_200L
+    const val PROBE_EARLY_STOP_FAST_BYTES_PER_SEC: Long = 256L * 1024L
+    const val PROBE_EARLY_STOP_GOOD_MULTI_BYTES_PER_SEC: Long = 64L * 1024L
+    const val PROBE_EARLY_STOP_MIN_REACHABLE: Int = 2
 
     const val LOW_SPEED_THRESHOLD_BYTES_PER_SEC: Long = 180L * 1024L
     const val LOW_SPEED_WARMUP_MS: Long = 5_000L
@@ -136,9 +142,9 @@ object AppSelfUpdater {
 
     private val probeHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(2_500, TimeUnit.MILLISECONDS)
-            .readTimeout(2_500, TimeUnit.MILLISECONDS)
-            .writeTimeout(2_500, TimeUnit.MILLISECONDS)
+            .connectTimeout(3_500, TimeUnit.MILLISECONDS)
+            .readTimeout(3_500, TimeUnit.MILLISECONDS)
+            .writeTimeout(3_500, TimeUnit.MILLISECONDS)
             .callTimeout(PROBE_CHANNEL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(false)
@@ -175,6 +181,12 @@ object AppSelfUpdater {
         val throughputBytesPerSec: Long,
         val supportsRange: Boolean = false,
         val totalContentLength: Long = -1L,
+        val transferThroughputBytesPerSec: Long = 0L,
+    )
+
+    data class NetworkCandidatePlan(
+        val primaryCandidates: List<String>,
+        val deferredFallbackCandidates: List<String>,
     )
 
     data class ByteRangeChunk(
@@ -380,6 +392,123 @@ object AppSelfUpdater {
         return chunks
     }
 
+    fun isGithubDirectUrl(url: String): Boolean {
+        val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT).orEmpty()
+        return host == "github.com" || host.endsWith(".github.com") || host.endsWith(".githubusercontent.com")
+    }
+
+    fun isBuiltinGhProxyMirrorUrl(url: String): Boolean {
+        val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT).orEmpty()
+        return host == "gh-proxy.org" ||
+            host.endsWith(".gh-proxy.org") ||
+            host == "gh-proxy.com" ||
+            host.endsWith(".gh-proxy.com")
+    }
+
+    /**
+     * Checks whether this process's active default network is currently routed through a VPN tunnel.
+     * Returns false when CatCloud (or another VPN) bypasses CatLink via addDisallowedApplication.
+     */
+    fun isProcessRoutedThroughVpn(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * When CatLink itself is routed through a VPN (e.g. user disabled CatCloud direct bypass or
+     * enabled global VPN), prioritize direct GitHub (and any custom user mirror) ahead of built-in
+     * domestic gh-proxy mirrors to avoid hair-pinning overseas VPN traffic back into domestic CDNs.
+     * Built-in mirrors remain appended as deferred fallbacks in case the VPN path fails.
+     */
+    fun partitionCandidatesForNetwork(
+        candidateUrls: List<String>,
+        vpnActive: Boolean,
+    ): NetworkCandidatePlan {
+        if (!vpnActive || candidateUrls.size <= 1) {
+            return NetworkCandidatePlan(
+                primaryCandidates = candidateUrls,
+                deferredFallbackCandidates = emptyList(),
+            )
+        }
+        val directUrls = candidateUrls.filter(::isGithubDirectUrl)
+        if (directUrls.isEmpty()) {
+            return NetworkCandidatePlan(
+                primaryCandidates = candidateUrls,
+                deferredFallbackCandidates = emptyList(),
+            )
+        }
+        val customMirrors = candidateUrls.filter { !isGithubDirectUrl(it) && !isBuiltinGhProxyMirrorUrl(it) }
+        val builtinMirrors = candidateUrls.filter(::isBuiltinGhProxyMirrorUrl)
+        return NetworkCandidatePlan(
+            primaryCandidates = directUrls + customMirrors,
+            deferredFallbackCandidates = builtinMirrors,
+        )
+    }
+
+    fun resolveKnownTotalBytes(probes: List<ChannelProbeResult>): Long {
+        return probes.firstOrNull {
+            it.reachable && it.supportsRange && it.totalContentLength > 0L
+        }?.totalContentLength ?: -1L
+    }
+
+    /**
+     * Resolves the authoritative total byte length for attempting 4-way parallel Range download:
+     * - If this channel already proved HTTP 206 during initial probing, use its own totalContentLength.
+     * - If this channel timed out / was unprobed (so Range capability is unknown, NOT explicitly
+     *   rejected with HTTP 200), reuse a verified knownTotalBytes from another channel so fallback
+     *   channels immediately recover 4-way parallel speed (and auto-fallback to single stream on 200/416/429).
+     */
+    fun resolveParallelRangeTotalBytesForChannel(
+        probe: ChannelProbeResult,
+        knownTotalBytes: Long,
+        minBytes: Long = PARALLEL_RANGE_MIN_BYTES,
+        maxBytes: Long = MAX_APK_BYTES,
+    ): Long {
+        val ownTotal = if (probe.supportsRange) probe.totalContentLength else -1L
+        if (ownTotal in minBytes..maxBytes) {
+            return ownTotal
+        }
+        if (!probe.reachable && knownTotalBytes in minBytes..maxBytes) {
+            return knownTotalBytes
+        }
+        return -1L
+    }
+
+    fun shouldEarlyStopChannelProbes(
+        completedResults: Collection<ChannelProbeResult>,
+        totalCandidates: Int,
+        elapsedMs: Long,
+        earlyStopMinElapsedMs: Long = PROBE_EARLY_STOP_MIN_ELAPSED_MS,
+        overallBudgetMs: Long = PROBE_OVERALL_BUDGET_MS,
+    ): Boolean {
+        if (totalCandidates <= 1 || completedResults.size >= totalCandidates) return true
+        if (overallBudgetMs <= earlyStopMinElapsedMs || elapsedMs < earlyStopMinElapsedMs) return false
+        val reachable = completedResults.filter { it.reachable && it.bytesRead > 0L }
+        if (reachable.isEmpty()) return false
+        val hasFastRangeWinner = reachable.any {
+            it.supportsRange && it.throughputBytesPerSec >= PROBE_EARLY_STOP_FAST_BYTES_PER_SEC
+        }
+        if (hasFastRangeWinner) return true
+        val hasGoodMultiReachable = reachable.size >= PROBE_EARLY_STOP_MIN_REACHABLE &&
+            reachable.any { it.supportsRange && it.throughputBytesPerSec >= PROBE_EARLY_STOP_GOOD_MULTI_BYTES_PER_SEC }
+        return hasGoodMultiReachable || reachable.size >= PROBE_EARLY_STOP_MIN_REACHABLE + 1
+    }
+
+    private fun computeChannelRankScore(result: ChannelProbeResult): Long {
+        val base = result.throughputBytesPerSec.coerceAtLeast(0L)
+        if (!result.supportsRange) return base
+        // A 206-capable channel unlocks 4-way parallel Range downloads (~3x real throughput);
+        // scoring as a monotonic scalar guarantees strict weak ordering in TimSort.
+        return if (base > Long.MAX_VALUE / 3L) Long.MAX_VALUE else base * 3L
+    }
+
     fun rankProbedCandidateResults(results: List<ChannelProbeResult>): List<ChannelProbeResult> {
         if (results.size <= 1) return results
         return results.sortedWith(
@@ -392,6 +521,10 @@ object AppSelfUpdater {
                 if (!aOk && !bOk) {
                     return@Comparator a.originalIndex.compareTo(b.originalIndex)
                 }
+                val scoreCmp = computeChannelRankScore(b).compareTo(computeChannelRankScore(a))
+                if (scoreCmp != 0) return@Comparator scoreCmp
+                val rangeCmp = b.supportsRange.compareTo(a.supportsRange)
+                if (rangeCmp != 0) return@Comparator rangeCmp
                 val speedCmp = b.throughputBytesPerSec.compareTo(a.throughputBytesPerSec)
                 if (speedCmp != 0) return@Comparator speedCmp
                 val ttfbCmp = a.ttfbMs.compareTo(b.ttfbMs)
@@ -491,8 +624,27 @@ object AppSelfUpdater {
             futures.add(future)
         }
 
+        val safeBudgetMs = overallBudgetMs.coerceAtLeast(200L)
+        val waitStartNs = System.nanoTime()
         try {
-            latch.await(overallBudgetMs.coerceAtLeast(200L), TimeUnit.MILLISECONDS)
+            while (true) {
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStartNs).coerceAtLeast(0L)
+                val remainingMs = safeBudgetMs - elapsedMs
+                if (remainingMs <= 0L) break
+                if (shouldEarlyStopChannelProbes(
+                        completedResults = results.values,
+                        totalCandidates = candidateUrls.size,
+                        elapsedMs = elapsedMs,
+                        overallBudgetMs = safeBudgetMs,
+                    )
+                ) {
+                    break
+                }
+                val sliceMs = minOf(remainingMs, 150L)
+                if (latch.await(sliceMs, TimeUnit.MILLISECONDS)) {
+                    break
+                }
+            }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
@@ -672,16 +824,19 @@ object AppSelfUpdater {
                     )
                 }
 
+                val resolvedTtfbMs = if (ttfbMs > 0L) ttfbMs else elapsedMs
+                val transferMs = (elapsedMs - resolvedTtfbMs).coerceAtLeast(1L)
                 verifiedResult = ChannelProbeResult(
                     url = url,
                     originalIndex = originalIndex,
                     reachable = true,
                     bytesRead = totalRead,
-                    ttfbMs = if (ttfbMs > 0L) ttfbMs else elapsedMs,
+                    ttfbMs = resolvedTtfbMs,
                     elapsedMs = elapsedMs,
                     throughputBytesPerSec = computeProbeThroughputBytesPerSec(totalRead, elapsedMs),
                     supportsRange = rangeSupported,
                     totalContentLength = contentRangeTotal,
+                    transferThroughputBytesPerSec = computeProbeThroughputBytesPerSec(totalRead, transferMs),
                 )
             }
             return verifiedResult ?: ChannelProbeResult(
@@ -1547,6 +1702,12 @@ object AppSelfUpdater {
                                 expectedTotal = totalBytes,
                             )
                         ) {
+                            val reportedTotal = parseContentRangeTotalBytes(contentRangeHeader)
+                            if (reportedTotal in minBytes..maxBytes && reportedTotal != totalBytes) {
+                                throw RangeParallelUnavailableException(
+                                    "通道返回分片总大小与预估不一致（预期 $totalBytes，实际 $reportedTotal），回退单流下载",
+                                )
+                            }
                             throw IOException(
                                 "分片 Content-Range 校验不匹配（预期 bytes ${chunk.start}-${chunk.endInclusive}/$totalBytes，实际 ${contentRangeHeader ?: "缺失"}）",
                             )
@@ -1768,7 +1929,17 @@ object AppSelfUpdater {
             }
             cleanupTempUpdateFiles(updatesDir)
 
-            val orderedProbes = if (downloadUrls.size >= 2) {
+            val vpnActive = isProcessRoutedThroughVpn(appContext)
+            val networkPlan = partitionCandidatesForNetwork(downloadUrls, vpnActive)
+            if (vpnActive && networkPlan.deferredFallbackCandidates.isNotEmpty()) {
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "AppSelfUpdater",
+                    "VPN route detected for CatLink process: prioritizing ${networkPlan.primaryCandidates.size} direct/custom channel(s) and deferring ${networkPlan.deferredFallbackCandidates.size} domestic mirror(s)",
+                )
+            }
+
+            val probedPrimary = if (networkPlan.primaryCandidates.size >= 2) {
                 emitSafeProgress(
                     onProgress,
                     buildProgressJson(
@@ -1780,15 +1951,15 @@ object AppSelfUpdater {
                         message = "正在并发测速优选最快加速通道...",
                         channelLabel = "通道并发测速中",
                         channelIndex = 1,
-                        channelTotal = downloadUrls.size,
+                        channelTotal = networkPlan.primaryCandidates.size + networkPlan.deferredFallbackCandidates.size,
                     ),
                 )
                 probeFastestCandidateResults(
-                    candidateUrls = downloadUrls,
+                    candidateUrls = networkPlan.primaryCandidates,
                     headerValidator = ::isValidApkHeader,
                 )
             } else {
-                downloadUrls.mapIndexed { idx, u ->
+                networkPlan.primaryCandidates.mapIndexed { idx, u ->
                     ChannelProbeResult(
                         url = u,
                         originalIndex = idx,
@@ -1801,27 +1972,88 @@ object AppSelfUpdater {
                 }
             }
 
+            val deferredProbes = networkPlan.deferredFallbackCandidates.mapIndexed { idx, u ->
+                ChannelProbeResult(
+                    url = u,
+                    originalIndex = probedPrimary.size + idx,
+                    reachable = false,
+                    bytesRead = 0L,
+                    ttfbMs = Long.MAX_VALUE,
+                    elapsedMs = 0L,
+                    throughputBytesPerSec = 0L,
+                )
+            }
+            val orderedProbes = probedPrimary + deferredProbes
+            var knownTotalBytes = resolveKnownTotalBytes(orderedProbes)
+
             var outcome: StreamDownloadOutcome? = null
             var lastErrorMessage = "下载更新失败，请稍后重试"
             val totalChannels = orderedProbes.size
 
             for (idx in orderedProbes.indices) {
-                val probe = orderedProbes[idx]
+                var probe = orderedProbes[idx]
                 val candidateUrl = probe.url
                 val channelLabel = describeChannelLabel(candidateUrl)
                 val hasNext = idx + 1 < totalChannels
-                val canTryParallelRange = probe.supportsRange &&
-                    probe.totalContentLength >= PARALLEL_RANGE_MIN_BYTES &&
-                    probe.totalContentLength <= MAX_APK_BYTES
 
                 try {
-                    if (canTryParallelRange) {
+                    var parallelTotalBytes = resolveParallelRangeTotalBytesForChannel(
+                        probe = probe,
+                        knownTotalBytes = knownTotalBytes,
+                        minBytes = PARALLEL_RANGE_MIN_BYTES,
+                        maxBytes = MAX_APK_BYTES,
+                    )
+                    // When no channel succeeded in the initial probe (e.g. cold cache or single URL),
+                    // run a quick single-channel 206 probe before downloading so 4-way parallel Range
+                    // can still engage instead of permanently degrading to single-stream.
+                    if (parallelTotalBytes <= 0L && !probe.reachable && knownTotalBytes <= 0L) {
+                        emitSafeProgress(
+                            onProgress,
+                            buildProgressJson(
+                                phase = "downloading",
+                                percent = 0,
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                versionTag = versionTag,
+                                message = "正在检测${channelLabel}多线程加速能力...",
+                                channelLabel = channelLabel,
+                                channelIndex = idx + 1,
+                                channelTotal = totalChannels,
+                            ),
+                        )
+                        val lazyActiveCalls = ConcurrentHashMap.newKeySet<Call>()
+                        val lazyProbe = probeSingleChannel(
+                            url = candidateUrl,
+                            originalIndex = probe.originalIndex,
+                            headerValidator = ::isValidApkHeader,
+                            activeCalls = lazyActiveCalls,
+                        )
+                        if (lazyProbe.reachable) {
+                            probe = lazyProbe
+                            if (lazyProbe.supportsRange && lazyProbe.totalContentLength > 0L) {
+                                knownTotalBytes = lazyProbe.totalContentLength
+                            }
+                            parallelTotalBytes = resolveParallelRangeTotalBytesForChannel(
+                                probe = probe,
+                                knownTotalBytes = knownTotalBytes,
+                                minBytes = PARALLEL_RANGE_MIN_BYTES,
+                                maxBytes = MAX_APK_BYTES,
+                            )
+                            CatLinkDiagLogger.log(
+                                "INFO",
+                                "AppSelfUpdater",
+                                "Lazy range probe on $channelLabel (${idx + 1}/$totalChannels): 206=${lazyProbe.supportsRange}, total=${lazyProbe.totalContentLength}",
+                            )
+                        }
+                    }
+
+                    if (parallelTotalBytes > 0L) {
                         val rangePartFile = createAttemptPartFile(updatesDir, "catlink-update")
                         try {
                             outcome = downloadVerifiedPackageParallelRange(
                                 url = candidateUrl,
                                 partFile = rangePartFile,
-                                totalBytes = probe.totalContentLength,
+                                totalBytes = parallelTotalBytes,
                                 expectedSha256 = expectedSha256,
                                 minBytes = MIN_APK_BYTES,
                                 maxBytes = MAX_APK_BYTES,
@@ -2032,7 +2264,9 @@ object AppSelfUpdater {
             }
             cleanupTempUpdateFiles(updatesDir)
 
-            val orderedUrls = if (downloadUrls.size >= 2) {
+            val vpnActive = isProcessRoutedThroughVpn(appContext)
+            val networkPlan = partitionCandidatesForNetwork(downloadUrls, vpnActive)
+            val probedPrimaryUrls = if (networkPlan.primaryCandidates.size >= 2) {
                 emitSafeProgress(
                     onProgress,
                     buildProgressJson(
@@ -2044,16 +2278,17 @@ object AppSelfUpdater {
                         message = "正在并发测速优选最快加速通道...",
                         channelLabel = "通道并发测速中",
                         channelIndex = 1,
-                        channelTotal = downloadUrls.size,
+                        channelTotal = networkPlan.primaryCandidates.size + networkPlan.deferredFallbackCandidates.size,
                     ),
                 )
                 probeFastestCandidateOrder(
-                    candidateUrls = downloadUrls,
+                    candidateUrls = networkPlan.primaryCandidates,
                     headerValidator = WebOtaManager::isValidZipHeader,
                 )
             } else {
-                downloadUrls
+                networkPlan.primaryCandidates
             }
+            val orderedUrls = probedPrimaryUrls + networkPlan.deferredFallbackCandidates
 
             var outcome: StreamDownloadOutcome? = null
             var lastErrorMessage = "下载流量更新包失败，请稍后重试"
