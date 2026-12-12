@@ -479,6 +479,10 @@ export interface UiPersonalization {
   folder_order?: string[];
   /** User-customized order of conversation entity IDs inside each folder (used in folder_fixed mode) */
   folder_item_order?: Record<string, string[]>;
+  /** Whether identically named workspace folders split per software host (default true: separate AG / Codex) */
+  folder_split_by_host?: boolean;
+  /** Optional user-assigned folder override per entity_id (handy for legacy/unassigned conversations) */
+  custom_entity_folders?: Record<string, string>;
   /** User-defined custom slash commands available in the `/` command picker */
   custom_slash_commands?: Array<{ command: string; description: string }>;
   profile_updated_at_ms: number;
@@ -588,6 +592,8 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   collapsed_folders: [],
   folder_order: [],
   folder_item_order: {},
+  folder_split_by_host: true,
+  custom_entity_folders: {},
   custom_slash_commands: [],
   profile_updated_at_ms: 0,
 };

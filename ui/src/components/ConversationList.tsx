@@ -16,9 +16,11 @@ import {
   EyeOff,
   Filter,
   Folder,
+  FolderInput,
   FolderOpen,
   Hash,
   Inbox,
+  Layers,
   MessageSquarePlus,
   MoreHorizontal,
   Pencil,
@@ -72,6 +74,7 @@ import {
   groupConversationsIntoFolders,
   matchesWorkspaceScopeFilter,
   normalizeListViewMode,
+  normalizeWorkspaceLabel,
   reorderOrderedKeys,
   type ConversationListViewMode,
 } from "../utils/conversationFolders";
@@ -246,6 +249,9 @@ export function ConversationList({
   const [localCollapsedFolders, setLocalCollapsedFolders] = useState<string[]>(
     () => personalization.collapsed_folders || []
   );
+  const [localFolderSplitByHost, setLocalFolderSplitByHost] = useState<boolean>(
+    () => personalization.folder_split_by_host !== false
+  );
 
   const listViewMode: ConversationListViewMode = onUpdatePersonalization
     ? normalizeListViewMode(personalization.list_view_mode)
@@ -253,7 +259,19 @@ export function ConversationList({
   const collapsedFolders: string[] = onUpdatePersonalization
     ? personalization.collapsed_folders || []
     : localCollapsedFolders;
+  const folderSplitByHost: boolean = onUpdatePersonalization
+    ? personalization.folder_split_by_host !== false
+    : localFolderSplitByHost;
   const collapsedFolderSet = useMemo(() => new Set(collapsedFolders), [collapsedFolders]);
+
+  const toggleFolderSplitByHost = useCallback(() => {
+    const next = !folderSplitByHost;
+    if (onUpdatePersonalization) {
+      onUpdatePersonalization({ folder_split_by_host: next }, { skipCloudSync: true });
+    } else {
+      setLocalFolderSplitByHost(next);
+    }
+  }, [folderSplitByHost, onUpdatePersonalization]);
 
   const setListViewMode = useCallback(
     (nextMode: ConversationListViewMode) => {
@@ -306,6 +324,8 @@ export function ConversationList({
 
   const [renameTarget, setRenameTarget] = useState<DirectoryEntity | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [folderAssignTarget, setFolderAssignTarget] = useState<DirectoryEntity | null>(null);
+  const [folderAssignDraft, setFolderAssignDraft] = useState("");
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [remoteSearchHits, setRemoteSearchHits] = useState<MessageSearchHit[]>([]);
   const [remoteSearchGroups, setRemoteSearchGroups] = useState<MessageSearchGroup[]>([]);
@@ -408,18 +428,91 @@ export function ConversationList({
 
   const effectiveMachineFilter = machineOptions.includes(machineFilter) ? machineFilter : "all";
 
+  // Scope host & workspace tabs to conversations actually eligible for the current list view
+  // so hidden catalog entries (collapsed at the bottom) do not spawn empty host buttons like WSF.
+  const hostTabScopeEntities = useMemo(() => {
+    if (query.trim().length > 0) return entities;
+    const isBoardTab = defaultFilter === "board";
+    const isBoardOnlyMode = isBoardTab || filter === "board";
+    return entities.filter((e) => {
+      const rawNotifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
+      const notifyMode: NotifyMode =
+        isTransferEntity(e) && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
+      if (inAssistantView) {
+        return notifyMode === "assistant" && (!isBoardTab || e.kind === "board");
+      }
+      if (notifyMode === "assistant") return false;
+      if (isBoardOnlyMode) return e.kind === "board";
+      const inMainByRule = shouldShowInMainMessages(
+        e,
+        personalization,
+        chattedEntityIds,
+        mutedSet
+      );
+      const isActiveSelected =
+        e.entity_id === selectedEntityId &&
+        !(personalization.hidden_from_messages || []).includes(e.entity_id);
+      if (!inMainByRule && !isActiveSelected) return false;
+      if (filter === "inbox" && ((!isInboxEntity(e) && e.kind !== "event") || isTransferEntity(e))) {
+        return false;
+      }
+      if (
+        filter === "direct" &&
+        e.kind !== "conversation" &&
+        e.kind !== "peer" &&
+        !isTransferEntity(e)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    entities,
+    query,
+    defaultFilter,
+    filter,
+    inAssistantView,
+    personalization,
+    mutedSet,
+    chattedEntityIds,
+    selectedEntityId,
+  ]);
+
   const dynamicHostTabs = useMemo(
-    () => buildDynamicHostTabs(entities, effectiveMachineFilter),
-    [entities, effectiveMachineFilter]
+    () => buildDynamicHostTabs(hostTabScopeEntities, effectiveMachineFilter),
+    [hostTabScopeEntities, effectiveMachineFilter]
   );
 
   const effectiveHostFilter =
     hostFilter === "all" || dynamicHostTabs.some((t) => t.id === hostFilter) ? hostFilter : "all";
 
   const scopedWorkspaceOptions = useMemo(
-    () => buildScopedWorkspaceOptions(entities, effectiveMachineFilter, effectiveHostFilter),
-    [entities, effectiveMachineFilter, effectiveHostFilter]
+    () =>
+      buildScopedWorkspaceOptions(
+        hostTabScopeEntities,
+        effectiveMachineFilter,
+        effectiveHostFilter,
+        folderSplitByHost,
+        personalization.custom_entity_folders
+      ),
+    [
+      hostTabScopeEntities,
+      effectiveMachineFilter,
+      effectiveHostFilter,
+      folderSplitByHost,
+      personalization.custom_entity_folders,
+    ]
   );
+
+  const knownFolderSuggestions = useMemo(() => {
+    const names = new Set<string>();
+    for (const e of hostTabScopeEntities) {
+      if (e.kind === "board" || isTransferEntity(e) || isInboxEntity(e)) continue;
+      const ws = normalizeWorkspaceLabel(e, personalization.custom_entity_folders);
+      if (ws) names.add(ws);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [hostTabScopeEntities, personalization.custom_entity_folders]);
 
   const effectiveWorkspaceFilter =
     workspaceFilter === "all" || scopedWorkspaceOptions.some((w) => w.key === workspaceFilter)
@@ -466,7 +559,14 @@ export function ConversationList({
       if (effectiveHostFilter !== "all" && formatHostName(e.host) !== effectiveHostFilter) {
         return false;
       }
-      if (effectiveWorkspaceFilter !== "all" && !matchesWorkspaceScopeFilter(e, effectiveWorkspaceFilter)) {
+      if (
+        effectiveWorkspaceFilter !== "all" &&
+        !matchesWorkspaceScopeFilter(
+          e,
+          effectiveWorkspaceFilter,
+          personalization.custom_entity_folders
+        )
+      ) {
         return false;
       }
       if (!q) return true;
@@ -682,6 +782,30 @@ export function ConversationList({
     setRenameTarget(null);
   };
 
+  const openFolderAssignModal = (entity: DirectoryEntity) => {
+    setMenuState(null);
+    setFolderAssignTarget(entity);
+    setFolderAssignDraft(
+      personalization.custom_entity_folders?.[entity.entity_id] ||
+        normalizeWorkspaceLabel(entity) ||
+        ""
+    );
+  };
+
+  const submitFolderAssign = (overrideName?: string) => {
+    if (!folderAssignTarget || !onUpdatePersonalization) return;
+    const rawVal = overrideName !== undefined ? overrideName : folderAssignDraft;
+    const cleaned = rawVal.trim().slice(0, 80);
+    const nextMap = { ...(personalization.custom_entity_folders || {}) };
+    if (cleaned) {
+      nextMap[folderAssignTarget.entity_id] = cleaned;
+    } else {
+      delete nextMap[folderAssignTarget.entity_id];
+    }
+    onUpdatePersonalization({ custom_entity_folders: nextMap }, { skipCloudSync: true });
+    setFolderAssignTarget(null);
+  };
+
   const resetDimFilters = () => {
     setMachineFilter("all");
     setHostFilter("all");
@@ -705,11 +829,22 @@ export function ConversationList({
     return groupConversationsIntoFolders(
       visibleItems,
       listViewMode === "folder_fixed" ? "folder_fixed" : "folder_recent",
-      personalization,
+      {
+        ...personalization,
+        folder_split_by_host: folderSplitByHost,
+      },
       effectiveHostFilter,
       mutedSet
     );
-  }, [isFolderModeActive, visibleItems, listViewMode, personalization, effectiveHostFilter, mutedSet]);
+  }, [
+    isFolderModeActive,
+    visibleItems,
+    listViewMode,
+    personalization,
+    folderSplitByHost,
+    effectiveHostFilter,
+    mutedSet,
+  ]);
 
   const handleResetFolderOrders = useCallback(() => {
     if (!onUpdatePersonalization) return;
@@ -757,6 +892,7 @@ export function ConversationList({
     item: DirectoryEntity,
     rowOpts?: {
       compactFolderRow?: boolean;
+      showHostInRow?: boolean;
       folderKey?: string;
       folderItemIds?: string[];
       itemIndex?: number;
@@ -1131,6 +1267,7 @@ export function ConversationList({
                   className={`${compactRow ? "text-[11px]" : "catlink-scaled-preview"} truncate`}
                   style={{ color: "var(--text-secondary)" }}
                 >
+                  {compactRow && rowOpts?.showHostInRow && hTag ? `${hTag} · ` : ""}
                   {compactRow && mTag && machineOptions.length > 2 ? `${mTag} · ` : ""}
                   {item.last_preview ||
                     (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
@@ -1557,6 +1694,29 @@ export function ConversationList({
                 </button>
               )}
 
+              {isFolderModeActive && effectiveHostFilter === "all" && dynamicHostTabs.length > 2 && (
+                <button
+                  type="button"
+                  onClick={toggleFolderSplitByHost}
+                  title={
+                    folderSplitByHost
+                      ? "当前：同名文件夹按不同软件端分开显示（点击切换为合并显示）"
+                      : "当前：同名文件夹跨软件端合并显示（点击恢复按端分开显示）"
+                  }
+                  className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-medium cursor-pointer ml-auto"
+                  style={{
+                    background: folderSplitByHost
+                      ? "var(--accent-soft)"
+                      : "rgba(var(--surface-rgb), 0.36)",
+                    color: folderSplitByHost ? "var(--accent-strong)" : "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <Layers className="w-2.5 h-2.5 shrink-0" />
+                  <span>{folderSplitByHost ? "按端分开" : "同名合并"}</span>
+                </button>
+              )}
+
               {activeDimFilterCount > 0 && (
                 <button
                   type="button"
@@ -1629,10 +1789,31 @@ export function ConversationList({
 
                 {scopedWorkspaceOptions.length > 0 && (
                   <div className="space-y-1">
-                    <div className="text-[10px] font-medium opacity-65 px-0.5">
-                      {effectiveHostFilter === "all"
-                        ? "工作区 / 分组（已按软件区分同名目录）"
-                        : `${effectiveHostFilter} 工作区 / 分组`}
+                    <div className="flex items-center justify-between gap-1 px-0.5">
+                      <div className="text-[10px] font-medium opacity-65 truncate">
+                        {effectiveHostFilter === "all"
+                          ? folderSplitByHost
+                            ? "工作区 / 分组（同名按软件分开）"
+                            : "工作区 / 分组（同名跨端合并）"
+                          : `${effectiveHostFilter} 工作区 / 分组`}
+                      </div>
+                      {effectiveHostFilter === "all" && dynamicHostTabs.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={toggleFolderSplitByHost}
+                          className="spring-btn shrink-0 px-1.5 py-[1px] rounded-full text-[9.5px] font-medium cursor-pointer"
+                          style={{
+                            background: folderSplitByHost
+                              ? "var(--accent-soft)"
+                              : "rgba(var(--surface-rgb), 0.55)",
+                            color: folderSplitByHost
+                              ? "var(--accent-strong)"
+                              : "var(--text-secondary)",
+                          }}
+                        >
+                          {folderSplitByHost ? "改合并同名" : "改按端分开"}
+                        </button>
+                      )}
                     </div>
                     <select
                       value={effectiveWorkspaceFilter}
@@ -1871,12 +2052,19 @@ export function ConversationList({
               const unpinnedGroupIds = folder.items
                 .filter((it) => !pinnedSet.has(it.entity_id))
                 .map((it) => it.entity_id);
+              const folderHostTags = folder.hostTags || [];
+              const mergedHostLabel =
+                !folderSplitByHost && folderHostTags.length > 1
+                  ? folderHostTags.join(" · ")
+                  : "";
               const showHostPill =
                 folder.kind === "workspace" &&
                 effectiveHostFilter === "all" &&
-                folder.hostTag &&
-                folder.hostTag !== "通用" &&
-                !folder.label.startsWith(`${folder.hostTag} ·`);
+                (Boolean(mergedHostLabel) ||
+                  (Boolean(folder.hostTag) &&
+                    folder.hostTag !== "通用" &&
+                    !folder.label.startsWith(`${folder.hostTag} ·`)));
+              const hostPillText = mergedHostLabel || folder.hostTag;
 
               return (
                 <div
@@ -1911,7 +2099,7 @@ export function ConversationList({
                           className="px-1.5 py-[0.5px] rounded-md text-[9.5px] font-medium shrink-0 opacity-75"
                           style={{ background: "rgba(var(--surface-rgb), 0.5)" }}
                         >
-                          {folder.hostTag}
+                          {hostPillText}
                         </span>
                       )}
                       <span className="text-[10px] opacity-55 shrink-0 tabular-nums">
@@ -1977,6 +2165,7 @@ export function ConversationList({
                         const groupIdx = groupIds.indexOf(item.entity_id);
                         return renderConversationRow(item, {
                           compactFolderRow: true,
+                          showHostInRow: !folderSplitByHost && folderHostTags.length > 1,
                           folderKey: folder.key,
                           folderItemIds: groupIds,
                           itemIndex: groupIdx,
@@ -2059,6 +2248,30 @@ export function ConversationList({
             <Edit3 className="w-3.5 h-3.5 opacity-80" />
             <span>修改备注名</span>
           </button>
+
+          {onUpdatePersonalization &&
+            activeMenuEntity.kind !== "board" &&
+            !isTransferEntity(activeMenuEntity) &&
+            !isInboxEntity(activeMenuEntity) && (
+              <button
+                type="button"
+                onClick={() => openFolderAssignModal(activeMenuEntity)}
+                className="spring-btn w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <FolderInput className="w-3.5 h-3.5 opacity-80 shrink-0" />
+                  <span className="truncate">归入文件夹…</span>
+                </span>
+                {personalization.custom_entity_folders?.[activeMenuEntity.entity_id] && (
+                  <span
+                    className="text-[9.5px] px-1.5 py-[1px] rounded-full shrink-0"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                  >
+                    已指定
+                  </span>
+                )}
+              </button>
+            )}
 
           <button
             type="button"
@@ -2217,6 +2430,117 @@ export function ConversationList({
               >
                 保存备注
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Custom folder assignment modal (handy for legacy/unassigned conversations) */}
+      {folderAssignTarget && onUpdatePersonalization && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 backdrop-blur-[3px]"
+          onClick={() => setFolderAssignTarget(null)}
+        >
+          <div
+            className="anim-pop glass-panel w-full max-w-[360px] rounded-[22px] p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold text-[14px]">归入文件夹</div>
+              <button
+                type="button"
+                onClick={() => setFolderAssignTarget(null)}
+                className="p-1 rounded-full opacity-65 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-[11px] opacity-70 truncate">
+              对话：{getReadableEntityTitle(folderAssignTarget, personalization).title}
+            </div>
+            <input
+              type="text"
+              autoFocus
+              maxLength={80}
+              value={folderAssignDraft}
+              onChange={(e) => setFolderAssignDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitFolderAssign();
+                } else if (e.key === "Escape") {
+                  setFolderAssignTarget(null);
+                }
+              }}
+              placeholder="输入文件夹名或点选下方已有目录（留空恢复默认）"
+              className="w-full px-3 py-2 rounded-xl text-[13px] outline-none selectable-text"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.55)",
+                border: "1px solid var(--border-color)",
+                color: "var(--text-primary)",
+              }}
+            />
+            {knownFolderSuggestions.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10.5px] opacity-65">点选已有文件夹</div>
+                <div className="flex items-center gap-1 flex-wrap max-h-[120px] overflow-y-auto">
+                  {knownFolderSuggestions.map((wsName) => {
+                    const active = folderAssignDraft.trim() === wsName;
+                    return (
+                      <button
+                        key={wsName}
+                        type="button"
+                        onClick={() => setFolderAssignDraft(wsName)}
+                        className="spring-btn px-2 py-0.5 rounded-full text-[11px] cursor-pointer truncate max-w-[160px]"
+                        style={{
+                          background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.5)",
+                          color: active ? "var(--accent-text)" : "var(--text-primary)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {wsName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              {personalization.custom_entity_folders?.[folderAssignTarget.entity_id] ? (
+                <button
+                  type="button"
+                  onClick={() => submitFolderAssign("")}
+                  className="spring-btn px-2.5 py-1.5 rounded-full text-[11.5px] cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.45)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  恢复默认
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFolderAssignTarget(null)}
+                  className="spring-btn px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.45)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => submitFolderAssign()}
+                  className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  保存归类
+                </button>
+              </div>
             </div>
           </div>
         </div>

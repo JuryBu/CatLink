@@ -247,6 +247,18 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
             ])
           )
         : {},
+    folder_split_by_host:
+      typeof raw.folder_split_by_host === "boolean" ? raw.folder_split_by_host : true,
+    custom_entity_folders:
+      raw.custom_entity_folders &&
+      typeof raw.custom_entity_folders === "object" &&
+      !Array.isArray(raw.custom_entity_folders)
+        ? Object.fromEntries(
+            Object.entries(raw.custom_entity_folders)
+              .filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+              .map(([k, v]) => [k, (v as string).trim().slice(0, 80)])
+          )
+        : {},
     custom_slash_commands: Array.isArray(raw.custom_slash_commands)
       ? raw.custom_slash_commands.filter(
           (item): item is { command: string; description: string } =>

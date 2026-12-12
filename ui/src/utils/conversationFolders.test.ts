@@ -194,4 +194,65 @@ describe("conversationFolders — host-scoped workspaces & folder modes", () => 
     assert.equal(grouped.folders[0].unreadQuietTotal, 4);
     assert.equal(grouped.folders[0].unreadTotal, 7);
   });
+
+  it("supports toggling merged vs host-split folders (default split) and custom entity folder assignment", () => {
+    const legacyNoWs = makeEntity({
+      entity_id: "conv:dev:antigravity:legacy1",
+      title: "大作业帮助完成对话",
+      host: "antigravity",
+      last_message_at_ms: 500,
+    });
+    const list = [...sampleEntities, legacyNoWs];
+
+    // Default (folder_split_by_host omitted / true): AG and Codex stay separate for GregTech Spectrum
+    const splitRes = groupConversationsIntoFolders(
+      list,
+      "folder_recent",
+      {
+        pinned_entities: [],
+        entity_aliases: {},
+        resolved_titles: {},
+      },
+      "all"
+    );
+    const splitGt = splitRes.folders.filter((f) => f.workspace === "GregTech Spectrum");
+    assert.equal(splitGt.length, 2);
+
+    // Merged mode (folder_split_by_host: false): AG + Codex GregTech Spectrum merge into one folder with both hostTags
+    const mergedRes = groupConversationsIntoFolders(
+      list,
+      "folder_recent",
+      {
+        pinned_entities: [],
+        entity_aliases: {},
+        resolved_titles: {},
+        folder_split_by_host: false,
+        custom_entity_folders: {
+          "conv:dev:antigravity:legacy1": "CatLink",
+        },
+      },
+      "all"
+    );
+    const mergedGt = mergedRes.folders.filter((f) => f.workspace === "GregTech Spectrum");
+    assert.equal(mergedGt.length, 1);
+    assert.equal(mergedGt[0].label, "GregTech Spectrum");
+    assert.equal(mergedGt[0].items.length, 3);
+    assert.deepEqual(mergedGt[0].hostTags, ["AG", "Codex"]);
+
+    // Legacy unassigned conversation is cleanly moved into CatLink via custom_entity_folders
+    const catLinkFolder = mergedRes.folders.find((f) => f.workspace === "CatLink");
+    assert.ok(catLinkFolder);
+    assert.equal(catLinkFolder!.items.length, 2);
+    assert.ok(!mergedRes.folders.some((f) => f.kind === "unassigned"));
+
+    // Merged workspace dropdown options & filter matching
+    const mergedOpts = buildScopedWorkspaceOptions(list, "all", "all", false, {
+      "conv:dev:antigravity:legacy1": "CatLink",
+    });
+    const mergedGtOpt = mergedOpts.find((o) => o.workspace === "GregTech Spectrum");
+    assert.ok(mergedGtOpt);
+    assert.equal(mergedGtOpt!.count, 3);
+    assert.equal(matchesWorkspaceScopeFilter(sampleEntities[1], mergedGtOpt!.key), true);
+    assert.equal(matchesWorkspaceScopeFilter(sampleEntities[3], mergedGtOpt!.key), true);
+  });
 });

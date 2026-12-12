@@ -47,6 +47,8 @@ export interface ConversationFolderGroup {
   key: string;
   workspace: string;
   hostTag: string;
+  /** Distinct software host tags present inside this folder (useful when merged across hosts) */
+  hostTags?: string[];
   label: string;
   kind: "workspace" | "board" | "unassigned";
   items: DirectoryEntity[];
@@ -65,6 +67,20 @@ export interface FolderPartitionResult {
 const HOST_CANONICAL_ORDER = ["AG", "Codex", "WSF", "CC", "DSH"];
 const UNASSIGNED_WORKSPACE_TOKEN = "__unassigned__";
 const BOARDS_FOLDER_KEY = "__boards__";
+const MERGED_SCOPE_PREFIX = "merged::";
+
+function sortHostTagsCanonically(tags: Iterable<string>): string[] {
+  return Array.from(new Set(tags))
+    .filter((t) => Boolean(t && t !== "通用"))
+    .sort((a, b) => {
+      const ia = HOST_CANONICAL_ORDER.indexOf(a);
+      const ib = HOST_CANONICAL_ORDER.indexOf(b);
+      const ra = ia >= 0 ? ia : 99;
+      const rb = ib >= 0 ? ib : 99;
+      if (ra !== rb) return ra - rb;
+      return a.localeCompare(b, "zh-CN");
+    });
+}
 
 export function normalizeListViewMode(raw: unknown): ConversationListViewMode {
   if (raw === "folder_recent" || raw === "folder_fixed" || raw === "timeline") {
@@ -73,8 +89,12 @@ export function normalizeListViewMode(raw: unknown): ConversationListViewMode {
   return "timeline";
 }
 
-export function normalizeWorkspaceLabel(entity: Pick<DirectoryEntity, "workspace" | "group">): string {
-  const ws = (entity.workspace || entity.group || "").trim();
+export function normalizeWorkspaceLabel(
+  entity: Pick<DirectoryEntity, "workspace" | "group"> & { entity_id?: string },
+  customEntityFolders?: Record<string, string>
+): string {
+  const custom = entity.entity_id ? customEntityFolders?.[entity.entity_id]?.trim() : "";
+  const ws = (custom || entity.workspace || entity.group || "").trim();
   if (!ws) return "";
   // Normalize Windows/POSIX trailing slashes while preserving readable folder name
   const cleaned = ws.replace(/[\\/]+$/, "");
@@ -106,8 +126,20 @@ export function makeWorkspaceScopeKey(host?: string, workspace?: string): string
   return `${hostTag}::${ws}`;
 }
 
-export function parseWorkspaceScopeKey(key: string): { hostTag: string; workspace: string } | null {
+export function makeMergedWorkspaceScopeKey(workspace?: string): string {
+  const ws = (workspace || "").trim() || UNASSIGNED_WORKSPACE_TOKEN;
+  return `${MERGED_SCOPE_PREFIX}${ws.toLowerCase()}`;
+}
+
+export function parseWorkspaceScopeKey(key: string): { hostTag: string; workspace: string; merged?: boolean } | null {
   if (!key || key === "all") return null;
+  if (key.startsWith(MERGED_SCOPE_PREFIX)) {
+    return {
+      hostTag: "",
+      workspace: key.slice(MERGED_SCOPE_PREFIX.length),
+      merged: true,
+    };
+  }
   const idx = key.indexOf("::");
   if (idx < 0) {
     // Legacy plain workspace string compatibility
@@ -165,10 +197,13 @@ export function buildDynamicHostTabs(
 export function buildScopedWorkspaceOptions(
   entities: DirectoryEntity[],
   machineFilter = "all",
-  hostFilter = "all"
+  hostFilter = "all",
+  splitByHost = true,
+  customEntityFolders?: Record<string, string>
 ): ScopedWorkspaceOption[] {
   const buckets = new Map<string, { hostTag: string; workspace: string; count: number }>();
   const hostsPerWorkspace = new Map<string, Set<string>>();
+  const mergeAcrossHosts = !splitByHost && hostFilter === "all";
 
   for (const e of entities) {
     if (e.entity_id === TRANSFER_ENTITY_ID || e.entity_id === INBOX_ENTITY_ID) continue;
@@ -182,16 +217,22 @@ export function buildScopedWorkspaceOptions(
     if (hostFilter !== "all" && hostTag !== hostFilter) {
       continue;
     }
-    const ws = normalizeWorkspaceLabel(e);
+    const ws = normalizeWorkspaceLabel(e, customEntityFolders);
     if (!ws) continue;
 
     const bucketHost = hostTag || "通用";
-    const key = makeWorkspaceScopeKey(bucketHost, ws);
+    const key = mergeAcrossHosts
+      ? makeMergedWorkspaceScopeKey(ws)
+      : makeWorkspaceScopeKey(bucketHost, ws);
     const existing = buckets.get(key);
     if (existing) {
       existing.count += 1;
     } else {
-      buckets.set(key, { hostTag: bucketHost, workspace: ws, count: 1 });
+      buckets.set(key, {
+        hostTag: mergeAcrossHosts ? "" : bucketHost,
+        workspace: ws,
+        count: 1,
+      });
     }
     let hostSet = hostsPerWorkspace.get(ws.toLowerCase());
     if (!hostSet) {
@@ -201,7 +242,7 @@ export function buildScopedWorkspaceOptions(
     hostSet.add(bucketHost);
   }
 
-  const showHostDisambiguator = hostFilter === "all";
+  const showHostDisambiguator = hostFilter === "all" && !mergeAcrossHosts;
   return Array.from(buckets.entries())
     .map(([key, info]) => {
       const multiHostCollision = (hostsPerWorkspace.get(info.workspace.toLowerCase())?.size || 0) > 1;
@@ -226,12 +267,16 @@ export function buildScopedWorkspaceOptions(
 
 export function matchesWorkspaceScopeFilter(
   entity: DirectoryEntity,
-  workspaceScopeKey: string
+  workspaceScopeKey: string,
+  customEntityFolders?: Record<string, string>
 ): boolean {
   if (!workspaceScopeKey || workspaceScopeKey === "all") return true;
   const parsed = parseWorkspaceScopeKey(workspaceScopeKey);
   if (!parsed) return true;
-  const ws = normalizeWorkspaceLabel(entity);
+  const ws = normalizeWorkspaceLabel(entity, customEntityFolders);
+  if (parsed.merged) {
+    return ws.toLowerCase() === parsed.workspace.toLowerCase();
+  }
   if (ws !== parsed.workspace) return false;
   if (!parsed.hostTag) return true;
   const entityHost = normalizeHostBucket(entity.host || parseEntityCoordinates(entity).host);
@@ -301,10 +346,12 @@ export function groupConversationsIntoFolders(
     UiPersonalization,
     "pinned_entities" | "entity_aliases" | "resolved_titles" | "folder_order" | "folder_item_order"
   > &
-    Partial<Pick<UiPersonalization, "entity_notify_modes">>,
+    Partial<Pick<UiPersonalization, "entity_notify_modes" | "folder_split_by_host" | "custom_entity_folders">>,
   hostFilter = "all",
   mutedSet: Set<string> = new Set()
 ): FolderPartitionResult {
+  const splitByHost = personalization.folder_split_by_host !== false;
+  const customFolders = personalization.custom_entity_folders;
   const pinnedUtilities: DirectoryEntity[] = [];
   const folderMap = new Map<
     string,
@@ -312,6 +359,7 @@ export function groupConversationsIntoFolders(
       key: string;
       workspace: string;
       hostTag: string;
+      hostTagSet: Set<string>;
       kind: "workspace" | "board" | "unassigned";
       items: DirectoryEntity[];
     }
@@ -331,6 +379,7 @@ export function groupConversationsIntoFolders(
           key: BOARDS_FOLDER_KEY,
           workspace: "协作交流板",
           hostTag: "",
+          hostTagSet: new Set<string>(),
           kind: "board",
           items: [],
         };
@@ -341,11 +390,15 @@ export function groupConversationsIntoFolders(
     }
 
     const hostTag = normalizeHostBucket(e.host || parseEntityCoordinates(e).host);
-    const ws = normalizeWorkspaceLabel(e);
+    const ws = normalizeWorkspaceLabel(e, customFolders);
     const isUnassigned = !ws;
-    const key = isUnassigned
-      ? makeWorkspaceScopeKey(hostTag, UNASSIGNED_WORKSPACE_TOKEN)
-      : makeWorkspaceScopeKey(hostTag, ws);
+    const key = splitByHost
+      ? isUnassigned
+        ? makeWorkspaceScopeKey(hostTag, UNASSIGNED_WORKSPACE_TOKEN)
+        : makeWorkspaceScopeKey(hostTag, ws)
+      : isUnassigned
+        ? makeMergedWorkspaceScopeKey(UNASSIGNED_WORKSPACE_TOKEN)
+        : makeMergedWorkspaceScopeKey(ws);
 
     if (!isUnassigned) {
       let set = hostsPerWorkspace.get(ws.toLowerCase());
@@ -361,11 +414,15 @@ export function groupConversationsIntoFolders(
       bucket = {
         key,
         workspace: isUnassigned ? "其他对话" : ws,
-        hostTag,
+        hostTag: splitByHost ? hostTag : "",
+        hostTagSet: new Set<string>(),
         kind: isUnassigned ? "unassigned" : "workspace",
         items: [],
       };
       folderMap.set(key, bucket);
+    }
+    if (hostTag && hostTag !== "通用") {
+      bucket.hostTagSet.add(hostTag);
     }
     bucket.items.push(e);
   }
@@ -376,7 +433,7 @@ export function groupConversationsIntoFolders(
   folderOrderList.forEach((k, idx) => folderOrderRank.set(k, idx));
 
   const itemOrderMap = personalization.folder_item_order || {};
-  const showHostDisambiguator = hostFilter === "all";
+  const showHostDisambiguator = hostFilter === "all" && splitByHost;
 
   const folders: ConversationFolderGroup[] = Array.from(folderMap.values()).map((bucket) => {
     const customItemOrder = Array.isArray(itemOrderMap[bucket.key]) ? itemOrderMap[bucket.key] : [];
@@ -433,6 +490,12 @@ export function groupConversationsIntoFolders(
       0
     );
 
+    const hostTags = sortHostTagsCanonically(bucket.hostTagSet);
+    const resolvedHostTag = splitByHost
+      ? bucket.hostTag
+      : hostTags.length === 1
+        ? hostTags[0]
+        : "";
     const multiHostCollision =
       bucket.kind === "workspace" &&
       (hostsPerWorkspace.get(bucket.workspace.toLowerCase())?.size || 0) > 1;
@@ -450,7 +513,8 @@ export function groupConversationsIntoFolders(
     return {
       key: bucket.key,
       workspace: bucket.workspace,
-      hostTag: bucket.hostTag,
+      hostTag: resolvedHostTag,
+      hostTags,
       label,
       kind: bucket.kind,
       items: sortedItems,
