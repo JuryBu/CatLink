@@ -128,6 +128,7 @@ import { AdbAuthModal } from "./components/AdbAuthModal";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { ShareTargetModal } from "./components/ShareTargetModal";
 import {
+  applyAgentBlockUpsertToList,
   applyMessageDeltaToList,
   applyMessageUpsertToList,
   formatInteractivePromptFallbackAnswer,
@@ -143,6 +144,11 @@ import {
   type InteractivePromptSpec,
   type SlashCommandItem,
 } from "./utils/agentProtocol";
+import {
+  formatApprovalFallbackAnswer,
+  normalizeAgentBlockUpsertEvent,
+  type AgentApprovalBlock,
+} from "./utils/agentBlocks";
 import { deduplicateHybridMessages } from "./utils/nativeAgentFormat";
 import type { FeedbackEnvironmentSummary } from "./utils/offlineFeedback";
 import {
@@ -2974,6 +2980,23 @@ export function App() {
             }));
           }
         }
+      } else if (ev.type === "agent_block_upsert" && ev.data) {
+        const blkEvent = normalizeAgentBlockUpsertEvent(ev.data);
+        if (blkEvent && blkEvent.entity_id && blkEvent.entity_id !== TRANSFER_ENTITY_ID) {
+          const eid = blkEvent.entity_id === "P_owner" ? "owner:inbox" : blkEvent.entity_id;
+          const normalizedEvt = { ...blkEvent, entity_id: eid };
+          const matchedEntity = entitiesRef.current.find((e) => e.entity_id === eid);
+          const nextSnap = applyAgentBlockUpsertToList(
+            messagesByEntityRef.current[eid] || [],
+            normalizedEvt,
+            matchedEntity
+          );
+          messagesByEntityRef.current = { ...messagesByEntityRef.current, [eid]: nextSnap };
+          setMessagesByEntity((prev) => ({
+            ...prev,
+            [eid]: applyAgentBlockUpsertToList(prev[eid] || [], normalizedEvt, matchedEntity),
+          }));
+        }
       } else if (ev.type === "profile_sync" && ev.data) {
         const raw = ev.data as { profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>;
         const payload = raw.profile || (raw as OwnerProfileSyncPayload);
@@ -5570,6 +5593,146 @@ export function App() {
     [handleSendMessage]
   );
 
+  const handleSubmitApproval = useCallback(
+    async (payload: {
+      approval_id: string;
+      decision_id: string;
+      decision_label: string;
+      block: AgentApprovalBlock;
+    }) => {
+      const eid = selectedEntityRef.current;
+      if (!eid) return;
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) {
+        throw new Error("当前尚未连接网关，请先确保连线正常后再提交审批");
+      }
+      const lockKey = `approval:${payload.approval_id}`;
+      if (submittingPromptIdsRef.current.has(lockKey)) {
+        return;
+      }
+      submittingPromptIdsRef.current.add(lockKey);
+      setSubmittingPromptId(payload.approval_id);
+      try {
+        let usedDedicatedEndpoint = false;
+        const res = await client.submitPromptResponse(eid, {
+          prompt_id: payload.approval_id,
+          selected_ids: [payload.decision_id],
+          kind: "approval",
+        });
+        if (res.supported) {
+          if (!res.ok) {
+            throw new Error(res.message || "提交审批失败");
+          }
+          usedDedicatedEndpoint = true;
+        }
+        if (!usedDedicatedEndpoint) {
+          const fallbackBody = formatApprovalFallbackAnswer(
+            payload.block,
+            payload.decision_id,
+            payload.decision_label
+          );
+          await handleSendMessage(
+            {
+              target_entity_id: eid,
+              body: fallbackBody,
+              in_reply_to: null,
+              file_ids: [],
+              bundle_ref: null,
+              meta: {
+                approval_response: {
+                  approval_id: payload.approval_id,
+                  decision_id: payload.decision_id,
+                  decision_label: payload.decision_label,
+                },
+              },
+            },
+            { immediate: true }
+          );
+        }
+
+        const matchedOpt = payload.block.options.find((o) => o.id === payload.decision_id);
+        const nextStatus: "approved" | "denied" =
+          matchedOpt?.style === "deny" ||
+          /^(?:deny|reject|decline|no|cancel)$/i.test(payload.decision_id)
+            ? "denied"
+            : "approved";
+
+        const applyOptimisticApproval = (cur: CleanMessageView[]): CleanMessageView[] => {
+          let changed = false;
+          const next = cur.map((m) => {
+            const meta = m.meta;
+            if (!meta) return m;
+            let msgChanged = false;
+            let nextBlocks = meta.blocks;
+            if (Array.isArray(meta.blocks)) {
+              const updatedBlocks = meta.blocks.map((rawBlk) => {
+                if (!rawBlk || typeof rawBlk !== "object" || Array.isArray(rawBlk)) return rawBlk;
+                const rec = rawBlk as Record<string, unknown>;
+                const recId = String(rec.approval_id ?? rec.id ?? "").trim();
+                if (recId !== payload.approval_id) return rawBlk;
+                msgChanged = true;
+                return {
+                  ...rec,
+                  status: nextStatus,
+                  decision_id: payload.decision_id,
+                  decision_label: payload.decision_label,
+                };
+              });
+              if (msgChanged) nextBlocks = updatedBlocks;
+            }
+            let nextApproval = meta.approval;
+            if (
+              meta.approval &&
+              typeof meta.approval === "object" &&
+              !Array.isArray(meta.approval)
+            ) {
+              const rec = meta.approval as Record<string, unknown>;
+              const recId = String(rec.approval_id ?? rec.id ?? "").trim();
+              if (recId === payload.approval_id || payload.approval_id === payload.block.id) {
+                msgChanged = true;
+                nextApproval = {
+                  ...rec,
+                  status: nextStatus,
+                  decision_id: payload.decision_id,
+                  decision_label: payload.decision_label,
+                };
+              }
+            }
+            if (!msgChanged) return m;
+            changed = true;
+            return {
+              ...m,
+              meta: {
+                ...meta,
+                ...(nextBlocks !== meta.blocks ? { blocks: nextBlocks } : {}),
+                ...(nextApproval !== meta.approval ? { approval: nextApproval } : {}),
+              },
+            };
+          });
+          return changed ? next : cur;
+        };
+
+        const curRefList = messagesByEntityRef.current[eid];
+        if (curRefList) {
+          const nextRefList = applyOptimisticApproval(curRefList);
+          if (nextRefList !== curRefList) {
+            messagesByEntityRef.current = { ...messagesByEntityRef.current, [eid]: nextRefList };
+          }
+        }
+        setMessagesByEntity((prev) => {
+          const cur = prev[eid];
+          if (!cur) return prev;
+          const next = applyOptimisticApproval(cur);
+          return next === cur ? prev : { ...prev, [eid]: next };
+        });
+      } finally {
+        submittingPromptIdsRef.current.delete(lockKey);
+        setSubmittingPromptId((prev) => (prev === payload.approval_id ? null : prev));
+      }
+    },
+    [handleSendMessage]
+  );
+
   const handleRefreshCapabilities = useCallback(async () => {
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
@@ -6988,6 +7151,8 @@ export function App() {
                   onStopGeneration={handleStopGeneration}
                   onSubmitInteractivePrompt={handleSubmitInteractivePrompt}
                   submittingPromptId={submittingPromptId}
+                  onSubmitApproval={handleSubmitApproval}
+                  submittingApprovalId={submittingPromptId}
                 />
               </div>
 

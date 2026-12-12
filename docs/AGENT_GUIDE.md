@@ -101,6 +101,7 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
       "stop_generation": true,
       "explicit_interrupt": true,
       "interactive_questions": true,
+      "structured_blocks": true,
       "slash_commands": true,
       "hybrid_dedup": false,
       "communication_core": false
@@ -125,6 +126,7 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 | `stop_generation` | Agent 交互 | 当运行状态活跃且 `can_stop !== false` 时，发送栏亮起停止按钮，点击调用 `/stop` |
 | `explicit_interrupt` | Agent 交互 | 输入栏提供“中途直插（`interrupt`）/ 空闲排队（`queue`）”发送模式切换 |
 | `interactive_questions` | Agent 交互 | 将 `interactive_prompt` 渲染为可点击单选/多选卡片并支持自定义补充回复 |
+| `structured_blocks` | Agent 交互 | 按统一积木块协议渲染思考过程折叠（`thinking`）、工具调用步骤（`tool_call`）、代码 Diff（`diff`）、危险操作审批（`approval`）、指标卡（`kv_card`）及任意未知新工具安全降级卡 |
 | `slash_commands` | Agent 交互 | 输入 `/` 时请求 `/api/v1/commands` 并与宿主内置命令、用户自定义命令合并提示 |
 | `hybrid_dedup` | Agent 交互 | 启用交流核心与原生直连双源混合视图 O(1) 主键去重与高质量气泡择优 |
 | `communication_core` | 生态扩展 | 启用跨机多宿主互联、协作交流板、事件引擎、五段持久化进度轨与跨设备配置同步 |
@@ -165,6 +167,7 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 
 - `status` 取值：`"streaming"`（生成中）、`"final"`（正常收尾）、`"aborted"`（已被中止）。
 - 字段兼容：客户端同时接受 `msg_id` / `message_id` 与 `entity_id` / `target_entity`。
+- 结构化块增量：可在 `data.meta.block_deltas` 附带数组，按稳定 `id` 同步增量更新思考文本、工具输出或状态收敛。
 
 #### 2. `message_upsert`（完整消息落盘 / 校对帧）
 
@@ -252,6 +255,43 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 }
 ```
 
+#### 5. `agent_block_upsert`（流式结构化积木块增量/更新帧 · v0.6.2）
+
+面向任意桌面 Agent 的深度思考、工具调用、代码 Diff、操作审批以及未来新工具形态，客户端提供独立 WS 帧 `agent_block_upsert`（也可在 `message_delta.meta.block_deltas` 中随文增量附带，并在历史消息 `message.meta.blocks[]` 中原样持久回显）：
+
+```json
+{
+  "type": "agent_block_upsert",
+  "data": {
+    "entity_id": "conv:local:codex:example-thread-01",
+    "msg_id": "msg_stream_01",
+    "mode": "append",
+    "updated_at_ms": 1767225605120,
+    "block": {
+      "id": "think_01",
+      "type": "thinking",
+      "status": "running",
+      "delta": "先检查网关心跳间隔与 TLS 证书指纹..."
+    }
+  }
+}
+```
+
+#### 6. 通用结构化积木块规范（`meta.blocks[]` · 6 类标准块 + 未来未知块零报错降级）
+
+为避免客户端与单个 Agent 的私有工具硬绑定，任意桥接只需把宿主的内部事件映射为以下标准积木块即可直接复用官方 UI（同时兼容快捷字段 `meta.thinking` / `meta.reasoning` / `meta.tool_calls` / `meta.diffs` / `meta.approval`，且客户端会自动抽取正文围栏代码块之外的 `<think>` / `<thought>` / `<thinking>` 标签）：
+
+| `block.type` | 用途 | 关键字段 | 典型宿主事件映射参考 |
+|---|---|---|---|
+| `thinking` | 思考过程折叠胶囊（运行中脉动、收尾显示耗时与摘要） | `id`, `content`/`delta`, `status`, `duration_ms`, `title?`, `default_open?` | Codex `reasoning` / AGY 思考段 / DeepSeek `<think>` / Claude Thinking |
+| `tool_call` | 通用工具执行步骤卡（旋转/绿勾/红叉、耗时、退出码、可展开入参/输出） | `id`, `tool_name`, `summary?`, `status`, `duration_ms?`, `args?`, `output?`, `exit_code?` | Codex `command_execution` / `mcp_tool_call` / AGY 工具调用 / CC `tool_use` |
+| `diff` | 文件改动 Diff 卡片（自动清理 `\\?\`、统计 `+N/-M`、红绿逐行高亮） | `id`, `file_path`, `hunks`, `additions?`, `deletions?`, `language?` | Codex `file_change` / AGY `edit_file` / CC `Edit` |
+| `approval` | 危险命令/写文件操作审批卡（风险分级、同步防双提交、提交即锁） | `id`, `approval_id`, `title?`, `command_or_detail`, `risk` (`low\|medium\|high`), `status` (`pending\|approved\|denied\|expired`), `options?` | Codex 执行审批请求 / CC 权限确认 / WSF 危险操作确认 |
+| `kv_card` | 指标、构建验证或环境快照键值卡片 | `id`, `title`, `badge?`, `tone` (`neutral\|info\|ok\|warn\|error`), `summary?`, `items: [{label, value}]` | CI 结果摘要、单测统计、诊断指标卡 |
+| *任意未知 `type`* | 面向未来奇特工具的安全降级折叠卡（零崩溃、零丢字段、防 XSS） | `id`, `type`, `title?`, `summary?`, 任意 JSON 字段 | 未来新增 MCP 专用工具、浏览器快照、自定义插件块 |
+
+- **终态收敛与性能封顶**：单条消息上限 `48` 块、单块文本上限 `32,000` 字符（前端单块默认渲染前 `4,000` 字，支持按需展开全文防 DOM 卡顿）；当父消息达到 `stream_status: "final"` 或 `"aborted"` 时，未显式收尾的 `thinking`/`tool_call` 运行态会自动收敛，避免界面残留无限转圈。
+
 ### 3.5 标准 HTTP 读写与控制端点
 
 最小可用桥接需提供只读基础端点（`GET /api/v1/health`、`GET /api/v1/directory`、`GET /api/v1/messages?target_entity=...&since_cursor=...&limit=...`）及以下写入与控制端点：
@@ -295,7 +335,7 @@ Content-Type: application/json; charset=utf-8
 
 成功响应示例：`{ "ok": true, "data": { "stopped": true, "turn_id": "turn_20260101_001" } }`；触发中止后桥接应及时补发 `conversation_run_state`（`phase: "idle"` 或 `"done"`）及对应流式消息的 `status: "aborted"` 终结帧。
 
-#### 3. 回调选择题答案：`POST /api/v1/conversations/:entityId/prompt-response`
+#### 3. 回调选择题答案与操作审批：`POST /api/v1/conversations/:entityId/prompt-response`
 
 ```http
 POST /api/v1/conversations/conv%3Alocal%3Acodex%3Aexample-thread-01/prompt-response HTTP/1.1
@@ -305,11 +345,13 @@ Content-Type: application/json; charset=utf-8
 {
   "prompt_id": "prompt_001",
   "selected_ids": ["ui_tests"],
-  "custom_text": "顺便核对 README 链接"
+  "custom_text": "顺便核对 README 链接",
+  "kind": "question"
 }
 ```
 
-> **优雅降级**：若网关未实现 `/prompt-response`（返回 `404` / `501`），CatLink 会自动将用户所选项格式化为清晰的人类可读文本（如 `选择：仅运行前端单测与脱敏门禁\n补充：顺便核对 README 链接`），通过 `POST /api/v1/messages` 回发给 Agent，确保用户选择永不落空。
+- 当回调来自 `approval` 审批积木块时，`prompt_id` 为对应 `approval_id`，`selected_ids` 为所选动作 ID（例如 `["approve_once"]` 或 `["deny"]`），并携带 `"kind": "approval"`。
+> **优雅降级**：若网关未实现 `/prompt-response`（返回 `403` / `404` / `501`），CatLink 会自动将用户的选择或审批决定格式化为清晰的人类可读文本（如 `选择：仅运行前端单测与脱敏门禁` 或 `审批决定：允许本次（node scripts/migrate.mjs）`），通过 `POST /api/v1/messages` 回发给 Agent，确保用户决策永不落空。
 
 #### 4. 获取斜杠命令 / Skill 列表：`GET /api/v1/commands?entity_id=<URL_ENCODED_ENTITY_ID>`
 
@@ -358,7 +400,8 @@ Content-Type: application/json; charset=utf-8
 1. **本地观察（只读事件流映射）**：
    通过本机回环 JSON-RPC 订阅 `codex app-server` 原生事件并映射为 CatLink v1 帧：
    - `thread/status/changed`、`turn/started`、`turn/completed` → `conversation_run_state`（精确更新 `phase`、`turn_id` 与 `can_stop`）；
-   - `item/started` / `item/completed` 及文本增量事件 → `message_delta`（同项绑定固定 `msg_id` 与递增 `delta_seq`）及结束时的 `message_upsert`。
+   - `item/started` / `item/completed` 及文本增量事件 → `message_delta`（同项绑定固定 `msg_id` 与递增 `delta_seq`）及结束时的 `message_upsert`；
+   - `reasoning`、`command_execution`、`mcp_tool_call`、`file_change` 与命令审批请求 → 对应映射为 `agent_block_upsert` / `meta.blocks[]` 中的 `thinking`、`tool_call`、`diff` 与 `approval` 积木块（审批结果经 `/prompt-response` 且 `kind: "approval"` 回调）。
 2. **标准 RPC 控制流**：
    执行发送或控制前，遵循 **`thread/resume` 探态 → 决策调用** 流程：
    - 空闲状态：调用 `turn/start` 启动新回合；

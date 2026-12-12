@@ -4,6 +4,10 @@ import type {
   EntityPresenceState,
   PresencePhase,
 } from "../api/types.ts";
+import {
+  mergeRawAgentBlocks,
+  type AgentBlockUpsertEvent,
+} from "./agentBlocks.ts";
 
 /**
  * Open capability flags declared by either the gateway (`/api/v1/bootstrap`, `/api/v1/health`)
@@ -11,6 +15,7 @@ import type {
  */
 export interface GatewayCapabilities {
   streaming_delta?: boolean;
+  structured_blocks?: boolean;
   live_run_state?: boolean;
   stop_generation?: boolean;
   explicit_interrupt?: boolean;
@@ -113,6 +118,12 @@ export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
     key: "streaming_delta",
     label: "流式增量回复",
     description: "支持同一消息气泡边生成边追加渲染 Markdown 与代码块",
+    category: "agent",
+  },
+  {
+    key: "structured_blocks",
+    label: "通用工具与思考积木",
+    description: "支持折叠思考过程、工具调用步骤、代码 Diff、操作审批与未知工具降级",
     category: "agent",
   },
   {
@@ -325,9 +336,19 @@ export function applyMessageDeltaToList(
       delta.mode === "replace"
         ? delta.delta
         : `${prev.body || ""}${delta.delta}`;
+    const incomingMeta = delta.meta ? { ...delta.meta } : {};
+    const mergedBlocks =
+      incomingMeta.block_deltas !== undefined
+        ? mergeRawAgentBlocks(prev.meta?.blocks, incomingMeta.block_deltas, delta.mode)
+        : incomingMeta.blocks !== undefined
+          ? incomingMeta.blocks
+          : prev.meta?.blocks;
+    delete incomingMeta.block_deltas;
+
     const nextMeta: Record<string, unknown> = {
       ...(prev.meta || {}),
-      ...(delta.meta || {}),
+      ...incomingMeta,
+      ...(mergedBlocks !== undefined ? { blocks: mergedBlocks } : {}),
       stream_status: incomingStatus,
       ...(delta.delta_seq !== undefined ? { delta_seq: Math.max(prevSeq, delta.delta_seq) } : {}),
       ...(delta.turn_id ? { turn_id: delta.turn_id } : {}),
@@ -346,6 +367,13 @@ export function applyMessageDeltaToList(
   }
 
   // Create a brand new streaming message bubble
+  const initialMeta = delta.meta ? { ...delta.meta } : {};
+  const initialBlocks =
+    initialMeta.block_deltas !== undefined
+      ? mergeRawAgentBlocks([], initialMeta.block_deltas, delta.mode)
+      : initialMeta.blocks;
+  delete initialMeta.block_deltas;
+
   const created: CleanMessageView = {
     msg_id: delta.msg_id,
     target_entity: delta.entity_id,
@@ -358,7 +386,8 @@ export function applyMessageDeltaToList(
     recipients: [],
     body: delta.delta,
     meta: {
-      ...(delta.meta || {}),
+      ...initialMeta,
+      ...(initialBlocks !== undefined ? { blocks: initialBlocks } : {}),
       stream_status: delta.status || "streaming",
       ...(delta.delta_seq !== undefined ? { delta_seq: delta.delta_seq } : {}),
       ...(delta.turn_id ? { turn_id: delta.turn_id } : {}),
@@ -376,6 +405,62 @@ export function applyMessageDeltaToList(
     nextList: [...list, created].sort((a, b) => a.created_at_ms - b.created_at_ms),
     applied: true,
   };
+}
+
+/**
+ * Applies a standalone `agent_block_upsert` WS event to upsert/append one structured block
+ * (thinking / tool_call / diff / approval / kv_card / unknown) onto a target message bubble.
+ */
+export function applyAgentBlockUpsertToList(
+  list: CleanMessageView[],
+  evt: AgentBlockUpsertEvent,
+  fallbackEntity?: Pick<DirectoryEntity, "title" | "host" | "machine_id"> | null
+): CleanMessageView[] {
+  const idx = list.findIndex((m) => m.msg_id === evt.msg_id);
+  const nowMs = evt.updated_at_ms || Date.now();
+  const mode = evt.mode === "append" ? "append" : "replace";
+
+  if (idx >= 0) {
+    const prev = list[idx];
+    const nextBlocks = mergeRawAgentBlocks(prev.meta?.blocks, [evt.block], mode);
+    const next = [...list];
+    next[idx] = {
+      ...prev,
+      meta: {
+        ...(prev.meta || {}),
+        blocks: nextBlocks,
+        stream_updated_at_ms: nowMs,
+      },
+      sender_display: evt.sender_display || prev.sender_display,
+    };
+    return next;
+  }
+
+  const nextBlocks = mergeRawAgentBlocks([], [evt.block], mode);
+  const created: CleanMessageView = {
+    msg_id: evt.msg_id,
+    target_entity: evt.entity_id,
+    from_peer: "agent_stream",
+    from_machine: evt.sender_display?.machine_id || fallbackEntity?.machine_id || "local",
+    origin_kind: "agent_peer",
+    created_at_ms: nowMs,
+    op: "chat",
+    source: "direct_agent",
+    recipients: [],
+    body: "",
+    meta: {
+      blocks: nextBlocks,
+      stream_status: "streaming",
+      stream_updated_at_ms: nowMs,
+    },
+    sender_display: evt.sender_display || {
+      title: fallbackEntity?.title || "Agent",
+      host: fallbackEntity?.host || "",
+      machine_id: fallbackEntity?.machine_id || "local",
+    },
+    states: [],
+  };
+  return [...list, created].sort((a, b) => a.created_at_ms - b.created_at_ms);
 }
 
 /**

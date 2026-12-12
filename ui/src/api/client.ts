@@ -104,6 +104,7 @@ export interface GatewayRealtimeEvent {
     | "message"
     | "message_delta"
     | "message_upsert"
+    | "agent_block_upsert"
     | "conversation_run_state"
     | "interactive_prompt"
     | "owner_notification"
@@ -1489,7 +1490,12 @@ export class CatLinkGatewayClient {
    */
   async submitPromptResponse(
     entityId: string,
-    payload: { prompt_id: string; selected_ids: string[]; custom_text?: string }
+    payload: {
+      prompt_id: string;
+      selected_ids: string[];
+      custom_text?: string;
+      kind?: "question" | "approval";
+    }
   ): Promise<{ supported: boolean; ok: boolean; message?: string }> {
     try {
       const data = await this.requestJson<{ accepted?: boolean; message?: string }>(

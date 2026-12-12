@@ -121,6 +121,7 @@ import {
   type MessageDeliveryMode,
   type SlashCommandItem,
 } from "../utils/agentProtocol";
+import type { AgentApprovalBlock } from "../utils/agentBlocks";
 import {
   SelectionQuoteBar,
   resolveCurrentQuoteSelection,
@@ -252,6 +253,13 @@ export interface ChatViewProps {
     prompt: InteractivePromptSpec;
   }) => Promise<void> | void;
   submittingPromptId?: string | null;
+  onSubmitApproval?: (payload: {
+    approval_id: string;
+    decision_id: string;
+    decision_label: string;
+    block: AgentApprovalBlock;
+  }) => Promise<void> | void;
+  submittingApprovalId?: string | null;
 }
 
 export interface PendingUpload {
@@ -660,6 +668,8 @@ export function ChatView({
   onStopGeneration,
   onSubmitInteractivePrompt,
   submittingPromptId = null,
+  onSubmitApproval,
+  submittingApprovalId = null,
 }: ChatViewProps): JSX.Element {
   const activeEntityId = entity?.entity_id ?? null;
   const isTransferEntity = Boolean(
@@ -3604,6 +3614,8 @@ export function ChatView({
                 fileProgressByKey={fileProgressByKey}
                 onSubmitInteractivePrompt={onSubmitInteractivePrompt}
                 submittingPromptId={submittingPromptId}
+                onSubmitApproval={onSubmitApproval}
+                submittingApprovalId={submittingApprovalId}
               />
               </Fragment>
             );

@@ -79,8 +79,14 @@ import {
 import type { LightboxImageItem } from "./ImageLightboxModal";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { InteractivePromptCard } from "./InteractivePromptCard";
+import { AgentBlocksView } from "./AgentBlocksView";
 import { parseNativeAgentMessage } from "../utils/nativeAgentFormat";
 import { parseInteractivePrompt, type InteractivePromptSpec } from "../utils/agentProtocol";
+import {
+  extractAgentBlocksFromMessage,
+  extractInlineThinkBlocks,
+  type AgentApprovalBlock,
+} from "../utils/agentBlocks";
 
 export interface MessageBubbleProps {
   message: CleanMessageView;
@@ -135,6 +141,13 @@ export interface MessageBubbleProps {
     prompt: InteractivePromptSpec;
   }) => Promise<void> | void;
   submittingPromptId?: string | null;
+  onSubmitApproval?: (payload: {
+    approval_id: string;
+    decision_id: string;
+    decision_label: string;
+    block: AgentApprovalBlock;
+  }) => Promise<void> | void;
+  submittingApprovalId?: string | null;
 }
 
 interface UnifiedAttachment {
@@ -449,6 +462,8 @@ export function MessageBubble({
   fileProgressByKey,
   onSubmitInteractivePrompt,
   submittingPromptId,
+  onSubmitApproval,
+  submittingApprovalId,
 }: MessageBubbleProps): JSX.Element {
   const isBackfill = useMemo(() => isBackfilledMessage(message), [message]);
   const stageSummary = useMemo(
@@ -699,14 +714,44 @@ export function MessageBubble({
       ? (message.meta.stream_status as "streaming" | "aborted")
       : null;
 
-  const displayMarkdownBody = nativeParsed.body;
+  const inlineThinkSplit = useMemo(
+    () =>
+      extractInlineThinkBlocks(nativeParsed.body, {
+        isStreaming: streamStatus === "streaming",
+      }),
+    [nativeParsed.body, streamStatus]
+  );
+  const agentBlocks = useMemo(
+    () =>
+      extractAgentBlocksFromMessage(message, {
+        inlineThinkBlocks: inlineThinkSplit.thinkBlocks,
+      }),
+    [inlineThinkSplit.thinkBlocks, message]
+  );
+  const leadingAgentBlocks = useMemo(
+    () =>
+      agentBlocks.filter(
+        (b) => b.type === "thinking" || b.type === "tool_call" || b.type === "diff"
+      ),
+    [agentBlocks]
+  );
+  const trailingAgentBlocks = useMemo(
+    () =>
+      agentBlocks.filter(
+        (b) => b.type === "approval" || b.type === "kv_card" || b.type === "unknown"
+      ),
+    [agentBlocks]
+  );
+
+  const displayMarkdownBody = inlineThinkSplit.body;
   const hasEffectiveBody = displayMarkdownBody.length > 0;
   const hasNativeCards =
     nativeParsed.annotations.length > 0 ||
     nativeParsed.contextChips.length > 0 ||
     nativeParsed.collapsedBlocks.length > 0 ||
     Boolean(nativeParsed.commCoreEnvelope) ||
-    Boolean(interactivePrompt);
+    Boolean(interactivePrompt) ||
+    agentBlocks.length > 0;
 
   // Pure sticker mode: borderless clean sticker presentation when there is no reply quote, extra body, attachments, or refs
   const isPureSticker =
@@ -1571,6 +1616,17 @@ export function MessageBubble({
             </div>
           )}
 
+          {/* Leading structured agent blocks (thinking / tool calls / code diffs) */}
+          {leadingAgentBlocks.length > 0 && (
+            <div className={hasEffectiveBody ? "mb-2" : ""}>
+              <AgentBlocksView
+                blocks={leadingAgentBlocks}
+                submittingApprovalId={submittingApprovalId}
+                onSubmitApproval={onSubmitApproval}
+              />
+            </div>
+          )}
+
           {/* Clean Safe Markdown body (annotated as single-message partial quote root) */}
           {hasEffectiveBody && (
             <div
@@ -1627,11 +1683,28 @@ export function MessageBubble({
             </div>
           )}
 
+          {/* Trailing structured agent blocks (approvals / kv cards / future unknown blocks) */}
+          {trailingAgentBlocks.length > 0 && (
+            <div
+              className={
+                hasEffectiveBody || leadingAgentBlocks.length > 0 || Boolean(interactivePrompt)
+                  ? "mt-2"
+                  : ""
+              }
+            >
+              <AgentBlocksView
+                blocks={trailingAgentBlocks}
+                submittingApprovalId={submittingApprovalId}
+                onSubmitApproval={onSubmitApproval}
+              />
+            </div>
+          )}
+
           {/* Adaptive Multi-Image Grid (1: natural aspect max-h-300px, 2: 2-col, 3+: compact 2/3-col grid) */}
           {images.length > 0 && (
             <AdaptiveImageGrid
               images={images}
-              hasTopGap={hasEffectiveBody || Boolean(sticker)}
+              hasTopGap={hasEffectiveBody || Boolean(sticker) || agentBlocks.length > 0}
               autoDownloadMedia={autoDownloadMedia}
               loadCachedImageUrl={loadCachedImageUrl}
               onOpenLightbox={onOpenLightbox}
@@ -1641,7 +1714,7 @@ export function MessageBubble({
 
           {/* Voice Message Bars (QQ/WeChat style rounded bar with live waveform, audio playback & full file actions) */}
           {voices.length > 0 && (
-            <div className={`${hasEffectiveBody || images.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full min-w-0`}>
+            <div className={`${hasEffectiveBody || images.length > 0 || agentBlocks.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full min-w-0`}>
               {voices.map((v) => {
                 const descriptor: FileAttachmentDescriptor = {
                   key: v.key,
@@ -1678,7 +1751,7 @@ export function MessageBubble({
           {files.length > 0 && (
             <div
               className={`${
-                hasEffectiveBody || images.length > 0 || voices.length > 0 ? "mt-2" : ""
+                hasEffectiveBody || images.length > 0 || voices.length > 0 || agentBlocks.length > 0 ? "mt-2" : ""
               } space-y-2 max-w-full min-w-0`}
             >
               {files.map((item) => {

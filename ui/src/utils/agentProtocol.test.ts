@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   CAPABILITY_CATALOG,
+  applyAgentBlockUpsertToList,
   applyMessageDeltaToList,
   applyMessageUpsertToList,
   formatInteractivePromptFallbackAnswer,
@@ -113,9 +114,10 @@ describe("agentProtocol — open desktop agent compatibility layer", () => {
     assert.equal(list[0].command, "/my-skill");
   });
 
-  it("exposes all 12 protocol capabilities including boards and guards terminal deltas against replay/resurrection", () => {
-    assert.equal(CAPABILITY_CATALOG.length, 12);
+  it("exposes all 13 protocol capabilities including structured_blocks & boards and guards terminal deltas against replay/resurrection", () => {
+    assert.equal(CAPABILITY_CATALOG.length, 13);
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "boards"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "structured_blocks"));
 
     const dFinal = normalizeMessageDeltaEvent({
       message_id: "stream_term",
@@ -154,5 +156,37 @@ describe("agentProtocol — open desktop agent compatibility layer", () => {
     const noDouble = applyMessageDeltaToList(first.nextList, dupFinalNoSeq);
     assert.equal(noDouble.applied, false);
     assert.equal(noDouble.nextList[0].body, "最终答案");
+  });
+
+  it("streams structured blocks via delta.meta.block_deltas and standalone agent_block_upsert", () => {
+    const d1 = normalizeMessageDeltaEvent({
+      msg_id: "m_blk_stream",
+      entity_id: "conv:local:codex:t1",
+      mode: "append",
+      delta: "",
+      delta_seq: 1,
+      status: "streaming",
+      meta: {
+        block_deltas: [
+          { id: "think_1", type: "thinking", status: "running", delta: "第一步检查端口。" },
+        ],
+      },
+    })!;
+    const r1 = applyMessageDeltaToList([], d1);
+    assert.equal(r1.applied, true);
+    assert.equal(Array.isArray(r1.nextList[0].meta.blocks), true);
+    assert.equal((r1.nextList[0].meta.blocks as Array<Record<string, unknown>>)[0].content, "第一步检查端口。");
+
+    const r2 = applyAgentBlockUpsertToList(r1.nextList, {
+      entity_id: "conv:local:codex:t1",
+      msg_id: "m_blk_stream",
+      mode: "append",
+      block: { id: "think_1", type: "thinking", status: "done", delta: "第二步运行验证。", duration_ms: 920 },
+    });
+    const blocksAfter = r2[0].meta.blocks as Array<Record<string, unknown>>;
+    assert.equal(blocksAfter.length, 1);
+    assert.equal(blocksAfter[0].content, "第一步检查端口。第二步运行验证。");
+    assert.equal(blocksAfter[0].status, "done");
+    assert.equal(blocksAfter[0].duration_ms, 920);
   });
 });
