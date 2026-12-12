@@ -6,10 +6,12 @@ import {
   FileImage,
   FileText,
   FolderArchive,
+  FolderOpen,
   Forward,
   Hash,
   Loader2,
   MessageSquare,
+  Music,
   PencilLine,
   Search,
   Send,
@@ -18,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import type { DirectoryEntity } from "../api/types";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 import { formatBytes } from "../utils/themeSchedule";
 import {
   buildInitialShareComposerText,
@@ -39,6 +41,9 @@ export interface ShareTargetModalProps {
   defaultTargetEntityId?: string | null;
   connected: boolean;
   resolvePreviewUrl?: (file: IncomingShareFileItem) => string | null;
+  onShareFileExternal?: (
+    file: IncomingShareFileItem
+  ) => Promise<{ ok: boolean; message?: string; error?: string }>;
   onClose: (batchId: string) => void;
   onSendDirect: (params: {
     batchId: string;
@@ -62,6 +67,12 @@ function renderFileKindIcon(item: IncomingShareFileItem) {
   if (item.is_image || mime.startsWith("image/")) {
     return <FileImage className="w-4 h-4 shrink-0" style={{ color: "var(--accent-strong)" }} />;
   }
+  if (
+    mime.startsWith("audio/") ||
+    /\.(wav|mp3|m4a|ogg|opus|aac|flac|amr|wma)$/i.test(lower)
+  ) {
+    return <Music className="w-4 h-4 shrink-0" style={{ color: "var(--accent-strong)" }} />;
+  }
   if (/\.(zip|tar|gz|7z|rar|apk)$/i.test(lower) || mime.includes("zip") || mime.includes("package-archive")) {
     return <FolderArchive className="w-4 h-4 shrink-0" style={{ color: "var(--warn)" }} />;
   }
@@ -80,12 +91,15 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   defaultTargetEntityId,
   connected,
   resolvePreviewUrl,
+  onShareFileExternal,
   onClose,
   onSendDirect,
   onFillToComposer,
 }) => {
   const isForward = payload.mode === "forward";
   const sourceEntityId = payload.source_entity_id || null;
+  const platform = detectPlatform();
+  const isDesktop = platform === "tauri";
 
   const [noteText, setNoteText] = useState(() => buildInitialShareComposerText(payload));
   const [keptFiles, setKeptFiles] = useState<IncomingShareFileItem[]>(() => payload.files);
@@ -111,6 +125,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     })
   );
   const [busyMode, setBusyMode] = useState<"send" | "fill" | null>(null);
+  const [sharingFileId, setSharingFileId] = useState<string | null>(null);
+  const [infoTip, setInfoTip] = useState<string | null>(null);
   const [progressLabel, setProgressLabel] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -129,6 +145,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     setSearchQuery("");
     setBrokenThumbIds({});
     setErrorMsg(null);
+    setInfoTip(null);
+    setSharingFileId(null);
     setProgressLabel("");
     setBusyMode(null);
     setSelectedEntityId(
@@ -379,7 +397,13 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           {keptFiles.length > 0 && (
             <div className="space-y-1.5">
               <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                {isForward ? "待转发文件（点击 × 可剔除）" : "待分享文件（点击 × 可剔除）"}
+                {isForward
+                  ? onShareFileExternal
+                    ? isDesktop
+                      ? "待转发文件（点文件夹图标可保存并定位发往外部，点 × 可剔除）"
+                      : "待转发文件（点分享图标可转发给微信/QQ等应用，点 × 可剔除）"
+                    : "待转发文件（点击 × 可剔除）"
+                  : "待分享文件（点击 × 可剔除）"}
               </div>
               <div className="flex flex-col gap-1.5">
                 {keptFiles.map((file) => {
@@ -387,10 +411,17 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                     ? resolvePreviewUrl?.(file) ?? (file.url.startsWith("/api/") ? null : file.url)
                     : null;
                   const showThumbImg = Boolean(thumbUrl && !brokenThumbIds[file.id]);
+                  const canShareExternal = Boolean(
+                    isForward &&
+                      onShareFileExternal &&
+                      !file.url.startsWith("/shared-inbox/") &&
+                      !file.url.startsWith("https://appassets.androidplatform.net/shared-inbox/")
+                  );
+                  const isSharingThis = sharingFileId === file.id;
                   return (
                     <div
                       key={file.id}
-                      className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 border"
+                      className="flex items-center gap-2 rounded-xl px-2.5 py-2 border min-w-0"
                       style={{
                         background: "rgba(var(--surface-rgb), 0.72)",
                         borderColor: "var(--border-subtle)",
@@ -426,6 +457,58 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                             : file.mime_type}
                         </div>
                       </div>
+                      {canShareExternal && onShareFileExternal && (
+                        <button
+                          type="button"
+                          disabled={Boolean(busyMode) || Boolean(sharingFileId)}
+                          onClick={async () => {
+                            const batchId = payload.batch_id;
+                            setSharingFileId(file.id);
+                            setErrorMsg(null);
+                            setInfoTip(null);
+                            try {
+                              const res = await onShareFileExternal(file);
+                              if (activeBatchIdRef.current !== batchId) return;
+                              if (res.ok) {
+                                setInfoTip(
+                                  res.message ||
+                                    (isDesktop ? `已保存并定位：${file.name}` : `正在调起外部应用转发：${file.name}`)
+                                );
+                              } else {
+                                setErrorMsg(res.error || "外部转发失败，请重试");
+                              }
+                            } catch (err) {
+                              if (activeBatchIdRef.current !== batchId) return;
+                              setErrorMsg(err instanceof Error ? err.message : "外部转发失败，请重试");
+                            } finally {
+                              if (activeBatchIdRef.current === batchId) {
+                                setSharingFileId(null);
+                              }
+                            }
+                          }}
+                          className="spring-btn h-7 px-2 rounded-lg flex items-center gap-1 shrink-0 text-[11px] font-medium disabled:opacity-40 cursor-pointer"
+                          style={{
+                            background: "rgba(245, 158, 11, 0.16)",
+                            border: "1px solid rgba(245, 158, 11, 0.30)",
+                            color: "#d97706",
+                          }}
+                          title={
+                            isDesktop
+                              ? `保存并打开「${file.name}」位置（拖给 QQ / 微信等外部应用）`
+                              : `直接分享「${file.name}」到微信 / QQ 等外部应用`
+                          }
+                          aria-label={isDesktop ? `打开位置：${file.name}` : `分享到外部：${file.name}`}
+                        >
+                          {isSharingThis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          ) : isDesktop ? (
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <Share2 className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span className="hidden sm:inline">{isDesktop ? "打开位置" : "分享外部"}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={Boolean(busyMode)}
@@ -630,6 +713,20 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
               )}
             </div>
           </div>
+
+          {/* Info tip */}
+          {infoTip && !errorMsg && (
+            <div
+              className="rounded-xl px-3 py-2 text-[12px] border"
+              style={{
+                background: "rgba(18, 184, 134, 0.12)",
+                borderColor: "rgba(18, 184, 134, 0.34)",
+                color: "var(--ok)",
+              }}
+            >
+              {infoTip}
+            </div>
+          )}
 
           {/* Error message */}
           {errorMsg && (

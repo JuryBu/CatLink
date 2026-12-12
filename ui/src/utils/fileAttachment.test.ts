@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   canPreviewInWebModal,
@@ -6,6 +8,7 @@ import {
   extractAuthTokenFromUrl,
   extractFileExtension,
   inferMimeTypeFromName,
+  isGeneratedVoiceRecordingName,
   normalizeAttachmentProgress,
   stripAuthTokenFromUrl,
 } from "./fileAttachment.ts";
@@ -252,4 +255,52 @@ test("normalizeAttachmentProgress validates phases and clamps percentages", () =
     total_bytes: 10485760,
     message: "正在下载...",
   });
+});
+
+test("classifyFileAttachment maps audio/voice files accurately and detects generated recording names", () => {
+  const audioCases: Array<[string, string | undefined, string, string]> = [
+    ["live_check_warm_bright_spd.wav", undefined, "audio/wav", "WAV"],
+    ["02_daily_long.WAV", "audio/wav", "audio/wav", "WAV"],
+    ["bgm.mp3", undefined, "audio/mpeg", "MP3"],
+    ["memo.m4a", undefined, "audio/mp4", "M4A"],
+    ["clip.ogg", undefined, "audio/ogg", "OGG"],
+    ["note.opus", undefined, "audio/opus", "OPUS"],
+    ["track.flac", undefined, "audio/flac", "FLAC"],
+    ["voice-1797095600000.webm", "audio/webm;codecs=opus", "audio/webm", "WEBM"],
+  ];
+  for (const [name, mimeHint, expectedMime, expectedBadge] of audioCases) {
+    const cls = classifyFileAttachment(name, mimeHint);
+    assert.equal(cls.kind, "audio", `failed kind for ${name}`);
+    assert.equal(cls.label, "音频/语音", `failed label for ${name}`);
+    assert.equal(cls.mime, expectedMime, `failed mime for ${name}`);
+    assert.equal(cls.shortBadge, expectedBadge, `failed badge for ${name}`);
+    assert.equal(cls.canPreviewInWebModal, true, `failed previewable for ${name}`);
+  }
+  assert.equal(canPreviewInWebModal("audio"), true);
+  assert.equal(inferMimeTypeFromName("live_check_warm_bright_spd.wav"), "audio/wav");
+
+  assert.equal(isGeneratedVoiceRecordingName("voice-1797095600000.webm"), true);
+  assert.equal(isGeneratedVoiceRecordingName("语音消息.webm"), true);
+  assert.equal(isGeneratedVoiceRecordingName(""), true);
+  assert.equal(isGeneratedVoiceRecordingName("live_check_warm_bright_spd.wav"), false);
+  assert.equal(isGeneratedVoiceRecordingName("02_daily_long.wav"), false);
+});
+
+test("v0.5.16 voice/audio attachments expose full external share, reveal, save, and single-item forward parity", () => {
+  const srcDir = path.resolve(import.meta.dirname, "..");
+  const bubbleTsx = fs.readFileSync(path.join(srcDir, "components", "MessageBubble.tsx"), "utf8");
+  assert.match(bubbleTsx, /onOpenFileMenu=\{onOpenFileMenu\}/);
+  assert.match(bubbleTsx, /更多语音操作：/);
+  assert.match(bubbleTsx, /preload=\{autoDownloadMedia \? "metadata" : "none"\}/);
+
+  const modalTsx = fs.readFileSync(path.join(srcDir, "components", "FileAttachmentModal.tsx"), "utf8");
+  assert.match(modalTsx, /preview\.status === "audio"/);
+  assert.match(modalTsx, /onShareOrReveal\?: \(file: FileAttachmentDescriptor\) => void/);
+
+  const shareModalTsx = fs.readFileSync(path.join(srcDir, "components", "ShareTargetModal.tsx"), "utf8");
+  assert.match(shareModalTsx, /onShareFileExternal\?:/);
+  assert.match(shareModalTsx, /转发给微信\/QQ等应用/);
+
+  const chatViewTsx = fs.readFileSync(path.join(srcDir, "components", "ChatView.tsx"), "utf8");
+  assert.match(chatViewTsx, /onShareOrReveal=\{\(file\) => void handleShareOrRevealFile\(file\)\}/);
 });

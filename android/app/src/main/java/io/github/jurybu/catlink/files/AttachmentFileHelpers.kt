@@ -209,10 +209,13 @@ object AttachmentFileHelpers {
      */
     fun resolveMimeType(fileName: String?, serverMimeHint: String? = null): String {
         val ext = extractExtension(fileName)
+        val cleanHint = serverMimeHint?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (ext == "webm" && cleanHint.startsWith("audio/")) {
+            return cleanHint
+        }
         if (ext.isNotEmpty()) {
             EXT_TO_MIME[ext]?.let { return it }
         }
-        val cleanHint = serverMimeHint?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
         if (cleanHint.isNotEmpty() && cleanHint != "application/octet-stream") {
             return cleanHint
         }
@@ -221,6 +224,10 @@ object AttachmentFileHelpers {
 
     fun resolveViewerMode(fileName: String?, mimeHint: String? = null): ViewerMode {
         val ext = extractExtension(fileName)
+        val cleanMime = mimeHint?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (ext == "webm" && cleanMime.startsWith("audio/")) {
+            return ViewerMode.AUDIO
+        }
         if (ext.isNotEmpty()) {
             return when (ext) {
                 "html", "htm", "xhtml" -> ViewerMode.HTML_WEBGL
@@ -239,7 +246,6 @@ object AttachmentFileHelpers {
                 else -> ViewerMode.UNSUPPORTED
             }
         }
-        val cleanMime = mimeHint?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return when {
             cleanMime == "text/html" -> ViewerMode.HTML_WEBGL
             cleanMime == "text/markdown" -> ViewerMode.MARKDOWN

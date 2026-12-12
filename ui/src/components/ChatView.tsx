@@ -305,7 +305,7 @@ function collectMessageFileItems(
   for (const msg of messages) {
     const rawMeta = msg.meta as {
       attachments?: SafeAttachmentMeta[];
-      voice?: { file_id?: string };
+      voice?: { file_id?: string; name?: string };
     } | null;
     const voiceFileId =
       rawMeta?.voice && typeof rawMeta.voice === "object" && typeof rawMeta.voice.file_id === "string"
@@ -331,9 +331,10 @@ function collectMessageFileItems(
         CHAT_AUDIO_EXT_RE.test(name);
       const isImage =
         att.kind === "image" ||
-        (att.kind !== "file" &&
+        (!isVoice &&
+          att.kind !== "file" &&
           ((mime.startsWith("image/") && !mime.includes("svg")) || CHAT_IMAGE_EXT_RE.test(name)));
-      if (isVoice || isImage) continue;
+      if (isImage) continue;
       const rawUrl = buildFileUrl(att.file_id, "original");
       if (!rawUrl) continue;
       seenKeys.add(key);
@@ -345,6 +346,20 @@ function collectMessageFileItems(
       });
     }
 
+    if (voiceFileId && !seenKeys.has(`f_${voiceFileId}`) && !seenKeys.has(`v_${voiceFileId}`)) {
+      const rawUrl = buildFileUrl(voiceFileId, "original");
+      if (rawUrl) {
+        const vKey = `v_${voiceFileId}`;
+        seenKeys.add(vKey);
+        out.push({
+          key: vKey,
+          url: rawUrl,
+          cleanUrl: stripAuthTokenFromUrl(rawUrl),
+          name: rawMeta?.voice?.name || "语音消息.webm",
+        });
+      }
+    }
+
     if (msg.bundle_ref && Array.isArray(msg.bundle_ref.entries)) {
       for (const entry of msg.bundle_ref.entries) {
         if (!entry || !entry.name) continue;
@@ -353,10 +368,9 @@ function collectMessageFileItems(
         const key = `b_${msg.bundle_ref.bundle_id}_${entry.name}`;
         if (seenKeys.has(key)) continue;
         const mime = (entry.mime || "").toLowerCase();
-        const isVoice = mime.includes("audio/") || CHAT_AUDIO_EXT_RE.test(entry.name);
         const isImage =
           (mime.startsWith("image/") && !mime.includes("svg")) || CHAT_IMAGE_EXT_RE.test(entry.name);
-        if (isVoice || isImage) continue;
+        if (isImage) continue;
         const rawUrl = buildEntryUrl(msg.bundle_ref.bundle_id, entry.name);
         if (!rawUrl) continue;
         seenKeys.add(key);
@@ -4543,6 +4557,7 @@ export function ChatView({
           busyAction={fileActionBusy}
           onClose={handleClosePreviewFile}
           onForwardInApp={onOpenInAppForward ? handleForwardFileInApp : undefined}
+          onShareOrReveal={(file) => void handleShareOrRevealFile(file)}
           onOpenExternal={(file) => void handleOpenFileExternal(file)}
           onSaveToDevice={(file) => void handleSaveFileToDevice(file)}
           onOpenMenu={handleOpenFileMenuFromPreview}

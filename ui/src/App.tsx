@@ -36,6 +36,7 @@ import {
   handleAndroidPhoneDiagResultEvent,
   runAndroidPhoneDiagnosticProbeAsync,
   saveStoredState,
+  shareAttachmentToApps,
   startNativeSelfUpdate,
   stopDesktopRemoteSession,
   subscribeDesktopRemoteEvents,
@@ -5571,6 +5572,39 @@ export function App() {
     return null;
   }, []);
 
+  const handleShareForwardFileExternal = useCallback(
+    async (
+      file: IncomingShareFileItem
+    ): Promise<{ ok: boolean; message?: string; error?: string }> => {
+      const client = clientRef.current;
+      let resolvedUrl = "";
+      if (file.file_id && client) {
+        resolvedUrl = client.buildFileUrl(file.file_id, "original");
+      } else {
+        const rel = file.source_url || file.url;
+        if (rel.startsWith("/api/v1/") && client) {
+          resolvedUrl = client.buildAuthenticatedPathUrl(rel) || "";
+        } else if (rel.startsWith("http://") || rel.startsWith("https://") || rel.startsWith("data:")) {
+          resolvedUrl = rel;
+        }
+      }
+      if (!resolvedUrl) {
+        return { ok: false, error: "当前未获取到有效的文件下载地址，请先确认网关连接" };
+      }
+      const res = await shareAttachmentToApps({
+        url: resolvedUrl,
+        fileName: file.name,
+        mimeHint: file.mime_type,
+      });
+      return {
+        ok: res.ok,
+        message: res.message,
+        error: res.error,
+      };
+    },
+    []
+  );
+
   const fetchShareItemAsBrowserFile = useCallback(async (item: IncomingShareFileItem): Promise<File> => {
     if (
       item.url.startsWith("/shared-inbox/") ||
@@ -6792,6 +6826,7 @@ export function App() {
           defaultTargetEntityId={selectedEntityId}
           connected={connected}
           resolvePreviewUrl={resolveShareItemPreviewUrl}
+          onShareFileExternal={handleShareForwardFileExternal}
           onClose={handleCloseIncomingShare}
           onSendDirect={handleSendIncomingShareDirect}
           onFillToComposer={handleFillIncomingShareToComposer}

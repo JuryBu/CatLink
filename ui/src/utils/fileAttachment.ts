@@ -5,6 +5,7 @@ export type FileAttachmentKind =
   | "word"
   | "excel"
   | "ppt"
+  | "audio"
   | "code"
   | "archive"
   | "model3d"
@@ -17,6 +18,7 @@ export type FileAttachmentIconId =
   | "word"
   | "excel"
   | "ppt"
+  | "audio"
   | "text"
   | "archive"
   | "model3d"
@@ -120,6 +122,14 @@ const KIND_THEMES: Record<FileAttachmentKind, KindThemeSpec> = {
     color: "#ea580c",
     bg: "rgba(234, 88, 12, 0.15)",
     border: "rgba(234, 88, 12, 0.34)",
+  },
+  audio: {
+    label: "音频/语音",
+    icon: "audio",
+    defaultBadge: "AUDIO",
+    color: "#0284c7",
+    bg: "rgba(14, 165, 233, 0.16)",
+    border: "rgba(14, 165, 233, 0.34)",
   },
   code: {
     label: "文本/代码",
@@ -226,6 +236,17 @@ const EXTENSION_MAP: Record<string, ExtensionEntry> = {
   obj: { kind: "model3d", mime: "model/obj", badge: "OBJ" },
   fbx: { kind: "model3d", mime: "application/octet-stream", badge: "FBX" },
   stl: { kind: "model3d", mime: "model/stl", badge: "STL" },
+
+  // Audio / Voice
+  wav: { kind: "audio", mime: "audio/wav", badge: "WAV" },
+  mp3: { kind: "audio", mime: "audio/mpeg", badge: "MP3" },
+  m4a: { kind: "audio", mime: "audio/mp4", badge: "M4A" },
+  ogg: { kind: "audio", mime: "audio/ogg", badge: "OGG" },
+  opus: { kind: "audio", mime: "audio/opus", badge: "OPUS" },
+  aac: { kind: "audio", mime: "audio/aac", badge: "AAC" },
+  flac: { kind: "audio", mime: "audio/flac", badge: "FLAC" },
+  amr: { kind: "audio", mime: "audio/amr", badge: "AMR" },
+  wma: { kind: "audio", mime: "audio/x-ms-wma", badge: "WMA" },
 };
 
 const VALID_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+_-]*$/i;
@@ -282,6 +303,9 @@ function classifyByMime(cleanMime: string): FileAttachmentKind | null {
   ) {
     return "archive";
   }
+  if (cleanMime.startsWith("audio/")) {
+    return "audio";
+  }
   if (cleanMime.startsWith("model/")) {
     return "model3d";
   }
@@ -298,7 +322,23 @@ function classifyByMime(cleanMime: string): FileAttachmentKind | null {
 }
 
 export function canPreviewInWebModal(kind: FileAttachmentKind): boolean {
-  return kind === "html" || kind === "markdown" || kind === "pdf" || kind === "code";
+  return (
+    kind === "html" ||
+    kind === "markdown" ||
+    kind === "pdf" ||
+    kind === "code" ||
+    kind === "audio"
+  );
+}
+
+const GENERATED_VOICE_RECORDING_RE = /^(?:voice-\d+|语音消息)(?:\.[a-z0-9]{1,6})?$/i;
+
+export function isGeneratedVoiceRecordingName(name: string | null | undefined): boolean {
+  if (typeof name !== "string") return true;
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  const base = trimmed.split(/[/\\]/).pop() ?? trimmed;
+  return GENERATED_VOICE_RECORDING_RE.test(base);
 }
 
 export function inferMimeTypeFromName(
@@ -340,13 +380,15 @@ export function classifyFileAttachment(
           ? "text/markdown"
           : kind === "pdf"
             ? "application/pdf"
-            : kind === "code"
-              ? "text/plain"
-              : "application/octet-stream");
+            : kind === "audio"
+              ? "audio/mpeg"
+              : kind === "code"
+                ? "text/plain"
+                : "application/octet-stream");
 
   const shortBadge =
     extEntry?.badge ||
-    (kind === "other" && ext && /^[a-z0-9]{1,4}$/i.test(ext)
+    ((kind === "other" || kind === "audio") && ext && /^[a-z0-9]{1,4}$/i.test(ext)
       ? ext.toUpperCase()
       : theme.defaultBadge);
 

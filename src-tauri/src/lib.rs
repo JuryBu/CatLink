@@ -1842,10 +1842,19 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
+const WINDOWS_UPDATER_CREATION_FLAGS: u32 = {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    // IMPORTANT: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS (0x0000_0008).
+    // On Windows 10/11, PowerShell 5.1 spawned with DETACHED_PROCESS exits silently with
+    // exit code 0 right after EventID 40961 before executing a single line of -EncodedCommand.
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+};
+
+#[cfg(target_os = "windows")]
 fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    use std::process::Stdio;
 
     let backup_exe = target_exe.with_file_name(format!(
         "{}.prev",
@@ -1854,19 +1863,36 @@ fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) 
             .and_then(|n| n.to_str())
             .unwrap_or("CatLink.exe")
     ));
+    let work_dir = target_exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir());
+    let log_file = std::env::temp_dir().join("catlink-updater-last.log");
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let pid = std::process::id();
     let script = format!(
-        "$pidToWait = {pid}\n\
+        "$ErrorActionPreference = 'Stop'\n\
+         $pidToWait = {pid}\n\
          $target = '{target}'\n\
          $staged = '{staged}'\n\
          $backup = '{backup}'\n\
-         for ($i = 0; $i -lt 40; $i++) {{\n\
+         $workDir = '{workdir}'\n\
+         $logFile = '{logfile}'\n\
+         function Write-UpdLog([string]$msg) {{\n\
+           try {{\n\
+             $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')\n\
+             [System.IO.File]::AppendAllText($logFile, \"[$ts] $msg`r`n\", [System.Text.UTF8Encoding]::new($false))\n\
+           }} catch {{}}\n\
+         }}\n\
+         try {{ [System.IO.File]::WriteAllText($logFile, '', [System.Text.UTF8Encoding]::new($false)) }} catch {{}}\n\
+         Write-UpdLog \"start pid=$pidToWait target=$target staged=$staged\"\n\
+         for ($i = 0; $i -lt 60; $i++) {{\n\
            if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
            Start-Sleep -Milliseconds 500\n\
          }}\n\
          $swapped = $false\n\
-         for ($j = 0; $j -lt 10; $j++) {{\n\
+         $lastErr = ''\n\
+         for ($j = 0; $j -lt 20; $j++) {{\n\
            try {{\n\
              if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\n\
              if (Test-Path -LiteralPath $target) {{ Move-Item -LiteralPath $target -Destination $backup -Force }}\n\
@@ -1874,6 +1900,7 @@ fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) 
              $swapped = $true\n\
              break\n\
            }} catch {{\n\
+             $lastErr = $_.Exception.Message\n\
              if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $backup)) {{\n\
                try {{ Move-Item -LiteralPath $backup -Destination $target -Force }} catch {{}}\n\
              }}\n\
@@ -1881,17 +1908,21 @@ fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) 
            }}\n\
          }}\n\
          if ($swapped) {{\n\
-           Start-Process -FilePath $target\n\
+           Write-UpdLog 'swap=ok restarting target'\n\
+           try {{ Start-Process -FilePath $target -WorkingDirectory $workDir }} catch {{ Write-UpdLog ('restart_err=' + $_.Exception.Message) }}\n\
            Start-Sleep -Seconds 2\n\
            if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\n\
          }} else {{\n\
+           Write-UpdLog \"swap=failed err=$lastErr\"\n\
            if (Test-Path -LiteralPath $staged) {{ Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }}\n\
-           if (Test-Path -LiteralPath $target) {{ Start-Process -FilePath $target }}\n\
+           if (Test-Path -LiteralPath $target) {{ try {{ Start-Process -FilePath $target -WorkingDirectory $workDir }} catch {{}} }}\n\
          }}",
         pid = pid,
         target = esc(target_exe),
         staged = esc(staged_exe),
         backup = esc(&backup_exe),
+        workdir = esc(&work_dir),
+        logfile = esc(&log_file),
     );
     let encoded = encode_powershell_utf16le_base64(&script);
     std::process::Command::new("powershell.exe")
@@ -1903,7 +1934,10 @@ fn spawn_windows_self_replace_and_restart(target_exe: &Path, staged_exe: &Path) 
             "-EncodedCommand",
             &encoded,
         ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(WINDOWS_UPDATER_CREATION_FLAGS)
         .spawn()
         .map_err(|e| format!("无法启动无缝替换重启助手：{e}"))?;
     Ok(())
@@ -2733,5 +2767,46 @@ mod tests {
                 "https://broken.example/a.exe".to_string(),
             ]
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_updater_creation_flags_avoids_detached_process_and_runs_ps_script() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_eq!(WINDOWS_UPDATER_CREATION_FLAGS, 0x0800_0200);
+        assert_eq!(WINDOWS_UPDATER_CREATION_FLAGS & DETACHED_PROCESS, 0);
+
+        let marker = std::env::temp_dir().join(format!(
+            "catlink_updater_flag_test_{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&marker);
+        let esc = marker.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[System.IO.File]::WriteAllText('{esc}', 'ok', [System.Text.UTF8Encoding]::new($false))"
+        );
+        let encoded = encode_powershell_utf16le_base64(&script);
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(WINDOWS_UPDATER_CREATION_FLAGS)
+            .status()
+            .expect("spawn powershell updater helper");
+        assert!(status.success(), "powershell exited with {status:?}");
+        let body = fs::read_to_string(&marker).expect("script must execute and write marker file");
+        let _ = fs::remove_file(&marker);
+        assert_eq!(body, "ok");
     }
 }

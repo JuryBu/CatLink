@@ -57,6 +57,7 @@ import {
 } from "../utils/entityHelpers";
 import {
   classifyFileAttachment,
+  isGeneratedVoiceRecordingName,
   type FileAttachmentClassification,
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
@@ -154,7 +155,9 @@ interface VoiceMeta {
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 const AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|opus|aac)$/i;
-const WAVE_BAR_HEIGHTS = [34, 62, 92, 54, 80, 100, 68, 44, 76, 58, 38];
+const WAVE_BAR_HEIGHTS = [
+  32, 58, 86, 48, 74, 100, 66, 40, 82, 56, 92, 62, 42, 76, 52, 84, 58, 36,
+];
 
 /** Module-level singleton so clicking a new voice bar pauses any previously playing one */
 let activePlayingAudio: HTMLAudioElement | null = null;
@@ -1412,21 +1415,38 @@ export function MessageBubble({
             />
           )}
 
-          {/* Voice Message Bars (QQ/WeChat style rounded bar with live waveform & audio playback) */}
+          {/* Voice Message Bars (QQ/WeChat style rounded bar with live waveform, audio playback & full file actions) */}
           {voices.length > 0 && (
-            <div className={`${hasEffectiveBody || images.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full`}>
-              {voices.map((v) => (
-                <VoiceMessageBar
-                  key={v.key}
-                  msgId={message.msg_id}
-                  senderTitle={quoteSenderTitle}
-                  url={v.url}
-                  durationMs={v.durationMs}
-                  transcript={v.transcript}
-                  voiceToTextEnabled={voiceToTextEnabled}
-                  isOut={isOut}
-                />
-              ))}
+            <div className={`${hasEffectiveBody || images.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full min-w-0`}>
+              {voices.map((v) => {
+                const descriptor: FileAttachmentDescriptor = {
+                  key: v.key,
+                  fileId: v.fileId,
+                  name: v.name || "语音消息.webm",
+                  bytes: v.bytes,
+                  mime: v.mime || "audio/webm",
+                  url: v.rawUrl || v.url,
+                  rawUrl: v.rawUrl || v.url,
+                };
+                return (
+                  <VoiceMessageBar
+                    key={v.key}
+                    msgId={message.msg_id}
+                    senderTitle={quoteSenderTitle}
+                    file={descriptor}
+                    url={v.url}
+                    durationMs={v.durationMs}
+                    transcript={v.transcript}
+                    voiceToTextEnabled={voiceToTextEnabled}
+                    autoDownloadMedia={autoDownloadMedia}
+                    isOut={isOut}
+                    isCached={Boolean(cachedFileKeys?.[v.key])}
+                    progress={fileProgressByKey?.[v.key]}
+                    onOpenFile={onOpenFile}
+                    onOpenFileMenu={onOpenFileMenu}
+                  />
+                );
+              })}
             </div>
           )}
 
@@ -2556,19 +2576,31 @@ function AdaptiveImageGrid({
 function VoiceMessageBar({
   msgId,
   senderTitle,
+  file,
   url,
   durationMs,
   transcript,
   voiceToTextEnabled,
+  autoDownloadMedia,
   isOut,
+  isCached,
+  progress: fileProgress,
+  onOpenFile,
+  onOpenFileMenu,
 }: {
   msgId: string;
   senderTitle: string;
+  file: FileAttachmentDescriptor;
   url: string;
   durationMs?: number;
   transcript?: string;
   voiceToTextEnabled: boolean;
+  autoDownloadMedia: boolean;
   isOut: boolean;
+  isCached?: boolean;
+  progress?: { phase: string; percent: number; message?: string };
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
+  onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
 }): JSX.Element {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -2578,6 +2610,17 @@ function VoiceMessageBar({
   const [showTranscript, setShowTranscript] = useState<boolean>(
     () => Boolean(voiceToTextEnabled && transcript && transcript.trim().length > 0)
   );
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearLongPress(), []);
 
   useEffect(() => {
     setMeasuredMs(durationMs);
@@ -2604,6 +2647,10 @@ function VoiceMessageBar({
   }, []);
 
   const togglePlay = async () => {
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false;
+      return;
+    }
     const audio = audioRef.current;
     if (!audio) return;
     setPlayError(null);
@@ -2635,15 +2682,25 @@ function VoiceMessageBar({
     }
   };
 
+  const isDownloading = fileProgress?.phase === "downloading";
+  const isDownloadError = fileProgress?.phase === "error";
+  const isReady = Boolean(isCached || fileProgress?.phase === "ready" || fileProgress?.phase === "saved");
+  const clampedPct = isDownloading
+    ? Math.min(100, Math.max(2, Math.round(fileProgress?.percent ?? 0)))
+    : 0;
+  const showFileCaption = !isGeneratedVoiceRecordingName(file.name);
+  const showMetaStrip = showFileCaption || isDownloading || isDownloadError || isReady;
+
   const secCount = Math.max(1, Math.round((measuredMs || 3000) / 1000));
-  const barWidthPx = Math.min(248, Math.max(162, 146 + secCount * 3));
+  const baseWidthPx = showFileCaption ? 256 : 168 + secCount * 3;
+  const barWidthPx = Math.min(284, Math.max(showFileCaption ? 228 : 190, baseWidthPx));
 
   return (
     <div className="space-y-1.5 max-w-full min-w-0">
       <audio
         ref={audioRef}
         src={url}
-        preload="none"
+        preload={autoDownloadMedia ? "metadata" : "none"}
         onLoadedMetadata={(e) => {
           const dur = e.currentTarget.duration;
           if (Number.isFinite(dur) && dur > 0) {
@@ -2684,55 +2741,165 @@ function VoiceMessageBar({
       />
 
       <div
-        className="flex items-center gap-2.5 px-2.5 py-2 rounded-2xl max-w-full min-w-0"
+        className="relative rounded-2xl overflow-hidden max-w-full min-w-0"
         style={{
           width: `min(100%, ${barWidthPx}px)`,
           background: isOut ? "rgba(var(--surface-rgb), 0.34)" : "rgba(var(--surface-muted-rgb), 0.62)",
           border: "1px solid var(--border-subtle)",
         }}
+        onContextMenu={(e) => {
+          if (!onOpenFileMenu) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenFileMenu(file);
+        }}
+        onTouchStart={() => {
+          if (!onOpenFileMenu) return;
+          longPressTriggeredRef.current = false;
+          clearLongPress();
+          longPressTimerRef.current = window.setTimeout(() => {
+            longPressTriggeredRef.current = true;
+            onOpenFileMenu(file);
+          }, 460);
+        }}
+        onTouchMove={clearLongPress}
+        onTouchEnd={clearLongPress}
+        onTouchCancel={clearLongPress}
       >
-        <button
-          type="button"
-          onClick={() => void togglePlay()}
-          aria-label={playing ? "暂停语音" : "播放语音"}
-          className="spring-btn w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer shadow-sm"
-          style={{
-            background: "var(--accent)",
-            color: "var(--accent-text)",
-          }}
-        >
-          {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
-        </button>
-
-        {/* Waveform visualization */}
-        <div className="flex-1 min-w-0 flex items-center gap-[3px] h-6" aria-hidden="true">
-          {WAVE_BAR_HEIGHTS.map((h, i) => {
-            const barRatio = (i + 1) / WAVE_BAR_HEIGHTS.length;
-            const active = playing && barRatio <= Math.max(0.12, progress);
-            return (
-              <span
-                key={i}
-                className={`flex-1 rounded-full transition-all duration-150 ${
-                  playing ? "animate-pulse" : ""
-                }`}
+        <div className="flex items-stretch min-w-0 max-w-full">
+          <div className="flex-1 min-w-0 px-2.5 py-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => void togglePlay()}
+                aria-label={playing ? `暂停语音：${file.name}` : `播放语音：${file.name}`}
+                className="spring-btn w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer shadow-sm"
                 style={{
-                  height: `${Math.max(24, h)}%`,
-                  background: active
-                    ? "var(--accent-strong)"
-                    : playing
-                      ? "var(--accent)"
-                      : "currentColor",
-                  opacity: active ? 1 : playing ? 0.65 : 0.38,
-                  animationDelay: playing ? `${i * 70}ms` : undefined,
+                  background: "var(--accent)",
+                  color: "var(--accent-text)",
                 }}
-              />
-            );
-          })}
+              >
+                {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+              </button>
+
+              {/* Waveform visualization (clicking toggles playback) */}
+              <button
+                type="button"
+                onClick={() => void togglePlay()}
+                aria-label={playing ? "暂停播放" : "开始播放"}
+                className="flex-1 min-w-0 flex items-center justify-between gap-[2px] h-6 cursor-pointer bg-transparent border-0 px-0.5 py-0"
+              >
+                {WAVE_BAR_HEIGHTS.map((h, i) => {
+                  const barRatio = (i + 1) / WAVE_BAR_HEIGHTS.length;
+                  const active = playing && barRatio <= Math.max(0.12, progress);
+                  return (
+                    <span
+                      key={i}
+                      className={`w-[3px] shrink-0 rounded-full transition-all duration-150 ${
+                        playing ? "animate-pulse" : ""
+                      }`}
+                      style={{
+                        height: `${Math.max(24, h)}%`,
+                        background: active
+                          ? "var(--accent-strong)"
+                          : playing
+                            ? "var(--accent)"
+                            : "currentColor",
+                        opacity: active ? 1 : playing ? 0.65 : 0.42,
+                        animationDelay: playing ? `${i * 55}ms` : undefined,
+                      }}
+                    />
+                  );
+                })}
+              </button>
+
+              <span className="catlink-scaled-preview font-mono font-medium shrink-0 opacity-85 tabular-nums">
+                {formatVoiceDuration(measuredMs)}
+              </span>
+            </div>
+
+            {showMetaStrip && (
+              <div className="mt-1.5 pt-1 flex items-center justify-between gap-2 min-w-0 text-[10.5px] leading-tight border-t border-black/5 dark:border-white/10">
+                {showFileCaption ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onOpenFile) {
+                        onOpenFile(file);
+                      } else if (onOpenFileMenu) {
+                        onOpenFileMenu(file);
+                      }
+                    }}
+                    title={`点击预览或转发：${file.name}`}
+                    className="min-w-0 flex-1 text-left truncate opacity-85 hover:opacity-100 cursor-pointer bg-transparent border-0 p-0 font-medium"
+                  >
+                    {file.name}
+                  </button>
+                ) : (
+                  <span className="min-w-0 flex-1 truncate opacity-70">语音消息</span>
+                )}
+                <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                  {file.bytes > 0 && showFileCaption && (
+                    <span className="opacity-70">{formatBytes(file.bytes)}</span>
+                  )}
+                  {isDownloading ? (
+                    <span
+                      className="inline-flex items-center gap-0.5 font-semibold"
+                      style={{ color: "var(--accent-strong)" }}
+                    >
+                      <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                      <span>{clampedPct}%</span>
+                    </span>
+                  ) : isDownloadError ? (
+                    <span className="inline-flex items-center gap-0.5" style={{ color: "var(--danger)" }}>
+                      <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                      <span>失败</span>
+                    </span>
+                  ) : isReady ? (
+                    <span className="inline-flex items-center gap-0.5 font-semibold" style={{ color: "var(--ok)" }}>
+                      <Check className="w-2.5 h-2.5 shrink-0" />
+                      <span>已下载</span>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Independent "..." more actions button matching FileAttachmentCard */}
+          {onOpenFileMenu && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFileMenu(file);
+              }}
+              aria-label={`更多语音操作：${file.name}`}
+              title="更多操作（转发到外部 / 保存 / 用其他应用打开 / 单条转发）"
+              className="spring-btn w-8 shrink-0 flex items-center justify-center cursor-pointer hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+              style={{
+                borderLeft: "1px solid var(--border-subtle)",
+                color: "currentColor",
+                opacity: 0.78,
+              }}
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
-        <span className="catlink-scaled-preview font-mono font-medium shrink-0 opacity-85">
-          {formatVoiceDuration(measuredMs)}
-        </span>
+        {isDownloading && (
+          <div className="h-[3px] w-full bg-black/10 overflow-hidden">
+            <div
+              className="h-full transition-all duration-200"
+              style={{
+                width: `${clampedPct}%`,
+                background: "linear-gradient(90deg, var(--accent) 0%, #38bdf8 100%)",
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {playError && (
@@ -2819,6 +2986,15 @@ function renderFileTypeEmblem(cls: FileAttachmentClassification): JSX.Element {
           <span className="font-mono font-bold text-[8.5px] tracking-tight">3D</span>
         </div>
       );
+    case "audio":
+      return (
+        <div className="flex flex-col items-center justify-center leading-none gap-0.5">
+          <Volume2 className="w-4 h-4" />
+          <span className="font-mono font-bold text-[8.5px] tracking-tight max-w-[38px] truncate">
+            {cls.shortBadge}
+          </span>
+        </div>
+      );
     default:
       return (
         <div className="flex flex-col items-center justify-center leading-none gap-0.5">
@@ -2851,6 +3027,8 @@ function getFileIconBackground(cls: FileAttachmentClassification): string {
       return "linear-gradient(135deg, #b45309 0%, #f59e0b 100%)";
     case "model3d":
       return "linear-gradient(135deg, #0e7490 0%, #06b6d4 100%)";
+    case "audio":
+      return "linear-gradient(135deg, #0284c7 0%, #38bdf8 100%)";
     default:
       return "linear-gradient(135deg, #475569 0%, #64748b 100%)";
   }

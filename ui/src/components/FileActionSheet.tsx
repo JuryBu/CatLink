@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Forward,
   Loader2,
+  Music,
   Presentation,
   Share2,
   X,
@@ -61,6 +62,8 @@ function renderFileBadgeGlyph(cls: FileAttachmentClassification): JSX.Element {
       return <Archive className="w-5 h-5" />;
     case "model3d":
       return <Box className="w-5 h-5" />;
+    case "audio":
+      return <Music className="w-5 h-5" />;
     default:
       return <FileText className="w-5 h-5" />;
   }
@@ -114,17 +117,26 @@ export function FileActionSheet({
   const inAppSubLabel =
     cls.kind === "html"
       ? "3D网页交互预览"
-      : cls.kind === "markdown" || cls.kind === "pdf" || cls.kind === "code"
-        ? "内置文档预览"
-        : isAndroid
-          ? "文档/3D预览"
-          : "查看文件详情";
+      : cls.kind === "audio"
+        ? "内置音频播放"
+        : cls.kind === "markdown" || cls.kind === "pdf" || cls.kind === "code"
+          ? "内置文档预览"
+          : isAndroid
+            ? "文档/3D预览"
+            : "查看文件详情";
 
-  const externalSubLabel = isAndroid
-    ? "Chrome / WPS"
-    : isDesktop
-      ? "默认应用打开"
-      : "新标签页打开";
+  const externalSubLabel =
+    cls.kind === "audio"
+      ? isAndroid
+        ? "音乐 / 音频应用"
+        : isDesktop
+          ? "默认播放器打开"
+          : "新标签页打开"
+      : isAndroid
+        ? "Chrome / WPS"
+        : isDesktop
+          ? "默认应用打开"
+          : "新标签页打开";
 
   const saveTitle = isAndroid ? "保存到手机" : "保存下载";
   const saveSubLabel = isAndroid ? "手机下载目录" : "下载/CatLink";

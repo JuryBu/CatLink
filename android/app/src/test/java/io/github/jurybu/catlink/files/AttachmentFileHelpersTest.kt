@@ -35,6 +35,9 @@ class AttachmentFileHelpersTest {
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             AttachmentFileHelpers.resolveMimeType("deck.pptx", "application/octet-stream"),
         )
+        assertEquals("audio/wav", AttachmentFileHelpers.resolveMimeType("live_check_warm_bright_spd.wav", null))
+        assertEquals("audio/webm", AttachmentFileHelpers.resolveMimeType("voice-1797095600000.webm", "audio/webm;codecs=opus"))
+        assertEquals("video/webm", AttachmentFileHelpers.resolveMimeType("demo.webm", "video/webm"))
         assertEquals("application/octet-stream", AttachmentFileHelpers.resolveMimeType("archive.unknown", null))
     }
 
@@ -51,6 +54,8 @@ class AttachmentFileHelpersTest {
         assertEquals(AttachmentFileHelpers.ViewerMode.VIDEO, AttachmentFileHelpers.resolveViewerMode("clip.mkv"))
         assertEquals(AttachmentFileHelpers.ViewerMode.VIDEO, AttachmentFileHelpers.resolveViewerMode("unnamed", "video/mp4"))
         assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("song.flac"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("live_check_warm_bright_spd.wav"))
+        assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("voice-1797095600000.webm", "audio/webm;codecs=opus"))
         assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("voice.opus"))
         assertEquals(AttachmentFileHelpers.ViewerMode.AUDIO, AttachmentFileHelpers.resolveViewerMode("unnamed", "audio/mpeg"))
         assertEquals(AttachmentFileHelpers.ViewerMode.LATEX, AttachmentFileHelpers.resolveViewerMode("paper.tex"))

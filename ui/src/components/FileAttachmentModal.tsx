@@ -9,10 +9,13 @@ import {
   ExternalLink,
   FileCode2,
   FileText,
+  FolderOpen,
   Forward,
   Loader2,
   MoreHorizontal,
+  Music,
   RefreshCw,
+  Share2,
   WrapText,
   X,
 } from "lucide-react";
@@ -35,6 +38,7 @@ export interface FileAttachmentModalProps {
   busyAction?: string | null;
   onClose: () => void;
   onForwardInApp?: (file: FileAttachmentDescriptor) => void;
+  onShareOrReveal?: (file: FileAttachmentDescriptor) => void;
   onOpenExternal: (file: FileAttachmentDescriptor) => void;
   onSaveToDevice: (file: FileAttachmentDescriptor) => void;
   onOpenMenu: (file: FileAttachmentDescriptor) => void;
@@ -54,6 +58,7 @@ type PreviewState =
   | { status: "html_too_large"; bytes: number }
   | { status: "markdown"; text: string; truncated: boolean }
   | { status: "code"; text: string; truncated: boolean }
+  | { status: "audio"; audioUrl: string }
   | { status: "pdf"; blobUrl: string; loadedBytes: number }
   | { status: "android_pdf_fallback" }
   | { status: "unsupported" }
@@ -167,6 +172,8 @@ function renderLargeIcon(cls: FileAttachmentClassification): JSX.Element {
       return <Archive className="w-8 h-8" />;
     case "model3d":
       return <Box className="w-8 h-8" />;
+    case "audio":
+      return <Music className="w-8 h-8" />;
     default:
       return <FileText className="w-8 h-8" />;
   }
@@ -178,6 +185,7 @@ export function FileAttachmentModal({
   busyAction = null,
   onClose,
   onForwardInApp,
+  onShareOrReveal,
   onOpenExternal,
   onSaveToDevice,
   onOpenMenu,
@@ -260,6 +268,11 @@ export function FileAttachmentModal({
 
     if (!targetUrl) {
       setPreview({ status: "error", message: "当前未获取到有效的文件下载地址，请先检查网关连接" });
+      return;
+    }
+
+    if (cls.kind === "audio") {
+      setPreview({ status: "audio", audioUrl: targetUrl });
       return;
     }
 
@@ -544,7 +557,7 @@ export function FileAttachmentModal({
           </div>
         </div>
 
-        {/* Right: In-app forward, External open, Save, More */}
+        {/* Right: In-app forward, Share/Reveal external, External open, Save, More */}
         <div className="flex items-center gap-1.5 shrink-0">
           {onForwardInApp && (
             <button
@@ -562,6 +575,38 @@ export function FileAttachmentModal({
             >
               <Forward className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">转发</span>
+            </button>
+          )}
+          {onShareOrReveal && (
+            <button
+              type="button"
+              disabled={Boolean(busyAction)}
+              onClick={() => onShareOrReveal(file)}
+              title={
+                platform === "android"
+                  ? "转发分享到微信 / QQ 等外部应用"
+                  : platform === "tauri"
+                    ? "保存并打开文件所在位置（便于发给 QQ / 微信）"
+                    : "分享或保存文件"
+              }
+              aria-label={platform === "tauri" ? "打开文件位置" : "分享到外部应用"}
+              className="spring-btn h-8 px-2.5 sm:px-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              style={{
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(245, 158, 11, 0.34)",
+                color: "#d97706",
+              }}
+            >
+              {busyAction === "share" ? (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+              ) : platform === "tauri" ? (
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="hidden sm:inline">
+                {platform === "tauri" ? "打开位置" : "分享外部"}
+              </span>
             </button>
           )}
           <button
@@ -971,6 +1016,136 @@ export function FileAttachmentModal({
                   <code>{preview.text}</code>
                 </pre>
               )}
+            </div>
+          </div>
+        )}
+
+        {preview.status === "audio" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[28px] p-6 sm:p-8 max-w-[480px] w-full text-center space-y-5 shadow-2xl">
+              <div
+                className="w-20 h-20 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                style={{
+                  background: cls.bg,
+                  color: cls.color,
+                  border: `1px solid ${cls.border}`,
+                }}
+              >
+                {renderLargeIcon(cls)}
+              </div>
+
+              <div className="space-y-1.5">
+                <h2 className="text-[16px] font-bold leading-snug break-all">{file.name}</h2>
+                <div className="flex items-center justify-center gap-2 text-[12px]">
+                  <span
+                    className="px-2 py-0.5 rounded-full font-semibold"
+                    style={{ background: cls.bg, color: cls.color }}
+                  >
+                    {cls.label}
+                  </span>
+                  {file.bytes > 0 && (
+                    <span className="opacity-75 tabular-nums">{formatBytes(file.bytes)}</span>
+                  )}
+                </div>
+              </div>
+
+              <div
+                className="rounded-2xl p-3"
+                style={{
+                  background: "rgba(var(--surface-muted-rgb), 0.65)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <audio
+                  controls
+                  preload="metadata"
+                  src={preview.audioUrl}
+                  className="w-full"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2.5 pt-1">
+                {onShareOrReveal && (
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => onShareOrReveal(file)}
+                    className="spring-btn w-full py-3 px-4 rounded-2xl text-[13.5px] font-semibold flex items-center justify-center gap-2 cursor-pointer shadow-sm disabled:opacity-60"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    {platform === "tauri" ? (
+                      <FolderOpen className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <Share2 className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>
+                      {platform === "android"
+                        ? "分享到微信 / QQ 等外部应用"
+                        : platform === "tauri"
+                          ? "保存并打开文件位置（发给外部应用）"
+                          : "分享或保存此音频"}
+                    </span>
+                  </button>
+                )}
+
+                {onForwardInApp && (
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => onForwardInApp(file)}
+                    className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    style={{
+                      background: "rgba(18, 184, 134, 0.16)",
+                      border: "1px solid rgba(18, 184, 134, 0.34)",
+                      color: "var(--ok)",
+                    }}
+                  >
+                    <Forward className="w-4 h-4 shrink-0" />
+                    <span>转发到猫猫连线其他对话</span>
+                  </button>
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => onOpenExternal(file)}
+                    className="spring-btn py-2.5 px-3 rounded-2xl text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    style={{
+                      background: "rgba(var(--surface-muted-rgb), 0.85)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{platform === "tauri" ? "默认播放器" : "其他应用"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => onSaveToDevice(file)}
+                    className="spring-btn py-2.5 px-3 rounded-2xl text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    style={{
+                      background: "rgba(var(--surface-muted-rgb), 0.85)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">保存本地</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(file.name, "已复制文件名")}
+                  className="spring-btn w-full py-2 px-4 rounded-2xl text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer opacity-80 hover:opacity-100"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                  <span>复制文件名</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
