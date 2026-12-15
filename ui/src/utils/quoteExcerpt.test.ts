@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { QuoteExcerptItem } from "../api/types.ts";
 import {
+  DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
   addQuoteExcerptItem,
   extractQuoteExcerptsFromMeta,
   formatQuoteExcerptPreview,
   formatQuoteExcerptsPrefix,
   normalizeQuoteExcerptText,
   stripMatchingQuotePrefixFromBody,
+  updateQuoteExcerptComment,
 } from "./quoteExcerpt.ts";
 
 test("normalizeQuoteExcerptText trims whitespace, collapses excess blank lines, and truncates safely", () => {
@@ -28,7 +30,8 @@ test("normalizeQuoteExcerptText trims whitespace, collapses excess blank lines, 
   assert.equal(emojiTrunc, "😺😸😻…");
 });
 
-test("addQuoteExcerptItem deduplicates same msg_id + normalized text and enforces maxItems=4", () => {
+test("addQuoteExcerptItem deduplicates same msg_id + normalized text and enforces maxItems=12", () => {
+  assert.equal(DEFAULT_QUOTE_EXCERPT_MAX_ITEMS, 12);
   let list: QuoteExcerptItem[] = [];
   list = addQuoteExcerptItem(list, {
     id: "q1",
@@ -67,31 +70,27 @@ test("addQuoteExcerptItem deduplicates same msg_id + normalized text and enforce
     list
   );
 
-  // Fill up to default limit of 4
-  list = addQuoteExcerptItem(list, {
-    id: "q3",
-    msg_id: "msg_3",
-    sender_title: "主人",
-    text: "第三条摘录",
-    is_owner: true,
-  });
-  list = addQuoteExcerptItem(list, {
-    id: "q4",
-    msg_id: "msg_4",
-    sender_title: "助手甲",
-    text: "第四条摘录",
-  });
-  assert.equal(list.length, 4);
+  // Fill up to default limit of 12
+  for (let i = 3; i <= 12; i += 1) {
+    list = addQuoteExcerptItem(list, {
+      id: `q${i}`,
+      msg_id: `msg_${i}`,
+      sender_title: i % 2 === 0 ? "助手甲" : "主人",
+      text: `第 ${i} 条摘录`,
+      is_owner: i % 2 === 1,
+    });
+  }
+  assert.equal(list.length, 12);
 
-  // 5th item must not exceed limit 4
-  const afterFifth = addQuoteExcerptItem(list, {
-    id: "q5",
-    msg_id: "msg_5",
+  // 13th item must not exceed default limit 12
+  const afterThirteenth = addQuoteExcerptItem(list, {
+    id: "q13",
+    msg_id: "msg_13",
     sender_title: "助手甲",
-    text: "第五条摘录",
+    text: "第十三条摘录",
   });
-  assert.equal(afterFifth.length, 4);
-  assert.equal(afterFifth, list);
+  assert.equal(afterThirteenth.length, 12);
+  assert.equal(afterThirteenth, list);
 });
 
 test("formatQuoteExcerptsPrefix formats single, multi-line, and multiple excerpts cleanly", () => {
@@ -259,4 +258,77 @@ test("burst merge strips individual quote prefixes and re-prepends unified excer
     stripMatchingQuotePrefixFromBody(mergedBody, mergedQuotes),
     "先看第一点\n再补充第二点"
   );
+});
+
+test("per-excerpt annotations format cleanly, strip without duplicating body, and roundtrip via meta", () => {
+  let list: QuoteExcerptItem[] = [
+    { id: "qa1", msg_id: "m1", sender_title: "搭档", text: "方案 A：扫码直接加好友" },
+    { id: "qa2", msg_id: "m1", sender_title: "搭档", text: "方案 B：以后单独做混合群" },
+  ];
+  list = updateQuoteExcerptComment(list, "qa1", "这个直接扫码加就行");
+  list = updateQuoteExcerptComment(list, "qa2", "同意，不过第一天要把架构预留好");
+  assert.equal(list[0].comment, "这个直接扫码加就行");
+  assert.equal(list[1].comment, "同意，不过第一天要把架构预留好");
+
+  const prefix = formatQuoteExcerptsPrefix(list);
+  assert.equal(
+    prefix,
+    [
+      "> 引用 搭档（片段）：方案 A：扫码直接加好友",
+      "批注：这个直接扫码加就行",
+      "",
+      "> 引用 搭档（片段）：方案 B：以后单独做混合群",
+      "批注：同意，不过第一天要把架构预留好",
+    ].join("\n")
+  );
+
+  // Strips cleanly both when body has trailing general note and when comment-only
+  assert.equal(stripMatchingQuotePrefixFromBody(prefix, list), "");
+  assert.equal(
+    stripMatchingQuotePrefixFromBody(`${prefix}\n\n整体按这两条推进`, list),
+    "整体按这两条推进"
+  );
+
+  // Roundtrip via extractQuoteExcerptsFromMeta preserves comments
+  const parsed = extractQuoteExcerptsFromMeta({ quote_excerpts: list });
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].comment, "这个直接扫码加就行");
+  assert.equal(parsed[1].comment, "同意，不过第一天要把架构预留好");
+
+  // Clearing comment removes optional field
+  const cleared = updateQuoteExcerptComment(list, "qa1", "   ");
+  assert.equal("comment" in cleared[0], false);
+});
+
+test("v0.6.3 contract: inline math keeps baseline alignment and Android manifest/bridge wires native voice recorder", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const root = path.resolve(import.meta.dirname, "../../..");
+
+  // 1. Inline math CSS must NOT use inline-block + overflow-x: auto (which shifts baseline upward)
+  const themeCss = fs.readFileSync(path.join(root, "ui/src/styles/theme.css"), "utf8");
+  const inlineMathBlock = /\.catlink-math-inline\s*\{[\s\S]*?\}/.exec(themeCss)?.[0] || "";
+  assert.ok(inlineMathBlock.includes("display: inline;"), "inline math must stay display: inline");
+  assert.equal(/overflow-x\s*:\s*auto/i.test(inlineMathBlock), false, "inline math must not use overflow-x: auto");
+
+  // 2. AndroidManifest declares RECORD_AUDIO + MODIFY_AUDIO_SETTINGS and zero WAKE_LOCK
+  const manifest = fs.readFileSync(path.join(root, "android/app/src/main/AndroidManifest.xml"), "utf8");
+  assert.ok(manifest.includes("android.permission.RECORD_AUDIO"));
+  assert.ok(manifest.includes("android.permission.MODIFY_AUDIO_SETTINGS"));
+  assert.equal(manifest.includes("WAKE_LOCK"), false);
+
+  // 3. NativeVoiceRecorder + MainActivity bridge + deterministic release on onStop/onDestroy
+  const voiceKt = fs.readFileSync(
+    path.join(root, "android/app/src/main/java/io/github/jurybu/catlink/voice/NativeVoiceRecorder.kt"),
+    "utf8"
+  );
+  assert.ok(voiceKt.includes("MediaRecorder.AudioSource.MIC"));
+  assert.ok(voiceKt.includes("deleteQuietly(out)"));
+  const mainKt = fs.readFileSync(
+    path.join(root, "android/app/src/main/java/io/github/jurybu/catlink/MainActivity.kt"),
+    "utf8"
+  );
+  assert.ok(mainKt.includes("fun startNativeVoiceRecording()"));
+  assert.ok(mainKt.includes("fun stopNativeVoiceRecording()"));
+  assert.ok(mainKt.includes("nativeVoiceRecorder.cancel()"));
 });

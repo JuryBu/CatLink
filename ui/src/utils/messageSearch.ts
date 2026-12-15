@@ -332,11 +332,13 @@ function extractMessageSearchParts(msg: CleanMessageView): ExtractedMessageTextP
 
   const meta = msg.meta && typeof msg.meta === "object" ? msg.meta : undefined;
 
-  // 1. Structured quote excerpts + legacy flat quote preview fields
+  // 1. Structured quote excerpts (and per-excerpt annotations) + legacy flat quote preview fields
   const quoteExcerpts = extractQuoteExcerptsFromMeta(meta);
   for (const qe of quoteExcerpts) {
     const clean = qe.text.trim();
     if (clean) quotes.push(clean);
+    const cleanComment = qe.comment?.trim();
+    if (cleanComment) quotes.push(cleanComment);
   }
   if (meta) {
     for (const key of ["quote_text", "quoted_text", "quoted_body", "reply_preview"] as const) {

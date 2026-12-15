@@ -175,6 +175,7 @@ export interface QuoteExcerptItem {
   msg_id: string;
   sender_title: string;
   text: string;
+  comment?: string;
   is_owner?: boolean;
 }
 

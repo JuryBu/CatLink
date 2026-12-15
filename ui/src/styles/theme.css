@@ -428,21 +428,20 @@ body,
 .catlink-math-block .katex,
 .catlink-math-inline .katex {
   color: inherit;
-  font-size: 1.03em;
+  font-size: 1.02em;
+  line-height: 1.2;
 }
 
+/* Keep inline math strictly `display: inline` (never `inline-block` + `overflow-x: auto`,
+   which per CSS 2.1 §10.8.1 shifts baseline to bottom margin edge and lifts formulas above text).
+   Allow wrapping at operator boundaries via `white-space: normal` so wide expressions never overflow narrow screens. */
 .catlink-math-inline {
-  display: inline-block;
-  max-width: 100%;
-  overflow-x: auto;
-  overflow-y: visible;
+  display: inline;
   vertical-align: baseline;
-  padding: 0.08em 0;
-  scrollbar-width: none;
 }
 
-.catlink-math-inline::-webkit-scrollbar {
-  display: none;
+.catlink-math-inline .katex {
+  white-space: normal;
 }
 
 .spring-btn {

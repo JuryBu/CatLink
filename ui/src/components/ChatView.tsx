@@ -55,6 +55,7 @@ import type {
   UiPersonalization,
 } from "../api/types";
 import {
+  cancelAndroidNativeVoiceRecording,
   copyTextToClipboard,
   detectPlatform,
   openAttachmentInApp,
@@ -62,9 +63,13 @@ import {
   queryAndroidCachedAttachments,
   saveAttachmentToDevice,
   shareAttachmentToApps,
+  startAndroidNativeVoiceRecording,
+  stopAndroidNativeVoiceRecording,
   subscribeAndroidAttachmentProgress,
   supportsNativeAndroidAttachmentViewer,
+  supportsNativeAndroidVoiceRecorder,
 } from "../api/platform";
+import { appendDiagLog } from "../utils/diagLog";
 import {
   NOTIFY_MODE_META,
   TRANSFER_ENTITY_ID,
@@ -101,6 +106,9 @@ import {
   addQuoteExcerptItem,
   formatQuoteExcerptPreview,
   formatQuoteExcerptsPrefix,
+  normalizeQuoteCommentText,
+  normalizeQuoteExcerptText,
+  updateQuoteExcerptComment,
 } from "../utils/quoteExcerpt";
 import { formatBytes } from "../utils/themeSchedule";
 import { formatChatDateDivider, formatFullTimestamp, getLocalDayKey } from "../utils/dateFormat";
@@ -746,6 +754,7 @@ export function ChatView({
   const [notifyMenuOpen, setNotifyMenuOpen] = useState(false);
   const [stickerPanelOpen, setStickerPanelOpen] = useState(false);
   const [composerMoreOpen, setComposerMoreOpen] = useState(false);
+  const [editingQuoteExcerptId, setEditingQuoteExcerptId] = useState<string | null>(null);
   const [boardMemberProfileActor, setBoardMemberProfileActor] = useState<ResolvedBoardActor | null>(
     null
   );
@@ -809,6 +818,14 @@ export function ChatView({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
+  const nativeVoiceActiveRef = useRef(false);
+  const nativeVoiceContextRef = useRef<{
+    targetEntityId: string;
+    isTransferAtRecord: boolean;
+    replyTargetSnapshot: CleanMessageView | null;
+    replyMsgId: string | null;
+    sessionSeq: number;
+  } | null>(null);
   const recordStartMsRef = useRef<number>(0);
   const recordTimerRef = useRef<number | null>(null);
   const recordCanceledRef = useRef<boolean>(false);
@@ -1156,6 +1173,11 @@ export function ChatView({
     if (recordTimerRef.current !== null) {
       window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
+    }
+    if (nativeVoiceActiveRef.current) {
+      nativeVoiceActiveRef.current = false;
+      nativeVoiceContextRef.current = null;
+      cancelAndroidNativeVoiceRecording();
     }
     const stream = mediaStreamRef.current;
     if (stream) {
@@ -1947,7 +1969,17 @@ export function ChatView({
     const submittedUploads = [...(uploadsByEntityRef.current[targetEntityId] || [])];
     const submittedMentions = [...(mentionsByEntityRef.current[targetEntityId] || [])];
     const submittedContextRefs = [...(contextRefsByEntityRef.current[targetEntityId] || [])];
-    const submittedQuoteExcerpts = [...(quoteExcerptsByEntityRef.current[targetEntityId] || [])];
+    const submittedQuoteExcerpts = (quoteExcerptsByEntityRef.current[targetEntityId] || []).map(
+      (q) => {
+        const cleanComment = normalizeQuoteCommentText(q.comment);
+        if (cleanComment) {
+          return { ...q, comment: cleanComment };
+        }
+        const copy = { ...q };
+        delete copy.comment;
+        return copy;
+      }
+    );
     if (
       !text &&
       submittedUploads.length === 0 &&
@@ -2053,6 +2085,7 @@ export function ChatView({
         updateQuoteExcerptsForEntity(targetEntityId, (list) =>
           list.filter((q) => !submittedQuoteExcerptIds.has(q.id))
         );
+        setEditingQuoteExcerptId((prev) => (prev && submittedQuoteExcerptIds.has(prev) ? null : prev));
       }
       if (submittedMentionAliases.size > 0) {
         updateMentionsForEntity(targetEntityId, (list) =>
@@ -2208,6 +2241,112 @@ export function ChatView({
     }
   };
 
+  const uploadAndSendRecordedVoice = (params: {
+    targetEntityId: string;
+    isTransferAtRecord: boolean;
+    replyTargetSnapshot: CleanMessageView | null;
+    replyMsgId: string | null;
+    blob: Blob;
+    fileName: string;
+    mimeType: string;
+    durationMs: number;
+  }) => {
+    const {
+      targetEntityId,
+      isTransferAtRecord,
+      replyTargetSnapshot,
+      replyMsgId,
+      blob,
+      fileName,
+      mimeType,
+      durationMs,
+    } = params;
+    if (mountedRef.current) {
+      setSendingVoiceByEntity((prev) => ({ ...prev, [targetEntityId]: true }));
+    }
+    void (async () => {
+      try {
+        const uploaded = await onUploadFile(
+          blob,
+          fileName,
+          isTransferAtRecord ? { scope: "transfer" } : undefined
+        );
+        await onSendMessage({
+          target_entity_id: targetEntityId,
+          body: "[语音消息]",
+          in_reply_to: replyMsgId,
+          reply_target: replyTargetSnapshot,
+          file_ids: [uploaded.file_id],
+          bundle_ref: null,
+          meta: {
+            voice: {
+              duration_ms: durationMs,
+              file_id: uploaded.file_id,
+              mime_type: uploaded.mime_type || mimeType,
+              name: uploaded.name || fileName,
+            },
+          },
+        });
+        if (replyMsgId) {
+          setReplyTargetForEntity(targetEntityId, (prev) =>
+            prev && prev.msg_id === replyMsgId ? null : prev
+          );
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setEntityErrorTip(
+            targetEntityId,
+            err instanceof Error ? err.message : "语音发送失败，请稍后重试"
+          );
+        }
+      } finally {
+        if (mountedRef.current) {
+          setSendingVoiceByEntity((prev) => {
+            if (!prev[targetEntityId]) return prev;
+            const copy = { ...prev };
+            delete copy[targetEntityId];
+            return copy;
+          });
+        }
+      }
+    })();
+  };
+
+  const finishNativeVoiceRecording = () => {
+    if (!nativeVoiceActiveRef.current) return;
+    const ctx = nativeVoiceContextRef.current;
+    nativeVoiceActiveRef.current = false;
+    nativeVoiceContextRef.current = null;
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mountedRef.current) {
+      setRecording(false);
+      setRecordElapsedMs(0);
+    }
+    const res = stopAndroidNativeVoiceRecording();
+    if (!ctx || recordCanceledRef.current || ctx.sessionSeq !== recordSessionSeqRef.current) {
+      return;
+    }
+    if (!res.ok || !res.blob) {
+      if (mountedRef.current) {
+        setEntityErrorTip(ctx.targetEntityId, res.error || "语音录制失败，请重试");
+      }
+      return;
+    }
+    uploadAndSendRecordedVoice({
+      targetEntityId: ctx.targetEntityId,
+      isTransferAtRecord: ctx.isTransferAtRecord,
+      replyTargetSnapshot: ctx.replyTargetSnapshot,
+      replyMsgId: ctx.replyMsgId,
+      blob: res.blob,
+      fileName: res.name || `voice-${Date.now()}.m4a`,
+      mimeType: res.mimeType || "audio/mp4",
+      durationMs: res.durationMs || 1000,
+    });
+  };
+
   const handleStartVoiceRecording = async () => {
     if (!entity || recording || sendingVoice || requestingMicRef.current) return;
     const targetEntityId = entity.entity_id;
@@ -2220,6 +2359,51 @@ export function ChatView({
     setStickerPanelOpen(false);
     setComposerMoreOpen(false);
     setMentionTrigger(null);
+
+    // Prefer native Android MediaRecorder bridge when running inside CatLink Android APK
+    if (supportsNativeAndroidVoiceRecorder()) {
+      const sessionSeq = ++recordSessionSeqRef.current;
+      requestingMicRef.current = true;
+      try {
+        const res = await startAndroidNativeVoiceRecording();
+        if (sessionSeq !== recordSessionSeqRef.current || !mountedRef.current) {
+          if (res.ok) cancelAndroidNativeVoiceRecording();
+          return;
+        }
+        if (!res.ok) {
+          appendDiagLog("WARN", "VoiceRecorder", `native start failed: ${res.code || ""} ${res.error || ""}`);
+          setEntityErrorTip(
+            targetEntityId,
+            res.error || "无法开启语音录制，请检查麦克风权限或设备状态"
+          );
+          return;
+        }
+        nativeVoiceActiveRef.current = true;
+        nativeVoiceContextRef.current = {
+          targetEntityId,
+          isTransferAtRecord,
+          replyTargetSnapshot,
+          replyMsgId,
+          sessionSeq,
+        };
+        recordCanceledRef.current = false;
+        recordStartMsRef.current = Date.now();
+        setRecordElapsedMs(0);
+        setRecording(true);
+        recordTimerRef.current = window.setInterval(() => {
+          const elapsed = Date.now() - recordStartMsRef.current;
+          if (elapsed >= MAX_RECORD_DURATION_MS) {
+            setRecordElapsedMs(MAX_RECORD_DURATION_MS);
+            finishNativeVoiceRecording();
+            return;
+          }
+          setRecordElapsedMs(elapsed);
+        }, 200);
+      } finally {
+        requestingMicRef.current = false;
+      }
+      return;
+    }
 
     if (
       typeof navigator === "undefined" ||
@@ -2308,55 +2492,16 @@ export function ChatView({
         }
 
         const fileName = `voice-${Date.now()}.${ext}`;
-        if (mountedRef.current) {
-          setSendingVoiceByEntity((prev) => ({ ...prev, [targetEntityId]: true }));
-        }
-        void (async () => {
-          try {
-            const uploaded = await onUploadFile(
-              blob,
-              fileName,
-              isTransferAtRecord ? { scope: "transfer" } : undefined
-            );
-            await onSendMessage({
-              target_entity_id: targetEntityId,
-              body: "[语音消息]",
-              in_reply_to: replyMsgId,
-              reply_target: replyTargetSnapshot,
-              file_ids: [uploaded.file_id],
-              bundle_ref: null,
-              meta: {
-                voice: {
-                  duration_ms: durationMs,
-                  file_id: uploaded.file_id,
-                  mime_type: uploaded.mime_type || actualMime,
-                  name: uploaded.name || fileName,
-                },
-              },
-            });
-            if (replyMsgId) {
-              setReplyTargetForEntity(targetEntityId, (prev) =>
-                prev && prev.msg_id === replyMsgId ? null : prev
-              );
-            }
-          } catch (err) {
-            if (mountedRef.current) {
-              setEntityErrorTip(
-                targetEntityId,
-                err instanceof Error ? err.message : "语音发送失败，请稍后重试"
-              );
-            }
-          } finally {
-            if (mountedRef.current) {
-              setSendingVoiceByEntity((prev) => {
-                if (!prev[targetEntityId]) return prev;
-                const copy = { ...prev };
-                delete copy[targetEntityId];
-                return copy;
-              });
-            }
-          }
-        })();
+        uploadAndSendRecordedVoice({
+          targetEntityId,
+          isTransferAtRecord,
+          replyTargetSnapshot,
+          replyMsgId,
+          blob,
+          fileName,
+          mimeType: actualMime,
+          durationMs,
+        });
       };
 
       recorder.start(200);
@@ -2386,6 +2531,9 @@ export function ChatView({
       }, 200);
     } catch (err) {
       stopRecordingResources();
+      const errName = err instanceof DOMException || err instanceof Error ? err.name : "";
+      const errMsg = err instanceof Error ? err.message : String(err || "");
+      appendDiagLog("WARN", "VoiceRecorder", `web getUserMedia/recorder failed: ${errName} ${errMsg}`);
       if (mountedRef.current) {
         setRecording(false);
         setRecordElapsedMs(0);
@@ -2394,7 +2542,12 @@ export function ChatView({
         } else if (err instanceof DOMException && err.name === "NotFoundError") {
           setEntityErrorTip(targetEntityId, "未检测到可用麦克风设备");
         } else {
-          setEntityErrorTip(targetEntityId, "无法开启语音录制，请检查麦克风权限或设备状态");
+          setEntityErrorTip(
+            targetEntityId,
+            errName
+              ? `无法开启语音录制（${errName}），请检查麦克风权限或设备状态`
+              : "无法开启语音录制，请检查麦克风权限或设备状态"
+          );
         }
       }
     } finally {
@@ -2403,6 +2556,11 @@ export function ChatView({
   };
 
   const handleFinishVoiceRecording = () => {
+    if (nativeVoiceActiveRef.current) {
+      recordCanceledRef.current = false;
+      finishNativeVoiceRecording();
+      return;
+    }
     const rec = mediaRecorderRef.current;
     if (!rec || rec.state === "inactive") return;
     recordCanceledRef.current = false;
@@ -2513,32 +2671,58 @@ export function ChatView({
   }, []);
 
   const handleAddQuoteExcerpt = useCallback(
-    (candidate: SelectionQuoteCandidate): boolean => {
+    (candidate: SelectionQuoteCandidate, options?: { annotate?: boolean }): boolean => {
       const targetId = activeEntityIdRef.current;
       if (!targetId) return false;
       const existingList = quoteExcerptsByEntityRef.current[targetId] || [];
-      const nextList = addQuoteExcerptItem(
-        existingList,
-        candidate,
-        DEFAULT_QUOTE_EXCERPT_MAX_ITEMS
+      const normalizedIncoming = normalizeQuoteExcerptText(candidate.text);
+      const duplicateItem = existingList.find(
+        (item) =>
+          item.msg_id === candidate.msg_id &&
+          normalizeQuoteExcerptText(item.text) === normalizedIncoming
       );
-      if (nextList === existingList) {
-        if (existingList.length >= DEFAULT_QUOTE_EXCERPT_MAX_ITEMS) {
-          showFileToast(
-            `单条消息最多同时引用 ${DEFAULT_QUOTE_EXCERPT_MAX_ITEMS} 个文字片段`,
-            "info"
-          );
-          return false;
+      if (duplicateItem) {
+        if (options?.annotate) {
+          setEditingQuoteExcerptId(duplicateItem.id);
         }
         return true;
       }
-      updateQuoteExcerptsForEntity(targetId, (prev) =>
-        addQuoteExcerptItem(prev, candidate, DEFAULT_QUOTE_EXCERPT_MAX_ITEMS)
+      if (existingList.length >= DEFAULT_QUOTE_EXCERPT_MAX_ITEMS) {
+        showFileToast(
+          `单条消息最多同时引用 ${DEFAULT_QUOTE_EXCERPT_MAX_ITEMS} 个文字片段`,
+          "info"
+        );
+        return false;
+      }
+      const assignedId = `qe_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const nextList = addQuoteExcerptItem(
+        existingList,
+        { ...candidate, id: assignedId },
+        DEFAULT_QUOTE_EXCERPT_MAX_ITEMS
       );
-      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      if (nextList === existingList) {
+        return false;
+      }
+      updateQuoteExcerptsForEntity(targetId, (prev) =>
+        addQuoteExcerptItem(prev, { ...candidate, id: assignedId }, DEFAULT_QUOTE_EXCERPT_MAX_ITEMS)
+      );
+      if (options?.annotate) {
+        setEditingQuoteExcerptId(assignedId);
+      } else {
+        window.requestAnimationFrame(() => textareaRef.current?.focus());
+      }
       return true;
     },
     [showFileToast, updateQuoteExcerptsForEntity]
+  );
+
+  const handleUpdateQuoteComment = useCallback(
+    (targetEntityId: string, excerptId: string, nextComment: string) => {
+      updateQuoteExcerptsForEntity(targetEntityId, (list) =>
+        updateQuoteExcerptComment(list, excerptId, nextComment)
+      );
+    },
+    [updateQuoteExcerptsForEntity]
   );
 
   const removeQuoteExcerpt = useCallback(
@@ -2546,6 +2730,7 @@ export function ChatView({
       updateQuoteExcerptsForEntity(targetEntityId, (list) =>
         list.filter((item) => item.id !== excerptId)
       );
+      setEditingQuoteExcerptId((prev) => (prev === excerptId ? null : prev));
     },
     [updateQuoteExcerptsForEntity]
   );
@@ -2553,6 +2738,7 @@ export function ChatView({
   const clearQuoteExcerpts = useCallback(
     (targetEntityId: string) => {
       updateQuoteExcerptsForEntity(targetEntityId, () => []);
+      setEditingQuoteExcerptId(null);
     },
     [updateQuoteExcerptsForEntity]
   );
@@ -4238,65 +4424,138 @@ export function ChatView({
             </div>
           )}
 
-          {/* Selected partial text quote excerpt chips (per-entity isolated, individually removable) */}
+          {/* Selected partial text quote excerpt chips (up to 12 items, with inline per-item annotation) */}
           {activeQuoteExcerpts.length > 0 && (
-            <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl space-y-1 max-w-full min-w-0">
-              {activeQuoteExcerpts.length > 1 && (
-                <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px] opacity-75">
-                  <span className="inline-flex items-center gap-1 font-medium">
-                    <Quote className="w-3 h-3" style={{ color: "var(--accent-strong)" }} />
-                    <span>
-                      已引用 {activeQuoteExcerpts.length}/{DEFAULT_QUOTE_EXCERPT_MAX_ITEMS} 条文字片段
-                    </span>
+            <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl space-y-1.5 max-w-full min-w-0">
+              <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px] opacity-80">
+                <span className="inline-flex items-center gap-1 font-medium min-w-0">
+                  <Quote className="w-3 h-3 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                  <span className="truncate">
+                    已引用 {activeQuoteExcerpts.length}/{DEFAULT_QUOTE_EXCERPT_MAX_ITEMS} 条 · 点右侧批注可逐条回应
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => clearQuoteExcerpts(entity.entity_id)}
-                    className="px-1.5 py-0.5 rounded-full hover:bg-black/10 cursor-pointer"
-                  >
-                    全部清空
-                  </button>
-                </div>
-              )}
-              <div className="space-y-1 max-h-[124px] overflow-y-auto pr-0.5">
-                {activeQuoteExcerpts.map((item) => {
+                </span>
+                <button
+                  type="button"
+                  onClick={() => clearQuoteExcerpts(entity.entity_id)}
+                  className="px-1.5 py-0.5 rounded-full hover:bg-black/10 cursor-pointer shrink-0"
+                >
+                  全部清空
+                </button>
+              </div>
+              <div className="space-y-1.5 max-h-[216px] overflow-y-auto pr-0.5">
+                {activeQuoteExcerpts.map((item, qIdx) => {
                   const previewLine = formatQuoteExcerptPreview(item.text, 64);
+                  const isEditing = editingQuoteExcerptId === item.id;
+                  const hasComment = Boolean(item.comment && item.comment.trim());
                   return (
                     <div
                       key={item.id}
                       title={`${item.sender_title}：\n${item.text}`}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl border-l-2 min-w-0 text-[11.5px]"
+                      className="px-2.5 py-1.5 rounded-xl border-l-2 min-w-0 text-[11.5px] space-y-1"
                       style={{
                         background: "rgba(var(--surface-rgb), 0.56)",
                         borderColor: "var(--accent)",
                       }}
                     >
-                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                        <span
-                          className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
-                          style={{
-                            background: "var(--accent-soft)",
-                            color: "var(--accent-strong)",
-                          }}
-                        >
-                          片段
-                        </span>
-                        <span
-                          className="font-semibold shrink-0 max-w-[92px] truncate"
-                          style={{ color: "var(--accent-strong)" }}
-                        >
-                          {item.sender_title}
-                        </span>
-                        <span className="opacity-85 truncate min-w-0">{previewLine}</span>
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <span
+                            className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                            style={{
+                              background: "var(--accent-soft)",
+                              color: "var(--accent-strong)",
+                            }}
+                          >
+                            {activeQuoteExcerpts.length > 1 ? `#${qIdx + 1}` : "片段"}
+                          </span>
+                          <span
+                            className="font-semibold shrink-0 max-w-[84px] truncate"
+                            style={{ color: "var(--accent-strong)" }}
+                          >
+                            {item.sender_title}
+                          </span>
+                          <span className="opacity-85 truncate min-w-0">{previewLine}</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingQuoteExcerptId((prev) => (prev === item.id ? null : item.id))
+                            }
+                            aria-label={hasComment ? "编辑该片段批注" : "给该片段写批注"}
+                            className="spring-btn inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-medium cursor-pointer"
+                            style={{
+                              background:
+                                isEditing || hasComment
+                                  ? "var(--accent-soft)"
+                                  : "rgba(var(--surface-rgb), 0.72)",
+                              color:
+                                isEditing || hasComment
+                                  ? "var(--accent-strong)"
+                                  : "var(--text-secondary)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <Pencil className="w-2.5 h-2.5 shrink-0" />
+                            <span>{isEditing ? "完成" : hasComment ? "改批注" : "批注"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeQuoteExcerpt(entity.entity_id, item.id)}
+                            aria-label={`移除片段引用：${previewLine}`}
+                            className="p-0.5 rounded-full hover:bg-black/10 opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => removeQuoteExcerpt(entity.entity_id, item.id)}
-                        aria-label={`移除片段引用：${previewLine}`}
-                        className="p-0.5 rounded-full hover:bg-black/10 opacity-70 hover:opacity-100 cursor-pointer shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+
+                      {isEditing ? (
+                        <div className="flex items-center gap-1.5 min-w-0 pt-0.5">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={item.comment || ""}
+                            onChange={(e) =>
+                              handleUpdateQuoteComment(entity.entity_id, item.id, e.target.value)
+                            }
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing) return;
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                setEditingQuoteExcerptId(null);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingQuoteExcerptId(null);
+                              }
+                            }}
+                            placeholder="针对此片段写专属批注（Enter 完成）..."
+                            className="flex-1 min-w-0 px-2.5 py-1 rounded-lg text-[11.5px] outline-none"
+                            style={{
+                              background: "rgba(var(--surface-elevated-rgb), 0.88)",
+                              border: "1px solid rgba(47, 155, 244, 0.42)",
+                              color: "var(--text-primary)",
+                            }}
+                          />
+                        </div>
+                      ) : hasComment ? (
+                        <button
+                          type="button"
+                          onClick={() => setEditingQuoteExcerptId(item.id)}
+                          className="w-full text-left flex items-start gap-1.5 px-2 py-1 rounded-lg cursor-pointer hover:opacity-90 min-w-0"
+                          style={{ background: "rgba(var(--surface-elevated-rgb), 0.52)" }}
+                        >
+                          <span
+                            className="px-1.5 py-[0.5px] rounded-full text-[9px] font-semibold shrink-0 mt-[1px]"
+                            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                          >
+                            批注
+                          </span>
+                          <span className="text-[11px] font-medium leading-snug break-words min-w-0 flex-1">
+                            {item.comment}
+                          </span>
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })}

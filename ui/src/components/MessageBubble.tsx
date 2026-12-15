@@ -1079,10 +1079,10 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Structured partial text quote excerpt cards */}
+          {/* Structured partial text quote excerpt cards (with optional per-item annotation) */}
           {quoteExcerpts.length > 0 && (
-            <div className="mb-1.5 space-y-1 max-w-full min-w-0">
-              {quoteExcerpts.map((excerpt) => {
+            <div className="mb-1.5 space-y-1.5 max-w-full min-w-0">
+              {quoteExcerpts.map((excerpt, qIdx) => {
                 const resolvedExcerptSender =
                   excerpt.is_owner === true
                     ? ownerDisplayName || excerpt.sender_title || "主人"
@@ -1095,12 +1095,13 @@ export function MessageBubble({
                             entityConversationId
                           )
                       : excerpt.sender_title;
+                const excerptComment = excerpt.comment?.trim() || "";
                 return (
                   <div
                     key={excerpt.id}
-                    className="px-2.5 py-1.5 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
+                    className="px-2.5 py-1.5 rounded-xl catlink-scaled-preview border-l-[3px] max-w-full min-w-0 overflow-hidden"
                     style={{
-                      background: "rgba(var(--surface-rgb), 0.40)",
+                      background: "rgba(var(--surface-rgb), 0.44)",
                       borderColor: "var(--accent)",
                     }}
                   >
@@ -1112,7 +1113,7 @@ export function MessageBubble({
                           color: "var(--accent-strong)",
                         }}
                       >
-                        片段
+                        {quoteExcerpts.length > 1 ? `片段 #${qIdx + 1}` : "片段"}
                       </span>
                       <span
                         className="font-semibold text-[0.92em] truncate"
@@ -1121,9 +1122,27 @@ export function MessageBubble({
                         {resolvedExcerptSender}
                       </span>
                     </div>
-                    <div className="mt-0.5 whitespace-pre-wrap break-words line-clamp-4 opacity-85 leading-snug">
+                    <div className="mt-0.5 whitespace-pre-wrap break-words line-clamp-4 opacity-80 leading-snug">
                       {excerpt.text}
                     </div>
+                    {excerptComment && (
+                      <div
+                        className="mt-1.5 pt-1.5 border-t border-[var(--border-subtle)] flex items-start gap-1.5 min-w-0"
+                      >
+                        <span
+                          className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0 mt-[1px]"
+                          style={{
+                            background: "var(--accent)",
+                            color: "var(--accent-text)",
+                          }}
+                        >
+                          批注
+                        </span>
+                        <div className="text-[1.03em] font-medium whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed min-w-0 flex-1">
+                          {excerptComment}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}

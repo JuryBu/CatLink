@@ -2,6 +2,7 @@ import {
   detectPlatform,
   emitAndroidAttachmentProgressFromNative,
   emitAndroidIpGeoFromNative,
+  emitAndroidVoicePermissionFromNative,
   forceReconnectAndroidNative,
   getAndroidConnectionState,
   getAndroidLocalBridgeUrl,
@@ -126,6 +127,7 @@ export interface GatewayRealtimeEvent {
     | "bridge_ready"
     | "ime_changed"
     | "ip_geo_result"
+    | "voice_permission_result"
     | "transfer_item_deleted"
     | "remote_devices_updated"
     | string;
@@ -425,6 +427,10 @@ export class CatLinkGatewayClient {
             emitAndroidIpGeoFromNative(parsed);
             return;
           }
+          if (parsed.type === "voice_permission_result") {
+            emitAndroidVoicePermissionFromNative(parsed.data);
+            return;
+          }
           this.emitEvent(parsed);
         } catch {
           // ignore malformed native payload
@@ -510,6 +516,10 @@ export class CatLinkGatewayClient {
           }
           if (parsed.type === "ip_geo_result") {
             emitAndroidIpGeoFromNative(parsed);
+            return;
+          }
+          if (parsed.type === "voice_permission_result") {
+            emitAndroidVoicePermissionFromNative(parsed.data);
             return;
           }
           this.emitEvent(parsed);

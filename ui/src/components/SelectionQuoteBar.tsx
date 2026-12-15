@@ -1,4 +1,4 @@
-import { Check, Copy, Quote, X } from "lucide-react";
+import { Check, Copy, MessageSquarePlus, Quote, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -31,7 +31,7 @@ export interface SelectionQuoteBarProps {
   containerRef: RefObject<HTMLElement | null>;
   isMobile: boolean;
   active?: boolean;
-  onQuote: (candidate: SelectionQuoteCandidate) => boolean | void;
+  onQuote: (candidate: SelectionQuoteCandidate, options?: { annotate?: boolean }) => boolean | void;
   onCopied?: () => void;
 }
 
@@ -315,8 +315,8 @@ export function SelectionQuoteBar({
 
   const { candidate, rect } = selectionState;
 
-  const handleQuoteClick = () => {
-    const accepted = onQuote(candidate);
+  const handleQuoteClick = (annotate = false) => {
+    const accepted = onQuote(candidate, annotate ? { annotate: true } : undefined);
     if (accepted !== false) {
       dismissSelection(true);
     }
@@ -368,7 +368,7 @@ export function SelectionQuoteBar({
         <button
           type="button"
           onMouseDown={(e) => e.preventDefault()}
-          onClick={handleQuoteClick}
+          onClick={() => handleQuoteClick(false)}
           className="spring-btn flex-1 min-w-0 flex items-center gap-1.5 text-left py-0.5 cursor-pointer"
           style={{ color: "var(--text-primary)" }}
           aria-label={`引用所选片段：${preview}`}
@@ -380,9 +380,21 @@ export function SelectionQuoteBar({
             <Quote className="w-3 h-3" />
           </span>
           <span className="text-[12px] font-medium truncate">
-            <span style={{ color: "var(--accent-strong)" }}>引用所选片段：</span>
+            <span style={{ color: "var(--accent-strong)" }}>引用：</span>
             <span>「{preview}」</span>
           </span>
+        </button>
+
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => handleQuoteClick(true)}
+          className="spring-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-semibold cursor-pointer shrink-0"
+          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+          aria-label="引用所选片段并立即写批注"
+        >
+          <MessageSquarePlus className="w-3 h-3 shrink-0" />
+          <span>批注</span>
         </button>
 
         <button
@@ -438,7 +450,7 @@ export function SelectionQuoteBar({
       <button
         type="button"
         onMouseDown={(e) => e.preventDefault()}
-        onClick={handleQuoteClick}
+        onClick={() => handleQuoteClick(false)}
         title={`引用当前选中文字片段 (${shortcutHint})`}
         className="spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-semibold cursor-pointer"
         style={{
@@ -447,7 +459,7 @@ export function SelectionQuoteBar({
         }}
       >
         <Quote className="w-3.5 h-3.5 shrink-0" />
-        <span>引用片段</span>
+        <span>引用</span>
         <kbd
           className="px-1.5 py-[1px] rounded text-[10px] font-mono leading-tight"
           style={{
@@ -457,6 +469,18 @@ export function SelectionQuoteBar({
         >
           {shortcutHint}
         </kbd>
+      </button>
+
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => handleQuoteClick(true)}
+        title="引用此片段并立即写专属批注"
+        className="spring-btn flex items-center gap-1 px-2.5 py-1 rounded-full text-[12px] font-medium hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+        style={{ color: "var(--accent-strong)" }}
+      >
+        <MessageSquarePlus className="w-3.5 h-3.5 shrink-0" />
+        <span>引用并批注</span>
       </button>
 
       <span

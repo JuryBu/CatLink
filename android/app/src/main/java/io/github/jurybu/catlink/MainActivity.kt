@@ -115,6 +115,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val nativeVoiceRecorder = io.github.jurybu.catlink.voice.NativeVoiceRecorder()
+
+    private val voicePermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val payload = JSONObject()
+            .put("type", "voice_permission_result")
+            .put("data", JSONObject().put("granted", granted))
+            .toString()
+        emitToJs(payload)
+    }
+
     private val webPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -626,12 +638,14 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         isActivityResumed = false
+        nativeVoiceRecorder.cancel()
         if (::webView.isInitialized) {
             webView.onPause()
         }
     }
 
     override fun onDestroy() {
+        nativeVoiceRecorder.cancel()
         try { pendingWebPermRequest?.deny() } catch (_: Exception) {}
         pendingWebPermRequest = null
         pendingWebPermResources = emptyList()
@@ -1503,6 +1517,59 @@ class MainActivity : ComponentActivity() {
         fun consumePendingShare(batchId: String?): Boolean {
             return try {
                 io.github.jurybu.catlink.files.IncomingShareManager.consumePendingShare(batchId)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun hasNativeVoiceRecorder(): Boolean = true
+
+        @JavascriptInterface
+        fun startNativeVoiceRecording(): String {
+            return try {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            voicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                    JSONObject()
+                        .put("ok", false)
+                        .put("code", "PERMISSION_REQUESTING")
+                        .put("error", "正在请求麦克风权限")
+                        .toString()
+                } else {
+                    nativeVoiceRecorder.start(applicationContext).toString()
+                }
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("code", "START_FAILED")
+                    .put("error", t.message ?: "原生录音启动失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun stopNativeVoiceRecording(): String {
+            return try {
+                nativeVoiceRecorder.stop().toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("code", "STOP_FAILED")
+                    .put("error", t.message ?: "停止原生录音失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelNativeVoiceRecording(): Boolean {
+            return try {
+                nativeVoiceRecorder.cancel()
             } catch (_: Throwable) {
                 false
             }

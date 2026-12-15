@@ -95,7 +95,9 @@ export function sanitizeSafeImageSrc(rawSrc: string): string | null {
 }
 
 const LATEX_TEXT_CMD_RE = /\\(?:text|mathrm|mbox|operatorname)\b/;
-const ENV_VAR_PREFIX_RE = /^[A-Z][A-Z0-9_]{2,}(?:$|[\u4e00-\u9fff\s,.;:!?，。；：！？])/;
+// Match shell env vars like `$HOME`, `$PATH`, `$API_KEY` (at least 2 leading uppercase letters)
+// without falsely rejecting math subscript variables like `$A_1 + B_1$` or `$X_0 = 1$`.
+const ENV_VAR_PREFIX_RE = /^[A-Z]{2,}[A-Z0-9_]*(?:$|[\u4e00-\u9fff\s,.;:!?，。；：！？])/;
 
 function isLikelyCurrencyText(inner: string): boolean {
   const trimmed = inner.trim();

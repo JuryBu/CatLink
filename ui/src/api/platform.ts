@@ -103,6 +103,10 @@ interface AndroidBridge {
   runPhoneDiagnosticProbeJson?(): string;
   getPendingShareJson?(): string;
   consumePendingShare?(batchId: string): boolean;
+  hasNativeVoiceRecorder?(): boolean;
+  startNativeVoiceRecording?(): string;
+  stopNativeVoiceRecording?(): string;
+  cancelNativeVoiceRecording?(): boolean;
 }
 
 declare global {
@@ -2505,4 +2509,165 @@ export async function fetchSharedFilesAsBrowserFiles(
     out.push(await fetchSingleSharedFileAsBrowserFile(item));
   }
   return out;
+}
+
+const pendingVoicePermWaiters: Array<(granted: boolean) => void> = [];
+
+export function emitAndroidVoicePermissionFromNative(data: unknown): void {
+  const granted = Boolean(
+    data && typeof data === "object" && (data as Record<string, unknown>).granted === true
+  );
+  const copy = pendingVoicePermWaiters.splice(0, pendingVoicePermWaiters.length);
+  for (const fn of copy) {
+    try {
+      fn(granted);
+    } catch {
+      // ignore waiter errors
+    }
+  }
+}
+
+function waitForAndroidVoicePermission(timeoutMs = 30_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (granted: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const idx = pendingVoicePermWaiters.indexOf(finish);
+      if (idx >= 0) pendingVoicePermWaiters.splice(idx, 1);
+      resolve(granted);
+    };
+    const timer = setTimeout(() => finish(false), Math.max(3_000, timeoutMs));
+    pendingVoicePermWaiters.push(finish);
+  });
+}
+
+export function supportsNativeAndroidVoiceRecorder(): boolean {
+  if (detectPlatform() !== "android") return false;
+  const bridge = window.CatLinkAndroid;
+  if (!bridge) return false;
+  if (
+    typeof bridge.startNativeVoiceRecording !== "function" ||
+    typeof bridge.stopNativeVoiceRecording !== "function"
+  ) {
+    return false;
+  }
+  if (typeof bridge.hasNativeVoiceRecorder === "function") {
+    try {
+      return Boolean(bridge.hasNativeVoiceRecorder());
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function startAndroidNativeVoiceRecording(): Promise<{
+  ok: boolean;
+  code?: string;
+  error?: string;
+}> {
+  if (!supportsNativeAndroidVoiceRecorder()) {
+    return { ok: false, code: "UNSUPPORTED", error: "当前版本不支持原生语音录制" };
+  }
+  const invokeStart = (): { ok: boolean; code?: string; error?: string } => {
+    try {
+      const raw = window.CatLinkAndroid?.startNativeVoiceRecording?.() || "";
+      const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      return {
+        ok: parsed.ok === true,
+        code: typeof parsed.code === "string" ? parsed.code : undefined,
+        error: typeof parsed.error === "string" ? parsed.error : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        code: "BRIDGE_ERROR",
+        error: err instanceof Error ? err.message : "调用原生录音失败",
+      };
+    }
+  };
+
+  const first = invokeStart();
+  if (first.ok || first.code !== "PERMISSION_REQUESTING") {
+    return first;
+  }
+  const granted = await waitForAndroidVoicePermission(30_000);
+  if (!granted) {
+    return {
+      ok: false,
+      code: "PERMISSION_DENIED",
+      error: "未获得麦克风权限，请在系统设置中允许猫猫连线使用麦克风后重试",
+    };
+  }
+  return invokeStart();
+}
+
+export function stopAndroidNativeVoiceRecording(): {
+  ok: boolean;
+  blob?: Blob;
+  name?: string;
+  mimeType?: string;
+  durationMs?: number;
+  code?: string;
+  error?: string;
+} {
+  if (!supportsNativeAndroidVoiceRecorder()) {
+    return { ok: false, code: "UNSUPPORTED", error: "当前版本不支持原生语音录制" };
+  }
+  try {
+    const raw = window.CatLinkAndroid?.stopNativeVoiceRecording?.() || "";
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    if (parsed.ok !== true) {
+      return {
+        ok: false,
+        code: typeof parsed.code === "string" ? parsed.code : "STOP_FAILED",
+        error: typeof parsed.error === "string" ? parsed.error : "停止录音失败",
+      };
+    }
+    const b64 = typeof parsed.base64 === "string" ? parsed.base64.replace(/\s+/g, "") : "";
+    if (!b64) {
+      return { ok: false, code: "EMPTY_AUDIO", error: "录音数据为空，请重试" };
+    }
+    const mimeType =
+      typeof parsed.mime_type === "string" && parsed.mime_type.trim()
+        ? parsed.mime_type.trim()
+        : "audio/mp4";
+    const name =
+      typeof parsed.name === "string" && parsed.name.trim()
+        ? parsed.name.trim()
+        : `voice-${Date.now()}.m4a`;
+    const durationMs =
+      typeof parsed.duration_ms === "number" && Number.isFinite(parsed.duration_ms)
+        ? Math.max(500, Math.round(parsed.duration_ms))
+        : 1000;
+    const binStr = atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i += 1) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return {
+      ok: true,
+      blob: new Blob([bytes], { type: mimeType }),
+      name,
+      mimeType,
+      durationMs,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      code: "DECODE_FAILED",
+      error: err instanceof Error ? err.message : "解码语音文件失败",
+    };
+  }
+}
+
+export function cancelAndroidNativeVoiceRecording(): void {
+  if (!supportsNativeAndroidVoiceRecorder()) return;
+  try {
+    window.CatLinkAndroid?.cancelNativeVoiceRecording?.();
+  } catch {
+    // ignore cancel errors
+  }
 }

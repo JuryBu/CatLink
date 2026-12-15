@@ -1,7 +1,8 @@
 import type { QuoteExcerptItem } from "../api/types.ts";
 
 export const DEFAULT_QUOTE_EXCERPT_MAX_LEN = 420;
-export const DEFAULT_QUOTE_EXCERPT_MAX_ITEMS = 4;
+export const DEFAULT_QUOTE_EXCERPT_MAX_ITEMS = 12;
+export const DEFAULT_QUOTE_COMMENT_MAX_LEN = 800;
 
 /**
  * Truncates text by Unicode code points so surrogate pairs (emoji / CJK Extension B) are never split.
@@ -66,6 +67,16 @@ export function normalizeQuoteExcerptText(
 }
 
 /**
+ * Normalizes an optional user annotation attached to a single quote excerpt.
+ */
+export function normalizeQuoteCommentText(
+  raw: string | null | undefined,
+  maxLen = DEFAULT_QUOTE_COMMENT_MAX_LEN
+): string {
+  return normalizeQuoteExcerptText(raw, maxLen);
+}
+
+/**
  * Produces a compact single-line preview for mobile pills and composer chips.
  */
 export function formatQuoteExcerptPreview(raw: string, maxChars = 14): string {
@@ -123,15 +134,46 @@ export function addQuoteExcerptItem(
       ? item.id.trim()
       : `qe_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
+  const cleanComment = normalizeQuoteCommentText(item.comment);
   const nextItem: QuoteExcerptItem = {
     id,
     msg_id: msgId,
     sender_title: senderTitle,
     text: cleanText,
+    ...(cleanComment ? { comment: cleanComment } : {}),
     ...(typeof item.is_owner === "boolean" ? { is_owner: item.is_owner } : {}),
   };
 
   return [...safeList, nextItem];
+}
+
+/**
+ * Updates (or clears when blank) the per-excerpt annotation comment on a specific quote item.
+ */
+export function updateQuoteExcerptComment(
+  list: QuoteExcerptItem[],
+  excerptId: string,
+  rawComment: string
+): QuoteExcerptItem[] {
+  if (!Array.isArray(list) || !excerptId) return list;
+  const idx = list.findIndex((q) => q.id === excerptId);
+  if (idx < 0) return list;
+  const current = list[idx];
+  const cleaned = rawComment.replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/\r\n?/g, "\n");
+  const capped = sliceCodePoints(cleaned, DEFAULT_QUOTE_COMMENT_MAX_LEN);
+  const nextComment = capped.trim() ? capped : undefined;
+  if ((current.comment ?? undefined) === nextComment) {
+    return list;
+  }
+  const next = [...list];
+  if (nextComment !== undefined) {
+    next[idx] = { ...current, comment: nextComment };
+  } else {
+    const copy = { ...current };
+    delete copy.comment;
+    next[idx] = copy;
+  }
+  return next;
 }
 
 function formatSingleQuoteExcerptBlock(item: QuoteExcerptItem): string {
@@ -148,22 +190,31 @@ function formatSingleQuoteExcerptBlock(item: QuoteExcerptItem): string {
     }
     return line ? `> ${line}` : ">";
   });
-  return formattedLines.join("\n");
+  const quotePart = formattedLines.join("\n");
+  const cleanComment = normalizeQuoteCommentText(item.comment);
+  if (!cleanComment) {
+    return quotePart;
+  }
+  return `${quotePart}\n批注：${cleanComment}`;
 }
 
 /**
- * Formats selected quote excerpts into a clean Markdown blockquote prefix
- * understood clearly by AI agents and human readers alike.
+ * Formats selected quote excerpts (and their optional per-item annotations) into a clean
+ * Markdown blockquote prefix understood clearly by AI agents and human readers alike.
  */
 export function formatQuoteExcerptsPrefix(items: QuoteExcerptItem[]): string {
   if (!Array.isArray(items) || items.length === 0) return "";
   const blocks: string[] = [];
+  let hasAnyComment = false;
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const block = formatSingleQuoteExcerptBlock(item);
-    if (block) blocks.push(block);
+    if (block) {
+      if (normalizeQuoteCommentText(item.comment)) hasAnyComment = true;
+      blocks.push(block);
+    }
   }
-  return blocks.join("\n");
+  return blocks.join(hasAnyComment ? "\n\n" : "\n");
 }
 
 /**
@@ -230,7 +281,7 @@ export function extractQuoteExcerptsFromMeta(
 
   const result: QuoteExcerptItem[] = [];
   const seen = new Set<string>();
-  const hardLimit = 8;
+  const hardLimit = 16;
 
   for (let idx = 0; idx < raw.length; idx++) {
     if (result.length >= hardLimit) break;
@@ -254,12 +305,16 @@ export function extractQuoteExcerptsFromMeta(
       typeof rec.id === "string" && rec.id.trim()
         ? rec.id.trim()
         : `qe_${idx}_${msgId}`;
+    const cleanComment = normalizeQuoteCommentText(
+      typeof rec.comment === "string" ? rec.comment : ""
+    );
 
     result.push({
       id,
       msg_id: msgId,
       sender_title: senderTitle,
       text: cleanText,
+      ...(cleanComment ? { comment: cleanComment } : {}),
       ...(typeof rec.is_owner === "boolean" ? { is_owner: rec.is_owner } : {}),
     });
   }
