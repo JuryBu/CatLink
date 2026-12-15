@@ -9,6 +9,15 @@ import {
   parseChartJsonSpec,
 } from "./agentBlocks.ts";
 import { CAPABILITY_CATALOG } from "./agentProtocol.ts";
+import {
+  VECTOR_ZOOM_DOUBLE_TAP,
+  VECTOR_ZOOM_MAX,
+  VECTOR_ZOOM_MIN,
+  canPanVectorContent,
+  clampVectorZoomPan,
+  computeAnchoredZoomTransform,
+  computePinchZoomTransform,
+} from "./vectorZoomMath.ts";
 import { classifyFileAttachment } from "./fileAttachment.ts";
 import { renderMermaidOffline } from "./mermaidOffline.ts";
 import {
@@ -481,4 +490,91 @@ test("Static security contracts: zero innerHTML for untrusted SVG and zero Andro
   assert.ok(modalSrc.includes("android_html_fallback"));
   assert.ok(androidViewerSrc.includes("Deliberately ZERO addJavascriptInterface"));
   assert.ok(androidViewerSrc.includes("EXTRA_ALLOW_EXTERNAL_HTTPS"));
+});
+
+test("Pure inline visualize block never hijacks unrelated .html attachment filename on the same message", () => {
+  const dualBody = [
+    'visualize {"title":"内嵌 · 双齿轮","html":"<!DOCTYPE html><canvas></canvas>"}',
+    'visualize {"path":"gear-3d.html","title":"附件 · 3D 齿轮箱"}',
+  ].join("\n\n");
+  const res = extractInlineVisualizeBlocks(dualBody, [
+    { file_id: "f_gear3d", name: "gear-3d.html", mime: "text/html" },
+  ]);
+  assert.equal(res.widgetBlocks.length, 2);
+  assert.equal(res.widgetBlocks[0]?.title, "内嵌 · 双齿轮");
+  assert.equal(res.widgetBlocks[0]?.file_id, undefined);
+  assert.equal(res.widgetBlocks[0]?.filename, undefined);
+  assert.ok(res.widgetBlocks[0]?.html?.includes("<canvas>"));
+
+  assert.equal(res.widgetBlocks[1]?.title, "附件 · 3D 齿轮箱");
+  assert.equal(res.widgetBlocks[1]?.file_id, "f_gear3d");
+  assert.equal(res.widgetBlocks[1]?.filename, "gear-3d.html");
+});
+
+test("vectorZoomMath supports full edge-to-edge pan clamping, anchored double-tap/wheel zoom, and two-finger pinch", () => {
+  const phoneWideDiagram = { stageW: 390, stageH: 700, baseW: 350, baseH: 110 };
+
+  assert.deepEqual(clampVectorZoomPan(80, -40, 1, phoneWideDiagram), { x: 0, y: 0 });
+  assert.equal(canPanVectorContent(1, phoneWideDiagram), false);
+
+  assert.equal(canPanVectorContent(1.5, phoneWideDiagram), true);
+  assert.equal(clampVectorZoomPan(999, 0, 1.5, phoneWideDiagram).x, 95.5);
+  assert.equal(clampVectorZoomPan(-999, 0, 1.5, phoneWideDiagram).x, -95.5);
+
+  const tappedRight = computeAnchoredZoomTransform({
+    currentScale: 1,
+    currentPan: { x: 0, y: 0 },
+    nextScale: VECTOR_ZOOM_DOUBLE_TAP,
+    anchorX: 195 + 100,
+    anchorY: 350,
+    stageCenterX: 195,
+    stageCenterY: 350,
+    metrics: phoneWideDiagram,
+  });
+  assert.equal(tappedRight.scale, VECTOR_ZOOM_DOUBLE_TAP);
+  assert.ok(tappedRight.pan.x < -100, `expected negative pan.x to keep tapped right node centered, got ${tappedRight.pan.x}`);
+
+  const pinched = computePinchZoomTransform({
+    originScale: 1,
+    originPan: { x: 0, y: 0 },
+    originDist: 100,
+    originMidX: 195,
+    originMidY: 350,
+    currentDist: 250,
+    currentMidX: 215,
+    currentMidY: 350,
+    stageCenterX: 195,
+    stageCenterY: 350,
+    metrics: phoneWideDiagram,
+  });
+  assert.equal(pinched.scale, 2.5);
+  assert.equal(pinched.pan.x, 20);
+
+  const clampedMax = computePinchZoomTransform({
+    originScale: 2,
+    originPan: { x: 0, y: 0 },
+    originDist: 50,
+    originMidX: 195,
+    originMidY: 350,
+    currentDist: 500,
+    currentMidX: 195,
+    currentMidY: 350,
+    stageCenterX: 195,
+    stageCenterY: 350,
+    metrics: phoneWideDiagram,
+  });
+  assert.equal(clampedMax.scale, VECTOR_ZOOM_MAX);
+
+  const clampedMin = computeAnchoredZoomTransform({
+    currentScale: 1,
+    currentPan: { x: 0, y: 0 },
+    nextScale: 0.1,
+    anchorX: 195,
+    anchorY: 350,
+    stageCenterX: 195,
+    stageCenterY: 350,
+    metrics: phoneWideDiagram,
+  });
+  assert.equal(clampedMin.scale, VECTOR_ZOOM_MIN);
+  assert.deepEqual(clampedMin.pan, { x: 0, y: 0 });
 });

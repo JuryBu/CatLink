@@ -663,7 +663,7 @@ export function IdentityCenterSection({
   return (
     <section className="space-y-3.5 min-w-0">
       {/* Section Header */}
-      <div className="flex items-center justify-between gap-2 flex-wrap px-0.5 min-w-0">
+      <div className="glass-panel rounded-[20px] px-4 py-3 flex items-center justify-between gap-2 flex-wrap min-w-0">
         <div className="min-w-0">
           <h2 className="m-0 text-[15px] font-bold flex items-center gap-1.5" style={{ color: "var(--text-primary)" }}>
             <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />

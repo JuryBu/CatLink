@@ -1217,13 +1217,14 @@ export function extractInlineVisualizeBlocks(
       const explicitFileId = typeof parsed.file_id === "string" ? parsed.file_id.trim() : "";
       if (!rawPath && !inlineHtml && !explicitFileId) continue;
 
-      const baseName = rawPath ? extractBasename(rawPath) : "visualization.html";
-      const matchedAtt =
-        (explicitFileId
-          ? htmlAttachments.find((a) => (a.file_id || a.fileId) === explicitFileId)
-          : undefined) ??
-        htmlAttachments.find((a) => (a.name || "").toLowerCase() === baseName.toLowerCase()) ??
-        (htmlAttachments.length === 1 && /\.html?$/i.test(baseName) ? htmlAttachments[0] : undefined);
+      const baseName = rawPath ? extractBasename(rawPath) : "";
+      // Pure inline `visualize {"title":"...","html":"..."}` without path/file_id must NOT hijack an unrelated .html attachment
+      const matchedAtt = explicitFileId
+        ? htmlAttachments.find((a) => (a.file_id || a.fileId) === explicitFileId)
+        : rawPath
+          ? htmlAttachments.find((a) => (a.name || "").toLowerCase() === baseName.toLowerCase()) ??
+            (htmlAttachments.length === 1 && /\.html?$/i.test(baseName) ? htmlAttachments[0] : undefined)
+          : undefined;
 
       const resolvedFileId = explicitFileId || matchedAtt?.file_id || matchedAtt?.fileId;
       const resolvedUrl = sanitizeGatewayAttachmentUrl(matchedAtt?.rawUrl || matchedAtt?.url);
@@ -1231,19 +1232,21 @@ export function extractInlineVisualizeBlocks(
       const title =
         typeof parsed.title === "string" && parsed.title.trim()
           ? parsed.title.trim()
-          : baseName.replace(/\.html?$/i, "");
+          : baseName
+            ? baseName.replace(/\.html?$/i, "")
+            : "交互可视化";
 
       widgetBlocks.push({
         id: `inline_visualize_${widgetBlocks.length}`,
         type: "html_widget",
         title,
-        filename: matchedAtt?.name || baseName,
+        filename: matchedAtt?.name || (baseName || undefined),
         html: inlineHtml ? clampRawPayload(inlineHtml, MAX_HTML_WIDGET_CHARS) : undefined,
         file_id: resolvedFileId,
         attachment_url: resolvedUrl,
         badge: "交互可视化",
         missing_content_hint: !inlineHtml && !resolvedFileId && !resolvedUrl ? true : undefined,
-        source_hint: baseName,
+        source_hint: baseName || undefined,
       });
 
       // Preserve leading newline if the match started with one, and drop the directive line

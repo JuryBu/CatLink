@@ -37,6 +37,7 @@ import { prepareSandboxedWidgetHtml, sanitizeSvgMarkup } from "../utils/richMedi
 import { formatBytes } from "../utils/themeSchedule";
 import { parseFileFetchErrorHint } from "../utils/multiMachineSync";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { VectorZoomModal } from "./rich/VisualBlocksCards";
 
 export interface FileAttachmentModalProps {
   file: FileAttachmentDescriptor | null;
@@ -208,6 +209,7 @@ export function FileAttachmentModal({
   const [copiedFullText, setCopiedFullText] = useState(false);
   const [showRichSource, setShowRichSource] = useState(false);
   const [svgBgLight, setSvgBgLight] = useState(true);
+  const [svgZoomOpen, setSvgZoomOpen] = useState(false);
   const [allowExternalHtml, setAllowExternalHtml] = useState(false);
   const [confirmedUntrustedHtmlKey, setConfirmedUntrustedHtmlKey] = useState<string | null>(null);
 
@@ -240,9 +242,9 @@ export function FileAttachmentModal({
     };
   }, [revokeActivePreviewResources]);
 
-  // Escape & Android back button handling via ordered back stack (priority 55 < ActionSheet 65)
+  // Escape & Android back button handling via ordered back stack (priority 55 < ActionSheet 65 / VectorZoomModal 60)
   useEffect(() => {
-    if (!file || hasOverlayAbove) return;
+    if (!file || hasOverlayAbove || svgZoomOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -260,7 +262,7 @@ export function FileAttachmentModal({
       window.removeEventListener("keydown", onKeyDown);
       unregisterBack();
     };
-  }, [file, hasOverlayAbove]);
+  }, [file, hasOverlayAbove, svgZoomOpen]);
 
   const cls = useMemo(
     () => (file ? classifyFileAttachment(file.name, file.mime) : null),
@@ -270,6 +272,7 @@ export function FileAttachmentModal({
   useEffect(() => {
     setAllowExternalHtml(false);
     setConfirmedUntrustedHtmlKey(null);
+    setSvgZoomOpen(false);
   }, [file?.key]);
 
   // Fetch and prepare preview content for html / svg / markdown / pdf / code
@@ -1000,7 +1003,17 @@ export function FileAttachmentModal({
 
         {preview.status === "svg" && !showRichSource && preview.svgBlobUrl && (
           <div
-            className="flex-1 overflow-auto p-6 flex items-center justify-center"
+            role="button"
+            tabIndex={0}
+            onClick={() => setSvgZoomOpen(true)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setSvgZoomOpen(true);
+              }
+            }}
+            title="点击全屏手势缩放查看（支持双指缩放与单指拖动）"
+            className="flex-1 overflow-auto p-6 flex flex-col items-center justify-center gap-3 cursor-zoom-in"
             style={{ background: svgBgLight ? "#f8fafc" : "#0f172a" }}
           >
             <img
@@ -1009,7 +1022,25 @@ export function FileAttachmentModal({
               draggable={false}
               className="block max-w-full max-h-full w-auto h-auto object-contain select-none"
             />
+            <span
+              className="px-3 py-1 rounded-full text-[11px] opacity-75"
+              style={{
+                background: svgBgLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.12)",
+                color: svgBgLight ? "#0f172a" : "#f8fafc",
+              }}
+            >
+              点击全屏手势缩放与拖动
+            </span>
           </div>
+        )}
+
+        {svgZoomOpen && preview.status === "svg" && preview.svgBlobUrl && (
+          <VectorZoomModal
+            title={file.name}
+            svgMarkup={sanitizeSvgMarkup(preview.rawSvg)}
+            surfaceTone={svgBgLight ? "light" : "dark"}
+            onClose={() => setSvgZoomOpen(false)}
+          />
         )}
 
         {preview.status === "svg" && (showRichSource || !preview.svgBlobUrl) && (
