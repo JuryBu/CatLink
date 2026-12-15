@@ -64,6 +64,7 @@ object AppSelfUpdater {
     const val LOW_SPEED_WARMUP_MS: Long = 5_000L
     const val LOW_SPEED_SUSTAIN_MS: Long = 5_000L
     const val LOW_SPEED_WINDOW_MS: Long = 3_000L
+    const val FIRST_BYTE_STALL_TIMEOUT_MS: Long = 16_000L
     const val LOW_SPEED_NEAR_COMPLETE_REMAINING_BYTES: Long = 512L * 1024L
 
     const val PARALLEL_RANGE_MIN_BYTES: Long = 2L * 1024L * 1024L
@@ -221,9 +222,12 @@ object AppSelfUpdater {
         private val warmupMs: Long = LOW_SPEED_WARMUP_MS,
         private val sustainMs: Long = LOW_SPEED_SUSTAIN_MS,
         private val windowMs: Long = LOW_SPEED_WINDOW_MS,
+        private val firstByteTimeoutMs: Long = FIRST_BYTE_STALL_TIMEOUT_MS,
     ) {
         private var hasStartTime: Boolean = false
         private var startMs: Long = 0L
+        private var receivedFirstByte: Boolean = false
+        private var sawZeroByteWait: Boolean = false
         private var hasLowSpeedSince: Boolean = false
         private var lowSpeedSinceMs: Long = 0L
         private val samples = ArrayDeque<Pair<Long, Long>>()
@@ -238,12 +242,48 @@ object AppSelfUpdater {
             if (!hasStartTime) {
                 hasStartTime = true
                 startMs = nowMs
+                if (safeBytes > 0L) {
+                    receivedFirstByte = true
+                }
                 samples.addLast(nowMs to safeBytes)
                 return LowSpeedEvaluation(
                     speedBytesPerSec = 0L,
                     shouldBreak = false,
                     lowSpeedDurationMs = 0L,
                 )
+            }
+
+            // While waiting for the first byte (e.g. cold CDN origin pull at peak hours),
+            // use a dedicated firstByteTimeoutMs window instead of falsely tripping the
+            // 5s+5s low-speed transfer breaker at 0 KB/s.
+            if (!receivedFirstByte) {
+                if (safeBytes == 0L) {
+                    val waitMs = (nowMs - startMs).coerceAtLeast(0L)
+                    if (waitMs >= 2_000L) {
+                        sawZeroByteWait = true
+                    }
+                    val shouldBreakFirstByte = hasNextChannel && waitMs >= firstByteTimeoutMs
+                    return LowSpeedEvaluation(
+                        speedBytesPerSec = 0L,
+                        shouldBreak = shouldBreakFirstByte,
+                        lowSpeedDurationMs = waitMs,
+                    )
+                }
+                receivedFirstByte = true
+                // If we observed >= 2s of zero-byte origin pull before bytes started flowing,
+                // reset the transfer warmup anchor to the first-byte moment.
+                if (sawZeroByteWait) {
+                    startMs = nowMs
+                    hasLowSpeedSince = false
+                    lowSpeedSinceMs = 0L
+                    samples.clear()
+                    samples.addLast(nowMs to safeBytes)
+                    return LowSpeedEvaluation(
+                        speedBytesPerSec = 0L,
+                        shouldBreak = false,
+                        lowSpeedDurationMs = 0L,
+                    )
+                }
             }
 
             val lastSample = samples.lastOrNull()
@@ -312,6 +352,13 @@ object AppSelfUpdater {
         if (bytesRead <= 0L) return 0L
         val safeElapsed = elapsedMs.coerceAtLeast(1L)
         return (bytesRead * 1000L) / safeElapsed
+    }
+
+    fun shouldFallbackToSingleStreamOnParallelError(err: Throwable): Boolean {
+        if (err is SecurityException) return false
+        return err is RangeParallelUnavailableException ||
+            err is LowSpeedChannelException ||
+            err is IOException
     }
 
     fun shouldTriggerLowSpeedBreak(
@@ -2074,16 +2121,17 @@ object AppSelfUpdater {
                             )
                             completedPartFile = rangePartFile
                             break
-                        } catch (re: RangeParallelUnavailableException) {
-                            deleteQuietly(rangePartFile)
-                            CatLinkDiagLogger.log(
-                                "INFO",
-                                "AppSelfUpdater",
-                                "4-way range download unavailable on $channelLabel (${re.message}), falling back to single-stream download",
-                            )
                         } catch (e: Exception) {
                             deleteQuietly(rangePartFile)
-                            throw e
+                            if (shouldFallbackToSingleStreamOnParallelError(e)) {
+                                CatLinkDiagLogger.log(
+                                    "INFO",
+                                    "AppSelfUpdater",
+                                    "4-way range download degraded on $channelLabel (${e.message}), falling back to single-stream download on same channel",
+                                )
+                            } else {
+                                throw e
+                            }
                         }
                     }
 

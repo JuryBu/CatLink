@@ -1042,4 +1042,46 @@ class AppSelfUpdaterTest {
         val rankedFastSingle = AppSelfUpdater.rankProbedCandidateResults(listOf(superFastSingle, rangeCapable))
         assertEquals(superFastSingle.url, rankedFastSingle.first().url)
     }
+
+    @Test
+    fun lowSpeedStallBreakerToleratesColdOriginPullBeforeFirstByteAndBreaksAt16s() {
+        val breaker = AppSelfUpdater.LowSpeedStallBreaker(
+            thresholdBytesPerSec = 180L * 1024L,
+            warmupMs = 5_000L,
+            sustainMs = 5_000L,
+            windowMs = 3_000L,
+            firstByteTimeoutMs = 16_000L,
+        )
+        // 0 bytes for 0..15s (cold CDN origin pull) must NOT falsely break at 10s
+        for (sec in 0..15) {
+            val ev = breaker.evaluate(
+                nowMs = sec * 1_000L,
+                cumulativeBytes = 0L,
+                hasNextChannel = true,
+                remainingBytes = 8_000_000L,
+            )
+            assertFalse("cold origin pull at t=${sec}s must not trip breaker prematurely", ev.shouldBreak)
+        }
+        // At 16s with still 0 bytes, breaker cleanly switches to next channel
+        val dead = breaker.evaluate(
+            nowMs = 16_000L,
+            cumulativeBytes = 0L,
+            hasNextChannel = true,
+            remainingBytes = 8_000_000L,
+        )
+        assertTrue(dead.shouldBreak)
+
+        // When first byte arrives at 12s and then downloads fast, breaker must reset warmup and never break
+        val coldThenFast = AppSelfUpdater.LowSpeedStallBreaker(firstByteTimeoutMs = 16_000L)
+        coldThenFast.evaluate(0L, 0L, hasNextChannel = true, remainingBytes = 8_000_000L)
+        assertFalse(coldThenFast.evaluate(11_000L, 0L, hasNextChannel = true, remainingBytes = 8_000_000L).shouldBreak)
+        assertFalse(coldThenFast.evaluate(12_000L, 65_536L, hasNextChannel = true, remainingBytes = 7_934_464L).shouldBreak)
+        assertFalse(coldThenFast.evaluate(13_000L, 1_200_000L, hasNextChannel = true, remainingBytes = 6_800_000L).shouldBreak)
+    }
+
+    @Test
+    fun shouldFallbackToSingleStreamOnParallelErrorProtectsSecurityExceptions() {
+        assertTrue(AppSelfUpdater.shouldFallbackToSingleStreamOnParallelError(java.io.IOException("chunk read timeout")))
+        assertFalse(AppSelfUpdater.shouldFallbackToSingleStreamOnParallelError(SecurityException("SHA-256 mismatch")))
+    }
 }
