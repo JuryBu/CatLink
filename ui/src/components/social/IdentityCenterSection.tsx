@@ -640,6 +640,48 @@ export function IdentityCenterSection({
         </button>
       </div>
 
+      {(() => {
+        const syncHint = socialClient.getBridgeAccountSyncHint(identity);
+        if (!syncHint) return null;
+        return (
+          <div
+            className="glass-panel rounded-[20px] p-3.5 flex flex-col gap-2.5 min-w-0"
+            style={{
+              border: "1px solid rgba(var(--accent-rgb), 0.35)",
+              background: "rgba(var(--accent-rgb), 0.08)",
+            }}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Sparkles className="w-4 h-4 shrink-0 mt-0.5" style={{ color: "var(--accent)" }} />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                  发现你的电脑已启用好友身份「{syncHint.display_name}」
+                </div>
+                <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  在电脑端「设置 → 好友名片与电子身份证 → 新设备迁移码」生成二维码，点下方按钮扫一下即可 3 秒同号入网
+                  {syncHint.safety_code ? `（安全核验码 ${syncHint.safety_code}）` : ""}
+                  ；同步后家里电脑全部关机时，手机也能直接连云聊好友。
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={onOpenScanner}
+                className="spring-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                style={{
+                  background: "var(--accent)",
+                  color: "#fff",
+                }}
+              >
+                <ScanLine className="w-3.5 h-3.5" />
+                <span>扫电脑迁移码同步同号</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Card A: My Electronic ID Card */}
       <CollapsibleSubCard
         icon={<UserCheck className="w-4 h-4" />}

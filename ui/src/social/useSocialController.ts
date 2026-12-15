@@ -15,6 +15,9 @@ export interface UseSocialControllerParams {
   gatewayAuthToken?: string | null;
   gatewayConnected: boolean;
   bridgeSupportsSocial?: boolean;
+  bridgeAccountUid?: string | null;
+  bridgeAccountDisplayName?: string | null;
+  bridgeAccountSafetyCode?: string | null;
   onOpenFriendChat: (entityId: string, tempEntity?: DirectoryEntity) => void;
   onOpenGatewayPairingUri: (uri: string) => void;
   onOpenIdentitySettings: () => void;
@@ -22,7 +25,7 @@ export interface UseSocialControllerParams {
 }
 
 /**
- * Modular React controller for CatLink v0.7.0 social P2P identity, friends directory,
+ * Modular React controller for CatLink v0.7.x social P2P identity, friends directory,
  * modals, and unified `catlink://(p2|f1|d1)` URI dispatch so App.tsx stays thin.
  */
 export function useSocialController({
@@ -30,6 +33,9 @@ export function useSocialController({
   gatewayAuthToken,
   gatewayConnected,
   bridgeSupportsSocial,
+  bridgeAccountUid,
+  bridgeAccountDisplayName,
+  bridgeAccountSafetyCode,
   onOpenFriendChat,
   onOpenGatewayPairingUri,
   onOpenIdentitySettings,
@@ -41,6 +47,9 @@ export function useSocialController({
     authToken: gatewayAuthToken,
     gatewayConnected,
     bridgeSupportsSocial: Boolean(bridgeSupportsSocial),
+    bridgeAccountUid,
+    bridgeAccountDisplayName,
+    bridgeAccountSafetyCode,
   });
 
   const [socialSupported, setSocialSupported] = useState(false);
@@ -81,10 +90,17 @@ export function useSocialController({
     return task;
   }, [socialClient]);
 
-  // Initial & connection-change probe
+  // Initial & connection/capability-change probe
   useEffect(() => {
     void refreshSocialState();
-  }, [refreshSocialState, gatewayBaseUrl, gatewayAuthToken, gatewayConnected]);
+  }, [
+    refreshSocialState,
+    gatewayBaseUrl,
+    gatewayAuthToken,
+    gatewayConnected,
+    bridgeSupportsSocial,
+    bridgeAccountUid,
+  ]);
 
   const socialFriendEntities = useMemo<DirectoryEntity[]>(
     () => socialFriends.map(friendRecordToDirectoryEntity),

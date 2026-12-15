@@ -1815,6 +1815,9 @@ export function App() {
     gatewayAuthToken: hasGatewayCreds ? connection.auth_token : null,
     gatewayConnected: connected,
     bridgeSupportsSocial: Boolean(gatewayCapabilities?.p2p_friends),
+    bridgeAccountUid: gatewayBootstrap?.account?.uid ?? null,
+    bridgeAccountDisplayName: gatewayBootstrap?.account?.display_name ?? null,
+    bridgeAccountSafetyCode: gatewayBootstrap?.account?.safety_code ?? null,
     onOpenFriendChat: (eid, tempEntity) => {
       if (tempEntity) {
         setEntities((prev) =>
@@ -3563,6 +3566,7 @@ export function App() {
           );
         }
       } else if (
+        ev.type === "social_identity_updated" ||
         ev.type === "social_friend_updated" ||
         ev.type === "social_friend_removed" ||
         ev.type === "social_device_revoked" ||
@@ -5370,7 +5374,7 @@ export function App() {
           entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
           parseDmPeerUid(eid, social.selfUid);
         if (peerUid) {
-          void social.socialClient.updateFriendPref(peerUid, { muted: willMute }).catch(() => {});
+          void social.socialClient.updateFriendPref(peerUid, { muted: willMute }, eid).catch(() => {});
         }
       } else {
         await clientRef.current?.updateConversationPref(eid, { muted: willMute });
@@ -5390,7 +5394,7 @@ export function App() {
           entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
           parseDmPeerUid(eid, social.selfUid);
         if (peerUid) {
-          void social.socialClient.updateFriendPref(peerUid, { pinned: !exists }).catch(() => {});
+          void social.socialClient.updateFriendPref(peerUid, { pinned: !exists }, eid).catch(() => {});
         }
       } else {
         void clientRef.current?.updateConversationPref(eid, { pinned: !exists });
