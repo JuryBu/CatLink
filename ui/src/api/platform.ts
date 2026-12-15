@@ -87,6 +87,7 @@ interface AndroidBridge {
   getRemoteCapabilities?(): string;
   getNativeRemoteGesturePrefs?(): string;
   saveNativeRemoteGesturePrefs?(json: string): boolean | string;
+  openInlineHtmlWidget?(htmlText: string, title: string, fileName: string, allowExternalHttps: boolean): string;
   openAttachmentInApp?(rawUrl: string, fileName: string, mimeHint: string, expectedBytes: number): string;
   openAttachmentExternal?(rawUrl: string, fileName: string, mimeHint: string): string;
   saveAttachmentToDownloads?(rawUrl: string, fileName: string, mimeHint: string): string;

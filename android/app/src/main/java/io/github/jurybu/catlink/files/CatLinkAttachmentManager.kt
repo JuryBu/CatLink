@@ -466,6 +466,78 @@ object CatLinkAttachmentManager {
         }
     }
 
+    fun launchInlineHtmlWidget(
+        context: Context,
+        htmlText: String,
+        displayTitle: String,
+        fileName: String,
+        allowExternalHttps: Boolean = false,
+    ): JSONObject {
+        val rawBytes = htmlText.toByteArray(Charsets.UTF_8)
+        if (rawBytes.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "交互网页内容为空")
+        }
+        val maxInlineBytes = 8 * 1024 * 1024
+        if (rawBytes.size > maxInlineBytes) {
+            return JSONObject().put("ok", false).put("error", "内联交互网页超过 8 MiB 上限，请作为文件附件打开")
+        }
+        val safeBase = AttachmentFileHelpers.sanitizeAttachmentFileName(
+            fileName.ifBlank { "widget.html" }
+        )
+        val safeHtmlName = if (safeBase.lowercase(java.util.Locale.ROOT).endsWith(".html") ||
+            safeBase.lowercase(java.util.Locale.ROOT).endsWith(".htm")
+        ) {
+            safeBase
+        } else {
+            "$safeBase.html"
+        }
+        return try {
+            val inlineDir = File(cacheRootDir(context), "inline_widgets")
+            if (!inlineDir.exists()) inlineDir.mkdirs()
+            // Prune stale orphaned inline widget temp files (> 20 min old or beyond 8 files)
+            val existing = inlineDir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
+            val cutoff = System.currentTimeMillis() - 20L * 60L * 1000L
+            for ((idx, f) in existing.withIndex()) {
+                if (f.lastModified() < cutoff || existing.size - idx > 8) {
+                    try {
+                        f.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            val token = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+            val outFile = File(inlineDir, "w_${token}_${safeHtmlName}")
+            FileOutputStream(outFile, false).use { fos ->
+                fos.write(rawBytes)
+                fos.flush()
+            }
+            val intent = AttachmentViewerActivity.createInlineHtmlIntent(
+                context = context,
+                localFilePath = outFile.absolutePath,
+                displayTitle = displayTitle.trim().ifBlank { safeHtmlName },
+                fileName = safeHtmlName,
+                allowExternalHttps = allowExternalHttps,
+            )
+            val usableActivity = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
+            if (usableActivity != null) {
+                usableActivity.runOnUiThread {
+                    try {
+                        usableActivity.startActivity(intent)
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "Attachment", "startActivity inline HTML failed: ${t.message}")
+                    }
+                }
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.applicationContext.startActivity(intent)
+            }
+            JSONObject().put("ok", true).put("started", true)
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "Attachment", "launchInlineHtmlWidget failed: ${t.message}")
+            JSONObject().put("ok", false).put("error", t.message ?: "无法启动原生零桥交互画布")
+        }
+    }
+
     fun launchInAppViewer(
         context: Context,
         rawUrl: String,

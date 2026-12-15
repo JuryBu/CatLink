@@ -104,6 +104,7 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
       "explicit_interrupt": true,
       "interactive_questions": true,
       "structured_blocks": true,
+      "rich_visualizations": true,
       "slash_commands": true,
       "hybrid_dedup": false,
       "communication_core": false
@@ -128,7 +129,8 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 | `stop_generation` | Agent 交互 | 当运行状态活跃且 `can_stop !== false` 时，发送栏亮起停止按钮，点击调用 `/stop` |
 | `explicit_interrupt` | Agent 交互 | 输入栏提供“中途直插（`interrupt`）/ 空闲排队（`queue`）”发送模式切换 |
 | `interactive_questions` | Agent 交互 | 将 `interactive_prompt` 渲染为可点击单选/多选卡片并支持自定义补充回复 |
-| `structured_blocks` | Agent 交互 | 按统一积木块协议渲染思考过程折叠（`thinking`）、工具调用步骤（`tool_call`）、代码 Diff（`diff`）、危险操作审批（`approval`）、指标卡（`kv_card`）及任意未知新工具安全降级卡 |
+| `structured_blocks` | Agent 交互 | 按统一积木块协议渲染思考过程折叠（`thinking`）、多步任务计划（`plan`）、子代理协作（`subagent`）、工具步骤（`tool_call`）、ANSI 彩色终端（`terminal`）、代码 Diff（`diff`）、危险操作审批（`approval`）、指标卡（`kv_card`）、提示框（`callout`）及任意未知新工具安全降级卡 |
+| `rich_visualizations` | Agent 交互 | 点亮隔离沙盒 2D/3D 交互 HTML/Canvas/WebGL 画布（`html_widget`，支持内联 `html` ≤ 4 MiB、附件 `file_id` ≤ 25 MiB 及裸 `visualize {"path":...}` 自动配对）、离线 Mermaid 矢量图（`diagram` / ```` ```mermaid ````）、白名单 SVG 矢量图（`svg` / ```` ```svg ```` / `.svg` 附件）、轻量数据图表（`chart` / ```` ```chart ````）、多图画廊（`gallery`）与产物文件卡（`file_card`） |
 | `slash_commands` | Agent 交互 | 输入 `/` 时请求 `/api/v1/commands` 并与宿主内置命令、用户自定义命令合并提示 |
 | `hybrid_dedup` | Agent 交互 | 启用交流核心与原生直连双源混合视图 O(1) 主键去重与高质量气泡择优 |
 | `communication_core` | 生态扩展 | 启用跨机多宿主互联、协作交流板、事件引擎、五段持久化进度轨与跨设备配置同步 |
@@ -137,14 +139,14 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 | `remote_terminal` | 生态扩展 | 启用零显存 ConPTY 远程终端 |
 | `wireless_adb` | 生态扩展 | 启用手机前台弹窗授权的穿云无线 ADB 调试隧道 |
 | `p2p_friends` | 社交 P2P | 启用类 QQ 扫码直加好友（`catlink://f1#`）与端到端加密 1v1 真人私聊（`dm:*`） |
-| `device_migration` | 社交 P2P | 启用 `catlink://d1#` 新设备防穷举扫码迁移与 56 位 Crockford 应急恢复码 |
-| `social_mentions` | 社交 P2P | 启用在 AI 对话中 `@` 真人好友只读上下文围栏 |
-| `social_rooms` | 社交 P2P | 预留多人 + 各自 Agent 混合群（`room:*`）扩展槽位 |
+| `direct_relay_v2` | 社交 P2P | 启用客户端独立直连逻辑云阵列 `:443`（`CRLY\x02`）与 `catlink://d1#` 新设备防穷举迁移 / 56 位应急恢复码 |
+| `mixed_rooms_reserved` | 社交 P2P | 预留多人 + 各自 Agent 混合群（`room:*`）扩展槽位 |
+| `friend_context_refs` | 社交 P2P | 启用在 AI 对话中 `@` 真人好友只读上下文围栏 |
 | `logical_array_v3` | 逻辑阵列 | 启用逻辑阵列一等抽象与原生单进程多租户端到端零知识隔离 |
-| `array_pass_a1` | 逻辑阵列 | 启用 `catlink://a1#` 可撤销、限配额亲友分享通行证（`full_tenant` / `chat_only`）与离线安全码核验 |
 | `tenant_isolation_v3` | 逻辑阵列 | 启用不同账户间零共享电脑/AI 的严格隔离，支持免 `cluster_secret` 的 `catlink://p2#` (`v: 3`) 亲友电脑配对 |
-| `domain_admin_control` | 逻辑阵列 | 启用主力电脑管理总钥匙控制台（签发/吊销通行证、成员配额、5G 远控开关与移出阵列） |
-| `domain_operator_delegation` | 逻辑阵列 | 启用主力电脑向手机一键静默下发日常运维证与丢失 1 秒全云挂失能力 |
+| `domain_admin_console` | 逻辑阵列 | 启用主力电脑管理总钥匙控制台与手机日常运维证一键静默下发 / 1 秒全云挂失 |
+| `array_access_pass_v3` | 逻辑阵列 | 启用 `catlink://a1#` 可撤销、限配额亲友分享通行证（`full_tenant` / `chat_only`）与离线安全码核验 |
+| `remote_relay_tenant_tickets` | 逻辑阵列 | 启用按人授权的 5G 远控转发票据与跨好友弹窗批准远程协助 |
 
 > **逻辑阵列本地门面与事件（当 `logical_array_v3 = true` 时生效）**：
 > - 成员与接入接口：`/api/v1/array/status`、`POST /api/v1/array/pass/inspect`、`POST /api/v1/array/join`、`POST /api/v1/array/leave`（自主退出仅清云端暂存，100% 保留本地永久历史）。
@@ -294,20 +296,50 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 }
 ```
 
-#### 6. 通用结构化积木块规范（`meta.blocks[]` · 6 类标准块 + 未来未知块零报错降级）
+#### 6. 通用结构化积木块与全系富可视化规范（`meta.blocks[]` · v0.8.2 全覆盖）
 
-为避免客户端与单个 Agent 的私有工具硬绑定，任意桥接只需把宿主的内部事件映射为以下标准积木块即可直接复用官方 UI（同时兼容快捷字段 `meta.thinking` / `meta.reasoning` / `meta.tool_calls` / `meta.diffs` / `meta.approval`，且客户端会自动抽取正文围栏代码块之外的 `<think>` / `<thought>` / `<thinking>` 标签）：
+为避免客户端与单个 Agent 的私有工具硬绑定，任意桥接只需把宿主的内部事件或可视化输出映射为以下标准积木块即可直接复用官方手机与桌面双端原生 UI（同时兼容快捷字段 `meta.thinking` / `meta.reasoning` / `meta.plan` / `meta.steps` / `meta.tool_calls` / `meta.diffs` / `meta.widgets` / `meta.artifacts` / `meta.visualizations` / `meta.approval`；客户端也会自动抽取正文围栏外 `<think>` 标签、```` ```mermaid ```` / ```` ```svg ```` / ```` ```chart ```` 代码块、GFM `> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]` 提示框，以及裸 `visualize {"path":"..."}` 指令）：
 
-| `block.type` | 用途 | 关键字段 | 典型宿主事件映射参考 |
+| `block.type`（含兼容别名） | 用途 | 关键字段 | 典型宿主事件映射参考 |
 |---|---|---|---|
-| `thinking` | 思考过程折叠胶囊（运行中脉动、收尾显示耗时与摘要） | `id`, `content`/`delta`, `status`, `duration_ms`, `title?`, `default_open?` | Codex `reasoning` / AGY 思考段 / DeepSeek `<think>` / Claude Thinking |
-| `tool_call` | 通用工具执行步骤卡（旋转/绿勾/红叉、耗时、退出码、可展开入参/输出） | `id`, `tool_name`, `summary?`, `status`, `duration_ms?`, `args?`, `output?`, `exit_code?` | Codex `command_execution` / `mcp_tool_call` / AGY 工具调用 / CC `tool_use` |
-| `diff` | 文件改动 Diff 卡片（自动清理 `\\?\`、统计 `+N/-M`、红绿逐行高亮） | `id`, `file_path`, `hunks`, `additions?`, `deletions?`, `language?` | Codex `file_change` / AGY `edit_file` / CC `Edit` |
-| `approval` | 危险命令/写文件操作审批卡（风险分级、同步防双提交、提交即锁） | `id`, `approval_id`, `title?`, `command_or_detail`, `risk` (`low\|medium\|high`), `status` (`pending\|approved\|denied\|expired`), `options?` | Codex 执行审批请求 / CC 权限确认 / WSF 危险操作确认 |
-| `kv_card` | 指标、构建验证或环境快照键值卡片 | `id`, `title`, `badge?`, `tone` (`neutral\|info\|ok\|warn\|error`), `summary?`, `items: [{label, value}]` | CI 结果摘要、单测统计、诊断指标卡 |
-| *任意未知 `type`* | 面向未来奇特工具的安全降级折叠卡（零崩溃、零丢字段、防 XSS） | `id`, `type`, `title?`, `summary?`, 任意 JSON 字段 | 未来新增 MCP 专用工具、浏览器快照、自定义插件块 |
+| `html_widget`（`artifact` / `visualization` / `visualize` / `html` / `widget` / `canvas`） | **隔离沙盒 2D/3D 交互式 HTML/Canvas/WebGL 画布**（气泡内联自测高 + 一键全屏拖拽旋转 + 查看源码；全局 LRU 最多 2 活跃槽位防内存暴涨） | `id`, `title`, `html?`（内联 ≤ 4 MiB）或 `file_id?`/`attachment_url?`（附件 ≤ 25 MiB）, `filename?`, `height_px?`, `badge?`, `auto_preview?` | Codex `visualize`（任务树/3D 齿轮/多方块模型）、Antigravity `generative_ui`、Claude Artifacts |
+| `diagram`（`mermaid` / `flowchart` / `graph`） | 零依赖离线 Mermaid 矢量图（支持 `flowchart`/`sequenceDiagram`/`stateDiagram`/`pie`/`mindmap`/`classDiagram`/`erDiagram`/`timeline`，可放大缩放与切源码） | `id`, `code`, `title?`, `summary?` | 任意 Agent 输出架构图、时序图、状态机与流程拓扑 |
+| `svg`（`vector` / `graphic`） | 白名单清洗原生 SVG 矢量图（剥除 `<script>`/`<foreignObject>`/`on*`/外链，浅深底色与全屏缩放） | `id`, `svg`, `title?`, `summary?` | Claude / Gemini / Codex 直接生成的矢量图与 `.svg` 附件 |
+| `chart`（`bar_chart` / `line_chart` / `pie_chart` / `plot`） | 轻量响应式数据图表（`bar`/`line`/`area`/`pie`/`donut`/`scatter`，悬停数据提示 + 一键切数据表） | `id`, `chart_type`, `labels[]`, `series: [{name, values[], color?}]`, `unit?`, `title?` | 指标对比、基准测试结果、耗时分布 |
+| `plan`（`checklist` / `todo` / `steps` / `task_list`） | 多步任务计划与实时进度条（支持流式就地刷新五态：`pending`/`in_progress`/`done`/`skipped`/`failed`） | `id`, `title`, `steps: [{id?, title, status, detail?}]`, `summary?` | Antigravity `update_steps`、Codex `update_plan`、Claude Code `TodoWrite` |
+| `terminal`（`shell` / `console` / `command_output` / `bash` / `powershell`） | 专用命令执行卡，内置零 XSS ANSI 16/256/24-bit 彩色输出渲染、换行与复制 | `id`, `command`, `output`, `cwd?`, `exit_code?`, `status`, `duration_ms?` | Codex `command_execution`、AGY `run_command`、CC `Bash` |
+| `subagent`（`agent_task` / `delegation` / `swarm_worker` / `worker`） | 子代理 / 多 Agent 委派协作状态卡（角色、模型、任务、耗时与回执折叠） | `id`, `role`, `task`, `model?`, `status`, `duration_ms?`, `output?` | AGY `invoke_subagent` / `swarm`、Codex Subagents、CC `Agent` |
+| `thinking`（`reasoning` / `thought`） | 思考过程折叠胶囊（运行中脉动、收尾显示耗时与摘要） | `id`, `content`/`delta`, `status`, `duration_ms`, `title?`, `default_open?` | Codex `reasoning` / AGY 思考段 / DeepSeek `<think>` / Claude Thinking |
+| `tool_call`（`tool` / `command` / `function_call`） | 通用工具执行步骤卡（旋转/绿勾/红叉、耗时、退出码、ANSI 彩色输出美化） | `id`, `tool_name`, `summary?`, `status`, `duration_ms?`, `args?`, `output?`, `exit_code?` | MCP 工具调用 / 通用函数调用 |
+| `diff`（`file_change` / `patch`） | 文件改动 Diff 卡片（自动清理 `\\?\`、统计 `+N/-M`、红绿逐行高亮） | `id`, `file_path`, `hunks`, `additions?`, `deletions?`, `language?` | Codex `file_change` / AGY `edit_file` / CC `Edit` |
+| `approval`（`permission_request` / `command_approval`） | 危险命令/写文件操作审批卡（风险分级、同步防双提交、提交即锁） | `id`, `approval_id`, `title?`, `command_or_detail`, `risk`, `status`, `options?` | Codex 执行审批请求 / CC 权限确认 / WSF 危险操作确认 |
+| `callout`（`alert` / `notice` / `banner`） | 醒目语义提示框（`note`/`tip`/`important`/`warning`/`caution`，亦自动兼容 Markdown `> [!NOTE]`） | `id`, `tone`, `content`, `title?` | 风险提醒、注意事项、阶段结论高亮 |
+| `gallery`（`carousel` / `media_compare` / `images`） | 多图画廊 / Before-After 对比图（点击直通 CatLink 无损灯箱） | `id`, `layout` (`grid\|compare`), `items: [{file_id?\|url?, label?, caption?}]`, `title?` | 视觉对比图、多视角截图、UI 评审图 |
+| `file_card`（`artifact_file` / `attachment_card`） | 产物/报告文件卡（绑定 `file_id` 一键直达内置预览弹窗） | `id`, `name`, `file_id?`, `url?`, `bytes?`, `mime?`, `summary?`, `badge?` | 导出报告、HTML/SVG/PDF 产物 |
+| `kv_card`（`status_card` / `metrics` / `card`） | 指标、构建验证或环境快照键值卡片 | `id`, `title`, `badge?`, `tone`, `summary?`, `items: [{label, value}]` | CI 结果摘要、单测统计、诊断指标卡 |
+| *任意未知 `type`* | 面向未来奇特工具的安全降级折叠卡（零崩溃、零丢字段、防 XSS） | `id`, `type`, `title?`, `summary?`, 任意 JSON 字段 | 未来新增 MCP 专用工具、自定义插件块 |
 
-- **终态收敛与性能封顶**：单条消息上限 `48` 块、单块文本上限 `32,000` 字符（前端单块默认渲染前 `4,000` 字，支持按需展开全文防 DOM 卡顿）；当父消息达到 `stream_status: "final"` 或 `"aborted"` 时，未显式收尾的 `thinking`/`tool_call` 运行态会自动收敛，避免界面残留无限转圈。
+##### Codex `visualize` / 3D 交互 HTML 双通道零痛对接范式（内嵌 & 附件双支持）
+
+当本地桌面 Agent（如 Codex）产出交互式 HTML/Canvas/WebGL 可视化文件（如 `quest-ages.html`、`gear-3d.html`）时，桥接可自由二选一或同时使用：
+
+1. **内联模式（适合 ≤ 4 MiB 自包含交互网页，零额外上传请求）**：在 `meta.blocks[]` 中直接附带：
+   ```json
+   {
+     "id": "vis_gear_3d",
+     "type": "html_widget",
+     "title": "联合机床 · 传动演示",
+     "filename": "gear-3d.html",
+     "badge": "3D / WebGL",
+     "height_px": 380,
+     "html": "<!doctype html><html>...</html>"
+   }
+   ```
+2. **附件模式（适合大体积 3D / WebGL2 网页，上限 25 MiB，同时方便下载与转发）**：通过网关附件上传获得 `file_id` 后，既可在 `meta.blocks[]` 中传入 `{"id":"vis_1","type":"html_widget","title":"联合机械加工中心","filename":"machine-3d.html","file_id":"f_xxx"}`，**也可**保留原消息正文中的 `visualize {"path":".../quest-ages.html"}` 并把同名 `.html` 文件挂在该消息的 `attachments[]` 中——CatLink 客户端会自动将两者配对成可一键启动的内联 + 全屏 3D 交互画布。
+3. **沙盒安全边界**：桌面端运行于独立隔离 `catlink-preview` 自定义协议（滑动续期 TTL + 默认离线零外连 HTTP Header CSP，用户显式点击「允许外部脚本重载」后才放行 `https:`）；Android 端统一通过**零 `addJavascriptInterface` 独立原生安全容器（`AttachmentViewerActivity`）**全屏承载内联与附件 2D/3D HTML（绝不在挂载原生桥的主 WebView 内执行任意 iframe 脚本）；SVG 统一经白名单清洗并通过 `<img src="blob:...">` 内核级零脚本渲染；`attachment_url` 仅接受相对网关路径 `/api/v1/(files|bundles)/...`（客户端自动补齐认证网关前缀）。
+
+- **流式增量专用字段（`agent_block_upsert` / `meta.block_deltas[]`）**：除通用 `delta`（追加到 `thinking.content` 或 `terminal.output`）外，大载荷与代码类积木支持专用增量键：`html_delta`（追加到 `html_widget.html`，上限 4 MiB）、`code_delta`（追加到 `diagram.code`）、`output_delta`（追加到 `tool_call.output` / `terminal.output`）、`hunks_delta`（追加到 `diff.hunks`）。
+- **终态收敛与性能封顶**：单条消息上限 `48` 块、普通文本块上限 `32,000` 字符（`html_widget` 内联放宽至 `4 MiB`、附件上限 `25 MiB`；`svg` 上限 `512 KiB`）；气泡内联交互 HTML 画布受全局 LRU 封顶（最多同时活跃 `2` 个，超出自动回收最旧槽位释放内存）；当父消息达到 `stream_status: "final"` 或 `"aborted"` 时，未显式收尾的 `thinking`/`tool_call`/`terminal`/`subagent` 及 `plan.steps` 中的 `in_progress` 均会自动收敛，避免界面残留无限转圈。
 
 ### 3.5 标准 HTTP 读写与控制端点
 
@@ -418,7 +450,8 @@ Content-Type: application/json; charset=utf-8
    通过本机回环 JSON-RPC 订阅 `codex app-server` 原生事件并映射为 CatLink v1 帧：
    - `thread/status/changed`、`turn/started`、`turn/completed` → `conversation_run_state`（精确更新 `phase`、`turn_id` 与 `can_stop`）；
    - `item/started` / `item/completed` 及文本增量事件 → `message_delta`（同项绑定固定 `msg_id` 与递增 `delta_seq`）及结束时的 `message_upsert`；
-   - `reasoning`、`command_execution`、`mcp_tool_call`、`file_change` 与命令审批请求 → 对应映射为 `agent_block_upsert` / `meta.blocks[]` 中的 `thinking`、`tool_call`、`diff` 与 `approval` 积木块（审批结果经 `/prompt-response` 且 `kind: "approval"` 回调）。
+   - `reasoning`、`command_execution`、`mcp_tool_call`、`file_change`、`update_plan`、子代理与命令审批请求 → 对应映射为 `agent_block_upsert` / `meta.blocks[]` 中的 `thinking`、`terminal`/`tool_call`、`diff`、`plan`、`subagent` 与 `approval` 积木块（审批结果经 `/prompt-response` 且 `kind: "approval"` 回调）；
+   - `visualize {"path":"...*.html"}` 2D/3D 交互可视化网页 → 读取本地 `.html` 后通过 `html_widget` 内联 `html` 字段或上传为消息附件（保留 `visualize` 指令或传入 `file_id`），手机与电脑端即可原生运行 2D 图表与 3D WebGL 旋转交互。
 2. **标准 RPC 控制流**：
    执行发送或控制前，遵循 **`thread/resume` 探态 → 决策调用** 流程：
    - 空闲状态：调用 `turn/start` 启动新回合；
@@ -554,7 +587,7 @@ catlink://p2#<base64url(JSON)>
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `v` | 是 | 紧凑配对协议版本号，固定为 `2` |
+| `v` | 是 | 紧凑配对协议版本号：`2`（自用集群）或 `3`（逻辑阵列免 `cluster_secret` 亲友电脑） |
 | `t` | 是 | 网关认证令牌 `auth_token` |
 | `s` | 否 | 跨机端到端加密集群密钥 `cluster_secret`（仅多云生态需要） |
 | `o` | 否 | 所有者标识 `owner_peer_id`，省略时默认 `"P_owner"` |

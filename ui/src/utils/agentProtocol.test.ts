@@ -114,10 +114,11 @@ describe("agentProtocol — open desktop agent compatibility layer", () => {
     assert.equal(list[0].command, "/my-skill");
   });
 
-  it("exposes all 22 protocol capabilities including logical array v3, social v2 & structured_blocks and guards terminal deltas against replay/resurrection", () => {
-    assert.equal(CAPABILITY_CATALOG.length, 22);
+  it("exposes all 23 protocol capabilities including logical array v3, social v2, structured_blocks & rich_visualizations and guards terminal deltas against replay/resurrection", () => {
+    assert.equal(CAPABILITY_CATALOG.length, 23);
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "boards"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "structured_blocks"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "rich_visualizations"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "p2p_friends"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "direct_relay_v2"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "mixed_rooms_reserved"));

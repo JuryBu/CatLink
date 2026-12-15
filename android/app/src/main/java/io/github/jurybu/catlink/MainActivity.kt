@@ -1310,6 +1310,22 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun openInlineHtmlWidget(
+            htmlText: String,
+            title: String,
+            fileName: String,
+            allowExternalHttps: Boolean,
+        ): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.launchInlineHtmlWidget(
+                context = this@MainActivity,
+                htmlText = htmlText,
+                displayTitle = title,
+                fileName = fileName,
+                allowExternalHttps = allowExternalHttps,
+            ).toString()
+        }
+
+        @JavascriptInterface
         fun openAttachmentInApp(
             rawUrl: String,
             fileName: String,

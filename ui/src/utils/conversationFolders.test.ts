@@ -61,7 +61,7 @@ describe("conversationFolders — host-scoped workspaces & folder modes", () => 
 
   it("normalizes full disk workspace paths to clean folder names", () => {
     assert.equal(normalizeWorkspaceLabel({ workspace: "D:\\Projects\\GregTech Spectrum\\" }), "GregTech Spectrum");
-    assert.equal(normalizeWorkspaceLabel({ workspace: "/home/dev/CatLink/" }), "CatLink");
+    assert.equal(normalizeWorkspaceLabel({ workspace: "/home/demo/CatLink/" }), "CatLink");
     assert.equal(normalizeWorkspaceLabel({ workspace: "CatLink" }), "CatLink");
   });
 

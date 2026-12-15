@@ -1,5 +1,6 @@
 export type FileAttachmentKind =
   | "html"
+  | "svg"
   | "markdown"
   | "pdf"
   | "word"
@@ -32,6 +33,7 @@ export interface FileAttachmentDescriptor {
   mime?: string;
   url: string;
   rawUrl?: string;
+  isExternalUntrusted?: boolean;
 }
 
 export interface FileAttachmentClassification {
@@ -82,6 +84,14 @@ const KIND_THEMES: Record<FileAttachmentKind, KindThemeSpec> = {
     color: "#0284c7",
     bg: "rgba(14, 165, 233, 0.16)",
     border: "rgba(14, 165, 233, 0.34)",
+  },
+  svg: {
+    label: "SVG矢量图",
+    icon: "code",
+    defaultBadge: "SVG",
+    color: "#0d9488",
+    bg: "rgba(20, 184, 166, 0.16)",
+    border: "rgba(20, 184, 166, 0.34)",
   },
   markdown: {
     label: "Markdown",
@@ -166,9 +176,10 @@ const KIND_THEMES: Record<FileAttachmentKind, KindThemeSpec> = {
 };
 
 const EXTENSION_MAP: Record<string, ExtensionEntry> = {
-  // Interactive HTML / 3D Web
+  // Interactive HTML / 3D Web & Vector SVG
   html: { kind: "html", mime: "text/html", badge: "</>" },
   htm: { kind: "html", mime: "text/html", badge: "</>" },
+  svg: { kind: "svg", mime: "image/svg+xml", badge: "SVG" },
 
   // Markdown
   md: { kind: "markdown", mime: "text/markdown", badge: "MD" },
@@ -271,6 +282,7 @@ export function extractFileExtension(name: string | null | undefined): string {
 function classifyByMime(cleanMime: string): FileAttachmentKind | null {
   if (!cleanMime || cleanMime === "application/octet-stream") return null;
   if (cleanMime === "text/html" || cleanMime === "application/xhtml+xml") return "html";
+  if (cleanMime === "image/svg+xml") return "svg";
   if (cleanMime === "text/markdown" || cleanMime === "text/x-markdown") return "markdown";
   if (cleanMime === "application/pdf") return "pdf";
   if (
@@ -324,6 +336,7 @@ function classifyByMime(cleanMime: string): FileAttachmentKind | null {
 export function canPreviewInWebModal(kind: FileAttachmentKind): boolean {
   return (
     kind === "html" ||
+    kind === "svg" ||
     kind === "markdown" ||
     kind === "pdf" ||
     kind === "code" ||
@@ -376,7 +389,9 @@ export function classifyFileAttachment(
     ? extEntry.mime
     : cleanMime || (kind === "html"
         ? "text/html"
-        : kind === "markdown"
+        : kind === "svg"
+          ? "image/svg+xml"
+          : kind === "markdown"
           ? "text/markdown"
           : kind === "pdf"
             ? "application/pdf"

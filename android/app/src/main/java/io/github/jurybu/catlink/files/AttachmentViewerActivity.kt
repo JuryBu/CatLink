@@ -233,11 +233,20 @@ class AttachmentViewerActivity : ComponentActivity() {
     }
 
     private var rawUrl: String = ""
+    private var inlineTempFilePath: String = ""
+    private var displayTitleOverride: String = ""
     private var fileName: String = "file"
     private var mimeType: String = "application/octet-stream"
     private var expectedBytes: Long = 0L
     private var bucketId: String = ""
     private var sourceEntityId: String = ""
+
+    @Volatile
+    private var allowExternalHttps: Boolean = false
+
+    @Volatile
+    private var blockedExternalCount: Int = 0
+    private var externalCdnRowView: TextView? = null
 
     @Volatile
     private var cachedFile: File? = null
@@ -258,6 +267,9 @@ class AttachmentViewerActivity : ComponentActivity() {
             ?: ((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
 
         rawUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
+        inlineTempFilePath = intent.getStringExtra(EXTRA_INLINE_LOCAL_PATH).orEmpty().trim()
+        displayTitleOverride = intent.getStringExtra(EXTRA_DISPLAY_TITLE).orEmpty().trim()
+        allowExternalHttps = intent.getBooleanExtra(EXTRA_ALLOW_EXTERNAL_HTTPS, false)
         fileName = AttachmentFileHelpers.sanitizeAttachmentFileName(
             intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { "catlink_file" }
         )
@@ -266,7 +278,11 @@ class AttachmentViewerActivity : ComponentActivity() {
         sourceEntityId = io.github.jurybu.catlink.RelayPushService.activeEntityInUi.trim()
 
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
-        bucketId = AttachmentFileHelpers.computeCacheBucketId(cleanUrl, fileName)
+        bucketId = if (inlineTempFilePath.isNotBlank()) {
+            "inline_widgets"
+        } else {
+            AttachmentFileHelpers.computeCacheBucketId(cleanUrl, fileName)
+        }
         CatLinkAttachmentManager.markBucketActive(bucketId)
 
         buildUi()
@@ -290,6 +306,18 @@ class AttachmentViewerActivity : ComponentActivity() {
                 finish()
             }
         })
+
+        if (inlineTempFilePath.isNotBlank()) {
+            val inlineFile = resolveValidatedInlineFile(inlineTempFilePath)
+            if (inlineFile == null || !inlineFile.isFile) {
+                showErrorCard("内联交互网页缓存不可用，请返回后重试")
+                return
+            }
+            cachedFile = inlineFile
+            expectedBytes = inlineFile.length()
+            renderStandaloneHtmlWebGl(inlineFile)
+            return
+        }
 
         if (rawUrl.isBlank()) {
             showErrorCard("文件链接无效，无法打开")
@@ -390,7 +418,23 @@ class AttachmentViewerActivity : ComponentActivity() {
         releaseAudioPlayer()
         destroyViewerWebView()
         workerExecutor.shutdownNow()
+        if (inlineTempFilePath.isNotBlank()) {
+            try {
+                resolveValidatedInlineFile(inlineTempFilePath)?.delete()
+            } catch (_: Exception) {
+            }
+        }
         super.onDestroy()
+    }
+
+    private fun resolveValidatedInlineFile(path: String): File? {
+        return try {
+            val inlineRoot = File(CatLinkAttachmentManager.cacheRootDir(applicationContext), "inline_widgets").canonicalFile
+            val candidate = File(path).canonicalFile
+            if (candidate.path.startsWith(inlineRoot.path + File.separator)) candidate else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun dp(value: Int): Int =
@@ -442,7 +486,7 @@ class AttachmentViewerActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleView = TextView(this).apply {
-            text = fileName
+            text = displayTitleOverride.ifBlank { fileName }
             setTextColor(fgColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -754,11 +798,64 @@ class AttachmentViewerActivity : ComponentActivity() {
             setImmersiveFullscreen(!isFullscreen)
         }
         row2.addView(fsTile)
-        row2.addView(makeSheetActionTile("↻", "重新下载", "刷新最新文件", cardBg, fgColor, mutedColor) {
-            hideActionSheet()
-            startLoadAndRender(forceRedownload = true)
-        })
+        row2.addView(
+            makeSheetActionTile(
+                "↻",
+                if (inlineTempFilePath.isNotBlank()) "刷新画布" else "重新下载",
+                if (inlineTempFilePath.isNotBlank()) "重载交互视图" else "刷新最新文件",
+                cardBg,
+                fgColor,
+                mutedColor,
+            ) {
+                hideActionSheet()
+                if (inlineTempFilePath.isNotBlank()) {
+                    cachedFile?.takeIf { it.isFile }?.let { renderStandaloneHtmlWebGl(it) }
+                } else {
+                    startLoadAndRender(forceRedownload = true)
+                }
+            }
+        )
         sheetPanel.addView(row2)
+
+        if (AttachmentFileHelpers.resolveViewerMode(fileName, mimeType) == AttachmentFileHelpers.ViewerMode.HTML_WEBGL) {
+            val cdnToggleRow = TextView(this).apply {
+                text = if (allowExternalHttps) "🛡  切回严格离线沙盒" else "🌐  允许外部脚本并重载"
+                setTextColor(if (isDarkMode) Color.parseColor("#fcd34d") else Color.parseColor("#b45309"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                background = GradientDrawable().apply {
+                    setColor(if (isDarkMode) Color.parseColor("#33f59e0b") else Color.parseColor("#1ef59e0b"))
+                    cornerRadius = dp(14).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                    bottomMargin = dp(8)
+                }
+                setOnClickListener {
+                    hideActionSheet()
+                    allowExternalHttps = !allowExternalHttps
+                    externalCdnRowView?.text =
+                        if (allowExternalHttps) "🛡  切回严格离线沙盒" else "🌐  允许外部脚本并重载"
+                    val f = cachedFile
+                    if (f != null && f.isFile) {
+                        renderStandaloneHtmlWebGl(f)
+                        Toast.makeText(
+                            this@AttachmentViewerActivity,
+                            if (allowExternalHttps) "已允许外部 HTTPS 脚本并重载画布" else "已切回严格离线沙盒",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            externalCdnRowView = cdnToggleRow
+            sheetPanel.addView(cdnToggleRow)
+        }
 
         val copyNameRow = TextView(this).apply {
             text = "⧉  复制文件名"
@@ -1230,12 +1327,20 @@ class AttachmentViewerActivity : ComponentActivity() {
         }
         val entryVirtualPath = "${AttachmentFileHelpers.VIEWER_PATH_PREFIX}index.html"
         val entryUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}$entryVirtualPath"
+        val allowExtSnapshot = allowExternalHttps
+        blockedExternalCount = 0
 
         closePdfRendererAsync()
         releaseVideoPlayer()
         releaseAudioPlayer()
         destroyViewerWebView()
         contentHost.removeAllViews()
+
+        val htmlCsp = if (allowExtSnapshot) {
+            "default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob: data:; style-src 'self' 'unsafe-inline' https: data: blob:; img-src 'self' https: data: blob:; font-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src https: data: blob:; worker-src blob: data:; object-src 'none'; base-uri 'none'; form-action 'none';"
+        } else {
+            "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src data: blob:; worker-src blob: data:; object-src 'none'; base-uri 'none'; form-action 'none';"
+        }
 
         val wv = WebView(this).apply {
             setBackgroundColor(if (isDarkMode) Color.parseColor("#0d1117") else Color.WHITE)
@@ -1285,7 +1390,10 @@ class AttachmentViewerActivity : ComponentActivity() {
                             return try {
                                 val headers = mapOf(
                                     "Cache-Control" to "no-store",
+                                    "X-Content-Type-Options" to "nosniff",
+                                    "Referrer-Policy" to "no-referrer",
                                     "Cross-Origin-Opener-Policy" to "same-origin",
+                                    "Content-Security-Policy" to htmlCsp,
                                 )
                                 WebResourceResponse("text/html", "utf-8", 200, "OK", headers, FileInputStream(file))
                             } catch (_: Exception) {
@@ -1316,6 +1424,19 @@ class AttachmentViewerActivity : ComponentActivity() {
                             }
                         }
                         return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                    }
+                    // Default strict offline sandbox: block external HTTPS CDNs/beacons unless explicitly opted in
+                    if (!allowExtSnapshot) {
+                        val prev = blockedExternalCount
+                        blockedExternalCount = prev + 1
+                        if (prev == 0) {
+                            runOnUiThread {
+                                if (!destroyed.get()) {
+                                    subtitleView.text = buildSubtitle(file.length(), "离线沙盒已拦外链 · 点···可放行")
+                                }
+                            }
+                        }
+                        return forbiddenResponse()
                     }
                     return null
                 }
@@ -1360,7 +1481,10 @@ class AttachmentViewerActivity : ComponentActivity() {
         }
         viewerWebView = wv
         contentHost.addView(wv)
-        subtitleView.text = buildSubtitle(file.length(), "互动网页 / 3D 展台")
+        subtitleView.text = buildSubtitle(
+            file.length(),
+            if (allowExtSnapshot) "互动网页 / 3D（已允许外链）" else "互动网页 / 3D（离线沙盒）",
+        )
         wv.loadUrl(entryUrl)
     }
 
@@ -2541,6 +2665,9 @@ class AttachmentViewerActivity : ComponentActivity() {
         private const val EXTRA_NAME = "extra_name"
         private const val EXTRA_MIME = "extra_mime"
         private const val EXTRA_BYTES = "extra_bytes"
+        private const val EXTRA_INLINE_LOCAL_PATH = "extra_inline_local_path"
+        private const val EXTRA_DISPLAY_TITLE = "extra_display_title"
+        private const val EXTRA_ALLOW_EXTERNAL_HTTPS = "extra_allow_external_https"
 
         fun createLaunchIntent(
             context: Context,
@@ -2548,11 +2675,27 @@ class AttachmentViewerActivity : ComponentActivity() {
             fileName: String,
             mimeType: String,
             expectedBytes: Long,
+            allowExternalHttps: Boolean = false,
         ): Intent = Intent(context, AttachmentViewerActivity::class.java).apply {
             putExtra(EXTRA_URL, rawUrl)
             putExtra(EXTRA_NAME, fileName)
             putExtra(EXTRA_MIME, mimeType)
             putExtra(EXTRA_BYTES, expectedBytes)
+            putExtra(EXTRA_ALLOW_EXTERNAL_HTTPS, allowExternalHttps)
+        }
+
+        fun createInlineHtmlIntent(
+            context: Context,
+            localFilePath: String,
+            displayTitle: String,
+            fileName: String,
+            allowExternalHttps: Boolean = false,
+        ): Intent = Intent(context, AttachmentViewerActivity::class.java).apply {
+            putExtra(EXTRA_INLINE_LOCAL_PATH, localFilePath)
+            putExtra(EXTRA_DISPLAY_TITLE, displayTitle)
+            putExtra(EXTRA_NAME, fileName)
+            putExtra(EXTRA_MIME, "text/html")
+            putExtra(EXTRA_ALLOW_EXTERNAL_HTTPS, allowExternalHttps)
         }
     }
 }

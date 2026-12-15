@@ -33,6 +33,7 @@ export interface CreateHtmlPreviewSourceOptions {
   chunks: readonly Uint8Array[];
   filename?: string;
   isTauriDesktop: boolean;
+  allowExternalHttps?: boolean;
   isCancelled: () => boolean;
   invoker?: DesktopHtmlPreviewInvoker;
   createBlobUrl?: (blob: Blob) => string;
@@ -193,7 +194,8 @@ export function decodeHtmlChunks(chunks: readonly Uint8Array[]): DecodedHtmlChun
 export async function registerDesktopHtmlPreview(
   html: string,
   filename?: string,
-  invoker?: DesktopHtmlPreviewInvoker
+  invoker?: DesktopHtmlPreviewInvoker,
+  allowExternalHttps?: boolean
 ): Promise<RegisteredDesktopHtmlPreview | null> {
   if (!invoker && !isDesktopTauriRuntime()) {
     return null;
@@ -201,12 +203,16 @@ export async function registerDesktopHtmlPreview(
 
   const invokeFn = invoker ?? defaultTauriInvoke;
   try {
+    const args: Record<string, unknown> = {
+      html,
+      filename: typeof filename === "string" && filename.trim() ? filename.trim() : null,
+    };
+    if (allowExternalHttps === true) {
+      args.allowExternalHttps = true;
+    }
     const res = await invokeFn<Partial<RegisteredDesktopHtmlPreview> | null>(
       "register_html_preview",
-      {
-        html,
-        filename: typeof filename === "string" && filename.trim() ? filename.trim() : null,
-      }
+      args
     );
     const id = typeof res?.id === "string" ? res.id.trim() : "";
     const url = typeof res?.url === "string" ? res.url.trim() : "";
@@ -251,6 +257,7 @@ export async function createHtmlPreviewSource(
     chunks,
     filename,
     isTauriDesktop,
+    allowExternalHttps,
     isCancelled,
     invoker,
     createBlobUrl = (blob: Blob) => URL.createObjectURL(blob),
@@ -267,7 +274,12 @@ export async function createHtmlPreviewSource(
   }
 
   if (isTauriDesktop) {
-    const registered = await registerDesktopHtmlPreview(decoded.html, filename, invoker);
+    const registered = await registerDesktopHtmlPreview(
+      decoded.html,
+      filename,
+      invoker,
+      allowExternalHttps
+    );
     if (isCancelled()) {
       if (registered) {
         await revokeDesktopHtmlPreview(registered.id, invoker);

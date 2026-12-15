@@ -1,12 +1,15 @@
 import {
   AlertCircle,
+  AlertTriangle,
   Archive,
   ArrowLeft,
   Box,
   Check,
+  Code2,
   Copy,
   Download,
   ExternalLink,
+  Eye,
   FileCode2,
   FileText,
   FolderOpen,
@@ -16,18 +19,21 @@ import {
   Music,
   RefreshCw,
   Share2,
+  ShieldCheck,
+  SunMoon,
   WrapText,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { createHtmlPreviewSource, revokeDesktopHtmlPreview } from "../api/desktopPreview";
+import { createHtmlPreviewSource, decodeHtmlChunks, revokeDesktopHtmlPreview } from "../api/desktopPreview";
 import { copyTextToClipboard, detectPlatform, registerCatLinkBackHandler } from "../api/platform";
 import {
   classifyFileAttachment,
   type FileAttachmentClassification,
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
+import { prepareSandboxedWidgetHtml, sanitizeSvgMarkup } from "../utils/richMediaSanitizer";
 import { formatBytes } from "../utils/themeSchedule";
 import { parseFileFetchErrorHint } from "../utils/multiMachineSync";
 import { MarkdownMessage } from "./MarkdownMessage";
@@ -54,7 +60,10 @@ const MAX_LINE_NUMBER_CHARS = 512 * 1024;
 type PreviewState =
   | { status: "idle" }
   | { status: "loading"; percent: number; loadedBytes: number; totalBytes: number }
-  | { status: "html"; previewUrl: string; loadedBytes: number }
+  | { status: "html_untrusted_confirm" }
+  | { status: "android_html_fallback" }
+  | { status: "html"; previewUrl: string; loadedBytes: number; externalHosts: string[] }
+  | { status: "svg"; svgBlobUrl: string | null; rawSvg: string; loadedBytes: number }
   | { status: "html_too_large"; bytes: number }
   | { status: "markdown"; text: string; truncated: boolean }
   | { status: "code"; text: string; truncated: boolean }
@@ -156,6 +165,8 @@ function renderLargeIcon(cls: FileAttachmentClassification): JSX.Element {
   switch (cls.kind) {
     case "html":
       return <span className="font-mono font-extrabold text-[22px]">&lt;/&gt;</span>;
+    case "svg":
+      return <span className="font-mono font-extrabold text-[19px]">SVG</span>;
     case "markdown":
       return <span className="font-mono font-extrabold text-[20px]">MD</span>;
     case "pdf":
@@ -195,9 +206,14 @@ export function FileAttachmentModal({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [wordWrap, setWordWrap] = useState(false);
   const [copiedFullText, setCopiedFullText] = useState(false);
+  const [showRichSource, setShowRichSource] = useState(false);
+  const [svgBgLight, setSvgBgLight] = useState(true);
+  const [allowExternalHtml, setAllowExternalHtml] = useState(false);
+  const [confirmedUntrustedHtmlKey, setConfirmedUntrustedHtmlKey] = useState<string | null>(null);
 
   const activeBlobUrlRef = useRef<string | null>(null);
   const activeDesktopPreviewIdRef = useRef<string | null>(null);
+  const rawHtmlSourceRef = useRef<string>("");
   const copyTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -212,6 +228,7 @@ export function FileAttachmentModal({
       activeDesktopPreviewIdRef.current = null;
       void revokeDesktopHtmlPreview(previewId);
     }
+    rawHtmlSourceRef.current = "";
   }, []);
 
   useEffect(() => {
@@ -250,10 +267,16 @@ export function FileAttachmentModal({
     [file]
   );
 
-  // Fetch and prepare preview content for html / markdown / pdf / code
+  useEffect(() => {
+    setAllowExternalHtml(false);
+    setConfirmedUntrustedHtmlKey(null);
+  }, [file?.key]);
+
+  // Fetch and prepare preview content for html / svg / markdown / pdf / code
   useEffect(() => {
     revokeActivePreviewResources();
     setCopiedFullText(false);
+    setShowRichSource(false);
 
     if (!file || !cls) {
       setPreview({ status: "idle" });
@@ -276,8 +299,19 @@ export function FileAttachmentModal({
       return;
     }
 
+    if (cls.kind === "html" && detectPlatform() === "android") {
+      // Never mount scripted iframes inside the Android main WebView (which exposes CatLinkAndroid bridge)
+      setPreview({ status: "android_html_fallback" });
+      return;
+    }
+
     if (cls.kind === "html" && file.bytes > MAX_HTML_MODAL_BYTES) {
       setPreview({ status: "html_too_large", bytes: file.bytes });
+      return;
+    }
+
+    if (cls.kind === "html" && file.isExternalUntrusted && confirmedUntrustedHtmlKey !== file.key) {
+      setPreview({ status: "html_untrusted_confirm" });
       return;
     }
 
@@ -335,14 +369,20 @@ export function FileAttachmentModal({
             setPreview({ status: "html_too_large", bytes: totalBytes || file.bytes });
             return;
           }
+          const decodedHtml = decodeHtmlChunks(chunks);
+          const prepared = prepareSandboxedWidgetHtml(decodedHtml.html, {
+            allowExternalResources: allowExternalHtml,
+            disableResizeHelper: true,
+          });
+          const preparedBytes = new TextEncoder().encode(prepared.html);
           // On Tauri desktop, serve HTML from an isolated custom protocol so inline scripts & WebGL2
           // run under the preview's own CSP without relaxing the main window's `script-src 'self'`.
-          // If desktop protocol registration fails, surface an explicit error instead of silently
-          // falling back to a blob: URL that would be blocked by the main window CSP.
+          // On Web browsers, `prepareSandboxedWidgetHtml` injects strict offline CSP meta into the blob.
           const resolved = await createHtmlPreviewSource({
-            chunks,
+            chunks: [preparedBytes],
             filename: file.name,
             isTauriDesktop: detectPlatform() === "tauri",
+            allowExternalHttps: allowExternalHtml,
             isCancelled: () => cancelled,
           });
           if (!resolved || cancelled) {
@@ -367,10 +407,52 @@ export function FileAttachmentModal({
           } else {
             activeBlobUrlRef.current = resolved.url;
           }
+          rawHtmlSourceRef.current = decodedHtml.html;
           setPreview({
             status: "html",
             previewUrl: resolved.url,
-            loadedBytes: resolved.loadedBytes,
+            loadedBytes: decodedHtml.byteLength,
+            externalHosts: prepared.externalHosts,
+          });
+          return;
+        }
+
+        if (cls.kind === "svg") {
+          const { chunks, totalBytes, exceeded } = await readResponseWithProgress(
+            resp,
+            MAX_TEXT_PREVIEW_BYTES,
+            false,
+            updateProgress
+          );
+          if (cancelled) return;
+          if (exceeded) {
+            setPreview({
+              status: "error",
+              message: `该 SVG 矢量图超过应用内预览上限（${formatBytes(totalBytes || file.bytes)}），请保存后查看`,
+            });
+            return;
+          }
+          const rawSvg = new TextDecoder("utf-8", { fatal: false }).decode(
+            chunks.length === 1 ? chunks[0] : new Uint8Array(await new Blob(chunks as BlobPart[]).arrayBuffer())
+          );
+          if (cancelled) return;
+          const safeSvg = sanitizeSvgMarkup(rawSvg);
+          let svgBlobUrl: string | null = null;
+          if (safeSvg) {
+            svgBlobUrl = URL.createObjectURL(
+              new Blob([safeSvg], { type: "image/svg+xml;charset=utf-8" })
+            );
+            if (cancelled) {
+              URL.revokeObjectURL(svgBlobUrl);
+              return;
+            }
+            activeBlobUrlRef.current = svgBlobUrl;
+          }
+          setPreview({
+            status: "svg",
+            svgBlobUrl,
+            rawSvg,
+            loadedBytes: totalBytes,
           });
           return;
         }
@@ -432,7 +514,7 @@ export function FileAttachmentModal({
       controller.abort();
       revokeActivePreviewResources();
     };
-  }, [cls, file, reloadNonce, revokeActivePreviewResources]);
+  }, [allowExternalHtml, cls, confirmedUntrustedHtmlKey, file, reloadNonce, revokeActivePreviewResources]);
 
   const handleCopyText = useCallback(
     async (text: string, label = "已复制全文") => {
@@ -557,8 +639,39 @@ export function FileAttachmentModal({
           </div>
         </div>
 
-        {/* Right: In-app forward, Share/Reveal external, External open, Save, More */}
+        {/* Right: Source toggle (html/svg), In-app forward, Share/Reveal external, External open, Save, More */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {(preview.status === "html" || preview.status === "svg") && (
+            <button
+              type="button"
+              onClick={() => setShowRichSource((v) => !v)}
+              title={showRichSource ? "返回渲染预览" : "查看源码"}
+              className="spring-btn h-8 px-2.5 sm:px-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-muted-rgb), 0.85)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              {showRichSource ? <Eye className="w-3.5 h-3.5 shrink-0" /> : <Code2 className="w-3.5 h-3.5 shrink-0" />}
+              <span className="hidden sm:inline">{showRichSource ? "预览" : "源码"}</span>
+            </button>
+          )}
+          {preview.status === "svg" && !showRichSource && preview.svgBlobUrl && (
+            <button
+              type="button"
+              onClick={() => setSvgBgLight((v) => !v)}
+              title="切换浅/深底色"
+              className="spring-btn w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-muted-rgb), 0.85)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <SunMoon className="w-3.5 h-3.5" />
+            </button>
+          )}
           {onForwardInApp && (
             <button
               type="button"
@@ -713,14 +826,226 @@ export function FileAttachmentModal({
           </div>
         )}
 
-        {preview.status === "html" && (
+        {preview.status === "html_untrusted_confirm" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[26px] p-6 sm:p-8 max-w-[460px] w-full text-center space-y-4">
+              <div
+                className="w-16 h-16 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                style={{
+                  background: "rgba(16, 185, 129, 0.14)",
+                  color: "var(--ok)",
+                  border: "1px solid rgba(16, 185, 129, 0.34)",
+                }}
+              >
+                <ShieldCheck className="w-8 h-8" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-[15.5px] font-bold break-all">{file.name}</h2>
+                <p
+                  className="text-[12.5px] leading-relaxed pt-1 m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  该交互网页来自外部好友。预览将在严格离线隔离沙盒中运行（默认拦截外部网络请求且无法访问你的账号与聊天数据）。
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfirmedUntrustedHtmlKey(file.key)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>在离线隔离沙盒中预览</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSaveToDevice(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[12.5px] font-medium flex items-center justify-center gap-2 cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.8)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>仅保存到下载目录</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "android_html_fallback" && (
+          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
+            <div className="glass-panel rounded-[26px] p-6 sm:p-8 max-w-[440px] w-full text-center space-y-4">
+              <div
+                className="w-16 h-16 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                style={{
+                  background: cls.bg,
+                  color: cls.color,
+                  border: `1px solid ${cls.border}`,
+                }}
+              >
+                {renderLargeIcon(cls)}
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-[15.5px] font-bold break-all">{file.name}</h2>
+                <p
+                  className="text-[12.5px] leading-relaxed m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  为确保零桥沙盒安全隔离，手机端交互网页将交由独立原生零桥查看器或系统浏览器打开。
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onOpenExternal(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                >
+                  <ExternalLink className="w-4 h-4 shrink-0" />
+                  <span>使用浏览器打开</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onSaveToDevice(file)}
+                  className="spring-btn w-full py-2.5 px-4 rounded-2xl text-[12.5px] font-medium flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{
+                    background: "rgba(var(--surface-muted-rgb), 0.8)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>保存到下载目录</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "html" && !showRichSource && preview.externalHosts.length > 0 && !allowExternalHtml && (
+          <div
+            className="shrink-0 px-3.5 py-2 flex items-center justify-between gap-2 flex-wrap text-[11.5px] border-b border-[var(--border-subtle)]"
+            style={{ background: "rgba(245, 158, 11, 0.14)", color: "var(--warn)" }}
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                离线沙盒已拦截外链资源（{preview.externalHosts.slice(0, 2).join(", ")}）
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setAllowExternalHtml(true)}
+              className="px-2.5 py-0.5 rounded-full font-semibold cursor-pointer shrink-0"
+              style={{ background: "rgba(245, 158, 11, 0.24)", color: "var(--text-primary)" }}
+            >
+              允许外部脚本重载
+            </button>
+          </div>
+        )}
+
+        {preview.status === "html" && !showRichSource && (
           <iframe
             key={preview.previewUrl}
             title={file.name}
             src={preview.previewUrl}
             sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
             className="w-full h-full flex-1 border-0 bg-white"
           />
+        )}
+
+        {preview.status === "html" && showRichSource && (
+          <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5">
+            <div className="max-w-4xl mx-auto space-y-3">
+              <div
+                className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl text-[11.5px] flex-wrap"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.82)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <span style={{ color: "var(--text-secondary)" }}>
+                  HTML 源码查看 · {formatBytes(preview.loadedBytes)}
+                  {rawHtmlSourceRef.current.length > 200_000 ? "（预览已截断至前 20 万字，复制可得全文）" : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(rawHtmlSourceRef.current, "已复制 HTML 源码")}
+                  className="spring-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  {copiedFullText ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedFullText ? "已复制" : "复制全文"}</span>
+                </button>
+              </div>
+              <pre
+                className="m-0 p-4 rounded-2xl font-mono text-[12px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] selectable-text"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.90)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {rawHtmlSourceRef.current.slice(0, 200_000)}
+              </pre>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "svg" && !showRichSource && preview.svgBlobUrl && (
+          <div
+            className="flex-1 overflow-auto p-6 flex items-center justify-center"
+            style={{ background: svgBgLight ? "#f8fafc" : "#0f172a" }}
+          >
+            <img
+              src={preview.svgBlobUrl}
+              alt={file.name}
+              draggable={false}
+              className="block max-w-full max-h-full w-auto h-auto object-contain select-none"
+            />
+          </div>
+        )}
+
+        {preview.status === "svg" && (showRichSource || !preview.svgBlobUrl) && (
+          <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5">
+            <div className="max-w-4xl mx-auto space-y-3">
+              <div
+                className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl text-[11.5px] flex-wrap"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.82)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <span style={{ color: "var(--text-secondary)" }}>
+                  {preview.svgBlobUrl ? "SVG 源码查看" : "该 SVG 含受限元素或超限，已安全切至源码视图"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(preview.rawSvg, "已复制 SVG 源码")}
+                  className="spring-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  {copiedFullText ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedFullText ? "已复制" : "复制全文"}</span>
+                </button>
+              </div>
+              <pre
+                className="m-0 p-4 rounded-2xl font-mono text-[12px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] selectable-text"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.90)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {preview.rawSvg.slice(0, 200_000)}
+              </pre>
+            </div>
+          </div>
         )}
 
         {preview.status === "html_too_large" && (

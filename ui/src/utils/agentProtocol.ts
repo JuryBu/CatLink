@@ -16,6 +16,7 @@ import {
 export interface GatewayCapabilities {
   streaming_delta?: boolean;
   structured_blocks?: boolean;
+  rich_visualizations?: boolean;
   live_run_state?: boolean;
   stop_generation?: boolean;
   explicit_interrupt?: boolean;
@@ -153,7 +154,13 @@ export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
   {
     key: "structured_blocks",
     label: "通用工具与思考积木",
-    description: "支持折叠思考过程、工具调用步骤、代码 Diff、操作审批与未知工具降级",
+    description: "支持折叠思考过程、任务计划、子代理、ANSI 终端、代码 Diff、操作审批与未知工具降级",
+    category: "agent",
+  },
+  {
+    key: "rich_visualizations",
+    label: "交互式 2D/3D 可视化与图表",
+    description: "支持隔离沙盒 HTML/WebGL 交互画布（内联与附件双模式）、离线 Mermaid、安全 SVG 与轻量数据图表",
     category: "agent",
   },
   {

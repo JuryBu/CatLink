@@ -167,15 +167,29 @@ test("registerDesktopHtmlPreview and revokeDesktopHtmlPreview invoke Tauri comma
     filename: "CatLink_3D_WebGL2_Showcase_Demo.html",
   });
 
+  // Opt-in allowExternalHttps forwards camelCase arg cleanly to Rust command
+  const registeredExternal = await registerDesktopHtmlPreview(
+    "<h1>CDN</h1>",
+    "cdn.html",
+    mockInvoker,
+    true
+  );
+  assert.deepEqual(registeredExternal, { id: VALID_ID, url: WIN_PREVIEW_URL });
+  assert.deepEqual(calls[1]?.args, {
+    html: "<h1>CDN</h1>",
+    filename: "cdn.html",
+    allowExternalHttps: true,
+  });
+
   const revoked = await revokeDesktopHtmlPreview(VALID_ID, mockInvoker);
   assert.equal(revoked, true);
-  assert.equal(calls[1]?.cmd, "revoke_html_preview");
-  assert.deepEqual(calls[1]?.args, { id: VALID_ID });
+  assert.equal(calls[2]?.cmd, "revoke_html_preview");
+  assert.deepEqual(calls[2]?.args, { id: VALID_ID });
 
   // Invalid ID must be ignored without invoking backend
   const invalidRevoke = await revokeDesktopHtmlPreview("../bad", mockInvoker);
   assert.equal(invalidRevoke, false);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
 
   // Mismatched URL / ID response is rejected
   const mismatchInvoker: DesktopHtmlPreviewInvoker = async <T,>(): Promise<T> => {
@@ -337,7 +351,7 @@ test("createHtmlPreviewSource immediately revokes Rust preview entry if cancelle
   assert.deepEqual(revokedIds, [VALID_ID]);
 });
 
-test("FileAttachmentModal HTML preview iframe enforces sandbox='allow-scripts' and forbids allow-same-origin", () => {
+test("FileAttachmentModal and HtmlWidgetBlockCard HTML preview iframes enforce sandbox='allow-scripts' and forbid allow-same-origin", () => {
   const modalSource = readFileSync(
     new URL("../components/FileAttachmentModal.tsx", import.meta.url),
     "utf8"
@@ -347,12 +361,26 @@ test("FileAttachmentModal HTML preview iframe enforces sandbox='allow-scripts' a
   assert.equal(modalSource.includes("allow-same-origin"), false);
 
   const htmlPreviewBlock = modalSource.match(
-    /preview\.status\s*===\s*"html"\s*&&\s*\(\s*<iframe\b([\s\S]*?)\/>\s*\)/
+    /preview\.status\s*===\s*"html"(?:\s*&&\s*!showRichSource)?\s*&&\s*\(\s*<iframe\b([\s\S]*?)\/>\s*\)/
   );
   assert.ok(htmlPreviewBlock, "HTML preview <iframe> block must exist in FileAttachmentModal.tsx");
   const iframeAttrs = htmlPreviewBlock[1] ?? "";
   assert.match(iframeAttrs, /\bsandbox="allow-scripts"/);
   assert.equal(iframeAttrs.includes("allow-same-origin"), false);
+
+  // Also enforce identical zero-same-origin sandbox invariant on inline/fullscreen HtmlWidgetBlockCard
+  const widgetSource = readFileSync(
+    new URL("../components/rich/HtmlWidgetBlockCard.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.equal(widgetSource.includes("allow-same-origin"), false);
+  assert.equal(widgetSource.includes("allow-top-navigation"), false);
+  assert.equal(widgetSource.includes("allow-popups"), false);
+  const widgetIframes = [...widgetSource.matchAll(/<iframe\b([\s\S]*?)\/>/g)];
+  assert.ok(widgetIframes.length >= 2, "HtmlWidgetBlockCard must render both inline and fullscreen iframes");
+  for (const m of widgetIframes) {
+    assert.match(m[1] ?? "", /\bsandbox="allow-scripts"/);
+  }
 });
 
 test("Rust html_preview.rs preserves isolated CSP, 48 MiB total byte cap, Arc<[u8]> storage and host validation", () => {

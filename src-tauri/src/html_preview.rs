@@ -21,6 +21,8 @@ const MAX_PREVIEW_FILENAME_CHARS: usize = 180;
 
 pub const PREVIEW_CSP: &str = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src data: blob:; worker-src blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost http://localhost:* http://127.0.0.1:*;";
 
+pub const PREVIEW_CSP_ALLOW_HTTPS: &str = "default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob: data:; style-src 'self' 'unsafe-inline' https: data: blob:; img-src 'self' https: data: blob:; font-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src https: data: blob:; worker-src blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost http://localhost:* http://127.0.0.1:*;";
+
 static PREVIEW_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,7 +35,8 @@ struct PreviewEntry {
     html: Arc<[u8]>,
     #[allow(dead_code)]
     filename: Option<String>,
-    created_at: Instant,
+    allow_external_https: bool,
+    last_accessed_at: Instant,
     seq: u64,
 }
 
@@ -102,13 +105,33 @@ impl HtmlPreviewStore {
         html: String,
         filename: Option<String>,
     ) -> Result<RegisteredHtmlPreview, String> {
-        self.register_at(html, filename, Instant::now())
+        self.register_at_with_options(html, filename, false, Instant::now())
     }
 
+    pub fn register_with_options(
+        &self,
+        html: String,
+        filename: Option<String>,
+        allow_external_https: bool,
+    ) -> Result<RegisteredHtmlPreview, String> {
+        self.register_at_with_options(html, filename, allow_external_https, Instant::now())
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn register_at(
         &self,
         html: String,
         filename: Option<String>,
+        now: Instant,
+    ) -> Result<RegisteredHtmlPreview, String> {
+        self.register_at_with_options(html, filename, false, now)
+    }
+
+    pub(crate) fn register_at_with_options(
+        &self,
+        html: String,
+        filename: Option<String>,
+        allow_external_https: bool,
         now: Instant,
     ) -> Result<RegisteredHtmlPreview, String> {
         let new_len = html.len();
@@ -127,7 +150,7 @@ impl HtmlPreviewStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .entries
-            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < self.ttl);
+            .retain(|_, entry| now.saturating_duration_since(entry.last_accessed_at) < self.ttl);
 
         while inner.entries.len() >= self.max_entries
             || inner.total_bytes().saturating_add(new_len) > self.max_total_bytes
@@ -156,7 +179,8 @@ impl HtmlPreviewStore {
             PreviewEntry {
                 html: html_bytes,
                 filename: clean_filename,
-                created_at: now,
+                allow_external_https,
+                last_accessed_at: now,
                 seq,
             },
         );
@@ -173,14 +197,21 @@ impl HtmlPreviewStore {
         inner.entries.remove(id).is_some()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get_at(&self, id: &str, now: Instant) -> Option<Arc<[u8]>> {
+        self.get_entry_at(id, now).map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) fn get_entry_at(&self, id: &str, now: Instant) -> Option<(Arc<[u8]>, bool)> {
         if !is_valid_preview_id(id) {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = inner.entries.get(id) {
-            if now.saturating_duration_since(entry.created_at) < self.ttl {
-                return Some(Arc::clone(&entry.html));
+        if let Some(entry) = inner.entries.get_mut(id) {
+            if now.saturating_duration_since(entry.last_accessed_at) < self.ttl {
+                // Sliding TTL renewal so fullscreen/source toggles after 5 minutes of active viewing never 404
+                entry.last_accessed_at = now;
+                return Some((Arc::clone(&entry.html), entry.allow_external_https));
             }
         }
         inner.entries.remove(id);
@@ -333,14 +364,19 @@ fn build_text_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
-fn build_html_response(body: Vec<u8>) -> Response<Vec<u8>> {
+fn build_html_response_with_policy(body: Vec<u8>, allow_external_https: bool) -> Response<Vec<u8>> {
+    let csp = if allow_external_https {
+        PREVIEW_CSP_ALLOW_HTTPS
+    } else {
+        PREVIEW_CSP
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
-        .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
+        .header(header::CONTENT_SECURITY_POLICY, csp)
         .body(body)
         .unwrap_or_else(|_| {
             build_text_response(
@@ -389,14 +425,14 @@ fn handle_preview_request_inner(
         }
         return resp;
     }
-    match store.get_at(raw_id, now) {
-        Some(html_bytes) => {
+    match store.get_entry_at(raw_id, now) {
+        Some((html_bytes, allow_external_https)) => {
             let body = if include_body {
                 html_bytes.as_ref().to_vec()
             } else {
                 Vec::new()
             };
-            build_html_response(body)
+            build_html_response_with_policy(body, allow_external_https)
         }
         None => {
             let mut resp =
@@ -425,9 +461,10 @@ pub fn handle_preview_http_request(
 pub fn register_html_preview(
     html: String,
     filename: Option<String>,
+    allow_external_https: Option<bool>,
     state: State<'_, HtmlPreviewStore>,
 ) -> Result<RegisteredHtmlPreview, String> {
-    state.register(html, filename)
+    state.register_with_options(html, filename, allow_external_https.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -604,18 +641,25 @@ mod tests {
     }
 
     #[test]
-    fn expires_entries_after_5_minute_ttl() {
+    fn expires_entries_after_5_minute_idle_ttl_with_sliding_renewal() {
         let store = HtmlPreviewStore::default();
         let t0 = Instant::now();
         let reg = store
             .register_at("<h1>ttl</h1>".to_string(), None, t0)
             .expect("should register at t0");
 
-        let before_expiry =
-            handle_preview_protocol_request_at(&reg.url, &store, t0 + PREVIEW_TTL - Duration::from_secs(1));
+        // Active read right before expiry slides TTL forward
+        let t1 = t0 + PREVIEW_TTL - Duration::from_secs(1);
+        let before_expiry = handle_preview_protocol_request_at(&reg.url, &store, t1);
         assert_eq!(before_expiry.status(), StatusCode::OK);
 
-        let at_expiry = handle_preview_protocol_request_at(&reg.url, &store, t0 + PREVIEW_TTL);
+        // Still valid right after original t0 + PREVIEW_TTL because t1 refreshed the sliding window
+        let after_original = handle_preview_protocol_request_at(&reg.url, &store, t0 + PREVIEW_TTL + Duration::from_secs(10));
+        assert_eq!(after_original.status(), StatusCode::OK);
+
+        // Idle beyond full PREVIEW_TTL after last access expires cleanly
+        let last_hit = t0 + PREVIEW_TTL + Duration::from_secs(10);
+        let at_expiry = handle_preview_protocol_request_at(&reg.url, &store, last_hit + PREVIEW_TTL);
         assert_eq!(at_expiry.status(), StatusCode::NOT_FOUND);
         assert_eq!(
             at_expiry
@@ -625,6 +669,37 @@ mod tests {
             Some("text/plain; charset=utf-8")
         );
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn allow_external_https_opt_in_relaxes_https_only_while_blocking_http_and_ipc() {
+        let store = HtmlPreviewStore::default();
+        let reg = store
+            .register_with_options("<h1>cdn</h1>".to_string(), Some("cdn.html".to_string()), true)
+            .expect("should register opt-in external https preview");
+
+        let resp = handle_preview_protocol_request(&reg.url, &store);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("CSP header must exist");
+        assert_eq!(csp, PREVIEW_CSP_ALLOW_HTTPS);
+        assert!(csp.contains("script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob: data:;"));
+        assert!(csp.contains("connect-src https: data: blob:;"));
+        assert!(csp.contains("object-src 'none';"));
+        assert!(csp.contains("base-uri 'none';"));
+        assert!(csp.contains("form-action 'none';"));
+        let connect_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("connect-src "))
+            .expect("connect-src directive must exist");
+        assert!(!connect_src.contains("http:"));
+        assert!(!connect_src.contains("ws:"));
+        assert!(!connect_src.contains("wss:"));
+        assert!(!connect_src.contains("ipc.localhost"));
     }
 
     #[test]

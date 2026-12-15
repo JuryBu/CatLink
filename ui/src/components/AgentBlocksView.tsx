@@ -27,6 +27,19 @@ import {
   type AgentToolCallBlock,
   type AgentUnknownBlock,
 } from "../utils/agentBlocks";
+import type { FileAttachmentDescriptor } from "../utils/fileAttachment";
+import type { LightboxImageItem } from "./ImageLightboxModal";
+import { HtmlWidgetBlockCard } from "./rich/HtmlWidgetBlockCard";
+import { ChartBlockCard, DiagramBlockCard, SvgBlockCard } from "./rich/VisualBlocksCards";
+import {
+  AnsiTextBlock,
+  CalloutBlockCard,
+  FileArtifactBlockCard,
+  GalleryBlockCard,
+  PlanBlockCard,
+  SubagentBlockCard,
+  TerminalBlockCard,
+} from "./rich/WorkflowBlocksCards";
 
 export interface AgentBlocksViewProps {
   blocks: AgentBlockSpec[];
@@ -37,6 +50,10 @@ export interface AgentBlocksViewProps {
     decision_label: string;
     block: AgentApprovalBlock;
   }) => Promise<void> | void;
+  resolveFileUrl?: (fileId: string, variant?: "original" | "thumb") => string;
+  resolveGatewayUrl?: (rawPath: string) => string | null;
+  onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
 }
 
 const PREVIEW_CHAR_LIMIT = 4000;
@@ -255,7 +272,11 @@ function ToolCallBlockCard({ block }: { block: AgentToolCallBlock }): JSX.Elemen
                   <span className="font-mono">exit={block.exit_code}</span>
                 )}
               </div>
-              <BoundedMonospaceText text={block.output} maxHeightClass="max-h-[220px]" />
+              {block.output.includes("\u001b[") ? (
+                <AnsiTextBlock text={block.output} maxHeightClass="max-h-[220px]" />
+              ) : (
+                <BoundedMonospaceText text={block.output} maxHeightClass="max-h-[220px]" />
+              )}
             </div>
           )}
         </div>
@@ -697,6 +718,10 @@ export function AgentBlocksView({
   blocks,
   submittingApprovalId,
   onSubmitApproval,
+  resolveFileUrl,
+  resolveGatewayUrl,
+  onOpenLightbox,
+  onOpenFile,
 }: AgentBlocksViewProps): JSX.Element | null {
   if (!blocks || blocks.length === 0) return null;
 
@@ -706,10 +731,54 @@ export function AgentBlocksView({
         switch (block.type) {
           case "thinking":
             return <ThinkingBlockCard key={block.id} block={block} />;
+          case "plan":
+            return <PlanBlockCard key={block.id} block={block} />;
+          case "subagent":
+            return <SubagentBlockCard key={block.id} block={block} />;
           case "tool_call":
             return <ToolCallBlockCard key={block.id} block={block} />;
+          case "terminal":
+            return <TerminalBlockCard key={block.id} block={block} />;
           case "diff":
             return <DiffBlockCard key={block.id} block={block} />;
+          case "html_widget":
+            return (
+              <HtmlWidgetBlockCard
+                key={block.id}
+                block={block}
+                resolveFileUrl={resolveFileUrl}
+                resolveGatewayUrl={resolveGatewayUrl}
+                onOpenFile={onOpenFile}
+              />
+            );
+          case "diagram":
+            return <DiagramBlockCard key={block.id} block={block} />;
+          case "svg":
+            return <SvgBlockCard key={block.id} block={block} />;
+          case "chart":
+            return <ChartBlockCard key={block.id} block={block} />;
+          case "callout":
+            return <CalloutBlockCard key={block.id} block={block} />;
+          case "gallery":
+            return (
+              <GalleryBlockCard
+                key={block.id}
+                block={block}
+                resolveFileUrl={resolveFileUrl}
+                resolveGatewayUrl={resolveGatewayUrl}
+                onOpenLightbox={onOpenLightbox}
+              />
+            );
+          case "file_card":
+            return (
+              <FileArtifactBlockCard
+                key={block.id}
+                block={block}
+                resolveFileUrl={resolveFileUrl}
+                resolveGatewayUrl={resolveGatewayUrl}
+                onOpenFile={onOpenFile}
+              />
+            );
           case "approval":
             return (
               <ApprovalBlockCard

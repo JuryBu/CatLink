@@ -1,4 +1,15 @@
-import { Check, Copy, ExternalLink, Image as ImageIcon, WrapText } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  Flame,
+  Image as ImageIcon,
+  Info,
+  Lightbulb,
+  Sparkles,
+  WrapText,
+} from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { detectPlatform, openExternalUrl } from "../api/platform";
 import {
@@ -7,8 +18,11 @@ import {
   type MarkdownBlock,
   type TableAlign,
 } from "../utils/markdownParser";
+import { parseChartJsonSpec, type AgentCalloutTone } from "../utils/agentBlocks";
 import { HorizontalScrollShell } from "./HorizontalScrollShell";
 import type { LightboxImageItem } from "./ImageLightboxModal";
+import { ChartBlockCard, DiagramBlockCard, SvgBlockCard } from "./rich/VisualBlocksCards";
+import { CalloutBlockCard } from "./rich/WorkflowBlocksCards";
 
 type KatexRenderer = (expr: string, displayMode: boolean) => string | null;
 
@@ -204,6 +218,7 @@ export interface MarkdownMessageProps {
   content: string;
   className?: string;
   compact?: boolean;
+  disableRichCodeBlocks?: boolean;
   onCopyCode?: (code: string, blockIndex: number) => void;
   onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
   resolveImageSrc?: (rawSrc: string) => string | null;
@@ -356,6 +371,7 @@ export function MarkdownMessage({
   content,
   className = "",
   compact = false,
+  disableRichCodeBlocks = false,
   onCopyCode,
   onOpenLightbox,
   resolveImageSrc,
@@ -484,6 +500,49 @@ export function MarkdownMessage({
       }
 
       case "code": {
+        const cleanLang = (block.lang || "").trim().toLowerCase();
+        if (!disableRichCodeBlocks && cleanLang === "mermaid" && block.content.trim()) {
+          return (
+            <div key={idx} className="my-1 max-w-full min-w-0">
+              <DiagramBlockCard
+                block={{
+                  id: `md_mermaid_${idx}`,
+                  type: "diagram",
+                  format: "mermaid",
+                  code: block.content.trim(),
+                }}
+              />
+            </div>
+          );
+        }
+        if (!disableRichCodeBlocks && cleanLang === "svg" && /<svg\b/i.test(block.content)) {
+          return (
+            <div key={idx} className="my-1 max-w-full min-w-0">
+              <SvgBlockCard
+                block={{
+                  id: `md_svg_${idx}`,
+                  type: "svg",
+                  svg: block.content.trim(),
+                }}
+              />
+            </div>
+          );
+        }
+        if (
+          !disableRichCodeBlocks &&
+          (cleanLang === "chart" || cleanLang === "catlink-chart") &&
+          block.content.trim()
+        ) {
+          const parsedChart = parseChartJsonSpec(block.content.trim(), `md_chart_${idx}`);
+          if (parsedChart) {
+            return (
+              <div key={idx} className="my-1 max-w-full min-w-0">
+                <ChartBlockCard block={parsedChart} />
+              </div>
+            );
+          }
+        }
+
         const isCopied = copiedIdx === idx;
         const isWrapped = wrappedMap[idx] ?? defaultWrapOnNarrow;
         return (
@@ -543,7 +602,100 @@ export function MarkdownMessage({
         );
       }
 
-      case "blockquote":
+      case "blockquote": {
+        const firstNode = block.children[0];
+        if (firstNode && firstNode.type === "text") {
+          const alertMatch = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i.exec(firstNode.text);
+          if (alertMatch) {
+            const tone = alertMatch[1].toLowerCase() as AgentCalloutTone;
+            const remainderText = firstNode.text.slice(alertMatch[0].length);
+            const restNodes: InlineNode[] = remainderText
+              ? [{ type: "text", text: remainderText }, ...block.children.slice(1)]
+              : [...block.children.slice(1)];
+            while (restNodes.length > 0 && restNodes[0]?.type === "br") {
+              restNodes.shift();
+            }
+            const plainText = restNodes
+              .map((n) => (n.type === "text" || n.type === "code" ? n.text : n.type === "br" ? "\n" : ""))
+              .join("")
+              .trim();
+            const isSimpleTextOnly = restNodes.every((n) => n.type === "text" || n.type === "br");
+            if (isSimpleTextOnly && plainText) {
+              return (
+                <div key={idx} className="my-1 max-w-full min-w-0">
+                  <CalloutBlockCard
+                    block={{
+                      id: `md_alert_${idx}`,
+                      type: "callout",
+                      tone,
+                      content: plainText,
+                    }}
+                  />
+                </div>
+              );
+            }
+            const tonePalette: Record<
+              AgentCalloutTone,
+              { label: string; color: string; bg: string; border: string; icon: JSX.Element }
+            > = {
+              note: {
+                label: "说明",
+                color: "#2563eb",
+                bg: "rgba(37, 99, 235, 0.10)",
+                border: "rgba(37, 99, 235, 0.34)",
+                icon: <Info className="w-3.5 h-3.5 shrink-0" />,
+              },
+              tip: {
+                label: "建议",
+                color: "#10b981",
+                bg: "rgba(16, 185, 129, 0.10)",
+                border: "rgba(16, 185, 129, 0.34)",
+                icon: <Lightbulb className="w-3.5 h-3.5 shrink-0" />,
+              },
+              important: {
+                label: "重要",
+                color: "#8b5cf6",
+                bg: "rgba(139, 92, 246, 0.11)",
+                border: "rgba(139, 92, 246, 0.36)",
+                icon: <Sparkles className="w-3.5 h-3.5 shrink-0" />,
+              },
+              warning: {
+                label: "注意",
+                color: "#d97706",
+                bg: "rgba(217, 119, 6, 0.11)",
+                border: "rgba(217, 119, 6, 0.36)",
+                icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" />,
+              },
+              caution: {
+                label: "高风险提醒",
+                color: "#dc2626",
+                bg: "rgba(220, 38, 38, 0.11)",
+                border: "rgba(220, 38, 38, 0.36)",
+                icon: <Flame className="w-3.5 h-3.5 shrink-0" />,
+              },
+            };
+            const pal = tonePalette[tone];
+            return (
+              <div
+                key={idx}
+                className="my-1 rounded-[13px] px-3 py-2 space-y-1 max-w-full min-w-0"
+                style={{
+                  background: pal.bg,
+                  border: `1px solid ${pal.border}`,
+                  borderLeft: `3.5px solid ${pal.color}`,
+                }}
+              >
+                <div className="flex items-center gap-1.5 text-[0.9em] font-semibold" style={{ color: pal.color }}>
+                  {pal.icon}
+                  <span>{pal.label}</span>
+                </div>
+                <div className="break-words whitespace-pre-wrap">
+                  {renderInlineNodes(restNodes, `bq-alert-${idx}`, katexRenderer, inlineCallbacks)}
+                </div>
+              </div>
+            );
+          }
+        }
         return (
           <blockquote
             key={idx}
@@ -556,6 +708,7 @@ export function MarkdownMessage({
             {renderInlineNodes(block.children, `bq-${idx}`, katexRenderer, inlineCallbacks)}
           </blockquote>
         );
+      }
 
       case "list": {
         const listItems = block.items.map((itemNodes, itemIdx) => (

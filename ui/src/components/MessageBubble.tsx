@@ -89,6 +89,7 @@ import { parseInteractivePrompt, type InteractivePromptSpec } from "../utils/age
 import {
   extractAgentBlocksFromMessage,
   extractInlineThinkBlocks,
+  extractInlineVisualizeBlocks,
   type AgentApprovalBlock,
 } from "../utils/agentBlocks";
 
@@ -529,6 +530,38 @@ export function MessageBubble({
     [hasDirectReply, hasSubsequentReply, isBoard, message]
   );
 
+  const resolveGatewayAttachmentUrl = useCallback(
+    (rawPath: string): string | null => {
+      const trimmed = rawPath.trim();
+      if (!trimmed || isFriendMessage) return null;
+      const fileMatch = /^\/api\/v1\/files\/([^/?#]+)(?:\?([^#]*))?$/i.exec(trimmed);
+      if (fileMatch) {
+        try {
+          const fileId = decodeURIComponent(fileMatch[1]);
+          const params = new URLSearchParams(fileMatch[2] || "");
+          const variant = params.get("variant") === "thumb" ? "thumb" : "original";
+          const built = buildFileUrl(fileId, variant);
+          return built || null;
+        } catch {
+          return null;
+        }
+      }
+      const bundleMatch = /^\/api\/v1\/bundles\/([^/?#]+)\/entries\/([^?#]+)/i.exec(trimmed);
+      if (bundleMatch) {
+        try {
+          const bundleId = decodeURIComponent(bundleMatch[1]);
+          const entryName = decodeURIComponent(bundleMatch[2]);
+          const built = buildEntryUrl(bundleId, entryName);
+          return built || null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+    [buildEntryUrl, buildFileUrl, isFriendMessage]
+  );
+
   const resolveMarkdownImageSrc = useCallback(
     (rawSrc: string): string | null => {
       const trimmed = rawSrc.trim();
@@ -831,31 +864,55 @@ export function MessageBubble({
           }),
     [isFriendMessage, nativeParsed.body, streamStatus]
   );
+  const inlineVisualizeSplit = useMemo(
+    () =>
+      isFriendMessage
+        ? { body: inlineThinkSplit.body, widgetBlocks: [] }
+        : extractInlineVisualizeBlocks(inlineThinkSplit.body, files),
+    [files, inlineThinkSplit.body, isFriendMessage]
+  );
   const agentBlocks = useMemo(
     () =>
       isFriendMessage
         ? []
         : extractAgentBlocksFromMessage(message, {
             inlineThinkBlocks: inlineThinkSplit.thinkBlocks,
+            inlineWidgetBlocks: inlineVisualizeSplit.widgetBlocks,
           }),
-    [inlineThinkSplit.thinkBlocks, isFriendMessage, message]
+    [inlineThinkSplit.thinkBlocks, inlineVisualizeSplit.widgetBlocks, isFriendMessage, message]
   );
   const leadingAgentBlocks = useMemo(
     () =>
       agentBlocks.filter(
-        (b) => b.type === "thinking" || b.type === "tool_call" || b.type === "diff"
+        (b) =>
+          b.type === "thinking" ||
+          b.type === "plan" ||
+          b.type === "subagent" ||
+          b.type === "tool_call" ||
+          b.type === "terminal" ||
+          b.type === "diff"
       ),
     [agentBlocks]
   );
   const trailingAgentBlocks = useMemo(
     () =>
       agentBlocks.filter(
-        (b) => b.type === "approval" || b.type === "kv_card" || b.type === "unknown"
+        (b) =>
+          b.type === "html_widget" ||
+          b.type === "diagram" ||
+          b.type === "svg" ||
+          b.type === "chart" ||
+          b.type === "callout" ||
+          b.type === "gallery" ||
+          b.type === "file_card" ||
+          b.type === "approval" ||
+          b.type === "kv_card" ||
+          b.type === "unknown"
       ),
     [agentBlocks]
   );
 
-  const displayMarkdownBody = inlineThinkSplit.body;
+  const displayMarkdownBody = inlineVisualizeSplit.body;
   const hasEffectiveBody = displayMarkdownBody.length > 0;
   const hasNativeCards =
     nativeParsed.annotations.length > 0 ||
@@ -1906,13 +1963,17 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Leading structured agent blocks (thinking / tool calls / code diffs) */}
+          {/* Leading structured agent blocks (thinking / plan / subagent / tool calls / terminal / code diffs) */}
           {leadingAgentBlocks.length > 0 && (
             <div className={hasEffectiveBody ? "mb-2" : ""}>
               <AgentBlocksView
                 blocks={leadingAgentBlocks}
                 submittingApprovalId={submittingApprovalId}
                 onSubmitApproval={onSubmitApproval}
+                resolveFileUrl={buildFileUrl}
+                resolveGatewayUrl={resolveGatewayAttachmentUrl}
+                onOpenLightbox={onOpenLightbox}
+                onOpenFile={onOpenFile}
               />
             </div>
           )}
@@ -1929,6 +1990,7 @@ export function MessageBubble({
               <MarkdownMessage
                 content={displayMarkdownBody}
                 compact={compactBubbles}
+                disableRichCodeBlocks={isFriendMessage}
                 className="catlink-scaled-msg"
                 onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
                 onOpenLightbox={onOpenLightbox}
@@ -1973,7 +2035,7 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Trailing structured agent blocks (approvals / kv cards / future unknown blocks) */}
+          {/* Trailing structured agent blocks (visual widgets / diagrams / charts / approvals / kv cards / unknown) */}
           {trailingAgentBlocks.length > 0 && (
             <div
               className={
@@ -1986,6 +2048,10 @@ export function MessageBubble({
                 blocks={trailingAgentBlocks}
                 submittingApprovalId={submittingApprovalId}
                 onSubmitApproval={onSubmitApproval}
+                resolveFileUrl={buildFileUrl}
+                resolveGatewayUrl={resolveGatewayAttachmentUrl}
+                onOpenLightbox={onOpenLightbox}
+                onOpenFile={onOpenFile}
               />
             </div>
           )}
@@ -2053,6 +2119,7 @@ export function MessageBubble({
                   mime: item.mime,
                   url: item.rawUrl || item.url,
                   rawUrl: item.rawUrl || item.url,
+                  isExternalUntrusted: isFriendMessage && !isOut,
                 };
                 return (
                   <FileAttachmentCard
@@ -3538,6 +3605,8 @@ function renderFileTypeEmblem(cls: FileAttachmentClassification): JSX.Element {
   switch (cls.kind) {
     case "html":
       return <span className="font-mono font-extrabold text-[13.5px] tracking-tight">&lt;/&gt;</span>;
+    case "svg":
+      return <span className="font-mono font-extrabold text-[12px] tracking-tight">SVG</span>;
     case "markdown":
       return <span className="font-mono font-extrabold text-[13px] tracking-tight">MD</span>;
     case "pdf":
@@ -3600,6 +3669,8 @@ function getFileIconBackground(cls: FileAttachmentClassification): string {
   switch (cls.kind) {
     case "html":
       return "linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%)";
+    case "svg":
+      return "linear-gradient(135deg, #0d9488 0%, #14b8a6 100%)";
     case "markdown":
       return "linear-gradient(135deg, #6d28d9 0%, #8b5cf6 100%)";
     case "pdf":

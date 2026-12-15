@@ -46,6 +46,8 @@ function renderFileBadgeGlyph(cls: FileAttachmentClassification): JSX.Element {
   switch (cls.kind) {
     case "html":
       return <span className="font-mono font-extrabold text-[15px] tracking-tight">&lt;/&gt;</span>;
+    case "svg":
+      return <span className="font-mono font-extrabold text-[13px] tracking-tight">SVG</span>;
     case "markdown":
       return <span className="font-mono font-extrabold text-[14px] tracking-tight">MD</span>;
     case "pdf":

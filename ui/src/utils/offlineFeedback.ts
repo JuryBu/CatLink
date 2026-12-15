@@ -662,7 +662,7 @@ export function buildAgentBootstrapPrompt(
     "硬性安全红线：",
     "1. 严禁逆向/反代官方云端 API、提取账号 Cookie 或篡改官方登录态；所有本地桥仅对接宿主官方本地回环受控入口（127.0.0.1 + 随机 Bearer Token）。",
     "2. 严禁索要或共用他人主集群 cluster_secret，严禁回显或外泄我的 auth_token、cluster_secret、名片/迁移/恢复码、公网 IP 或本机隐私路径。",
-    "3. 优先通过 GET /api/v1/bootstrap 声明 capabilities 与标准 WS 帧（message_delta / conversation_run_state / interactive_prompt）直接点亮官方客户端能力，切勿魔改 APK/EXE。",
+    "3. 优先通过 GET /api/v1/bootstrap 声明 capabilities（含 structured_blocks / rich_visualizations）与标准 WS 帧（message_delta / agent_block_upsert / conversation_run_state / interactive_prompt）及 html_widget（内联或附件均支持 2D/3D 交互画布）直接点亮官方客户端能力，切勿魔改 APK/EXE。",
     "4. 涉及发信重试严守 Fail-Closed（发包前建连失败可退避重试；发包后超时标 unknown 查回执，绝不盲重发）。",
     "5. 完成后请用真实收发回执与断线重连自验，不要仅凭端口监听就宣告配通。",
   ].join("\n");
