@@ -37,7 +37,7 @@ class SocialCryptoGoldenTest {
         candidates.add(File("../../../tests/fixtures/catlink-v2-golden-vectors.json"))
 
         val found = candidates.firstOrNull { it.isFile && it.canRead() }
-            ?: fail("Unable to locate tests/fixtures/catlink-v2-golden-vectors.json from user.dir=${cwd.path}")
+            ?: throw AssertionError("Unable to locate tests/fixtures/catlink-v2-golden-vectors.json from user.dir=${cwd.path}")
         return JSONObject(found.readText(Charsets.UTF_8))
     }
 
