@@ -20,6 +20,7 @@ import { copyTextToClipboard, openExternalUrl } from "../../api/platform";
 import { CAPABILITY_CATALOG, type CapabilityDisplayDescriptor } from "../../utils/agentProtocol";
 import {
   GITHUB_AGENT_GUIDE_URL,
+  GITHUB_CLOUD_ARRAY_GUIDE_URL,
   GITHUB_ECOSYSTEM_REPO_URL,
   buildAgentBootstrapPrompt,
   type AgentBootstrapMode,
@@ -42,6 +43,11 @@ const BOOTSTRAP_MODES: Array<{
     mode: "integrate_agent",
     label: "接入本地桌面 Agent",
     subtitle: "Codex / AG / WSF / Claude Code 标准协议直连",
+  },
+  {
+    mode: "cloud_array_join",
+    label: "逻辑阵列选型与新朋友接入",
+    subtitle: "零成本扫码加入逻辑阵列体验，或自租轻量云搭建专属阵列",
   },
   {
     mode: "setup_relay_cloud",
@@ -367,12 +373,12 @@ export function SettingsAgentGuideSection({
           </pre>
         </div>
 
-        {/* Copy & Open AGENT_GUIDE.md buttons */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 min-w-0">
+        {/* Copy & Open Guide buttons */}
+        <div className="flex flex-wrap items-stretch sm:items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => void handleCopyBootstrapPrompt()}
-            className="spring-btn flex-1 min-w-0 px-4 py-2.5 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            className="spring-btn flex-1 min-w-[200px] px-4 py-2.5 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
             style={{ background: "var(--accent)", color: "var(--accent-text)" }}
           >
             {copiedPrompt ? (
@@ -387,12 +393,28 @@ export function SettingsAgentGuideSection({
 
           <button
             type="button"
-            onClick={() => void handleOpenExternalDoc(GITHUB_AGENT_GUIDE_URL, "AGENT_GUIDE.md 接入指南")}
-            className="glass-chrome spring-btn min-w-0 px-4 py-2.5 rounded-full text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            onClick={() =>
+              void handleOpenExternalDoc(
+                GITHUB_CLOUD_ARRAY_GUIDE_URL,
+                "云端阵列选型与亲友接入指南"
+              )
+            }
+            className="glass-chrome spring-btn min-w-0 px-3.5 py-2.5 rounded-full text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
             style={{ color: "var(--accent-strong)" }}
           >
             <FileText className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">打开 AGENT_GUIDE.md 接入指南</span>
+            <span className="truncate">云端阵列与亲友指南</span>
+            <ExternalLink className="w-3 h-3 shrink-0" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleOpenExternalDoc(GITHUB_AGENT_GUIDE_URL, "AGENT_GUIDE.md 接入指南")}
+            className="glass-chrome spring-btn min-w-0 px-3.5 py-2.5 rounded-full text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            style={{ color: "var(--accent-strong)" }}
+          >
+            <FileText className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">AGENT_GUIDE.md</span>
             <ExternalLink className="w-3 h-3 shrink-0" />
           </button>
         </div>

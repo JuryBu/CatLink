@@ -19,7 +19,7 @@ let globalHooksInstalled = false;
 export function redactSensitiveText(raw: string): string {
   if (!raw) return "";
   let s = String(raw);
-  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
+  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1|a1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
   s = s.replace(/\b[0-9A-HJKMNP-TV-Z]{4}(?:[\s_-][0-9A-HJKMNP-TV-Z]{4}){13}\b/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/(?<![A-Za-z0-9])[0-9A-HJKMNP-TV-Z]{56}(?![A-Za-z0-9])/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");

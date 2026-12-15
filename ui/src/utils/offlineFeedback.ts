@@ -70,6 +70,8 @@ export interface FeedbackBundleDraft {
 
 export const GITHUB_ISSUES_NEW_URL = "https://github.com/JuryBu/CatLink/issues/new";
 export const GITHUB_AGENT_GUIDE_URL = "https://github.com/JuryBu/CatLink/blob/main/docs/AGENT_GUIDE.md";
+export const GITHUB_CLOUD_ARRAY_GUIDE_URL =
+  "https://github.com/JuryBu/CatLink/blob/main/docs/CLOUD_ARRAY_AND_JOIN_GUIDE.md";
 export const GITHUB_ECOSYSTEM_REPO_URL = "https://github.com/JuryBu/MCP-SKILL-RULES_packages";
 
 const SAFE_LOOPBACK_IPV4 = new Set(["127.0.0.1", "0.0.0.0"]);
@@ -116,8 +118,8 @@ export function sanitizeFeedbackText(raw: string): string {
   if (!raw || typeof raw !== "string") return "";
   let s = raw;
 
-  // 1. Pairing/social URIs, 56-char recovery codes & explicit credentials (quoted, unquoted, JSON, HTTP Cookie headers)
-  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
+  // 1. Pairing/social/array-pass URIs, 56-char recovery codes & explicit credentials (quoted, unquoted, JSON, HTTP Cookie headers)
+  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1|a1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
   s = s.replace(/\b[0-9A-HJKMNP-TV-Z]{4}(?:[\s_-][0-9A-HJKMNP-TV-Z]{4}){13}\b/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/(?<![A-Za-z0-9])[0-9A-HJKMNP-TV-Z]{56}(?![A-Za-z0-9])/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");
@@ -616,11 +618,16 @@ export async function compressFeedbackScreenshot(
   }
 }
 
-export type AgentBootstrapMode = "integrate_agent" | "setup_relay_cloud" | "troubleshoot_readonly";
+export type AgentBootstrapMode =
+  | "integrate_agent"
+  | "cloud_array_join"
+  | "setup_relay_cloud"
+  | "troubleshoot_readonly";
 
 /**
  * Generates a concise (12-16 line) Agent Bootstrap Prompt modeled after CatCloud's best practice:
- * puts detailed specs in `docs/AGENT_GUIDE.md` while keeping the prompt focused, safe, and non-destructive.
+ * puts detailed specs in `docs/AGENT_GUIDE.md` and `docs/CLOUD_ARRAY_AND_JOIN_GUIDE.md`
+ * while keeping the prompt focused, safe, and non-destructive.
  */
 export function buildAgentBootstrapPrompt(
   mode: AgentBootstrapMode,
@@ -632,22 +639,29 @@ export function buildAgentBootstrapPrompt(
   const modeTaskMap: Record<AgentBootstrapMode, string> = {
     integrate_agent:
       "目标：帮我安全接入本地桌面 Agent（如 Codex app-server / Antigravity LS / WSF / Claude Code）或推荐部署开源交流核心生态，不要 fork 或重编 CatLink 客户端。",
+    cloud_array_join:
+      "目标：先结合我的需求帮我评估上手路径（① 免服务器扫码加入现有逻辑阵列体验；② 自租 1～2 台国内轻量云搭建专属逻辑云阵列，后续按需热增删/替换节点），再按选定方案完成电脑网桥配置与手机扫码配对。",
     setup_relay_cloud:
-      "目标：帮我按 CatLink 规范配置局域网加密直连或自建 443 云中继（含证书 SHA-256 钉扎与 catlink://p2 配对），并完成端到端收发验收。",
+      "目标：帮我按 CatLink 规范配置局域网加密直连或自建 443 逻辑云阵列中继（含证书 SHA-256 钉扎、动态拓扑与 catlink://p2 配对），并完成端到端收发验收。",
     troubleshoot_readonly:
       "目标：先做纯只读体检排查当前 CatLink 网关连通性、目录/能力声明或推送异常，给出脱敏诊断结论，未征得我同意前不要修改配置或杀进程。",
   };
+
+  const primaryGuideLine =
+    mode === "cloud_array_join" || mode === "setup_relay_cloud"
+      ? `请先阅读云端阵列选型与亲友接入指南：${GITHUB_CLOUD_ARRAY_GUIDE_URL}（并结合协议手册：${GITHUB_AGENT_GUIDE_URL}）`
+      : `请先阅读官方 Agent 接入与协议权威手册：${GITHUB_AGENT_GUIDE_URL}（云端选型与亲友接入见：${GITHUB_CLOUD_ARRAY_GUIDE_URL}）`;
 
   return [
     "请全程使用简体中文回复我，先只读核查环境，修改配置或重启服务前务必征求我的确认。",
     modeTaskMap[mode],
     `当前客户端：CatLink v${env.version}（${env.platform}）｜网关连接：${env.connected ? "在线" : "未连接"}${env.bridgeName ? `（${env.bridgeName}）` : ""}`,
     `当前已点亮能力：${capSummary}`,
-    `请先阅读官方 Agent 接入与协议权威手册：${GITHUB_AGENT_GUIDE_URL}`,
+    primaryGuideLine,
     `若我需要多宿主协作/交流板/跨机互联，请参考开源交流核心生态：${GITHUB_ECOSYSTEM_REPO_URL}`,
     "硬性安全红线：",
     "1. 严禁逆向/反代官方云端 API、提取账号 Cookie 或篡改官方登录态；所有本地桥仅对接宿主官方本地回环受控入口（127.0.0.1 + 随机 Bearer Token）。",
-    "2. 严禁回显或外泄我的 auth_token、cluster_secret、配对码、公网 IP 或本机隐私路径。",
+    "2. 严禁索要或共用他人主集群 cluster_secret，严禁回显或外泄我的 auth_token、cluster_secret、名片/迁移/恢复码、公网 IP 或本机隐私路径。",
     "3. 优先通过 GET /api/v1/bootstrap 声明 capabilities 与标准 WS 帧（message_delta / conversation_run_state / interactive_prompt）直接点亮官方客户端能力，切勿魔改 APK/EXE。",
     "4. 涉及发信重试严守 Fail-Closed（发包前建连失败可退避重试；发包后超时标 unknown 查回执，绝不盲重发）。",
     "5. 完成后请用真实收发回执与断线重连自验，不要仅凭端口监听就宣告配通。",

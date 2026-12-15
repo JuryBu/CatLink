@@ -106,29 +106,43 @@ describe("offlineFeedback — strict privacy sanitizer, offline ZIP & agent boot
     assert.ok(!packed.markdown.includes(sampleDiagIp));
   });
 
-  it("builds concise non-destructive Agent Bootstrap Prompts referencing AGENT_GUIDE.md", () => {
+  it("builds concise non-destructive Agent Bootstrap Prompts referencing AGENT_GUIDE.md and CLOUD_ARRAY_AND_JOIN_GUIDE.md", () => {
     const prompt = buildAgentBootstrapPrompt("integrate_agent", {
-      version: "0.6.0",
+      version: "0.7.1",
       platform: "tauri",
       connected: true,
       capabilities: { communication_core: true },
     });
     assert.ok(prompt.includes("docs/AGENT_GUIDE.md"));
+    assert.ok(prompt.includes("docs/CLOUD_ARRAY_AND_JOIN_GUIDE.md"));
     assert.ok(prompt.includes("MCP-SKILL-RULES_packages"));
     assert.ok(prompt.includes("严禁逆向/反代官方云端 API"));
     assert.ok(prompt.split("\n").length <= 16);
+
+    const cloudPrompt = buildAgentBootstrapPrompt("cloud_array_join", {
+      version: "0.7.1",
+      platform: "android",
+      connected: false,
+      capabilities: {},
+    });
+    assert.ok(cloudPrompt.includes("docs/CLOUD_ARRAY_AND_JOIN_GUIDE.md"));
+    assert.ok(cloudPrompt.includes("逻辑阵列"));
+    assert.ok(cloudPrompt.includes("严禁索要或共用他人主集群 cluster_secret"));
+    assert.ok(cloudPrompt.split("\n").length <= 16);
   });
 
   it("redacts v0.7.0 social friend/migration URIs, recovery codes, and social secret keys", () => {
     const dirty = [
       "card=catlink://f1#AQFWu_dibSJjN54XTJEChckYUkLwj_apmszz",
       "migrate=catlink://d1#AQBWu_dibSJjN54XTJEChckYUkLw",
+      "pass=catlink://a1#AQEWu_dibSJjN54XTJEChckYUkLw",
       "backup: 000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFT-71PS",
       '{"account_master_seed":"deadbeef123456","file_key_b64":"AAAABBBBCCCC","device_enroll_token":"enr_secret999"}',
     ].join("\n");
     const clean = sanitizeFeedbackText(dirty);
     assert.ok(!clean.includes("AQFWu_dibSJj"), "f1 card URI must be redacted");
     assert.ok(!clean.includes("AQBWu_dibSJj"), "d1 migration URI must be redacted");
+    assert.ok(!clean.includes("AQEWu_dibSJj"), "a1 array pass URI must be redacted");
     assert.ok(!clean.includes("000G-40R4-0M30"), "56-char recovery code must be redacted");
     assert.ok(!clean.includes("deadbeef123456"), "account_master_seed must be redacted");
     assert.ok(!clean.includes("AAAABBBBCCCC"), "file_key_b64 must be redacted");
