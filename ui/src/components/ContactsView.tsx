@@ -13,10 +13,13 @@ import {
   History,
   MessageCircle,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   Server,
+  ShieldCheck,
   Sparkles,
+  UserCheck,
   UserMinus,
   UserPlus,
   Users,
@@ -39,6 +42,8 @@ import {
   getFriendlyDisplayTitle,
   hostFilterToApiValue,
   isEntityInMyContacts,
+  isFriendEntity,
+  isSocialEntityId,
   normalizeMachineIdKey,
 } from "../utils/entityHelpers";
 import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
@@ -54,6 +59,9 @@ export interface ContactsViewProps {
   onRemoveFromMyContacts: (entityId: string) => void;
   onRenameAlias: (entityId: string, alias: string) => void;
   onCreateBoard?: () => void;
+  onOpenAddFriend?: () => void;
+  onOpenMyFriendCard?: () => void;
+  pureSocialMode?: boolean;
   onSearchRemote: (params: {
     q: string;
     machine_id?: string;
@@ -63,9 +71,21 @@ export interface ContactsViewProps {
   onRefreshDirectory: () => Promise<void>;
 }
 
-type ContactsSectionTab = "my" | "boards" | "shared" | "recent" | "history";
+type ContactsSectionTab = "friends" | "my" | "boards" | "shared" | "recent" | "history";
 
 const HOST_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
+
+function resolveSafeAvatarUrl(url?: string | null): string | null {
+  const dataUrl = sanitizeRasterImageDataUrl(url);
+  if (dataUrl) return dataUrl;
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if ((trimmed.startsWith("/") && !trimmed.startsWith("//")) || trimmed.startsWith("blob:")) {
+    return trimmed;
+  }
+  return null;
+}
 
 function getReadableContactTitle(
   entity: DirectoryEntity,
@@ -84,10 +104,15 @@ export function ContactsView({
   onRemoveFromMyContacts,
   onRenameAlias,
   onCreateBoard,
+  onOpenAddFriend,
+  onOpenMyFriendCard,
+  pureSocialMode = false,
   onSearchRemote,
   onRefreshDirectory,
 }: ContactsViewProps) {
-  const [activeSection, setActiveSection] = useState<ContactsSectionTab>("my");
+  const [activeSection, setActiveSection] = useState<ContactsSectionTab>(
+    pureSocialMode ? "friends" : "my"
+  );
   const [query, setQuery] = useState("");
   const [machineFilter, setMachineFilter] = useState<string>("all");
   const [hostFilter, setHostFilter] = useState<string>("all");
@@ -111,6 +136,49 @@ export function ContactsView({
     [entities]
   );
 
+  const allFriendEntities = useMemo(
+    () => entities.filter((e) => isFriendEntity(e)),
+    [entities]
+  );
+
+  const friendEntities = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = allFriendEntities.filter((e) => {
+      if (!q) return true;
+      const readable = getReadableContactTitle(e, personalization).toLowerCase();
+      return (
+        readable.includes(q) ||
+        e.title.toLowerCase().includes(q) ||
+        (e.alias || "").toLowerCase().includes(q) ||
+        (personalization.entity_aliases?.[e.entity_id] || "").toLowerCase().includes(q) ||
+        (e.peer_uid || "").toLowerCase().includes(q) ||
+        (e.safety_code || "").toLowerCase().includes(q) ||
+        (e.note || "").toLowerCase().includes(q) ||
+        (e.last_preview || "").toLowerCase().includes(q) ||
+        e.entity_id.toLowerCase().includes(q)
+      );
+    });
+    return [...list].sort((a, b) => {
+      const blockedDiff = Number(Boolean(a.blocked)) - Number(Boolean(b.blocked));
+      if (blockedDiff !== 0) return blockedDiff;
+      const onlineDiff = Number(Boolean(b.online)) - Number(Boolean(a.online));
+      if (onlineDiff !== 0) return onlineDiff;
+      const aTs = Math.max(a.last_message_at_ms || 0, a.last_activity_ms || 0);
+      const bTs = Math.max(b.last_message_at_ms || 0, b.last_activity_ms || 0);
+      if (bTs !== aTs) return bTs - aTs;
+      return getReadableContactTitle(a, personalization).localeCompare(
+        getReadableContactTitle(b, personalization),
+        "zh-CN"
+      );
+    });
+  }, [allFriendEntities, query, personalization]);
+
+  useEffect(() => {
+    if (pureSocialMode && activeSection !== "friends") {
+      setActiveSection("friends");
+    }
+  }, [pureSocialMode, activeSection]);
+
   const chatableEntities = useMemo(
     () =>
       entities.filter(
@@ -118,6 +186,9 @@ export function ContactsView({
           e.kind !== "inbox" &&
           e.kind !== "board" &&
           e.kind !== "transfer" &&
+          e.kind !== "friend" &&
+          e.kind !== "room" &&
+          !isSocialEntityId(e.entity_id) &&
           e.entity_id !== TRANSFER_ENTITY_ID &&
           e.entity_id !== INBOX_ENTITY_ID
       ),
@@ -127,6 +198,7 @@ export function ContactsView({
   const machineOptions = useMemo(() => {
     const set = new Set<string>();
     for (const e of entities) {
+      if (e.kind === "friend" || e.kind === "room" || isSocialEntityId(e.entity_id)) continue;
       const k = normalizeMachineIdKey(e.machine_id);
       if (k) set.add(k);
     }
@@ -212,7 +284,10 @@ export function ContactsView({
   const visibleRemoteHits = useMemo(
     () =>
       remoteHits.filter(
-        (hit) => hit.entity_id !== TRANSFER_ENTITY_ID && hit.entity_id !== INBOX_ENTITY_ID
+        (hit) =>
+          hit.entity_id !== TRANSFER_ENTITY_ID &&
+          hit.entity_id !== INBOX_ENTITY_ID &&
+          !isSocialEntityId(hit.entity_id)
       ),
     [remoteHits]
   );
@@ -622,23 +697,211 @@ export function ContactsView({
     );
   };
 
+  const renderFriendCard = (friend: DirectoryEntity) => {
+    const title = getReadableContactTitle(friend, personalization);
+    const customRemark = personalization.entity_aliases?.[friend.entity_id]?.trim();
+    const rawName = friend.title?.trim();
+    const showOriginName = Boolean(customRemark && rawName && rawName !== customRemark);
+    const notifyMode = getEffectiveNotifyMode(friend.entity_id, personalization, mutedSet);
+    const resolvedAvatar =
+      resolveSafeAvatarUrl(friend.avatar_url) ||
+      sanitizeRasterImageDataUrl(entityAvatars[friend.entity_id]);
+    const isBlocked = Boolean(friend.blocked);
+    const isOnline = Boolean(friend.online) && !isBlocked;
+    const latestTs = friend.last_message_at_ms || friend.last_activity_ms;
+
+    return (
+      <div
+        key={friend.entity_id}
+        className="rounded-2xl transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3"
+        style={{
+          background: "rgba(var(--surface-rgb), 0.44)",
+          border: isBlocked
+            ? "1px solid var(--border-subtle)"
+            : "1px solid rgba(16, 185, 129, 0.20)",
+          opacity: isBlocked ? 0.78 : 1,
+        }}
+      >
+        <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+          {/* Friend avatar */}
+          <div
+            className="relative w-10 h-10 rounded-full shrink-0 flex items-center justify-center font-semibold text-[14px]"
+            style={{
+              background: resolvedAvatar
+                ? "transparent"
+                : "linear-gradient(135deg, #34d399 0%, #059669 100%)",
+              color: "#ffffff",
+              boxShadow: resolvedAvatar ? undefined : "0 3px 10px rgba(16, 185, 129, 0.22)",
+            }}
+          >
+            {resolvedAvatar ? (
+              <img
+                src={resolvedAvatar}
+                alt={title}
+                className="w-10 h-10 rounded-full object-cover"
+              />
+            ) : (
+              (title.trim().slice(0, 1) || "友").toUpperCase()
+            )}
+            {isOnline && (
+              <span
+                className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
+                style={{
+                  background: "var(--ok)",
+                  borderColor: "rgba(var(--surface-rgb), 0.92)",
+                }}
+              />
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-semibold text-[13px] truncate max-w-full">{title}</span>
+              {showOriginName && (
+                <span className="text-[11px] opacity-60 truncate max-w-[140px]">
+                  ({rawName})
+                </span>
+              )}
+              {isBlocked ? (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(148, 163, 184, 0.22)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  已拉黑
+                </span>
+              ) : isOnline ? (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.16)",
+                    color: "var(--ok)",
+                  }}
+                >
+                  在线
+                </span>
+              ) : (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.56)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  离线
+                </span>
+              )}
+              {notifyMode === "quiet" && (
+                <span title="免打扰" className="opacity-60">
+                  <BellOff className="w-3 h-3" />
+                </span>
+              )}
+              {notifyMode === "assistant" && (
+                <span title="收录消息助手" className="opacity-65">
+                  <Archive className="w-3 h-3" />
+                </span>
+              )}
+              {notifyMode === "mute" && (
+                <span title="已静音" className="opacity-65">
+                  <VolumeX className="w-3 h-3" />
+                </span>
+              )}
+              {latestTs ? (
+                <span className="text-[10.5px] opacity-60 tabular-nums flex items-center gap-0.5">
+                  <Clock className="w-2.5 h-2.5" />
+                  {formatRelativeTimeShort(latestTs)}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+              <span
+                className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                style={{
+                  background: "rgba(16, 185, 129, 0.14)",
+                  color: "var(--ok)",
+                  border: "1px solid rgba(16, 185, 129, 0.22)",
+                }}
+              >
+                <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                <span>真人好友</span>
+              </span>
+              {friend.safety_code && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-md text-[10px] font-mono opacity-85"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.56)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                  title="端到端加密安全核验短码（可与好友当面比对防中间人）"
+                >
+                  <span>核验码 {friend.safety_code}</span>
+                </span>
+              )}
+            </div>
+
+            {(friend.note || friend.last_preview) && (
+              <p
+                className="text-[11.5px] truncate mt-1"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {friend.note || friend.last_preview}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Action buttons */}
+        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+          <button
+            type="button"
+            onClick={() => openRename(friend)}
+            title="修改好友备注名"
+            className="spring-btn p-1.5 rounded-xl cursor-pointer opacity-75 hover:opacity-100"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.5)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenConversation(friend.entity_id, friend)}
+            className="spring-btn px-3 py-1.5 rounded-xl text-[11.5px] font-medium flex items-center gap-1 cursor-pointer"
+            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>发消息</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const SECTION_TABS: Array<{
     id: ContactsSectionTab;
     label: string;
     count: number;
     Icon: typeof BookUser;
-  }> = [
-    { id: "my", label: "我的通讯录", count: myContacts.length, Icon: BookUser },
-    { id: "boards", label: "协作交流板", count: boardEntities.length, Icon: Hash },
-    { id: "shared", label: "跨机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
-    { id: "recent", label: "各机器最近对话", count: recentLiveTree.total, Icon: Server },
-    {
-      id: "history",
-      label: "历史通信与检索",
-      count: visibleRemoteHits.length > 0 ? visibleRemoteHits.length : historyBindings.length,
-      Icon: History,
-    },
-  ];
+  }> = pureSocialMode
+    ? [{ id: "friends", label: "真人好友", count: friendEntities.length, Icon: UserCheck }]
+    : [
+        { id: "friends", label: "真人好友", count: friendEntities.length, Icon: UserCheck },
+        { id: "my", label: "我的通讯录", count: myContacts.length, Icon: BookUser },
+        { id: "boards", label: "协作交流板", count: boardEntities.length, Icon: Hash },
+        { id: "shared", label: "跨机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
+        { id: "recent", label: "各机器最近对话", count: recentLiveTree.total, Icon: Server },
+        {
+          id: "history",
+          label: "历史通信与检索",
+          count: visibleRemoteHits.length > 0 ? visibleRemoteHits.length : historyBindings.length,
+          Icon: History,
+        },
+      ];
 
   return (
     <main
@@ -650,11 +913,19 @@ export function ContactsView({
         <div className="glass-panel rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h1 className="text-[17px] font-bold flex items-center gap-2">
-              <BookUser className="w-5 h-5 shrink-0" style={{ color: "var(--accent)" }} />
-              <span className="truncate">通讯录与全机对话目录</span>
+              {pureSocialMode ? (
+                <UserCheck className="w-5 h-5 shrink-0" style={{ color: "var(--ok)" }} />
+              ) : (
+                <BookUser className="w-5 h-5 shrink-0" style={{ color: "var(--accent)" }} />
+              )}
+              <span className="truncate">
+                {pureSocialMode ? "好友通讯录" : "通讯录与全机对话目录"}
+              </span>
             </h1>
             <p className="text-[12px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-              按机器、宿主端与工作区秒找任意新老对话；常用伙伴收进「我的通讯录」，主消息页从此清清爽爽。
+              {pureSocialMode
+                ? "管理你的真人好友、核验端到端加密安全短码，随时扫一扫开启加密私聊。"
+                : "真人好友、常用伙伴与全机对话一目了然；扫码加好友或按机器/工作区秒找任意新老对话。"}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -665,9 +936,37 @@ export function ContactsView({
                 border: "1px solid var(--border-subtle)",
               }}
             >
-              已同步 {chatableEntities.length} 会话 · {entities.filter((e) => e.kind === "board").length} 板
+              {pureSocialMode
+                ? `已添加 ${allFriendEntities.length} 位好友`
+                : allFriendEntities.length > 0
+                  ? `${allFriendEntities.length} 位好友 · ${chatableEntities.length} 会话 · ${entities.filter((e) => e.kind === "board").length} 板`
+                  : `已同步 ${chatableEntities.length} 会话 · ${entities.filter((e) => e.kind === "board").length} 板`}
             </span>
-            {onCreateBoard && (
+            {onOpenAddFriend && (
+              <button
+                type="button"
+                onClick={onOpenAddFriend}
+                className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1 cursor-pointer"
+                style={{
+                  background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
+                  color: "#ffffff",
+                }}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>扫一扫加好友</span>
+              </button>
+            )}
+            {onOpenMyFriendCard && (
+              <button
+                type="button"
+                onClick={onOpenMyFriendCard}
+                className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <QrCode className="w-3.5 h-3.5" style={{ color: "var(--ok)" }} />
+                <span>我的名片</span>
+              </button>
+            )}
+            {!pureSocialMode && onCreateBoard && (
               <button
                 type="button"
                 onClick={onCreateBoard}
@@ -691,7 +990,7 @@ export function ContactsView({
         </div>
 
         {/* Dedicated File Transfer Assistant Quick-Launch Banner */}
-        {(() => {
+        {!pureSocialMode && (() => {
           const transferTitle = transferEntity
             ? getFriendlyDisplayTitle(transferEntity, personalization)
             : personalization.entity_aliases?.[TRANSFER_ENTITY_ID]?.trim() || "文件传输助手";
@@ -801,12 +1100,16 @@ export function ContactsView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    if (activeSection === "history") {
+                    if (!pureSocialMode && activeSection === "history") {
                       void handleTriggerRemoteSearch();
                     }
                   }
                 }}
-                placeholder="输入对话标题、备注名、工作区或记忆正文关键词..."
+                placeholder={
+                  pureSocialMode || activeSection === "friends"
+                    ? "输入好友昵称、备注名或安全核验短码..."
+                    : "输入对话标题、备注名、工作区或记忆正文关键词..."
+                }
                 className="w-full min-w-0 bg-transparent outline-none text-[13px] selectable-text placeholder:opacity-55"
                 style={{ color: "var(--text-primary)" }}
               />
@@ -827,24 +1130,27 @@ export function ContactsView({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={searchingRemote}
-              onClick={() => void handleTriggerRemoteSearch()}
-              className="spring-btn px-4 py-2 rounded-2xl text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-            >
-              {searchingRemote ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="w-3.5 h-3.5" />
-              )}
-              <span>全机模糊搜新老对话</span>
-            </button>
+            {!pureSocialMode && activeSection !== "friends" && (
+              <button
+                type="button"
+                disabled={searchingRemote}
+                onClick={() => void handleTriggerRemoteSearch()}
+                className="spring-btn px-4 py-2 rounded-2xl text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                {searchingRemote ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>全机模糊搜新老对话</span>
+              </button>
+            )}
           </div>
 
-          {/* 3-dimensional filters: Machine + Host + Workspace */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center">
+          {/* 3-dimensional filters: Machine + Host + Workspace (AI sections only) */}
+          {!pureSocialMode && activeSection !== "friends" && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center">
             {/* Machine */}
             <div className="lg:col-span-4 flex items-center gap-1.5 flex-wrap">
               <span className="text-[11px] font-medium opacity-65 shrink-0">机器</span>
@@ -931,9 +1237,11 @@ export function ContactsView({
               )}
             </div>
           </div>
+          )}
         </section>
 
-        {/* 4 Section Tabs */}
+        {/* Section Tabs */}
+        {SECTION_TABS.length > 1 && (
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
           {SECTION_TABS.map(({ id, label, count, Icon }) => {
             const active = activeSection === id;
@@ -963,9 +1271,131 @@ export function ContactsView({
             );
           })}
         </div>
+        )}
+
+        {/* Section 0: Human Friends (E2EE Social Contacts) */}
+        {activeSection === "friends" && (
+          <section className="glass-panel rounded-[24px] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <div className="text-[13.5px] font-semibold flex items-center gap-1.5">
+                  <UserCheck className="w-4 h-4" style={{ color: "var(--ok)" }} />
+                  <span>真人好友</span>
+                </div>
+                <div className="text-[11px] opacity-70 mt-0.5">
+                  端到端加密好友列表，支持安全核验短码比对、修改备注与一键私聊。
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {onOpenMyFriendCard && (
+                  <button
+                    type="button"
+                    onClick={onOpenMyFriendCard}
+                    className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <QrCode className="w-3.5 h-3.5" style={{ color: "var(--ok)" }} />
+                    <span>我的名片</span>
+                  </button>
+                )}
+                {onOpenAddFriend && (
+                  <button
+                    type="button"
+                    onClick={onOpenAddFriend}
+                    className="spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer"
+                    style={{
+                      background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
+                      color: "#ffffff",
+                    }}
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>扫一扫加好友</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {allFriendEntities.length === 0 ? (
+              <div
+                className="rounded-2xl px-5 py-9 text-center space-y-3.5"
+                style={{
+                  background:
+                    "linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(var(--surface-rgb), 0.36) 100%)",
+                  border: "1px dashed rgba(16, 185, 129, 0.32)",
+                }}
+              >
+                <div
+                  className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.16)",
+                    color: "var(--ok)",
+                  }}
+                >
+                  <UserPlus className="w-6 h-6" />
+                </div>
+                <div className="space-y-1 max-w-md mx-auto">
+                  <div className="text-[14px] font-semibold">还没有好友？</div>
+                  <p
+                    className="text-[12px] leading-relaxed"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    出示你的好友名片让朋友扫一下，或扫朋友名片马上开聊
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
+                  {onOpenMyFriendCard && (
+                    <button
+                      type="button"
+                      onClick={onOpenMyFriendCard}
+                      className="glass-chrome spring-btn px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <QrCode className="w-4 h-4" style={{ color: "var(--ok)" }} />
+                      <span>出示我的好友名片</span>
+                    </button>
+                  )}
+                  {onOpenAddFriend && (
+                    <button
+                      type="button"
+                      onClick={onOpenAddFriend}
+                      className="spring-btn px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                      style={{
+                        background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
+                        color: "#ffffff",
+                      }}
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>扫一扫加好友</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : friendEntities.length === 0 ? (
+              <div className="py-10 text-center space-y-2.5 opacity-80">
+                <Search className="w-6 h-6 mx-auto opacity-55" />
+                <div className="text-[13px] font-medium">
+                  没有找到匹配「{query.trim()}」的好友
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.52)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  清空搜索词
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {friendEntities.map((friend) => renderFriendCard(friend))}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* Section 1: My Contacts */}
-        {activeSection === "my" && (
+        {!pureSocialMode && activeSection === "my" && (
           <section className="glass-panel rounded-[24px] p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -992,7 +1422,7 @@ export function ContactsView({
         )}
 
         {/* Section 1.5: All Connected Machines Collaboration Boards */}
-        {activeSection === "boards" && (
+        {!pureSocialMode && activeSection === "boards" && (
           <section className="glass-panel rounded-[24px] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
@@ -1168,7 +1598,7 @@ export function ContactsView({
         )}
 
         {/* Section 2: Cross-Machine Shared Contacts */}
-        {activeSection === "shared" && (
+        {!pureSocialMode && activeSection === "shared" && (
           <section className="glass-panel rounded-[24px] p-4 space-y-3">
             <div>
               <div className="text-[13.5px] font-semibold">跨机共有通讯录</div>
@@ -1226,7 +1656,7 @@ export function ContactsView({
         )}
 
         {/* Section 3: Recent Live Conversations by Machine -> Workspace Tree */}
-        {activeSection === "recent" && (
+        {!pureSocialMode && activeSection === "recent" && (
           <section className="glass-panel rounded-[24px] p-4 space-y-3">
             <div>
               <div className="text-[13.5px] font-semibold">各机器最近对话（按机器 → 工作区折叠）</div>
@@ -1335,7 +1765,7 @@ export function ContactsView({
         )}
 
         {/* Section 4: History Bindings & Remote Full-Machine Fuzzy Search Results */}
-        {activeSection === "history" && (
+        {!pureSocialMode && activeSection === "history" && (
           <div className="space-y-3">
             {/* Remote Search Results Card */}
             {remoteSearchedQuery !== null && (

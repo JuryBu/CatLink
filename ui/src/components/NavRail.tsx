@@ -16,6 +16,7 @@ interface NavRailProps {
   hasUpdateAvailable?: boolean;
   onSelect: (tab: MainNavTab) => void;
   hideMobileBar?: boolean;
+  pureSocialMode?: boolean;
 }
 
 const DESKTOP_TOP_ITEMS: Array<{ id: MainNavTab; label: string; Icon: typeof MessageCircle }> = [
@@ -46,7 +47,14 @@ export function NavRail({
   hasUpdateAvailable = false,
   onSelect,
   hideMobileBar = false,
+  pureSocialMode = false,
 }: NavRailProps) {
+  const desktopTopItems = pureSocialMode
+    ? DESKTOP_TOP_ITEMS.filter((it) => it.id !== "boards" && it.id !== "devices")
+    : DESKTOP_TOP_ITEMS;
+  const mobilePillItems = pureSocialMode
+    ? MOBILE_PILL_ITEMS.filter((it) => it.id !== "boards" && it.id !== "devices")
+    : MOBILE_PILL_ITEMS;
   const badgeFor = (id: MainNavTab) => {
     if (id === "messages") return unreadMessages;
     if (id === "boards") return unreadBoards;
@@ -58,7 +66,7 @@ export function NavRail({
       {/* Desktop Far-Left Floating Translucent Rail */}
       <aside className="hidden md:flex flex-col justify-between items-center w-[58px] lg:w-[64px] shrink-0 py-2.5 ml-2.5 lg:ml-3 mb-3 glass-sidebar rounded-[22px] z-10">
         <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
-          {DESKTOP_TOP_ITEMS.map(({ id, label, Icon }) => {
+          {desktopTopItems.map(({ id, label, Icon }) => {
             const active = activeTab === id;
             const badge = badgeFor(id);
             return (
@@ -133,7 +141,7 @@ export function NavRail({
           style={{ bottom: "calc(10px + var(--safe-bottom))" }}
         >
           <div className="glass-nav-pill pointer-events-auto touch-none overscroll-none w-full max-w-[420px] rounded-full p-1.5 flex items-center justify-between gap-0.5">
-            {MOBILE_PILL_ITEMS.map(({ id, label, Icon }) => {
+            {mobilePillItems.map(({ id, label, Icon }) => {
               const active = activeTab === id;
               const badge = badgeFor(id);
               return (

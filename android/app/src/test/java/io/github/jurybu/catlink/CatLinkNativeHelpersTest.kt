@@ -811,4 +811,96 @@ class CatLinkNativeHelpersTest {
             ),
         )
     }
+
+    @Test
+    fun socialUriMatchingAndSecretRedactionCoversF1FriendD1AndRecoveryCode() {
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://f1#AQFWu_dibSJjN54XTJE"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://friend#AQFWu_dibSJjN54XTJE"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("catlink://d1#AQBWu_dibSJjN54XTJE"))
+        assertTrue(CatLinkNativeHelpers.isSupportedPairingUri("CATLINK://F1#UPPER"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://f1evil#abc"))
+        assertFalse(CatLinkNativeHelpers.isSupportedPairingUri("catlink://d12#abc"))
+
+        val fakeRecovery = "000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFT-71PS"
+        val raw = buildString {
+            append("card=catlink://f1#secret_card_payload ")
+            append("friend=catlink://friend#secret_friend_payload ")
+            append("migrate=catlink://d1#secret_migrate_payload ")
+            append("rec=").append(fakeRecovery).append(" ")
+            append("""json={"account_master_seed":"deadbeef01","file_key_b64":"AAA=","device_enroll_token":"enr_secret","ok":true} """)
+            append("kv ed25519_id_sk=abcd1234 x25519_id_sk:ef567890")
+        }
+        val redacted = CatLinkNativeHelpers.redactSensitiveText(raw, preserveNewlines = true)
+        assertFalse(redacted.contains("secret_card_payload"))
+        assertFalse(redacted.contains("secret_friend_payload"))
+        assertFalse(redacted.contains("secret_migrate_payload"))
+        assertFalse(redacted.contains(fakeRecovery))
+        assertFalse(redacted.contains("deadbeef01"))
+        assertFalse(redacted.contains("enr_secret"))
+        assertFalse(redacted.contains("abcd1234"))
+        assertFalse(redacted.contains("ef567890"))
+        assertTrue(redacted.contains("catlink://[REDACTED]"))
+        assertTrue(redacted.contains("[REDACTED_RECOVERY_CODE]"))
+        assertTrue(redacted.contains("\"account_master_seed\":\"[REDACTED]\""))
+        assertTrue(redacted.contains("\"file_key_b64\":\"[REDACTED]\""))
+        assertTrue(redacted.contains("\"device_enroll_token\":\"[REDACTED]\""))
+        assertTrue(redacted.contains("\"ok\":true"))
+
+        // 56-char Crockford recovery code variants: hyphen, space, underscore, and contiguous 56 chars
+        val recSpace = fakeRecovery.replace('-', ' ')
+        val recUnderscore = fakeRecovery.replace('-', '_')
+        val recContiguous = fakeRecovery.replace("-", "")
+        val sha256Keep = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        val safetyKeep = "182F-8A66-FA6C"
+        val variantsRaw = "sp=$recSpace us=$recUnderscore raw=$recContiguous sha=$sha256Keep sc=$safetyKeep"
+        val variantsRedacted = CatLinkNativeHelpers.redactSensitiveText(variantsRaw, preserveNewlines = true)
+        assertFalse(variantsRedacted.contains(recSpace))
+        assertFalse(variantsRedacted.contains(recUnderscore))
+        assertFalse(variantsRedacted.contains(recContiguous))
+        assertTrue(variantsRedacted.contains("sha=$sha256Keep"))
+        assertTrue(variantsRedacted.contains("sc=$safetyKeep"))
+
+        // Full sensitive key redaction across JSON, KV, and Query forms
+        val sensitiveKeys = listOf(
+            "master_seed",
+            "device_ed25519_seed",
+            "account_sync_key",
+            "local_store_key",
+            "dm_epoch_key",
+            "room_epoch_key",
+            "wrapped_master_seed",
+            "wrapped_device_seed",
+            "transfer_key",
+            "d1_key",
+            "file_key_b64",
+            "device_enroll_token",
+        )
+        for (k in sensitiveKeys) {
+            val valMarker = "val_${k}_99887766"
+            val sample = """{"$k":"$valMarker"} $k=$valMarker ?$k=$valMarker"""
+            val out = CatLinkNativeHelpers.redactSensitiveText(sample, preserveNewlines = true)
+            assertFalse("Secret value leaked for key $k: $out", out.contains(valMarker))
+            assertTrue("JSON field not redacted for $k: $out", out.contains("\"$k\":\"[REDACTED]\""))
+            assertTrue("KV/Query field not redacted for $k: $out", out.contains("$k=[REDACTED]"))
+        }
+
+        // /social-media/<bundle_id> URL extraction & traversal defense
+        assertEquals(
+            "bnd_1797292805000_abcdef123456",
+            CatLinkNativeHelpers.extractSocialMediaBundleId(
+                "https://appassets.androidplatform.net/social-media/bnd_1797292805000_abcdef123456"
+            ),
+        )
+        assertTrue(
+            CatLinkNativeHelpers.isSocialMediaAssetUrl(
+                "https://appassets.androidplatform.net/social-media/bnd_0123.bin"
+            )
+        )
+        assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("http://appassets.androidplatform.net/social-media/bnd_0123"))
+        assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://evil.example/social-media/bnd_0123"))
+        assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://appassets.androidplatform.net/social-media/../secret"))
+        assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://appassets.androidplatform.net/social-media/bnd%2F..%2Fsecret"))
+        assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://appassets.androidplatform.net/social-media/abc"))
+        assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://appassets.androidplatform.net/social-media/a/b"))
+    }
 }

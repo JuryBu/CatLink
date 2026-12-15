@@ -2,6 +2,7 @@ import jsQR from "jsqr";
 import { Camera, CameraOff, ImagePlus, Loader2, RefreshCw, ScanLine, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type JSX } from "react";
 import { registerCatLinkBackHandler } from "../api/platform";
+import { isSupportedCatLinkScanPayload } from "../social/cardUri";
 
 export interface QrScannerModalProps {
   title?: string;
@@ -22,6 +23,7 @@ const CAMERA_DECODE_MAX_EDGE = 720;
 export function isCatLinkPairingPayload(rawText: string): boolean {
   const trimmed = rawText.trim();
   if (!trimmed) return false;
+  if (isSupportedCatLinkScanPayload(trimmed)) return true;
   if (trimmed.startsWith("catlink://")) return true;
   if (trimmed.startsWith("{")) {
     try {
@@ -82,8 +84,8 @@ function decodeImageElementWithMultiScale(img: HTMLImageElement): string | null 
 }
 
 export function QrScannerModal({
-  title = "扫描配对二维码",
-  hint = "将电脑端显示的配对二维码放入框内即可自动识别",
+  title = "扫一扫",
+  hint = "支持扫描好友名片码、电脑配对码或新设备迁移码",
   onScanned,
   onClose,
 }: QrScannerModalProps): JSX.Element {
@@ -278,7 +280,7 @@ export function QrScannerModal({
                 deliverScannedPayload(scanned);
                 return;
               }
-              setStatusNotice("已识别二维码，但不是猫猫连线配对码，请对准配对二维码。");
+              setStatusNotice("已识别二维码，但不是猫猫连线的名片码或配对码，请对准有效二维码。");
             }
           } catch {
             // Ignore transient frame read error

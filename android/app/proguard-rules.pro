@@ -8,6 +8,19 @@
 -keep class com.limelight.BuildConfig { *; }
 -keep class io.github.jurybu.catlink.remote.** { *; }
 -keep class io.github.jurybu.catlink.files.** { *; }
+-keep class io.github.jurybu.catlink.social.** { *; }
+-keep class org.bouncycastle.crypto.digests.SHA256Digest { *; }
+-keep class org.bouncycastle.crypto.digests.SHA512Digest { *; }
+-keep class org.bouncycastle.crypto.generators.HKDFBytesGenerator { *; }
+-keep class org.bouncycastle.crypto.params.HKDFParameters { *; }
+-keep class org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters { *; }
+-keep class org.bouncycastle.crypto.params.Ed25519PublicKeyParameters { *; }
+-keep class org.bouncycastle.crypto.signers.Ed25519Signer { *; }
+-keep class org.bouncycastle.crypto.engines.ChaCha7539Engine { *; }
+-keep class org.bouncycastle.crypto.macs.Poly1305 { *; }
+-keep class org.bouncycastle.crypto.macs.HMac { *; }
+-keep class org.bouncycastle.math.ec.rfc7748.** { *; }
+-keep class org.bouncycastle.math.ec.rfc8032.** { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -dontwarn okhttp3.**
 -dontwarn okio.**

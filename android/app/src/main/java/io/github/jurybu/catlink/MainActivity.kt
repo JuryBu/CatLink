@@ -307,6 +307,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
             setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(url)
+                if (socialBundleId != null) {
+                    saveSocialMediaFileSecurely(url, socialBundleId, contentDisposition, mimeType)
+                    return@setDownloadListener
+                }
                 if (CatLinkNativeHelpers.isLocalBridgeFileUrl(url, RelayPushService.localBridgePort)) {
                     downloadLocalBridgeFileSecurely(url, contentDisposition, mimeType)
                     return@setDownloadListener
@@ -502,6 +507,10 @@ class MainActivity : ComponentActivity() {
                         io.github.jurybu.catlink.files.IncomingShareProtocol.SHARED_ASSET_PATH_PREFIX,
                         io.github.jurybu.catlink.files.IncomingShareManager.createAssetPathHandler(),
                     )
+                    .addPathHandler(
+                        io.github.jurybu.catlink.social.SocialManager.SOCIAL_MEDIA_PATH_PREFIX,
+                        io.github.jurybu.catlink.social.SocialManager.createMediaAssetPathHandler(applicationContext),
+                    )
                     .addPathHandler("/", WebViewAssetLoader.InternalStoragePathHandler(this, ota.dir))
                     .build()
                 activeWebOtaVersion = ota.version
@@ -523,6 +532,10 @@ class MainActivity : ComponentActivity() {
             .addPathHandler(
                 io.github.jurybu.catlink.files.IncomingShareProtocol.SHARED_ASSET_PATH_PREFIX,
                 io.github.jurybu.catlink.files.IncomingShareManager.createAssetPathHandler(),
+            )
+            .addPathHandler(
+                io.github.jurybu.catlink.social.SocialManager.SOCIAL_MEDIA_PATH_PREFIX,
+                io.github.jurybu.catlink.social.SocialManager.createMediaAssetPathHandler(applicationContext),
             )
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
@@ -710,6 +723,40 @@ class MainActivity : ComponentActivity() {
             try {
                 Toast.makeText(appCtx, message, duration).show()
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun saveSocialMediaFileSecurely(
+        rawUrl: String,
+        bundleId: String,
+        contentDisposition: String?,
+        hintMimeType: String?,
+    ) {
+        val appCtx = applicationContext
+        localDownloadExecutor.execute {
+            try {
+                val (cachedName, cachedMime) = io.github.jurybu.catlink.social.SocialManager
+                    .lookupMediaCacheMeta(appCtx, bundleId)
+                val resolvedMime = cachedMime
+                    ?: hintMimeType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
+                    ?: "application/octet-stream"
+                val fileName = cachedName?.takeIf { it.isNotBlank() }
+                    ?: CatLinkNativeHelpers.resolveDownloadFileName(
+                        contentDisposition = contentDisposition,
+                        urlPath = "/social-media/$bundleId",
+                        mimeType = resolvedMime,
+                    )
+                io.github.jurybu.catlink.files.CatLinkAttachmentManager.saveToDownloadsAsync(
+                    context = this@MainActivity,
+                    rawUrl = rawUrl,
+                    fileName = fileName,
+                    mimeHint = resolvedMime,
+                )
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                CatLinkDiagLogger.log("WARN", "Download", "Social media save failed: ${t.javaClass.simpleName}: ${t.message}")
+                showAppToast("保存社交附件失败：${t.message ?: "请稍后重试"}", Toast.LENGTH_SHORT)
             }
         }
     }
@@ -1067,6 +1114,7 @@ class MainActivity : ComponentActivity() {
             obj.put("supports_wireless_adb", true)
             obj.put("supports_phone_diag_probe", true)
             obj.put("supports_incoming_share", true)
+            obj.put("supports_social_v2", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -1574,6 +1622,53 @@ class MainActivity : ComponentActivity() {
                 false
             }
         }
+
+        @JavascriptInterface
+        fun socialInvoke(method: String, paramsJson: String): String {
+            return io.github.jurybu.catlink.social.SocialManager.invoke(
+                context = applicationContext,
+                method = method,
+                paramsJson = paramsJson,
+            )
+        }
+
+        @JavascriptInterface
+        fun socialInvokeAsync(reqId: String, method: String, paramsJson: String) {
+            val cleanReqId = reqId.trim()
+            val appCtx = applicationContext
+            val activityRef = WeakReference(this@MainActivity)
+            socialInvokeExecutor.execute {
+                val rawResult = try {
+                    io.github.jurybu.catlink.social.SocialManager.invoke(
+                        context = appCtx,
+                        method = method,
+                        paramsJson = paramsJson,
+                    )
+                } catch (t: Throwable) {
+                    if (t is OutOfMemoryError) throw t
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", t.message?.takeIf { it.isNotBlank() } ?: "社交操作 $method 失败")
+                        .toString()
+                }
+                val payload = JSONObject()
+                    .put("type", "social_invoke_result")
+                    .put(
+                        "data",
+                        JSONObject()
+                            .put("req_id", cleanReqId)
+                            .put("result", rawResult)
+                    )
+                    .toString()
+                val act = activityRef.get()
+                if (act != null && !act.isFinishing && !act.isDestroyed) {
+                    act.emitToJs(payload)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getSocialLocalBaseUrl(): String = ""
     }
 
     companion object {
@@ -1598,6 +1693,12 @@ class MainActivity : ComponentActivity() {
 
         private val localDownloadExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "catlink-local-download").apply {
+                isDaemon = true
+            }
+        }
+
+        private val socialInvokeExecutor = Executors.newFixedThreadPool(3) { runnable ->
+            Thread(runnable, "catlink-social-js-invoke").apply {
                 isDaemon = true
             }
         }

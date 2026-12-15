@@ -27,9 +27,12 @@ import {
   Pin,
   PinOff,
   Plus,
+  QrCode,
   Radio,
   Search,
   Sparkles,
+  UserCheck,
+  UserPlus,
   Users,
   VolumeX,
   X,
@@ -59,7 +62,10 @@ import {
   getDisplayTitle,
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
+  isFriendEntity,
   isGenericOrRawTitle,
+  isRoomEntity,
+  isSocialEntityId,
   normalizeMachineIdKey,
   parseEntityCoordinates,
   shouldShowInMainMessages,
@@ -79,7 +85,7 @@ import {
   type ConversationListViewMode,
 } from "../utils/conversationFolders";
 
-export type ListFilterKind = "all" | "board" | "inbox" | "direct";
+export type ListFilterKind = "all" | "friends" | "board" | "inbox" | "direct";
 
 export interface ConversationListProps {
   entities: DirectoryEntity[];
@@ -97,6 +103,11 @@ export interface ConversationListProps {
   contextRefsByEntity?: Record<string, ContextReference[]>;
   defaultFilter?: ListFilterKind;
   connected: boolean;
+  socialConnected?: boolean;
+  pureSocialMode?: boolean;
+  onOpenAddFriend?: () => void;
+  onOpenMyFriendCard?: () => void;
+  onOpenOnboarding?: () => void;
   inAssistantView?: boolean;
   onChangeAssistantView?: (open: boolean) => void;
   scopedSearchEntityId?: string | null;
@@ -123,14 +134,39 @@ export interface ConversationListProps {
   onOpenFeedback?: () => void;
 }
 
-const FILTER_TABS: Array<{ id: ListFilterKind; label: string }> = [
+const FILTER_TABS_BASE: Array<{ id: ListFilterKind; label: string }> = [
   { id: "all", label: "全部" },
   { id: "inbox", label: "提醒" },
   { id: "board", label: "交流板" },
   { id: "direct", label: "私聊" },
 ];
 
+const FILTER_TABS_WITH_FRIENDS: Array<{ id: ListFilterKind; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "friends", label: "好友" },
+  { id: "inbox", label: "提醒" },
+  { id: "board", label: "交流板" },
+  { id: "direct", label: "私聊" },
+];
+
+const FILTER_TABS_PURE_SOCIAL: Array<{ id: ListFilterKind; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "friends", label: "好友" },
+];
+
 const NOTIFY_MODE_ORDER: NotifyMode[] = ["notify", "quiet", "assistant", "mute"];
+
+function resolveSafeAvatarUrl(url?: string | null): string | null {
+  const dataUrl = sanitizeRasterImageDataUrl(url);
+  if (dataUrl) return dataUrl;
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if ((trimmed.startsWith("/") && !trimmed.startsWith("//")) || trimmed.startsWith("blob:")) {
+    return trimmed;
+  }
+  return null;
+}
 
 function isTransferEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind">): boolean {
   return entity.kind === "transfer" || entity.entity_id === TRANSFER_ENTITY_ID;
@@ -218,6 +254,11 @@ export function ConversationList({
   contextRefsByEntity,
   defaultFilter = "all",
   connected,
+  socialConnected = false,
+  pureSocialMode = false,
+  onOpenAddFriend,
+  onOpenMyFriendCard,
+  onOpenOnboarding,
   inAssistantView: inAssistantViewProp,
   onChangeAssistantView,
   scopedSearchEntityId = null,
@@ -412,9 +453,35 @@ export function ConversationList({
     };
   }, [menuState]);
 
+  const hasSocialFeature = useMemo(
+    () =>
+      Boolean(
+        socialConnected ||
+          pureSocialMode ||
+          onOpenAddFriend ||
+          onOpenMyFriendCard ||
+          filter === "friends" ||
+          entities.some((e) => isFriendEntity(e) || isRoomEntity(e))
+      ),
+    [socialConnected, pureSocialMode, onOpenAddFriend, onOpenMyFriendCard, filter, entities]
+  );
+
+  const visibleFilterTabs = pureSocialMode
+    ? FILTER_TABS_PURE_SOCIAL
+    : hasSocialFeature
+      ? FILTER_TABS_WITH_FRIENDS
+      : FILTER_TABS_BASE;
+
+  useEffect(() => {
+    if (pureSocialMode && filter !== "all" && filter !== "friends") {
+      setFilter("all");
+    }
+  }, [pureSocialMode, filter]);
+
   const machineOptions = useMemo(() => {
     const set = new Set<string>();
     for (const e of entities) {
+      if (e.kind === "friend" || e.kind === "room" || isSocialEntityId(e.entity_id)) continue;
       const k = normalizeMachineIdKey(e.machine_id);
       if (k) set.add(k);
     }
@@ -431,6 +498,7 @@ export function ConversationList({
   // Scope host & workspace tabs to conversations actually eligible for the current list view
   // so hidden catalog entries (collapsed at the bottom) do not spawn empty host buttons like WSF.
   const hostTabScopeEntities = useMemo(() => {
+    if (pureSocialMode || filter === "friends") return [];
     if (query.trim().length > 0) return entities;
     const isBoardTab = defaultFilter === "board";
     const isBoardOnlyMode = isBoardTab || filter === "board";
@@ -460,13 +528,15 @@ export function ConversationList({
         filter === "direct" &&
         e.kind !== "conversation" &&
         e.kind !== "peer" &&
-        !isTransferEntity(e)
+        !isTransferEntity(e) &&
+        !isFriendEntity(e)
       ) {
         return false;
       }
       return true;
     });
   }, [
+    pureSocialMode,
     entities,
     query,
     defaultFilter,
@@ -507,7 +577,15 @@ export function ConversationList({
   const knownFolderSuggestions = useMemo(() => {
     const names = new Set<string>();
     for (const e of hostTabScopeEntities) {
-      if (e.kind === "board" || isTransferEntity(e) || isInboxEntity(e)) continue;
+      if (
+        e.kind === "board" ||
+        isTransferEntity(e) ||
+        isInboxEntity(e) ||
+        isFriendEntity(e) ||
+        isRoomEntity(e)
+      ) {
+        continue;
+      }
       const ws = normalizeWorkspaceLabel(e, personalization.custom_entity_folders);
       if (ws) names.add(ws);
     }
@@ -549,25 +627,30 @@ export function ConversationList({
 
   const matchesSearchAndDims = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const applyAiDimFilters = !pureSocialMode && filter !== "friends";
     return (e: DirectoryEntity) => {
-      if (
-        effectiveMachineFilter !== "all" &&
-        normalizeMachineIdKey(e.machine_id) !== effectiveMachineFilter
-      ) {
-        return false;
-      }
-      if (effectiveHostFilter !== "all" && formatHostName(e.host) !== effectiveHostFilter) {
-        return false;
-      }
-      if (
-        effectiveWorkspaceFilter !== "all" &&
-        !matchesWorkspaceScopeFilter(
-          e,
-          effectiveWorkspaceFilter,
-          personalization.custom_entity_folders
-        )
-      ) {
-        return false;
+      const friend = isFriendEntity(e);
+      const room = isRoomEntity(e);
+      if (applyAiDimFilters) {
+        if (
+          effectiveMachineFilter !== "all" &&
+          normalizeMachineIdKey(e.machine_id) !== effectiveMachineFilter
+        ) {
+          return false;
+        }
+        if (effectiveHostFilter !== "all" && formatHostName(e.host) !== effectiveHostFilter) {
+          return false;
+        }
+        if (
+          effectiveWorkspaceFilter !== "all" &&
+          !matchesWorkspaceScopeFilter(
+            e,
+            effectiveWorkspaceFilter,
+            personalization.custom_entity_folders
+          )
+        ) {
+          return false;
+        }
       }
       if (!q) return true;
       const readable = getReadableEntityTitle(e, personalization).title.toLowerCase();
@@ -575,15 +658,25 @@ export function ConversationList({
         const transferKeywords = "文件传输助手 手机 电脑 互传 备忘 transfer file";
         if (transferKeywords.includes(q)) return true;
       }
+      if (friend) {
+        const friendKeywords = "好友 真人 端到端加密 friend dm";
+        if (
+          friendKeywords.includes(q) ||
+          (e.peer_uid || "").toLowerCase().includes(q) ||
+          (e.safety_code || "").toLowerCase().includes(q)
+        ) {
+          return true;
+        }
+      }
       return (
         readable.includes(q) ||
         e.title.toLowerCase().includes(q) ||
         e.entity_id.toLowerCase().includes(q) ||
-        (e.workspace || "").toLowerCase().includes(q) ||
-        (e.group || "").toLowerCase().includes(q) ||
-        (e.machine_id || "").toLowerCase().includes(q) ||
-        formatMachineName(e.machine_id).toLowerCase().includes(q) ||
-        formatHostName(e.host).toLowerCase().includes(q) ||
+        (!friend && !room && (e.workspace || "").toLowerCase().includes(q)) ||
+        (!friend && !room && (e.group || "").toLowerCase().includes(q)) ||
+        (!friend && !room && (e.machine_id || "").toLowerCase().includes(q)) ||
+        (!friend && !room && Boolean(e.machine_id) && formatMachineName(e.machine_id).toLowerCase().includes(q)) ||
+        (!friend && !room && formatHostName(e.host).toLowerCase().includes(q)) ||
         (e.last_preview || "").toLowerCase().includes(q) ||
         formatDraftPreview(draftByEntity?.[e.entity_id]).toLowerCase().includes(q) ||
         ((pendingUploadsByEntity?.[e.entity_id]?.length || 0) > 0 &&
@@ -609,6 +702,8 @@ export function ConversationList({
     };
   }, [
     query,
+    pureSocialMode,
+    filter,
     effectiveMachineFilter,
     effectiveHostFilter,
     effectiveWorkspaceFilter,
@@ -709,6 +804,9 @@ export function ConversationList({
         continue;
       }
 
+      if (filter === "friends" && !isFriendEntity(e)) {
+        continue;
+      }
       if (filter === "inbox" && (!isInboxEntity(e) && e.kind !== "event" || isTransferEntity(e))) {
         continue;
       }
@@ -716,7 +814,8 @@ export function ConversationList({
         filter === "direct" &&
         e.kind !== "conversation" &&
         e.kind !== "peer" &&
-        !isTransferEntity(e)
+        !isTransferEntity(e) &&
+        !isFriendEntity(e)
       ) {
         continue;
       }
@@ -773,7 +872,7 @@ export function ConversationList({
   const openRenameModal = (entity: DirectoryEntity) => {
     setMenuState(null);
     setRenameTarget(entity);
-    setRenameDraft(personalization.entity_aliases?.[entity.entity_id] || "");
+    setRenameDraft(personalization.entity_aliases?.[entity.entity_id] || entity.alias || "");
   };
 
   const submitRename = () => {
@@ -823,7 +922,12 @@ export function ConversationList({
 
   const isBoardOnlyTab = defaultFilter === "board";
   const visibleItems = inAssistantView ? assistantList : mainList;
-  const isFolderModeActive = !inAssistantView && !isBoardOnlyTab && listViewMode !== "timeline";
+  const showAiHostFilterStrip =
+    !pureSocialMode &&
+    filter !== "friends" &&
+    (dynamicHostTabs.length > 1 || machineOptions.length > 1 || scopedWorkspaceOptions.length > 0 || activeDimFilterCount > 0);
+  const isFolderModeActive =
+    !pureSocialMode && !inAssistantView && !isBoardOnlyTab && listViewMode !== "timeline";
   const folderPartition = useMemo(() => {
     if (!isFolderModeActive) return null;
     return groupConversationsIntoFolders(
@@ -901,14 +1005,19 @@ export function ConversationList({
     const selected = item.entity_id === selectedEntityId;
     const transfer = isTransferEntity(item);
     const inbox = isInboxEntity(item);
+    const friend = isFriendEntity(item);
+    const room = isRoomEntity(item);
     const rawNotifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
     const notifyMode: NotifyMode =
       transfer && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
     const isPinned = pinnedSet.has(item.entity_id);
-    const mTag = item.machine_id ? formatMachineName(item.machine_id) : null;
-    const hTag = formatHostName(item.host);
+    const mTag = !friend && !room && item.machine_id ? formatMachineName(item.machine_id) : null;
+    const hTag = !friend && !room ? formatHostName(item.host) : "";
     const unread = item.unread_count ?? 0;
     const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[item.entity_id]);
+    const resolvedAvatar = friend
+      ? resolveSafeAvatarUrl(item.avatar_url) || customAvatar
+      : customAvatar;
     const { title: displayTitle } = getReadableEntityTitle(item, personalization);
     const presenceInfo = transfer ? null : getPresenceDisplay(presenceByEntity[item.entity_id]);
     const compactRow = Boolean(rowOpts?.compactFolderRow);
@@ -968,29 +1077,34 @@ export function ConversationList({
             compactRow ? "w-7 h-7 text-[11.5px] mt-0.5" : "w-10 h-10 text-[14px]"
           } ${item.kind === "board" || inbox || transfer ? (compactRow ? "rounded-[10px]" : "rounded-[14px]") : "rounded-full"}`}
           style={{
-            background: customAvatar
+            background: resolvedAvatar
               ? "transparent"
               : transfer
                 ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
+                : friend
+                  ? "linear-gradient(135deg, #34d399 0%, #059669 100%)"
+                  : room
+                    ? "linear-gradient(135deg, #38bdf8 0%, #10b981 100%)"
+                    : item.kind === "board"
+                      ? "rgba(16, 185, 129, 0.18)"
+                      : inbox
+                        ? "rgba(245, 158, 11, 0.20)"
+                        : "var(--accent-soft)",
+            color:
+              transfer || friend || room
+                ? "#ffffff"
                 : item.kind === "board"
-                  ? "rgba(16, 185, 129, 0.18)"
-                  : inbox
-                    ? "rgba(245, 158, 11, 0.20)"
-                    : "var(--accent-soft)",
-            color: transfer
-              ? "#ffffff"
-              : item.kind === "board"
-                ? "var(--ok)"
-                : "var(--accent-strong)",
+                  ? "var(--ok)"
+                  : "var(--accent-strong)",
             boxShadow:
-              !customAvatar && transfer
-                ? "0 4px 12px rgba(16, 185, 129, 0.26)"
+              !resolvedAvatar && (transfer || friend)
+                ? "0 4px 12px rgba(16, 185, 129, 0.24)"
                 : undefined,
           }}
         >
-          {customAvatar ? (
+          {resolvedAvatar ? (
             <img
-              src={customAvatar}
+              src={resolvedAvatar}
               alt={displayTitle}
               className={`${compactRow ? "w-7 h-7" : "w-10 h-10"} object-cover ${
                 item.kind === "board" || inbox || transfer ? (compactRow ? "rounded-[10px]" : "rounded-[14px]") : "rounded-full"
@@ -1016,7 +1130,7 @@ export function ConversationList({
                 borderColor: "rgba(var(--surface-rgb), 0.95)",
               }}
             />
-          ) : item.online ? (
+          ) : item.online && !item.blocked ? (
             <span
               className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
               style={{
@@ -1108,6 +1222,40 @@ export function ConversationList({
           {/* Micro badges (compact folder mode omits redundant workspace tag to keep dense IDE tree feel) */}
           {!compactRow && (
             <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+              {friend && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.15)",
+                    color: "var(--ok)",
+                    border: "1px solid rgba(16, 185, 129, 0.22)",
+                  }}
+                >
+                  好友
+                </span>
+              )}
+              {friend && item.blocked && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(148, 163, 184, 0.20)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  已拉黑
+                </span>
+              )}
+              {room && (
+                <span
+                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.15)",
+                    color: "var(--ok)",
+                  }}
+                >
+                  群聊
+                </span>
+              )}
               {transfer && (
                 <span
                   className="px-1.5 py-[1px] rounded-md text-[10px] font-semibold"
@@ -1173,7 +1321,7 @@ export function ConversationList({
                   {hTag}
                 </span>
               )}
-              {item.workspace && (
+              {!friend && !room && item.workspace && (
                 <span
                   className="px-1.5 py-[1px] rounded-md text-[10px] opacity-75 max-w-[92px] truncate"
                   style={{ background: "rgba(var(--surface-rgb), 0.38)" }}
@@ -1270,7 +1418,13 @@ export function ConversationList({
                   {compactRow && rowOpts?.showHostInRow && hTag ? `${hTag} · ` : ""}
                   {compactRow && mTag && machineOptions.length > 2 ? `${mTag} · ` : ""}
                   {item.last_preview ||
-                    (transfer ? "手机↔电脑互传文件、图片与备忘" : "点击进入纯净聊天流")}
+                    (transfer
+                      ? "手机↔电脑互传文件、图片与备忘"
+                      : friend
+                        ? item.blocked
+                          ? "已拉黑此好友"
+                          : "端到端加密好友私聊"
+                        : "点击进入纯净聊天流")}
                 </p>
               );
             })()}
@@ -1336,15 +1490,25 @@ export function ConversationList({
           </button>
           <button
             type="button"
-            onClick={onOpenSettings}
+            onClick={connected || !onOpenOnboarding ? onOpenSettings : onOpenOnboarding}
             className="glass-chrome spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer"
           >
             <span
               className="w-2 h-2 rounded-full"
-              style={{ background: connected ? "var(--ok)" : "var(--danger)" }}
+              style={{
+                background: connected || socialConnected ? "var(--ok)" : "var(--danger)",
+              }}
             />
             <Radio className="w-3 h-3 opacity-80" />
-            <span>{connected ? "443 在线" : "待配对"}</span>
+            <span>
+              {connected
+                ? "443 在线"
+                : socialConnected
+                  ? "社交在线"
+                  : pureSocialMode
+                    ? "未连线"
+                    : "待配对"}
+            </span>
           </button>
         </div>
       </div>
@@ -1358,6 +1522,7 @@ export function ConversationList({
             messagesByEntity={messagesByEntity}
             personalization={personalization}
             ownerPeerId={ownerPeerId}
+            pureSocialMode={pureSocialMode}
             remoteSearchSupported={remoteSearchSupported}
             onFetchScopedEntityHits={
               onSearchMessagesRemote
@@ -1419,7 +1584,9 @@ export function ConversationList({
                 placeholder={
                   isBoardOnlyTab
                     ? "搜交流板、成员或聊天内容..."
-                    : "搜会话、备注或聊天记录..."
+                    : pureSocialMode
+                      ? "搜好友、备注或加密聊天记录..."
+                      : "搜会话、备注或聊天记录..."
                 }
                 className="w-full min-w-0 bg-transparent outline-none text-[12.5px] placeholder:opacity-55"
                 style={{ color: "var(--text-primary)" }}
@@ -1440,8 +1607,8 @@ export function ConversationList({
               <button
                 type="button"
                 onClick={() => setPlusMenuOpen((v) => !v)}
-                aria-label="发起交流板或快捷操作"
-                title="发起交流板（拉群）与快捷入口"
+                aria-label={pureSocialMode ? "扫一扫加好友与快捷操作" : "加好友、发起交流板或快捷操作"}
+                title={pureSocialMode ? "扫一扫加好友与名片入口" : "加好友、发起交流板与快捷入口"}
                 className="glass-chrome spring-btn w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
                 style={{
                   color: plusMenuOpen ? "var(--accent-strong)" : "var(--text-primary)",
@@ -1455,7 +1622,37 @@ export function ConversationList({
                   className="anim-pop glass-panel absolute right-0 top-full mt-1.5 w-[186px] rounded-[18px] p-1.5 z-40 shadow-2xl space-y-0.5 text-[12px]"
                   style={{ background: "rgba(var(--surface-elevated-rgb), 0.96)" }}
                 >
-                  {onCreateBoard && (
+                  {onOpenAddFriend && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenAddFriend();
+                      }}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer font-medium"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      <span>扫一扫加好友</span>
+                    </button>
+                  )}
+                  {onOpenMyFriendCard && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenMyFriendCard();
+                      }}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer font-medium"
+                    >
+                      <QrCode className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      <span>我的好友名片</span>
+                    </button>
+                  )}
+                  {(onOpenAddFriend || onOpenMyFriendCard) &&
+                    (!pureSocialMode || Boolean(onOpenFeedback)) && (
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    )}
+                  {!pureSocialMode && onCreateBoard && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1468,28 +1665,32 @@ export function ConversationList({
                       <span>发起协作交流板</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      onOpenContacts();
-                    }}
-                    className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
-                  >
-                    <BookUser className="w-3.5 h-3.5 shrink-0 opacity-80" />
-                    <span>找全机对话与板子</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      onSelectEntity(TRANSFER_ENTITY_ID);
-                    }}
-                    className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
-                  >
-                    <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
-                    <span>文件传输助手</span>
-                  </button>
+                  {!pureSocialMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenContacts();
+                      }}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                    >
+                      <BookUser className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                      <span>找全机对话与板子</span>
+                    </button>
+                  )}
+                  {!pureSocialMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onSelectEntity(TRANSFER_ENTITY_ID);
+                      }}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                    >
+                      <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      <span>文件传输助手</span>
+                    </button>
+                  )}
                   {onOpenFeedback && (
                     <button
                       type="button"
@@ -1510,14 +1711,14 @@ export function ConversationList({
 
           {!isBoardOnlyTab && (
             <div className="flex items-center gap-1">
-              {FILTER_TABS.map((t) => {
+              {visibleFilterTabs.map((t) => {
                 const active = filter === t.id;
                 return (
                   <button
                     key={t.id}
                     type="button"
                     onClick={() => setFilter(t.id)}
-                    className="spring-btn flex-1 py-1 rounded-full text-[11.5px] font-medium cursor-pointer truncate"
+                    className="spring-btn flex-1 py-1 px-1 rounded-full text-[11px] font-medium cursor-pointer truncate"
                     style={{
                       background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.35)",
                       color: active ? "var(--accent-text)" : "var(--text-secondary)",
@@ -1531,8 +1732,9 @@ export function ConversationList({
           )}
 
           {/* Compact quick strip: list view mode toggle (timeline / folder_recent / folder_fixed) + direct host tabs + filters */}
+          {(!pureSocialMode || showAiHostFilterStrip) && (
           <div className="space-y-1.5">
-            {!isBoardOnlyTab && (
+            {!isBoardOnlyTab && !pureSocialMode && (
               <div className="flex items-center justify-between gap-1">
                 <div
                   className="inline-flex items-center p-0.5 rounded-full min-w-0 flex-1"
@@ -1600,6 +1802,8 @@ export function ConversationList({
             )}
 
             {/* Direct one-tap host tabs ("one software per page") + expandable machine/workspace filter */}
+            {showAiHostFilterStrip && (
+            <>
             <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
               <button
                 type="button"
@@ -1838,7 +2042,10 @@ export function ConversationList({
                 )}
               </div>
             )}
+            </>
+            )}
           </div>
+          )}
         </div>
       )}
 
@@ -1857,6 +2064,7 @@ export function ConversationList({
             remoteSearchSupported={remoteSearchSupported}
             personalization={personalization}
             ownerPeerId={ownerPeerId}
+            pureSocialMode={pureSocialMode}
             onFetchScopedEntityHits={
               onSearchMessagesRemote
                 ? (eid, q) => onSearchMessagesRemote({ q, entity_id: eid, limit: 120 })
@@ -1937,22 +2145,26 @@ export function ConversationList({
             <div className="text-[13px] font-medium">
               {inAssistantView
                 ? "消息助手里暂无收纳会话"
-                : !connected
-                  ? "尚未连接消息网关"
+                : !connected && !socialConnected
+                  ? "尚未连接网关或好友网络"
                   : query || activeDimFilterCount > 0
                     ? "没有符合当前筛选条件的会话"
-                    : isBoardOnlyTab
-                      ? "暂无协作交流板"
-                      : "主消息列表很清爽"}
+                    : filter === "friends" || pureSocialMode
+                      ? "还没有真人好友"
+                      : isBoardOnlyTab
+                        ? "暂无协作交流板"
+                        : "主消息列表很清爽"}
             </div>
             <p className="text-[11.5px] leading-relaxed opacity-75">
               {inAssistantView
                 ? "在主列表中将任意会话的提醒级别设为「收录到消息助手」即可在此统一批阅。"
-                : !connected
-                  ? "前往「设置」填入或扫码配对本地/云阵列网关，即刻接收全机消息。"
+                : !connected && !socialConnected
+                  ? "可以扫码添加好友开启端到端加密聊天，或配对本地/云阵列网关接收全机消息。"
                   : query || activeDimFilterCount > 0
                     ? "试试放宽机器、宿主或工作区筛选，或去通讯录做全机检索。"
-                    : "已自动过滤未聊过天的闲置绑定；有新消息或从通讯录发起聊天就会立刻出现。"}
+                    : filter === "friends" || pureSocialMode
+                      ? "扫一扫朋友的名片即可立即开聊，或出示你的好友名片让朋友扫一下。"
+                      : "已自动过滤未聊过天的闲置绑定；有新消息或从通讯录发起聊天就会立刻出现。"}
             </p>
             <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
               {inAssistantView ? (
@@ -1964,15 +2176,73 @@ export function ConversationList({
                 >
                   {isBoardOnlyTab ? "返回交流板" : "返回消息列表"}
                 </button>
-              ) : !connected ? (
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
-                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                >
-                  去配对连线
-                </button>
+              ) : !connected && !socialConnected ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={onOpenOnboarding ?? onOpenSettings}
+                    className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    去连接
+                  </button>
+                  {onOpenAddFriend && (
+                    <button
+                      type="button"
+                      onClick={onOpenAddFriend}
+                      className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer flex items-center gap-1"
+                      style={{
+                        background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
+                        color: "#ffffff",
+                      }}
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>扫码加好友</span>
+                    </button>
+                  )}
+                </>
+              ) : filter === "friends" || pureSocialMode ? (
+                <>
+                  {onOpenAddFriend && (
+                    <button
+                      type="button"
+                      onClick={onOpenAddFriend}
+                      className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer flex items-center gap-1"
+                      style={{
+                        background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
+                        color: "#ffffff",
+                      }}
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>扫码加好友</span>
+                    </button>
+                  )}
+                  {onOpenMyFriendCard && (
+                    <button
+                      type="button"
+                      onClick={onOpenMyFriendCard}
+                      className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer flex items-center gap-1"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.55)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <QrCode className="w-3.5 h-3.5" style={{ color: "var(--ok)" }} />
+                      <span>我的好友名片</span>
+                    </button>
+                  )}
+                  {!onOpenAddFriend && !onOpenMyFriendCard && (
+                    <button
+                      type="button"
+                      onClick={onOpenContacts}
+                      className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer flex items-center gap-1"
+                      style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                    >
+                      <BookUser className="w-3.5 h-3.5" />
+                      <span>打开好友通讯录</span>
+                    </button>
+                  )}
+                </>
               ) : (
                 <>
                   {(query || activeDimFilterCount > 0) && (
@@ -2086,7 +2356,11 @@ export function ConversationList({
                       ) : (
                         <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-65" />
                       )}
-                      {folder.kind === "board" ? (
+                      {folder.kind === "friend" ? (
+                        <UserCheck className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      ) : folder.kind === "room" ? (
+                        <Users className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      ) : folder.kind === "board" ? (
                         <Hash className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
                       ) : isCollapsed ? (
                         <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
@@ -2184,33 +2458,61 @@ export function ConversationList({
         {/* Elegant discovery footer CTA to ContactsView */}
         {!inAssistantView && !isBoardOnlyTab && visibleItems.length > 0 && (
           <div className="pt-2 px-1">
-            <button
-              type="button"
-              onClick={onOpenContacts}
-              className="spring-btn w-full px-3 py-2.5 rounded-[16px] flex items-center justify-between gap-2 text-left cursor-pointer"
-              style={{
-                background: "rgba(var(--surface-rgb), 0.34)",
-                border: "1px dashed var(--border-color)",
-              }}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <BookUser
-                  className="w-4 h-4 shrink-0"
-                  style={{ color: "var(--accent-strong)" }}
-                />
-                <div className="min-w-0">
-                  <div className="text-[12px] font-medium truncate">
-                    去通讯录找更多对话 / 最近活跃对话
-                  </div>
-                  <div className="text-[10.5px] opacity-65 truncate">
-                    {hiddenCatalogCount > 0
-                      ? `已为你收起 ${hiddenCatalogCount} 个未聊过天的历史绑定`
-                      : "按机器、宿主端、工作区浏览与跨机模糊搜"}
+            {pureSocialMode ? (
+              <button
+                type="button"
+                onClick={onOpenAddFriend ?? onOpenContacts}
+                className="spring-btn w-full px-3 py-2.5 rounded-[16px] flex items-center justify-between gap-2 text-left cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.34)",
+                  border: "1px dashed rgba(16, 185, 129, 0.38)",
+                }}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <UserPlus
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: "var(--ok)" }}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium truncate">
+                      {onOpenAddFriend ? "扫一扫添加新好友" : "去好友通讯录管理好友"}
+                    </div>
+                    <div className="text-[10.5px] opacity-65 truncate">
+                      扫好友名片马上开启端到端加密聊天
+                    </div>
                   </div>
                 </div>
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
-            </button>
+                <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenContacts}
+                className="spring-btn w-full px-3 py-2.5 rounded-[16px] flex items-center justify-between gap-2 text-left cursor-pointer"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.34)",
+                  border: "1px dashed var(--border-color)",
+                }}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <BookUser
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: "var(--accent-strong)" }}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium truncate">
+                      去通讯录找更多对话 / 最近活跃对话
+                    </div>
+                    <div className="text-[10.5px] opacity-65 truncate">
+                      {hiddenCatalogCount > 0
+                        ? `已为你收起 ${hiddenCatalogCount} 个未聊过天的历史绑定`
+                        : "按机器、宿主端、工作区浏览与跨机模糊搜"}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+              </button>
+            )}
           </div>
         )}
         {!inAssistantView && isBoardOnlyTab && onCreateBoard && (
@@ -2252,7 +2554,9 @@ export function ConversationList({
           {onUpdatePersonalization &&
             activeMenuEntity.kind !== "board" &&
             !isTransferEntity(activeMenuEntity) &&
-            !isInboxEntity(activeMenuEntity) && (
+            !isInboxEntity(activeMenuEntity) &&
+            !isFriendEntity(activeMenuEntity) &&
+            !isRoomEntity(activeMenuEntity) && (
               <button
                 type="button"
                 onClick={() => openFolderAssignModal(activeMenuEntity)}

@@ -50,6 +50,9 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="catlink" android:host="pair" />
                 <data android:scheme="catlink" android:host="p2" />
+                <data android:scheme="catlink" android:host="f1" />
+                <data android:scheme="catlink" android:host="friend" />
+                <data android:scheme="catlink" android:host="d1" />
             </intent-filter>
         </activity>
 

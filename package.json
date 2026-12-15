@@ -1,6 +1,6 @@
 {
   "name": "catlink",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.30.3",
@@ -8,7 +8,7 @@
     "dev": "vite --config ui/vite.config.ts",
     "build": "node scripts/clean-dist.mjs && tsc -p ui/tsconfig.json --noEmit && vite build --config ui/vite.config.ts",
     "preview": "vite preview --config ui/vite.config.ts",
-    "test:ui": "node --experimental-strip-types --test ui/src/utils/*.test.ts",
+    "test:ui": "node --experimental-strip-types --test ui/src/utils/*.test.ts ui/src/social/*.test.ts",
     "check:sanitize": "node scripts/ci/check_public_sanitization.mjs",
     "sync:android-web": "node scripts/sync-android-assets.mjs",
     "tauri": "tauri"

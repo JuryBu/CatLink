@@ -27,7 +27,19 @@ export interface GatewayCapabilities {
   remote_control?: boolean;
   remote_terminal?: boolean;
   wireless_adb?: boolean;
+  p2p_friends?: boolean;
+  direct_relay_v2?: boolean;
+  mixed_rooms_reserved?: boolean;
+  friend_context_refs?: boolean;
   [extra: string]: boolean | undefined;
+}
+
+export interface GatewayBootstrapAccountSummary {
+  uid: string;
+  safety_code?: string;
+  device_id?: string;
+  display_name?: string;
+  allow_direct_add?: boolean;
 }
 
 export interface GatewayBootstrapPayload {
@@ -35,6 +47,7 @@ export interface GatewayBootstrapPayload {
   bridge_name?: string;
   bridge_version?: string;
   machine_id?: string;
+  account?: GatewayBootstrapAccountSummary;
   capabilities?: GatewayCapabilities;
   feedback_endpoint?: string;
   docs_url?: string;
@@ -190,6 +203,30 @@ export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
     key: "wireless_adb",
     label: "穿云无线 ADB",
     description: "手机前台弹窗授权的一次性只读诊断与调试隧道",
+    category: "ecosystem",
+  },
+  {
+    key: "p2p_friends",
+    label: "扫码直加好友私聊",
+    description: "独立端到端加密真人 1v1 私聊与多设备漫游同步",
+    category: "ecosystem",
+  },
+  {
+    key: "direct_relay_v2",
+    label: "免电脑纯端直连",
+    description: "支持好友免部署电脑桥直接加密接入逻辑云阵列",
+    category: "ecosystem",
+  },
+  {
+    key: "mixed_rooms_reserved",
+    label: "混合群聊底层预留",
+    description: "与 AI 交流板物理分离的多人 + 各自 Agent 群聊协议底座",
+    category: "ecosystem",
+  },
+  {
+    key: "friend_context_refs",
+    label: "AI 对话只读引用好友",
+    description: "在 AI 对话中 @ 好友对话作为只读参考，物理禁止 AI 越权发信",
     category: "ecosystem",
   },
 ];

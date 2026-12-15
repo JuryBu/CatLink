@@ -1,5 +1,6 @@
 mod desktop_remote;
 mod html_preview;
+mod social;
 mod solar_geo;
 
 use base64::Engine as _;
@@ -21,6 +22,7 @@ use tauri_plugin_notification::NotificationExt;
 const TRAY_ID: &str = "catlink-main-tray";
 const SINGLE_INSTANCE_PORT: u16 = 47831;
 const SINGLE_INSTANCE_TOKEN: &str = "CATLINK_WAKE_V1";
+const SINGLE_INSTANCE_URI_PREFIX: &str = "CATLINK_URI_V1 ";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MIN_DESKTOP_UPDATE_BYTES: u64 = 512 * 1024;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -321,7 +323,7 @@ enum SingleInstanceResult {
 /// Zero-dependency loopback single-instance guard outside Windows dynamic port range (49152-65535).
 /// Prevents duplicate desktop launches & duplicate Windows tray icons;
 /// only exits when handshake confirms another CatLink instance is actually running.
-fn acquire_single_instance_lock() -> SingleInstanceResult {
+fn acquire_single_instance_lock(forward_uris: &[String]) -> SingleInstanceResult {
     match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
         Ok(listener) => SingleInstanceResult::Acquired(listener),
         Err(_) => {
@@ -331,7 +333,12 @@ fn acquire_single_instance_lock() -> SingleInstanceResult {
             ) {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-                let _ = stream.write_all(format!("{SINGLE_INSTANCE_TOKEN}\n").as_bytes());
+                let wake_line = if let Some(uri) = forward_uris.first() {
+                    format!("{SINGLE_INSTANCE_URI_PREFIX}{uri}\n")
+                } else {
+                    format!("{SINGLE_INSTANCE_TOKEN}\n")
+                };
+                let _ = stream.write_all(wake_line.as_bytes());
                 let _ = stream.flush();
                 let mut reader = BufReader::new(stream);
                 let mut reply = String::new();
@@ -2298,6 +2305,7 @@ async fn install_desktop_update<R: Runtime>(
             let app_for_exit = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(320));
+                app_for_exit.state::<social::SocialState>().shutdown();
                 app_for_exit
                     .state::<desktop_remote::DesktopRemoteState>()
                     .cleanup_sync_with_app(&app_for_exit);
@@ -2326,8 +2334,9 @@ async fn fetch_ip_geo_location() -> solar_geo::SolarGeoResult {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     cleanup_stale_update_artifacts();
+    let launch_uris = social::extract_catlink_uris_from_args(std::env::args().skip(1));
 
-    let single_instance_listener = match acquire_single_instance_lock() {
+    let single_instance_listener = match acquire_single_instance_lock(&launch_uris) {
         SingleInstanceResult::Acquired(listener) => Some(listener),
         SingleInstanceResult::ExistingWoken => return,
         SingleInstanceResult::PortBusyProceed => None,
@@ -2337,6 +2346,7 @@ pub fn run() {
         .manage(TrayRuntimeState::default())
         .manage(html_preview::HtmlPreviewStore::default())
         .manage(desktop_remote::DesktopRemoteState::default())
+        .manage(social::SocialState::default())
         .register_uri_scheme_protocol(
             html_preview::PREVIEW_PROTOCOL_SCHEME,
             |ctx, request| {
@@ -2344,9 +2354,35 @@ pub fn run() {
                 html_preview::handle_preview_http_request(&request, &store)
             },
         )
+        .register_asynchronous_uri_scheme_protocol(
+            social::SOCIAL_MEDIA_PROTOCOL_SCHEME,
+            |ctx, request, responder| {
+                let app = ctx.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let resp = social::handle_social_media_protocol_request(&app, &request).await;
+                    responder.respond(resp);
+                });
+            },
+        )
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
-            // Wake existing main window if user clicks desktop shortcut a second time
+            // Forward cold-start catlink://f1# / catlink://d1# URIs to frontend once WebView mounts
+            if !launch_uris.is_empty() {
+                let social_state = app.state::<social::SocialState>();
+                for uri in &launch_uris {
+                    social_state.push_pending_open_uri(uri.clone());
+                }
+                let emit_handle = app.handle().clone();
+                let uris_for_emit = launch_uris.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(900));
+                    for uri in uris_for_emit {
+                        let _ = emit_handle.emit(social::OPEN_URI_EVENT_NAME, uri);
+                    }
+                });
+            }
+
+            // Wake existing main window if user clicks desktop shortcut or opens a catlink:// URI
             if let Some(listener) = single_instance_listener {
                 let wake_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -2359,10 +2395,27 @@ pub fn run() {
                         };
                         let mut reader = BufReader::new(stream);
                         let mut line = String::new();
-                        if reader.read_line(&mut line).is_ok() && line.trim() == SINGLE_INSTANCE_TOKEN {
-                            let _ = stream_clone.write_all(b"CATLINK_WAKE_OK\n");
-                            let _ = stream_clone.flush();
-                            show_main_window(&wake_handle);
+                        if reader.read_line(&mut line).is_ok() {
+                            let trimmed = line.trim();
+                            if trimmed == SINGLE_INSTANCE_TOKEN {
+                                let _ = stream_clone.write_all(b"CATLINK_WAKE_OK\n");
+                                let _ = stream_clone.flush();
+                                show_main_window(&wake_handle);
+                            } else if let Some(uri_raw) = trimmed.strip_prefix(SINGLE_INSTANCE_URI_PREFIX) {
+                                let uri = uri_raw.trim();
+                                let uris = social::extract_catlink_uris_from_args([uri.to_string()]);
+                                if let Some(valid_uri) = uris.into_iter().next() {
+                                    if valid_uri.len() <= 4096 {
+                                        let _ = stream_clone.write_all(b"CATLINK_WAKE_OK\n");
+                                        let _ = stream_clone.flush();
+                                        show_main_window(&wake_handle);
+                                        wake_handle
+                                            .state::<social::SocialState>()
+                                            .push_pending_open_uri(valid_uri.clone());
+                                        let _ = wake_handle.emit(social::OPEN_URI_EVENT_NAME, valid_uri);
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -2402,6 +2455,7 @@ pub fn run() {
                         let _ = app.emit("catlink://tray-action", "clear_cache");
                     }
                     "quit" => {
+                        app.state::<social::SocialState>().shutdown();
                         app.state::<desktop_remote::DesktopRemoteState>()
                             .cleanup_sync_with_app(app);
                         // Explicitly remove tray icon before exit to avoid stale ghost icons
@@ -2469,12 +2523,14 @@ pub fn run() {
             desktop_remote::desktop_remote_set_toolbar_expanded,
             desktop_remote::desktop_remote_notify_clipboard,
             desktop_remote::desktop_remote_toggle_privacy,
-            desktop_remote::desktop_remote_sync_privacy
+            desktop_remote::desktop_remote_sync_privacy,
+            social::social_invoke
         ])
         .build(tauri::generate_context!())
         .expect("error while building CatLink desktop application")
         .run(|app_handle, event| {
             if let RunEvent::Exit = event {
+                app_handle.state::<social::SocialState>().shutdown();
                 app_handle
                     .state::<desktop_remote::DesktopRemoteState>()
                     .cleanup_sync_with_app(app_handle);

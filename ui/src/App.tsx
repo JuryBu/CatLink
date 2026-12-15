@@ -127,6 +127,10 @@ import { AdbActiveBanner } from "./components/AdbActiveBanner";
 import { AdbAuthModal } from "./components/AdbAuthModal";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { ShareTargetModal } from "./components/ShareTargetModal";
+import { QrScannerModal } from "./components/QrScannerModal";
+import { FriendCardModal } from "./components/social/FriendCardModal";
+import { AddFriendModal } from "./components/social/AddFriendModal";
+import { useSocialController } from "./social/useSocialController";
 import {
   applyAgentBlockUpsertToList,
   applyMessageDeltaToList,
@@ -172,7 +176,11 @@ import {
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
   isEntityInMyContacts,
+  isFriendEntityId,
   isGenericOrRawTitle,
+  isOwnerMessage,
+  isRoomEntityId,
+  parseDmPeerUid,
   parseEntityCoordinates,
   sanitizeResolvedTitles,
 } from "./utils/entityHelpers";
@@ -1783,6 +1791,261 @@ export function App() {
     [updatePersonalization]
   );
 
+  const [socialToast, setSocialToast] = useState<string | null>(null);
+  const socialToastTimerRef = useRef<number | null>(null);
+  const showSocialToast = useCallback((msg: string) => {
+    setSocialToast(msg);
+    if (socialToastTimerRef.current !== null) {
+      window.clearTimeout(socialToastTimerRef.current);
+    }
+    socialToastTimerRef.current = window.setTimeout(() => {
+      setSocialToast(null);
+      socialToastTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  const hasGatewayCreds = Boolean(
+    connection.auth_token?.trim() && connection.endpoints.length > 0
+  );
+  const pureSocialMode = !hasGatewayCreds;
+  const activeGatewayBaseUrl = clientRef.current?.getEffectiveBaseUrl() || connection.endpoints[0]?.url || null;
+
+  const social = useSocialController({
+    gatewayBaseUrl: hasGatewayCreds ? activeGatewayBaseUrl : null,
+    gatewayAuthToken: hasGatewayCreds ? connection.auth_token : null,
+    gatewayConnected: connected,
+    bridgeSupportsSocial: Boolean(gatewayCapabilities?.p2p_friends),
+    onOpenFriendChat: (eid, tempEntity) => {
+      if (tempEntity) {
+        setEntities((prev) =>
+          prev.some((e) => e.entity_id === eid) ? prev : [tempEntity, ...prev]
+        );
+      }
+      setInAssistantView(false);
+      setSelectedEntityId(eid);
+      setActiveTab("messages");
+      setMobileInChat(true);
+    },
+    onOpenGatewayPairingUri: (uri) => {
+      try {
+        const parsed = parseCatLinkPairingInput(uri);
+        const nextConn = mergePairingIntoConnection(connectionRef.current, parsed);
+        void handleSaveConnection(nextConn, { forceReconnect: true });
+        setActiveTab("messages");
+        showSocialToast("电脑配对码已导入，正在建立加密连接");
+      } catch {
+        setSettingsSection("connection");
+        setSectionNavNonce((n) => n + 1);
+        setActiveTab("settings");
+      }
+    },
+    onOpenIdentitySettings: () => {
+      setSettingsSection("identity");
+      setSectionNavNonce((n) => n + 1);
+      setActiveTab("settings");
+      setMobileInChat(false);
+    },
+    onShowToast: showSocialToast,
+  });
+
+  // Reconcile native/local social friends into the unified entities directory:
+  // add/update current friends, drop removed dm:* friends, and trust authoritative unread_count.
+  useEffect(() => {
+    if (!social.socialSupported) return;
+    const friends = social.socialFriendEntities;
+    const friendById = new Map<string, DirectoryEntity>();
+    for (const f of friends) friendById.set(f.entity_id, f);
+    setEntities((prev) => {
+      const next: DirectoryEntity[] = [];
+      const seen = new Set<string>();
+      for (const e of prev) {
+        if (isFriendEntityId(e.entity_id)) {
+          const fresh = friendById.get(e.entity_id);
+          if (!fresh) {
+            // Friend removed on this or another synced device -> purge stale ghost entry
+            continue;
+          }
+          seen.add(e.entity_id);
+          next.push({
+            ...e,
+            ...fresh,
+            title: fresh.title || e.title,
+            alias: fresh.alias ?? e.alias,
+            avatar_url: fresh.avatar_url || e.avatar_url,
+            last_preview: fresh.last_preview || e.last_preview,
+            last_message_at_ms:
+              Math.max(e.last_message_at_ms ?? 0, fresh.last_message_at_ms ?? 0) || undefined,
+            last_activity_ms:
+              Math.max(e.last_activity_ms ?? 0, fresh.last_activity_ms ?? 0) || undefined,
+            unread_count: fresh.unread_count ?? 0,
+          });
+        } else {
+          next.push(e);
+        }
+      }
+      for (const f of friends) {
+        if (!seen.has(f.entity_id)) {
+          next.push(f);
+        }
+      }
+      return next;
+    });
+  }, [social.socialFriendEntities, social.socialSupported]);
+
+  const applySocialReadReceiptToMessages = useCallback(
+    (payload: { entity_id?: string; msg_id?: string; read_until_ts_ms?: number; receipt?: string }) => {
+      const eid = payload.entity_id;
+      if (!eid) return;
+      const targetReceipt = (payload.receipt || "read") as CleanMessageView["social_receipt"];
+      setMessagesByEntity((prev) => {
+        const list = prev[eid];
+        if (!list || list.length === 0) return prev;
+        let changed = false;
+        const updated = list.map((m) => {
+          const matchesId = Boolean(payload.msg_id && m.msg_id === payload.msg_id);
+          const matchesTs = Boolean(
+            payload.read_until_ts_ms &&
+              m.created_at_ms <= payload.read_until_ts_ms &&
+              isOwnerMessage(m, connectionRef.current.owner_peer_id, social.selfUid)
+          );
+          if ((matchesId || matchesTs) && m.social_receipt !== targetReceipt) {
+            changed = true;
+            return { ...m, social_receipt: targetReceipt };
+          }
+          return m;
+        });
+        return changed ? { ...prev, [eid]: updated } : prev;
+      });
+    },
+    [social.selfUid]
+  );
+
+  const applySocialRecallToMessages = useCallback(
+    (payload: { entity_id?: string; msg_id?: string; body?: string }) => {
+      const eid = payload.entity_id;
+      const mid = payload.msg_id;
+      if (!eid || !mid) return;
+      setMessagesByEntity((prev) => {
+        const list = prev[eid];
+        if (!list || list.length === 0) return prev;
+        let changed = false;
+        const updated = list.map((m) => {
+          if (m.msg_id !== mid) return m;
+          changed = true;
+          return {
+            ...m,
+            op: "dm_recall",
+            body: payload.body || "[消息已撤回]",
+            meta: {},
+          };
+        });
+        return changed ? { ...prev, [eid]: updated } : prev;
+      });
+    },
+    []
+  );
+
+  // Listen for Tauri native social events and deep-link URIs (`catlink://f1#` / `d1#`)
+  useEffect(() => {
+    if (detectPlatform() !== "tauri") return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const u1 = await listen<{ type?: string; event?: string; data?: unknown }>(
+          "catlink://social-event",
+          (event) => {
+            if (!active) return;
+            const payload = event.payload;
+            const evType = payload?.type || payload?.event || "";
+            if (evType === "message" && payload?.data) {
+              const msg = payload.data as CleanMessageView;
+              if (msg.target_entity && msg.msg_id) {
+                if (msg.op === "dm_recall") {
+                  applySocialRecallToMessages({
+                    entity_id: msg.target_entity,
+                    msg_id: msg.msg_id,
+                    body: msg.body,
+                  });
+                } else {
+                  setMessagesByEntity((prev) => {
+                    const list = prev[msg.target_entity] || [];
+                    if (list.some((m) => m.msg_id === msg.msg_id)) return prev;
+                    return {
+                      ...prev,
+                      [msg.target_entity]: [...list, msg].sort(
+                        (a, b) => a.created_at_ms - b.created_at_ms
+                      ),
+                    };
+                  });
+                  const isSelfMsg = isOwnerMessage(
+                    msg,
+                    connectionRef.current.owner_peer_id,
+                    social.selfUid
+                  );
+                  if (!isSelfMsg && isActivelyViewingEntity(msg.target_entity)) {
+                    void social.socialClient
+                      .markFriendRead(msg.target_entity, msg.created_at_ms, msg.msg_id)
+                      .catch(() => {});
+                  }
+                }
+              }
+            } else if (
+              (evType === "social_read_receipt" || evType === "social_receipt_updated") &&
+              payload?.data
+            ) {
+              applySocialReadReceiptToMessages(
+                payload.data as {
+                  entity_id?: string;
+                  msg_id?: string;
+                  read_until_ts_ms?: number;
+                  receipt?: string;
+                }
+              );
+            } else if (evType === "social_message_recalled" && payload?.data) {
+              applySocialRecallToMessages(
+                payload.data as { entity_id?: string; msg_id?: string; body?: string }
+              );
+            }
+            void social.refreshSocialState();
+          }
+        );
+        const u2 = await listen<string>("catlink://open-uri", (event) => {
+          if (!active || typeof event.payload !== "string") return;
+          social.handleRouteCatLinkUri(event.payload);
+        });
+        if (!active) {
+          u1();
+          u2();
+        } else {
+          unlisteners.push(u1, u2);
+          // Drain cold-start CLI deep-link URIs that arrived before WebView listeners mounted
+          const pendingUris = await social.socialClient.consumePendingOpenUris();
+          if (active) {
+            for (const u of pendingUris) {
+              social.handleRouteCatLinkUri(u);
+            }
+          }
+        }
+      } catch {
+        // ignore outside Tauri runtime
+      }
+    })();
+    return () => {
+      active = false;
+      for (const fn of unlisteners) fn();
+    };
+  }, [
+    applySocialReadReceiptToMessages,
+    applySocialRecallToMessages,
+    isActivelyViewingEntity,
+    social.handleRouteCatLinkUri,
+    social.refreshSocialState,
+    social.selfUid,
+    social.socialClient,
+  ]);
+
   const refreshDirectoryAndStatus = useCallback(
     async (client: CatLinkGatewayClient, forceDirRefresh = false) => {
       if (!client.hasCredentials()) return;
@@ -2026,6 +2289,33 @@ export function App() {
   const loadMessagesForEntity = useCallback(
     async (entityId: string, beforeCursor?: number, jumpBoardSeq?: number) => {
       const client = clientRef.current;
+      if (isFriendEntityId(entityId)) {
+        if (beforeCursor !== undefined) setLoadingMore(true);
+        try {
+          const list = await social.socialClient.fetchFriendMessages(entityId, 60, beforeCursor);
+          setMessagesByEntity((prev) => {
+            if (beforeCursor !== undefined) {
+              const existing = prev[entityId] || [];
+              const seen = new Set(existing.map((m) => m.msg_id));
+              const older = list.filter((m) => !seen.has(m.msg_id));
+              return { ...prev, [entityId]: [...older, ...existing] };
+            }
+            return { ...prev, [entityId]: list };
+          });
+          setHasMoreByEntity((prev) => ({ ...prev, [entityId]: list.length >= 60 }));
+          const newest = list.length > 0 ? list[list.length - 1] : null;
+          if (newest && isActivelyViewingEntity(entityId)) {
+            void social.socialClient
+              .markFriendRead(entityId, newest.created_at_ms, newest.msg_id)
+              .catch(() => {});
+          }
+        } catch {
+          // keep current cache
+        } finally {
+          if (beforeCursor !== undefined) setLoadingMore(false);
+        }
+        return;
+      }
       if (!client || !client.hasCredentials()) return;
       if (beforeCursor !== undefined) setLoadingMore(true);
       try {
@@ -2472,6 +2762,14 @@ export function App() {
 
         cacheResolvedTitleFromMessage(eid, msg);
 
+        if (msg.op === "dm_recall" && msg.msg_id) {
+          applySocialRecallToMessages({
+            entity_id: eid,
+            msg_id: msg.msg_id,
+            body: msg.body,
+          });
+          return;
+        }
         let duplicateMsg = false;
         const curListSnap = messagesByEntityRef.current[eid] || [];
         if (curListSnap.some((m) => m.msg_id === msg.msg_id)) {
@@ -2496,8 +2794,11 @@ export function App() {
         });
         if (duplicateMsg) return;
 
-        const isSelf =
-          msg.origin_kind === "human_owner" || msg.from_peer === connectionRef.current.owner_peer_id;
+        const isSelf = isOwnerMessage(
+          msg,
+          connectionRef.current.owner_peer_id,
+          social.selfUid
+        );
         if (!isSelf) {
           setPresenceByEntity((prev) => {
             if (!prev[eid]) return prev;
@@ -2534,8 +2835,14 @@ export function App() {
         );
         const shouldCountUnread =
           eid !== TRANSFER_ENTITY_ID && !isSelf && !isViewing && notifyMode !== "mute";
-        if (isViewing && !isSelf && (msg.local_cursor_seq ?? 0) > 0) {
-          void client.markRead(eid, msg.local_cursor_seq!);
+        if (isViewing && !isSelf) {
+          if (isFriendEntityId(eid)) {
+            void social.socialClient
+              .markFriendRead(eid, msg.created_at_ms, msg.msg_id)
+              .catch(() => {});
+          } else if ((msg.local_cursor_seq ?? 0) > 0) {
+            void client.markRead(eid, msg.local_cursor_seq!);
+          }
         }
 
         setEntities((prev) => {
@@ -2574,12 +2881,19 @@ export function App() {
                     ? "transfer"
                     : eid === "owner:inbox"
                       ? "inbox"
-                      : eid.startsWith("L_board") || eid.startsWith("board:")
-                        ? "board"
-                        : "conversation",
-                machine_id: coords.machine_id,
-                host: coords.host,
-                conversation_id: coords.conversation_id,
+                      : isFriendEntityId(eid)
+                        ? "friend"
+                        : isRoomEntityId(eid)
+                          ? "room"
+                          : eid.startsWith("L_board") || eid.startsWith("board:")
+                            ? "board"
+                            : "conversation",
+                machine_id: isFriendEntityId(eid) || isRoomEntityId(eid) ? undefined : coords.machine_id,
+                host: isFriendEntityId(eid) || isRoomEntityId(eid) ? undefined : coords.host,
+                conversation_id: isFriendEntityId(eid) || isRoomEntityId(eid) ? undefined : coords.conversation_id,
+                peer_uid: isFriendEntityId(eid)
+                  ? parseDmPeerUid(eid, social.selfUid) || undefined
+                  : undefined,
                 board_id: coords.board_id,
                 online: true,
                 unread_count: shouldCountUnread ? 1 : 0,
@@ -3228,6 +3542,34 @@ export function App() {
             if (res.supported && res.ok) setRemoteDevices(res.devices);
           });
         }
+      } else if (
+        ev.type === "social_read_receipt" ||
+        ev.type === "social_receipt_updated"
+      ) {
+        if (ev.data) {
+          applySocialReadReceiptToMessages(
+            ev.data as {
+              entity_id?: string;
+              msg_id?: string;
+              read_until_ts_ms?: number;
+              receipt?: string;
+            }
+          );
+        }
+      } else if (ev.type === "social_message_recalled") {
+        if (ev.data) {
+          applySocialRecallToMessages(
+            ev.data as { entity_id?: string; msg_id?: string; body?: string }
+          );
+        }
+      } else if (
+        ev.type === "social_friend_updated" ||
+        ev.type === "social_friend_removed" ||
+        ev.type === "social_device_revoked" ||
+        ev.type === "social_presence_updated" ||
+        ev.type === "social_room_updated"
+      ) {
+        void social.refreshSocialState();
       } else if (ev.type === "open_entity" && ev.data) {
         const d = ev.data as { entity_id?: string };
         if (d.entity_id) {
@@ -3238,15 +3580,17 @@ export function App() {
       } else if (ev.type === "open_pairing_uri" && ev.data) {
         const d = ev.data as { uri?: string };
         if (d.uri) {
-          try {
-            const parsed = parseCatLinkPairingInput(d.uri);
-            const nextConn = mergePairingIntoConnection(connectionRef.current, parsed);
-            void handleSaveConnection(nextConn, { forceReconnect: true });
-            setActiveTab("messages");
-          } catch {
-            setSettingsSection("connection");
-            setSectionNavNonce((n) => n + 1);
-            setActiveTab("settings");
+          if (!social.handleRouteCatLinkUri(d.uri)) {
+            try {
+              const parsed = parseCatLinkPairingInput(d.uri);
+              const nextConn = mergePairingIntoConnection(connectionRef.current, parsed);
+              void handleSaveConnection(nextConn, { forceReconnect: true });
+              setActiveTab("messages");
+            } catch {
+              setSettingsSection("connection");
+              setSectionNavNonce((n) => n + 1);
+              setActiveTab("settings");
+            }
           }
         }
       } else if (ev.type === "update_progress" && ev.data) {
@@ -3302,6 +3646,13 @@ export function App() {
         pullNativeRemoteGesturePrefs();
         triggerSilentUpdateCheckIfDue(120_000);
         void refreshSolarLocation();
+        void social.refreshSocialState();
+        {
+          const curEid = selectedEntityRef.current;
+          if (curEid && isFriendEntityId(curEid)) {
+            void loadMessagesForEntity(curEid);
+          }
+        }
         if (connectedRef.current) {
           const nowMs = Date.now();
           if (nowMs - lastForegroundSyncRef.current >= 2000) {
@@ -3406,6 +3757,11 @@ export function App() {
       void refreshSolarLocation();
       if (now - lastForegroundSyncRef.current < 2000) return;
       lastForegroundSyncRef.current = now;
+      void social.refreshSocialState();
+      const activeSocialEid = selectedEntityRef.current;
+      if (activeSocialEid && isFriendEntityId(activeSocialEid)) {
+        void loadMessagesForEntity(activeSocialEid);
+      }
       const client = clientRef.current;
       if (!client || !client.hasCredentials()) return;
       if (!connectedRef.current) {
@@ -4923,8 +5279,14 @@ export function App() {
     }
     // Always advertise client-side hybrid deduplication readiness
     inferred.hybrid_dedup = true;
+    if (social.socialSupported) {
+      inferred.p2p_friends = true;
+      inferred.direct_relay_v2 = true;
+      inferred.mixed_rooms_reserved = true;
+      inferred.friend_context_refs = true;
+    }
     return { ...inferred, ...gatewayCapabilities };
-  }, [entities, gatewayCapabilities, gatewayStatus?.peer_id, remoteDevices]);
+  }, [entities, gatewayCapabilities, gatewayStatus?.peer_id, remoteDevices, social.socialSupported]);
 
   const selectedEntityEffectiveCaps = useMemo(
     () => resolveEffectiveCapabilities(effectiveGlobalCapabilities, selectedEntity),
@@ -5003,9 +5365,18 @@ export function App() {
         ? Array.from(new Set([...cur.muted_entities, eid]))
         : cur.muted_entities.filter((id) => id !== eid);
       await handleSaveConnection({ ...cur, muted_entities: nextMuted });
-      await clientRef.current?.updateConversationPref(eid, { muted: willMute });
+      if (isFriendEntityId(eid)) {
+        const peerUid =
+          entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
+          parseDmPeerUid(eid, social.selfUid);
+        if (peerUid) {
+          void social.socialClient.updateFriendPref(peerUid, { muted: willMute }).catch(() => {});
+        }
+      } else {
+        await clientRef.current?.updateConversationPref(eid, { muted: willMute });
+      }
     },
-    [handleSaveConnection, updatePersonalization]
+    [handleSaveConnection, social.selfUid, social.socialClient, updatePersonalization]
   );
 
   const handleTogglePin = useCallback(
@@ -5014,9 +5385,18 @@ export function App() {
       const exists = cur.includes(eid);
       const next = exists ? cur.filter((id) => id !== eid) : [eid, ...cur];
       updatePersonalization({ pinned_entities: next });
-      void clientRef.current?.updateConversationPref(eid, { pinned: !exists });
+      if (isFriendEntityId(eid)) {
+        const peerUid =
+          entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
+          parseDmPeerUid(eid, social.selfUid);
+        if (peerUid) {
+          void social.socialClient.updateFriendPref(peerUid, { pinned: !exists }).catch(() => {});
+        }
+      } else {
+        void clientRef.current?.updateConversationPref(eid, { pinned: !exists });
+      }
     },
-    [updatePersonalization]
+    [social.selfUid, social.socialClient, updatePersonalization]
   );
 
   const handleRenameAlias = useCallback(
@@ -5026,8 +5406,16 @@ export function App() {
       if (trimmed) nextMap[eid] = trimmed;
       else delete nextMap[eid];
       updatePersonalization({ entity_aliases: nextMap });
+      if (isFriendEntityId(eid)) {
+        const peerUid =
+          entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
+          parseDmPeerUid(eid, social.selfUid);
+        if (peerUid) {
+          void social.handleUpdateFriendAlias(peerUid, trimmed).catch(() => {});
+        }
+      }
     },
-    [updatePersonalization]
+    [social.handleUpdateFriendAlias, social.selfUid, updatePersonalization]
   );
 
   const handleToggleMyContact = useCallback(
@@ -5072,7 +5460,9 @@ export function App() {
       suppressEntityError = false
     ) => {
       const client = clientRef.current;
-      if (!client || items.length === 0) return;
+      const isFriendTarget = isFriendEntityId(entityId);
+      if (items.length === 0) return;
+      if (!isFriendTarget && !client) return;
       const mergedMeta: Record<string, unknown> = {};
       let mergedQuoteExcerpts: QuoteExcerptItem[] = [];
       for (const it of items) {
@@ -5114,8 +5504,13 @@ export function App() {
       try {
         const boardMatch = /^board:([^:]+):(.+)$/.exec(entityId);
         const mergedFileIds = items.flatMap((i) => i.file_ids);
-        const mergedContextRefs = items.flatMap((i) => i.context_refs || []);
-        const mergedMentions = Array.from(new Set(items.flatMap((i) => i.mentions || [])));
+        // Security redline: never leak internal context_refs to external human friends
+        const mergedContextRefs = isFriendTarget
+          ? []
+          : items.flatMap((i) => i.context_refs || []);
+        const mergedMentions = isFriendTarget
+          ? []
+          : Array.from(new Set(items.flatMap((i) => i.mentions || [])));
         const firstReply = items.find((i) => i.in_reply_to)?.in_reply_to ?? null;
         const firstBundleRef = items.find((i) => i.bundle_ref)?.bundle_ref ?? null;
         if (mergedContextRefs.length > 0) {
@@ -5124,6 +5519,60 @@ export function App() {
         if (mergedMentions.length > 0) {
           mergedMeta.mentions = mergedMentions;
         }
+        if (isFriendTarget) {
+          const stickerMeta = mergedMeta.sticker as { id: string; label: string; data_url: string } | undefined;
+          const voiceMeta = mergedMeta.voice as { duration_ms?: number; mime_type?: string } | undefined;
+          const res = await social.socialClient.sendFriendMessage({
+            entity_id: entityId,
+            body: mergedBody,
+            file_ids: mergedFileIds,
+            in_reply_to: firstReply,
+            sticker: stickerMeta ?? null,
+            voice: voiceMeta ?? null,
+            dedupe_key: `catlink_dm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          });
+          const optimisticMsg: CleanMessageView = res.message || {
+            msg_id: res.msg_id,
+            target_entity: entityId,
+            from_peer: social.selfUid || "self",
+            from_machine: detectPlatform(),
+            origin_kind: "human_owner",
+            is_self: true,
+            sender_uid: social.selfUid || undefined,
+            social_receipt: "sent",
+            created_at_ms: Date.now(),
+            op: "dm_msg",
+            recipients: [],
+            in_reply_to: firstReply,
+            body: mergedBody,
+            meta: mergedMeta,
+            sender_display: {
+              title: personalizationRef.current.owner_display_name || "我",
+              host: "social",
+              machine_id: "",
+            },
+            states: [],
+          };
+          setMessagesByEntity((prev) => {
+            const list = prev[entityId] || [];
+            if (list.some((m) => m.msg_id === optimisticMsg.msg_id)) return prev;
+            return { ...prev, [entityId]: [...list, optimisticMsg] };
+          });
+          setEntities((prev) =>
+            prev.map((e) =>
+              e.entity_id === entityId
+                ? {
+                    ...e,
+                    last_preview: mergedBody || "[附件]",
+                    last_message_at_ms: optimisticMsg.created_at_ms,
+                    last_activity_ms: optimisticMsg.created_at_ms,
+                  }
+                : e
+            )
+          );
+          return;
+        }
+        if (!client) return;
         if (entityId === TRANSFER_ENTITY_ID) {
           mergedMeta.logical_entity = TRANSFER_ENTITY_ID;
           mergedMeta.conversation_entity = TRANSFER_ENTITY_ID;
@@ -5385,7 +5834,8 @@ export function App() {
       options?: { immediate?: boolean; skipBurstFlush?: boolean; suppressEntityError?: boolean }
     ) => {
       const eid = payload.target_entity_id || selectedEntityRef.current;
-      if (!eid || !clientRef.current) return;
+      if (!eid) return;
+      if (!isFriendEntityId(eid) && !clientRef.current) return;
       if (options?.skipBurstFlush) {
         await dispatchSendBatch(eid, [payload], false, Boolean(options.suppressEntityError));
         return;
@@ -5816,9 +6266,13 @@ export function App() {
   );
 
   const buildFileUrl = useCallback(
-    (fid: string, variant?: "original" | "thumb") =>
-      clientRef.current ? clientRef.current.buildFileUrl(fid, variant) : "",
-    []
+    (fid: string, variant?: "original" | "thumb") => {
+      if (isFriendEntityId(selectedEntityRef.current)) {
+        return social.socialClient.resolveSocialMediaUrl(fid);
+      }
+      return clientRef.current ? clientRef.current.buildFileUrl(fid, variant) : "";
+    },
+    [social.socialClient]
   );
 
   const buildEntryUrl = useCallback(
@@ -5935,12 +6389,72 @@ export function App() {
       signal?: AbortSignal;
     }): Promise<MessageSearchResponse> => {
       const client = clientRef.current;
-      if (!client || !client.hasCredentials()) {
-        return { supported: false, q: params.q, total_hits: 0, groups: [], hits: [] };
+      const hasGw = Boolean(client && client.hasCredentials());
+      const [gwRes, socialHits] = await Promise.all([
+        hasGw && (!params.entity_id || !isFriendEntityId(params.entity_id))
+          ? client!.searchMessages(params).catch(() => ({
+              supported: false,
+              q: params.q,
+              total_hits: 0,
+              groups: [],
+              hits: [],
+            }))
+          : Promise.resolve<MessageSearchResponse>({
+              supported: false,
+              q: params.q,
+              total_hits: 0,
+              groups: [],
+              hits: [],
+            }),
+        social.socialSupported
+          ? social.socialClient.searchFriendMessages(params.q, params.entity_id, params.limit ?? 40)
+          : Promise.resolve([]),
+      ]);
+      if (socialHits.length === 0) {
+        if (!gwRes.supported && social.socialSupported) {
+          return { ...gwRes, supported: true };
+        }
+        return gwRes;
       }
-      return client.searchMessages(params);
+      const seen = new Set(gwRes.hits.map((h) => `${h.entity_id}:${h.msg_id}`));
+      const mergedHits = [...gwRes.hits];
+      for (const hit of socialHits) {
+        const key = `${hit.entity_id}:${hit.msg_id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          mergedHits.push(hit);
+        }
+      }
+      const groupMap = new Map<string, MessageSearchResponse["groups"][number]>();
+      for (const g of gwRes.groups) groupMap.set(g.entity_id, { ...g });
+      for (const h of socialHits) {
+        const existing = groupMap.get(h.entity_id);
+        if (!existing) {
+          groupMap.set(h.entity_id, {
+            entity_id: h.entity_id,
+            count: 1,
+            latest_at_ms: h.created_at_ms,
+            latest_msg_id: h.msg_id,
+            latest_snippet: h.snippet || h.body,
+          });
+        } else {
+          existing.count += 1;
+          if (h.created_at_ms > existing.latest_at_ms) {
+            existing.latest_at_ms = h.created_at_ms;
+            existing.latest_msg_id = h.msg_id;
+            existing.latest_snippet = h.snippet || h.body;
+          }
+        }
+      }
+      return {
+        supported: true,
+        q: params.q,
+        total_hits: mergedHits.length,
+        groups: Array.from(groupMap.values()),
+        hits: mergedHits,
+      };
     },
-    []
+    [social.socialClient, social.socialSupported]
   );
 
   const handleJumpToMessage = useCallback(
@@ -5991,10 +6505,13 @@ export function App() {
       setBoardModalBusy(true);
       setBoardModalError(null);
       try {
+        const safeMembers = payload.members.filter(
+          (id) => !isFriendEntityId(id) && !isRoomEntityId(id)
+        );
         const res = await client.createBoard({
           machine_id: payload.machine_id,
           title: payload.title,
-          members: payload.members,
+          members: safeMembers,
         });
         setBoardModalState(null);
         await refreshDirectoryAndStatus(client, true);
@@ -6032,7 +6549,8 @@ export function App() {
       setBoardModalBusy(true);
       setBoardModalError(null);
       try {
-        await client.inviteBoardMembers(match[1], match[2], members);
+        const safeMembers = members.filter((id) => !isFriendEntityId(id) && !isRoomEntityId(id));
+        await client.inviteBoardMembers(match[1], match[2], safeMembers);
         setBoardModalState(null);
         await handleFetchBoardMembers(match[1], match[2], true);
         await refreshDirectoryAndStatus(client, true);
@@ -6082,6 +6600,13 @@ export function App() {
     async (targetEid: string): Promise<CleanMessageView[]> => {
       const cached = messagesByEntityRef.current[targetEid];
       if (cached && cached.length > 0) return cached;
+      if (isFriendEntityId(targetEid)) {
+        try {
+          return await social.socialClient.fetchFriendMessages(targetEid, 20);
+        } catch {
+          return [];
+        }
+      }
       const client = clientRef.current;
       if (!client || !client.hasCredentials()) return [];
       const boardMatch = /^board:([^:]+):(.+)$/.exec(targetEid);
@@ -6149,12 +6674,19 @@ export function App() {
               ? "transfer"
               : targetEid === "owner:inbox"
                 ? "inbox"
-                : targetEid.startsWith("board:") || targetEid.startsWith("L_board")
-                  ? "board"
-                  : "conversation",
-          machine_id: coords.machine_id,
-          host: coords.host,
-          conversation_id: coords.conversation_id,
+                : isFriendEntityId(targetEid)
+                  ? "friend"
+                  : isRoomEntityId(targetEid)
+                    ? "room"
+                    : targetEid.startsWith("board:") || targetEid.startsWith("L_board")
+                      ? "board"
+                      : "conversation",
+          peer_uid: isFriendEntityId(targetEid)
+            ? parseDmPeerUid(targetEid, social.selfUid) || undefined
+            : undefined,
+          machine_id: isFriendEntityId(targetEid) || isRoomEntityId(targetEid) ? undefined : coords.machine_id,
+          host: isFriendEntityId(targetEid) || isRoomEntityId(targetEid) ? undefined : coords.host,
+          conversation_id: isFriendEntityId(targetEid) || isRoomEntityId(targetEid) ? undefined : coords.conversation_id,
           board_id: coords.board_id,
           workspace: fallbackRef?.workspace,
           unread_count: 0,
@@ -6174,8 +6706,15 @@ export function App() {
     async (
       file: File | Blob,
       explicitName?: string,
-      options?: { scope?: "uploads" | "transfer" }
+      options?: { scope?: "uploads" | "transfer"; targetEntityId?: string }
     ) => {
+      const effectiveTarget = options?.targetEntityId || selectedEntityRef.current || "";
+      if (
+        isFriendEntityId(effectiveTarget) &&
+        (social.socialClient.shouldPreferNative() || !clientRef.current || !clientRef.current.hasCredentials())
+      ) {
+        return social.socialClient.stageSocialUploadFile(file, explicitName);
+      }
       if (!clientRef.current) throw new Error("网关未初始化");
       const uploaded = await clientRef.current.uploadFile(file, explicitName, options);
       const mime = (uploaded.mime_type || file.type || "").toLowerCase();
@@ -6193,7 +6732,7 @@ export function App() {
       }
       return uploaded;
     },
-    []
+    [social.socialClient]
   );
 
   // Lifted composer attachment upload & ObjectURL lifecycle (survives tab switches / ChatView unmount)
@@ -6210,7 +6749,7 @@ export function App() {
       }));
       try {
         for (const file of files) {
-          const res = await handleUploadFile(file, file.name, options);
+          const res = await handleUploadFile(file, file.name, { ...options, targetEntityId });
           if (!appMountedRef.current) return;
           const isPreviewableImage =
             (file.type.toLowerCase().startsWith("image/") &&
@@ -6280,26 +6819,35 @@ export function App() {
     setPendingIncomingShare(payload);
   }, []);
 
-  const resolveShareItemPreviewUrl = useCallback((file: IncomingShareFileItem): string | null => {
-    if (!file.is_image) return null;
-    if (
-      file.url.startsWith("/shared-inbox/") ||
-      file.url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
-      file.url.startsWith("data:image/")
-    ) {
-      return file.url;
-    }
-    const client = clientRef.current;
-    if (!client) return null;
-    if (file.file_id) {
-      return client.buildFileUrl(file.file_id, "thumb");
-    }
-    const rel = file.source_url || file.url;
-    if (rel.startsWith("/api/v1/")) {
-      return client.buildAuthenticatedPathUrl(rel);
-    }
-    return null;
-  }, []);
+  const resolveShareItemPreviewUrl = useCallback(
+    (file: IncomingShareFileItem): string | null => {
+      if (!file.is_image) return null;
+      if (
+        file.url.startsWith("/shared-inbox/") ||
+        file.url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
+        file.url.startsWith("/social-media/") ||
+        file.url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+        file.url.startsWith("http://catlink-social-media.localhost/") ||
+        file.url.startsWith("data:image/")
+      ) {
+        return file.url;
+      }
+      if (file.source_scope === "social" && file.file_id) {
+        return social.socialClient.resolveSocialMediaUrl(file.file_id);
+      }
+      const client = clientRef.current;
+      if (!client) return null;
+      if (file.file_id) {
+        return client.buildFileUrl(file.file_id, "thumb");
+      }
+      const rel = file.source_url || file.url;
+      if (rel.startsWith("/api/v1/")) {
+        return client.buildAuthenticatedPathUrl(rel);
+      }
+      return null;
+    },
+    [social.socialClient]
+  );
 
   const handleShareForwardFileExternal = useCallback(
     async (
@@ -6307,10 +6855,18 @@ export function App() {
     ): Promise<{ ok: boolean; message?: string; error?: string }> => {
       const client = clientRef.current;
       let resolvedUrl = "";
-      if (file.file_id && client) {
+      const rel = file.source_url || file.url;
+      if (
+        rel.startsWith("https://appassets.androidplatform.net/social-media/") ||
+        rel.startsWith("http://catlink-social-media.localhost/") ||
+        rel.startsWith("/social-media/")
+      ) {
+        resolvedUrl = rel;
+      } else if (file.source_scope === "social" && file.file_id) {
+        resolvedUrl = social.socialClient.resolveSocialMediaUrl(file.file_id);
+      } else if (file.file_id && client) {
         resolvedUrl = client.buildFileUrl(file.file_id, "original");
       } else {
-        const rel = file.source_url || file.url;
         if (rel.startsWith("/api/v1/") && client) {
           resolvedUrl = client.buildAuthenticatedPathUrl(rel) || "";
         } else if (rel.startsWith("http://") || rel.startsWith("https://") || rel.startsWith("data:")) {
@@ -6338,6 +6894,9 @@ export function App() {
     if (
       item.url.startsWith("/shared-inbox/") ||
       item.url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
+      item.url.startsWith("/social-media/") ||
+      item.url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+      item.url.startsWith("http://catlink-social-media.localhost/") ||
       item.url.startsWith("data:image/")
     ) {
       try {
@@ -6348,6 +6907,17 @@ export function App() {
           throw localErr;
         }
       }
+    }
+    if (item.source_scope === "social" && item.file_id) {
+      const socialUrl = social.socialClient.resolveSocialMediaUrl(item.file_id);
+      const resp = await fetch(socialUrl, { cache: "no-store" });
+      if (!resp.ok) {
+        throw new Error(`拉取好友附件「${item.name}」失败 (HTTP ${resp.status})`);
+      }
+      const blob = await resp.blob();
+      return new File([blob], item.name, {
+        type: item.mime_type || blob.type || "application/octet-stream",
+      });
     }
     const client = clientRef.current;
     if (!client) {
@@ -6406,7 +6976,8 @@ export function App() {
       onProgress?: (label: string) => void;
     }) => {
       const { batchId, targetEntityId, text, files, onProgress } = params;
-      if (!clientRef.current) throw new Error("网关尚未连接，请稍后重试");
+      const targetIsFriend = isFriendEntityId(targetEntityId);
+      if (!targetIsFriend && !clientRef.current) throw new Error("网关尚未连接，请稍后重试");
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
       const fileIds: string[] = [];
@@ -6420,9 +6991,9 @@ export function App() {
           fileIds.push(cached.file_id);
           continue;
         }
-        // Never reuse file_id across the transfer domain (protects 512 MiB durability & isolates transfer tombstones)
+        // Never reuse file_id across transfer domain OR external social friend domain
         const canReuseFileId = Boolean(
-          item.file_id && scope !== "transfer" && item.source_scope !== "transfer"
+          !targetIsFriend && item.file_id && scope !== "transfer" && item.source_scope !== "transfer"
         );
         if (canReuseFileId && item.file_id) {
           fileIds.push(item.file_id);
@@ -6431,7 +7002,10 @@ export function App() {
         }
         onProgress?.(`正在读取并上传 (${idx + 1}/${files.length})...`);
         const browserFile = await fetchShareItemAsBrowserFile(item);
-        const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
+        const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+          scope,
+          targetEntityId,
+        });
         shareUploadedCacheRef.current.set(cacheKey, {
           file_id: uploaded.file_id,
           name: uploaded.name || browserFile.name,
@@ -6484,7 +7058,10 @@ export function App() {
           const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
           onProgress?.(`重新上传缓存文件 (${r + 1}/${reusedIndices.length})...`);
           const browserFile = await fetchShareItemAsBrowserFile(item);
-          const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
+          const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+            scope,
+            targetEntityId,
+          });
           shareUploadedCacheRef.current.set(cacheKey, {
             file_id: uploaded.file_id,
             name: uploaded.name || browserFile.name,
@@ -6532,6 +7109,7 @@ export function App() {
       onProgress?: (label: string) => void;
     }) => {
       const { batchId, targetEntityId, text, files, onProgress } = params;
+      const targetIsFriend = isFriendEntityId(targetEntityId);
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
       const uploadedItems: Array<{
@@ -6544,7 +7122,7 @@ export function App() {
 
       if (files.length > 0) {
         const client = clientRef.current;
-        if (!client) throw new Error("网关尚未连接，无法上传附件");
+        if (!targetIsFriend && !client) throw new Error("网关尚未连接，无法上传附件");
         for (let idx = 0; idx < files.length; idx += 1) {
           const item = files[idx];
           const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
@@ -6554,9 +7132,14 @@ export function App() {
             continue;
           }
           const canReuseFileId = Boolean(
-            item.file_id && scope !== "transfer" && item.source_scope !== "transfer"
+            !targetIsFriend &&
+              item.source_scope !== "social" &&
+              item.file_id &&
+              scope !== "transfer" &&
+              item.source_scope !== "transfer" &&
+              client
           );
-          if (canReuseFileId && item.file_id) {
+          if (canReuseFileId && item.file_id && client) {
             const previewUrl = item.is_image ? client.buildFileUrl(item.file_id, "thumb") : undefined;
             const entry = {
               file_id: item.file_id,
@@ -6571,7 +7154,10 @@ export function App() {
           }
           onProgress?.(`正在载入附件 (${idx + 1}/${files.length})...`);
           const browserFile = await fetchShareItemAsBrowserFile(item);
-          const uploaded = await handleUploadFile(browserFile, browserFile.name, { scope });
+          const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+            scope,
+            targetEntityId,
+          });
           const isPreviewableImage =
             (browserFile.type.toLowerCase().startsWith("image/") &&
               !browserFile.type.toLowerCase().includes("svg")) ||
@@ -6921,6 +7507,7 @@ export function App() {
             unreadMessages={unreadMessages}
             unreadBoards={unreadBoards}
             hasUpdateAvailable={updateCheckResult?.status === "available"}
+            pureSocialMode={pureSocialMode}
             hideMobileBar={
               (isChatMode && mobileInChat) ||
               imeVisible ||
@@ -6984,6 +7571,16 @@ export function App() {
                   onHideFromMessages={handleHideFromMessages}
                   onUpdatePersonalization={updatePersonalization}
                   onOpenFeedback={() => setFeedbackModalOpen(true)}
+                  socialConnected={social.socialConnected}
+                  pureSocialMode={pureSocialMode}
+                  onOpenAddFriend={() => social.openAddFriend()}
+                  onOpenMyFriendCard={social.openFriendCard}
+                  onOpenOnboarding={() => {
+                    setSettingsSection("connection");
+                    setSectionNavNonce((n) => n + 1);
+                    setActiveTab("settings");
+                    setMobileInChat(false);
+                  }}
                 />
               </div>
 
@@ -7134,11 +7731,21 @@ export function App() {
                   }}
                   onLoadMore={() => {
                     if (!selectedEntityId) return;
+                    if (isFriendEntityId(selectedEntityId)) {
+                      const oldestTs = currentMessages[0]?.created_at_ms ?? undefined;
+                      if (oldestTs && oldestTs > 0) {
+                        void loadMessagesForEntity(selectedEntityId, oldestTs);
+                      }
+                      return;
+                    }
                     const oldest = currentMessages[0]?.local_cursor_seq ?? undefined;
                     if (oldest && oldest > 1) {
                       void loadMessagesForEntity(selectedEntityId, oldest);
                     }
                   }}
+                  pureSocialMode={pureSocialMode}
+                  onOpenAddFriend={() => social.openAddFriend()}
+                  onOpenFriendCard={social.openFriendCard}
                   onUploadFile={handleUploadFile}
                   onSendMessage={handleSendMessage}
                   capabilities={selectedEntityEffectiveCaps}
@@ -7153,6 +7760,11 @@ export function App() {
                   submittingPromptId={submittingPromptId}
                   onSubmitApproval={handleSubmitApproval}
                   submittingApprovalId={submittingPromptId}
+                  selfUid={social.selfUid}
+                  onOpenFriendSafetyInfo={() => {
+                    setRightDrawerMode("session");
+                    updatePersonalization({ show_right_drawer: true }, { skipCloudSync: true });
+                  }}
                 />
               </div>
 
@@ -7239,6 +7851,12 @@ export function App() {
                   }}
                   onClearMemoryCache={clearAllCaches}
                   onClose={() => updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true })}
+                  pureSocialMode={pureSocialMode}
+                  socialConnected={social.socialConnected}
+                  selfUid={social.selfUid}
+                  onUpdateFriendAlias={social.handleUpdateFriendAlias}
+                  onToggleBlockFriend={social.handleToggleBlockFriend}
+                  onRemoveFriend={social.handleRemoveFriend}
                 />
               )}
             </>
@@ -7283,7 +7901,11 @@ export function App() {
                 if (clientRef.current) {
                   await refreshDirectoryAndStatus(clientRef.current, true);
                 }
+                await social.refreshSocialState();
               }}
+              pureSocialMode={pureSocialMode}
+              onOpenAddFriend={() => social.openAddFriend()}
+              onOpenMyFriendCard={social.openFriendCard}
             />
           )}
 
@@ -7484,6 +8106,14 @@ export function App() {
               feedbackEnv={feedbackEnv}
               onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
               onRefreshCapabilities={handleRefreshCapabilities}
+              socialClient={social.socialClient}
+              socialIdentity={social.socialIdentity}
+              socialQuota={social.socialQuota}
+              socialLoading={social.socialLoading}
+              onRefreshSocial={social.refreshSocialState}
+              onOpenFriendCard={social.openFriendCard}
+              onOpenAddFriend={social.openAddFriend}
+              onHandleScannedCatLinkUri={social.handleRouteCatLinkUri}
             />
           )}
         </div>
@@ -7571,6 +8201,8 @@ export function App() {
           pinnedEntities={personalization.pinned_entities}
           defaultTargetEntityId={selectedEntityId}
           connected={connected}
+          socialConnected={social.socialConnected}
+          pureSocialMode={pureSocialMode}
           resolvePreviewUrl={resolveShareItemPreviewUrl}
           onShareFileExternal={handleShareForwardFileExternal}
           onClose={handleCloseIncomingShare}
@@ -7605,6 +8237,62 @@ export function App() {
         }}
         onDismissError={() => setUpdateProgress(null)}
       />
+
+      {/* Social Friend Card QR Modal */}
+      <FriendCardModal
+        open={social.friendCardModalOpen}
+        identity={social.socialIdentity}
+        socialClient={social.socialClient}
+        onClose={() => social.setFriendCardModalOpen(false)}
+        onIdentityUpdated={(prof) => social.setSocialIdentity(prof)}
+      />
+
+      {/* Add Friend by QR / Paste Modal */}
+      <AddFriendModal
+        open={social.addFriendModalOpen}
+        initialUri={social.addFriendInitialUri}
+        socialClient={social.socialClient}
+        onClose={() => {
+          social.setAddFriendModalOpen(false);
+          social.setAddFriendInitialUri("");
+        }}
+        onOpenScanner={() => {
+          social.setAddFriendModalOpen(false);
+          social.setUnifiedScannerOpen(true);
+        }}
+        onFriendAdded={social.handleFriendAdded}
+      />
+
+      {/* Global Unified QR Scanner (Friend Card f1# / Device Migration d1# / Computer Pairing p2#) */}
+      {social.unifiedScannerOpen && (
+        <QrScannerModal
+          title="扫一扫"
+          hint="支持扫描好友名片码、电脑配对码或新设备迁移码"
+          onScanned={(text) => {
+            social.setUnifiedScannerOpen(false);
+            if (!social.handleRouteCatLinkUri(text)) {
+              social.openAddFriend(text);
+            }
+          }}
+          onClose={() => social.setUnifiedScannerOpen(false)}
+        />
+      )}
+
+      {/* Lightweight Social Toast */}
+      {socialToast && (
+        <div
+          role="status"
+          className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-[120] px-4 py-2 rounded-full text-[12.5px] font-medium shadow-lg pointer-events-none"
+          style={{
+            background: "rgba(var(--surface-rgb), 0.94)",
+            border: "1px solid var(--border-color)",
+            color: "var(--text-primary)",
+            backdropFilter: "blur(14px)",
+          }}
+        >
+          {socialToast}
+        </div>
+      )}
     </div>
   );
 }

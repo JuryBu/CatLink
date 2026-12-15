@@ -93,9 +93,15 @@ import {
   type AndroidAdbStateSnapshot,
   type PhoneDiagProbeReport,
 } from "../utils/phoneAdb";
+import { classifyCatLinkUri } from "../social/cardUri";
+import type { CatLinkSocialClient } from "../social/socialClient";
+import type { SocialIdentityProfile, SocialQuotaSummary } from "../social/socialTypes";
+import { FriendOnboardingCard } from "./social/FriendOnboardingCard";
+import { IdentityCenterSection } from "./social/IdentityCenterSection";
 
 export type SettingsSectionId =
   | "connection"
+  | "identity"
   | "notifications"
   | "general"
   | "profile"
@@ -147,6 +153,14 @@ export interface SettingsPageProps {
   feedbackEnv?: FeedbackEnvironmentSummary;
   onOpenFeedbackModal?: () => void;
   onRefreshCapabilities?: () => Promise<void> | void;
+  socialClient?: CatLinkSocialClient;
+  socialIdentity?: SocialIdentityProfile | null;
+  socialQuota?: SocialQuotaSummary | null;
+  socialLoading?: boolean;
+  onRefreshSocial?: () => Promise<void>;
+  onOpenFriendCard?: () => void;
+  onOpenAddFriend?: (initialUri?: string) => void;
+  onHandleScannedCatLinkUri?: (rawUri: string) => boolean;
 }
 
 const SECTIONS: Array<{
@@ -158,10 +172,17 @@ const SECTIONS: Array<{
 }> = [
   {
     id: "connection",
-    label: "连线与多云配对",
-    shortLabel: "连线配对",
-    desc: "网关节点、令牌与手机扫码",
+    label: "我的电脑连接与配对",
+    shortLabel: "电脑连线",
+    desc: "自用电脑网关、令牌与扫码（勿发他人）",
     icon: (cls) => <Link2 className={cls} />,
+  },
+  {
+    id: "identity",
+    label: "好友名片与电子身份证",
+    shortLabel: "好友名片",
+    desc: "扫码加好友、多设备漫游与应急恢复码",
+    icon: (cls) => <QrCode className={cls} />,
   },
   {
     id: "notifications",
@@ -357,6 +378,14 @@ export function SettingsPage({
   feedbackEnv,
   onOpenFeedbackModal,
   onRefreshCapabilities,
+  socialClient,
+  socialIdentity = null,
+  socialQuota = null,
+  socialLoading = false,
+  onRefreshSocial,
+  onOpenFriendCard,
+  onOpenAddFriend,
+  onHandleScannedCatLinkUri,
 }: SettingsPageProps) {
   const platform = detectPlatform();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
@@ -381,6 +410,7 @@ export function SettingsPage({
   const [androidKeepAlive, setAndroidKeepAlive] = useState(() => getAndroidBackgroundKeepAlive());
   const [endpointsExpanded, setEndpointsExpanded] = useState(false);
   const [manualInputExpanded, setManualInputExpanded] = useState(false);
+  const [androidPairingExpanded, setAndroidPairingExpanded] = useState(false);
   const [importText, setImportText] = useState("");
   const [pairingText, setPairingText] = useState<string | null>(null);
   const [pairingSummary, setPairingSummary] = useState<string>("");
@@ -430,10 +460,11 @@ export function SettingsPage({
     setDisplayNameDraft(personalization.owner_display_name || "主人");
   }, [personalization.owner_display_name]);
 
-  const isAndroidUnpaired =
-    platform === "android" &&
-    !connected &&
-    (connection.endpoints.length === 0 || !connection.auth_token.trim());
+  const isGatewayUnpaired =
+    !connected && (connection.endpoints.length === 0 || !connection.auth_token.trim());
+  const isAndroidUnpaired = platform === "android" && isGatewayUnpaired;
+  const socialOnline = Boolean(socialIdentity?.social_connected);
+  const anyChannelOnline = connected || socialOnline;
 
   const batteryIgnored =
     platform === "android" && window.CatLinkAndroid
@@ -500,6 +531,17 @@ export function SettingsPage({
     async (rawInput: string) => {
       const raw = rawInput.trim();
       if (!raw) return;
+      const classified = classifyCatLinkUri(raw);
+      if (
+        classified.kind === "friend_card" ||
+        classified.kind === "device_migration" ||
+        classified.kind === "recovery_code"
+      ) {
+        if (onHandleScannedCatLinkUri?.(raw)) {
+          setImportText("");
+          return;
+        }
+      }
       try {
         const parsed = parseCatLinkPairingInput(raw);
         const nextConn = mergePairingIntoConnection(connection, parsed);
@@ -516,7 +558,7 @@ export function SettingsPage({
         );
       }
     },
-    [connection, onSaveConnection]
+    [connection, onHandleScannedCatLinkUri, onSaveConnection]
   );
 
   const handleImportPairing = async () => {
@@ -830,6 +872,13 @@ export function SettingsPage({
           title="裁剪我的气泡头像"
           onConfirm={(res) => {
             onUpdatePersonalization({ owner_avatar_data_url: res.dataUrl });
+            if (socialClient && socialIdentity?.initialized && res.dataUrl && res.approxBytes <= 24 * 1024) {
+              const rawB64 = res.dataUrl.includes(",") ? res.dataUrl.split(",")[1] : res.dataUrl;
+              void socialClient
+                .updateSettings({ avatar_webp_b64: rawB64 })
+                .then(() => onRefreshSocial?.())
+                .catch(() => {});
+            }
             setPendingAvatarFile(null);
             setTip(`我的气泡头像已更新（裁剪压缩后仅占 ${formatBytes(res.approxBytes)}）`);
           }}
@@ -865,23 +914,34 @@ export function SettingsPage({
               <span className="truncate">全局设置中心</span>
             </h1>
             <p className="text-[12px] mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              连线状态：{connected ? "已连线" : "未连接"}（{connectionDetail || "就绪"}） ·{" "}
-              {platform === "tauri" ? "桌面客户端" : platform === "android" ? "安卓手机端" : "网页预览端"}
+              连线状态：
+              {connected
+                ? `已连线（${connectionDetail || "就绪"}）`
+                : socialOnline
+                  ? "好友直连在线（电脑未连接）"
+                  : `未连接（${connectionDetail || "就绪"}）`}{" "}
+              · {platform === "tauri" ? "桌面客户端" : platform === "android" ? "安卓手机端" : "网页预览端"}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
             <span
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium"
               style={{
-                background: connected ? "rgba(18, 184, 134, 0.14)" : "rgba(229, 153, 24, 0.14)",
-                color: connected ? "var(--ok)" : "var(--warn)",
+                background: anyChannelOnline ? "rgba(18, 184, 134, 0.14)" : "rgba(229, 153, 24, 0.14)",
+                color: anyChannelOnline ? "var(--ok)" : "var(--warn)",
               }}
             >
               <span
                 className="w-2 h-2 rounded-full"
-                style={{ background: connected ? "var(--ok)" : "var(--warn)" }}
+                style={{ background: anyChannelOnline ? "var(--ok)" : "var(--warn)" }}
               />
-              <span>{connected ? "加密链路畅通" : "等待连线"}</span>
+              <span>
+                {connected
+                  ? "加密链路畅通"
+                  : socialOnline
+                    ? "好友直连畅通"
+                    : "等待连线"}
+              </span>
             </span>
             {personalization.global_notify_mode === "dnd" && (
               <span
@@ -1029,8 +1089,23 @@ export function SettingsPage({
             {/* ==================== 1. CONNECTION & MULTI-CLOUD PAIRING ==================== */}
             {activeSection === "connection" && (
               <>
-                {/* Android Unpaired Minimal 2-Step Onboarding Card */}
-                {isAndroidUnpaired && (
+                {/* Unified 3-Way Onboarding Card when no computer gateway is configured yet (Android & Desktop pure friend mode) */}
+                {isGatewayUnpaired && !socialIdentity?.initialized && (
+                  <FriendOnboardingCard
+                    onScanFriendCard={() => setScannerOpen(true)}
+                    onOpenAddFriendInput={() => onOpenAddFriend?.()}
+                    onPairMyComputer={() => {
+                      if (platform === "android") {
+                        setAndroidPairingExpanded(true);
+                      }
+                      setScannerOpen(true);
+                    }}
+                    onRestoreAccount={() => setActiveSection("identity")}
+                  />
+                )}
+
+                {/* Android Unpaired Minimal 2-Step Onboarding Card (collapsed while 3-way card is shown unless expanded) */}
+                {isAndroidUnpaired && (socialIdentity?.initialized || androidPairingExpanded) && (
                   <section
                     className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3.5"
                     style={{ border: "1.5px solid var(--accent)" }}
@@ -1109,21 +1184,34 @@ export function SettingsPage({
                       <div className="min-w-0">
                         <h2 className="text-[14px] font-semibold flex items-center gap-1.5">
                           <QrCode className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
-                          <span>手机扫码 1 秒配对</span>
+                          <span>连接我自己的手机（电脑配对码）</span>
                         </h2>
                         <p className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                          已自动精简虚拟网卡并压缩为超低密度二维码，支持手机端「扫一扫」或系统相机直扫
+                          仅用于连接你自己的手机与电脑（含 AI 对话与远控），<strong>切勿分享给别人</strong>；加朋友聊天请改用「我的好友名片」
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={loadingQr}
-                        onClick={() => void handleGeneratePairing(false)}
-                        className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${loadingQr ? "animate-spin" : ""}`} />
-                        <span>{pairingText ? "刷新二维码" : "生成配对二维码"}</span>
-                      </button>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {onOpenFriendCard && (
+                          <button
+                            type="button"
+                            onClick={onOpenFriendCard}
+                            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0"
+                            style={{ color: "var(--ok)" }}
+                          >
+                            <QrCode className="w-3.5 h-3.5" />
+                            <span>出示好友名片</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={loadingQr}
+                          onClick={() => void handleGeneratePairing(false)}
+                          className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${loadingQr ? "animate-spin" : ""}`} />
+                          <span>{pairingText ? "刷新二维码" : "生成配对二维码"}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {pairingText ? (
@@ -2557,6 +2645,23 @@ export function SettingsPage({
                   </div>
                 </section>
               </>
+            )}
+
+            {/* ==================== 1B. SOCIAL IDENTITY, FRIEND CARD & MULTI-DEVICE ==================== */}
+            {activeSection === "identity" && socialClient && (
+              <IdentityCenterSection
+                identity={socialIdentity}
+                quota={socialQuota}
+                socialClient={socialClient}
+                loading={socialLoading}
+                onRefresh={async () => {
+                  await onRefreshSocial?.();
+                }}
+                onOpenFriendCard={() => onOpenFriendCard?.()}
+                onOpenAddFriend={() => onOpenAddFriend?.()}
+                onOpenScanner={() => setScannerOpen(true)}
+                onToast={(msg) => setTip(msg)}
+              />
             )}
 
             {/* ==================== 4. PROFILE & CROSS-DEVICE SYNC ==================== */}

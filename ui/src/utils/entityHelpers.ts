@@ -5,6 +5,52 @@ import { cleanNativeConversationTitle } from "./nativeAgentFormat.ts";
 export const TRANSFER_ENTITY_ID = "owner:transfer";
 export const INBOX_ENTITY_ID = "owner:inbox";
 
+export function isFriendEntityId(entityId?: string | null): boolean {
+  const id = typeof entityId === "string" ? entityId.trim() : "";
+  return id.startsWith("dm:") && id.split(":").length >= 3;
+}
+
+export function isRoomEntityId(entityId?: string | null): boolean {
+  const id = typeof entityId === "string" ? entityId.trim() : "";
+  return id.startsWith("room:") && id.length > 5;
+}
+
+export function isSocialEntityId(entityId?: string | null): boolean {
+  return isFriendEntityId(entityId) || isRoomEntityId(entityId);
+}
+
+export function isFriendEntity(
+  entity?: Pick<DirectoryEntity, "entity_id" | "kind"> | null
+): boolean {
+  if (!entity) return false;
+  return entity.kind === "friend" || isFriendEntityId(entity.entity_id);
+}
+
+export function isRoomEntity(
+  entity?: Pick<DirectoryEntity, "entity_id" | "kind"> | null
+): boolean {
+  if (!entity) return false;
+  return entity.kind === "room" || isRoomEntityId(entity.entity_id);
+}
+
+export function buildCanonicalDmEntityId(uidA: string, uidB: string): string {
+  const a = uidA.trim().toLowerCase();
+  const b = uidB.trim().toLowerCase();
+  return a <= b ? `dm:${a}:${b}` : `dm:${b}:${a}`;
+}
+
+export function parseDmPeerUid(entityId?: string | null, selfUid?: string | null): string | undefined {
+  if (!isFriendEntityId(entityId)) return undefined;
+  const parts = String(entityId).trim().split(":");
+  if (parts.length < 3) return undefined;
+  const u1 = parts[1];
+  const u2 = parts[2];
+  const self = typeof selfUid === "string" ? selfUid.trim().toLowerCase() : "";
+  if (self && u1.toLowerCase() === self) return u2;
+  if (self && u2.toLowerCase() === self) return u1;
+  return u2 || u1;
+}
+
 export interface ParsedEntityCoordinates {
   machine_id?: string;
   host?: string;
@@ -148,10 +194,19 @@ export const NOTIFY_MODE_META: Record<
 
 function buildFallbackEntityTitle(
   entity: Pick<DirectoryEntity, "entity_id" | "conversation_id"> &
-    Partial<Pick<DirectoryEntity, "machine_id" | "host">>
+    Partial<Pick<DirectoryEntity, "machine_id" | "host" | "peer_uid" | "kind">>
 ): string {
   if (entity.entity_id === TRANSFER_ENTITY_ID) return "文件传输助手";
   if (entity.entity_id === INBOX_ENTITY_ID) return "主人通知收件箱";
+  if (entity.kind === "friend" || isFriendEntityId(entity.entity_id)) {
+    const peer = entity.peer_uid?.trim() || parseDmPeerUid(entity.entity_id) || entity.entity_id;
+    const shortUid = peer.replace(/^u_/, "").slice(0, 6).toUpperCase();
+    return shortUid ? `好友 · ${shortUid}` : "好友私聊";
+  }
+  if (entity.kind === "room" || isRoomEntityId(entity.entity_id)) {
+    const shortRoom = entity.entity_id.replace(/^room:/, "").slice(0, 8);
+    return shortRoom ? `群聊 · ${shortRoom}` : "混合群聊";
+  }
   const coords = parseEntityCoordinates(entity);
   const m = formatMachineName(coords.machine_id);
   const h = formatHostName(coords.host);
@@ -270,12 +325,27 @@ export function resolveSafeMessageSenderTitle(
 
 export function isOwnerMessage(
   msg: Pick<CleanMessageView, "origin_kind" | "from_peer"> & {
+    target_entity?: string;
     body?: string;
     meta?: Record<string, unknown>;
+    is_self?: boolean;
+    sender_uid?: string;
   } | null | undefined,
-  ownerPeerId?: string | null
+  ownerPeerId?: string | null,
+  selfUid?: string | null
 ): boolean {
   if (!msg) return false;
+  if (typeof msg.is_self === "boolean") {
+    return msg.is_self;
+  }
+  const cleanSelfUid = typeof selfUid === "string" ? selfUid.trim().toLowerCase() : "";
+  if (cleanSelfUid && typeof msg.sender_uid === "string" && msg.sender_uid.trim()) {
+    return msg.sender_uid.trim().toLowerCase() === cleanSelfUid;
+  }
+  // Security boundary: in external friend/room chats, never fall back to untrusted origin_kind or ownerPeerId
+  if (isFriendEntityId(msg.target_entity) || isRoomEntityId(msg.target_entity)) {
+    return false;
+  }
   // Security boundary: never label forwarded agent messages or external events as direct owner input
   const envMeta = msg.meta?.comm_core_envelope as { sourceKind?: string } | undefined;
   if (envMeta?.sourceKind === "agent_message" || envMeta?.sourceKind === "external_event") {
@@ -291,7 +361,12 @@ export function isOwnerMessage(
     }
   }
   if (msg.origin_kind === "human_owner") return true;
-  if (msg.origin_kind === "agent_peer" || msg.origin_kind === "external_event") {
+  if (
+    msg.origin_kind === "human_peer" ||
+    msg.origin_kind === "agent_peer" ||
+    msg.origin_kind === "agent_in_room" ||
+    msg.origin_kind === "external_event"
+  ) {
     return false;
   }
   const normalizedOwner = ownerPeerId?.trim() || "P_owner";
@@ -375,7 +450,16 @@ export function isEntityInMyContacts(
   personalization: Pick<UiPersonalization, "my_contact_ids" | "removed_contact_ids">,
   chattedEntityIds: Set<string>
 ): boolean {
-  if (entity.kind === "inbox" || entity.kind === "board" || entity.kind === "transfer") return false;
+  if (
+    entity.kind === "inbox" ||
+    entity.kind === "board" ||
+    entity.kind === "transfer" ||
+    entity.kind === "friend" ||
+    entity.kind === "room" ||
+    isSocialEntityId(entity.entity_id)
+  ) {
+    return false;
+  }
   if (entity.entity_id === TRANSFER_ENTITY_ID || entity.entity_id === INBOX_ENTITY_ID) return false;
   if (personalization.removed_contact_ids.includes(entity.entity_id)) return false;
   if (personalization.my_contact_ids.includes(entity.entity_id)) return true;
@@ -403,6 +487,12 @@ export function shouldShowInMainMessages(
   }
   if (personalization.pinned_entities.includes(entity.entity_id) || entity.pinned) return true;
   if ((entity.unread_count ?? 0) > 0) return true;
+  if (entity.kind === "friend" || isFriendEntityId(entity.entity_id)) {
+    return !entity.blocked;
+  }
+  if (entity.kind === "room" || isRoomEntityId(entity.entity_id)) {
+    return true;
+  }
   if (chattedEntityIds.has(entity.entity_id) || Boolean(entity.last_preview?.trim())) {
     return true;
   }

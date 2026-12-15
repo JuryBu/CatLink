@@ -49,6 +49,7 @@ class RelayPushService : Service() {
     @Volatile private var cloud5gTransport: CloudRelay5gTransport? = null
     @Volatile private var lanWsConnected = false
     @Volatile private var cloud5gConnected = false
+    @Volatile private var socialConnected = false
     private var activeEndpointIndex = 0
     private var backoffMs = 1000L
     private var isDestroyedFlag = false
@@ -70,6 +71,7 @@ class RelayPushService : Service() {
     @Volatile private var lastLanLabel: String = ""
     @Volatile private var lastGoodLanUrl: String = ""
     @Volatile private var lastCloud5gLabel: String = ""
+    @Volatile private var lastSocialLabel: String = ""
     @Volatile private var lastOfflineReason: String = "已启动 · 等待连线"
     @Volatile private var lastTransitionKey: String = ""
     @Volatile private var lastTransitionAtMs: Long = 0L
@@ -82,6 +84,7 @@ class RelayPushService : Service() {
         val startupCutoffMs = System.currentTimeMillis()
         cleanupOrphanedTempFilesAsync(startupCutoffMs)
         store = RelayConfigStore(this)
+        io.github.jurybu.catlink.social.SocialManager.ensureInitializedAsync(this)
         ensureChannels()
         probeInitialNetworkState()
         registerNetworkMonitor()
@@ -117,6 +120,11 @@ class RelayPushService : Service() {
                 backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                 closeActiveWs()
                 stopCloud5g()
+                io.github.jurybu.catlink.social.SocialManager.onConfigOrNetworkChangedAsync(
+                    this,
+                    store.loadConnectionConfig(),
+                    "reload_config",
+                )
                 lastOfflineReason = "正在加载新配置..."
                 syncStatusSnapshot(lastOfflineReason)
                 updateServiceStatus(lastOfflineReason)
@@ -139,6 +147,11 @@ class RelayPushService : Service() {
                     cloud5gConnected = false
                     existing5g.forceReconnect(reason)
                 }
+                io.github.jurybu.catlink.social.SocialManager.onConfigOrNetworkChangedAsync(
+                    this,
+                    store.loadConnectionConfig(),
+                    reason,
+                )
                 lastOfflineReason = "正在重新连线..."
                 syncStatusSnapshot(lastOfflineReason)
                 updateServiceStatus(lastOfflineReason)
@@ -186,8 +199,11 @@ class RelayPushService : Service() {
                     if (!CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
                         backoffMs = 1000L
                         cloud5gTransport?.forceReconnect("service_resume")
+                        io.github.jurybu.catlink.social.SocialManager.startIfConfiguredAsync(this, store.loadConnectionConfig())
                         reconnectSoon(150L)
                     }
+                } else if (!socialConnected) {
+                    io.github.jurybu.catlink.social.SocialManager.startIfConfiguredAsync(this, store.loadConnectionConfig())
                 }
             }
         }
@@ -232,6 +248,8 @@ class RelayPushService : Service() {
         }
         closeActiveWs()
         stopCloud5g()
+        io.github.jurybu.catlink.social.SocialManager.stopAsync()
+        socialConnected = false
         clearClientCache()
         try {
             localBridge?.stop()
@@ -243,6 +261,7 @@ class RelayPushService : Service() {
         snapshotConnected = false
         snapshotLanConnected = false
         snapshotCloud5gConnected = false
+        snapshotSocialConnected = false
         snapshotMode = "offline"
         snapshotLabel = "后台服务已停止"
         stopSelf()
@@ -261,6 +280,8 @@ class RelayPushService : Service() {
         }
         closeActiveWs()
         stopCloud5g()
+        io.github.jurybu.catlink.social.SocialManager.stopAsync()
+        socialConnected = false
         clearClientCache()
         localBridge?.stop()
         localBridge = null
@@ -269,6 +290,7 @@ class RelayPushService : Service() {
         snapshotConnected = false
         snapshotLanConnected = false
         snapshotCloud5gConnected = false
+        snapshotSocialConnected = false
         snapshotMode = "offline"
         snapshotLabel = "后台服务已停止"
         CatLinkDiagLogger.log("INFO", "PushSvc", "Service destroyed")
@@ -278,20 +300,30 @@ class RelayPushService : Service() {
     private fun onAppForegroundChanged(foreground: Boolean) {
         val powerSave = !foreground
         cloud5gTransport?.setPowerSaveMode(powerSave)
-        if (foreground && !isDestroyedFlag && !lanWsConnected && !cloud5gConnected) {
+        io.github.jurybu.catlink.social.SocialManager.setPowerSaveModeAsync(powerSave)
+        if (foreground && !isDestroyedFlag && (!lanWsConnected && !cloud5gConnected || !socialConnected)) {
             mainHandler.post {
-                if (isDestroyedFlag || lanWsConnected || cloud5gConnected) return@post
-                resetLanFailureTracking()
+                if (isDestroyedFlag) return@post
                 val snap = netSnapshot
                 if (CatLinkNativeHelpers.isNetworkCompletelyOffline(snap.hasWifi, snap.hasCellular, snap.handle)) {
                     probeInitialNetworkState()
                 }
                 val after = netSnapshot
                 if (!CatLinkNativeHelpers.isNetworkCompletelyOffline(after.hasWifi, after.hasCellular, after.handle)) {
-                    backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
-                    activeEndpointIndex = 0
-                    cloud5gTransport?.forceReconnect("app_foreground")
-                    reconnectSoon(120L)
+                    if (!socialConnected) {
+                        io.github.jurybu.catlink.social.SocialManager.reconnectIfConfiguredAsync(
+                            this,
+                            store.loadConnectionConfig(),
+                            "app_foreground",
+                        )
+                    }
+                    if (!lanWsConnected && !cloud5gConnected) {
+                        resetLanFailureTracking()
+                        backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
+                        activeEndpointIndex = 0
+                        cloud5gTransport?.forceReconnect("app_foreground")
+                        reconnectSoon(120L)
+                    }
                 }
             }
         }
@@ -607,6 +639,8 @@ class RelayPushService : Service() {
                 mainHandler.removeCallbacks(connectRunnable)
                 closeActiveWs()
                 stopCloud5g()
+                io.github.jurybu.catlink.social.SocialManager.pauseForNoNetworkAsync()
+                socialConnected = false
                 clearClientCache()
                 lastOfflineReason = "当前无网络连接，恢复后自动重连"
                 syncStatusSnapshot(lastOfflineReason)
@@ -617,6 +651,11 @@ class RelayPushService : Service() {
             }
             cloud5gConnected = false
             cloud5gTransport?.forceReconnect(reason)
+            io.github.jurybu.catlink.social.SocialManager.reconnectIfConfiguredAsync(
+                this,
+                store.loadConnectionConfig(),
+                reason,
+            )
             closeActiveWs()
             clearClientCache()
             backoffMs = 1000L
@@ -810,8 +849,16 @@ class RelayPushService : Service() {
         }
         val lanOk = lanWsConnected
         val c5gOk = cloud5gConnected
+        val socOk = socialConnected
+        val hasOwnerTransport = if (::store.isInitialized) {
+            val cfg = store.loadConnectionConfig()
+            cfg.endpoints.isNotEmpty() && cfg.authToken.isNotBlank()
+        } else {
+            false
+        }
         snapshotLanConnected = lanOk
         snapshotCloud5gConnected = c5gOk
+        snapshotSocialConnected = socOk
         when {
             lanOk -> {
                 snapshotConnected = true
@@ -823,12 +870,56 @@ class RelayPushService : Service() {
                 snapshotMode = "cloud_5g"
                 snapshotLabel = lastCloud5gLabel.ifBlank { "云阵列 5G 加密直连" }
             }
+            socOk && !hasOwnerTransport -> {
+                snapshotConnected = true
+                snapshotMode = "social"
+                snapshotLabel = lastSocialLabel.ifBlank { "社交加密直连" }
+            }
+            socOk && hasOwnerTransport -> {
+                snapshotConnected = false
+                snapshotMode = "social_only"
+                snapshotLabel = "${lastSocialLabel.ifBlank { "社交加密直连" }} · 电脑重连中"
+            }
             else -> {
                 snapshotConnected = false
                 snapshotMode = "offline"
                 snapshotLabel = lastOfflineReason.ifBlank { "正在重连..." }
             }
         }
+    }
+
+    private fun handleSocialConnectionChanged(connectedNodeIds: List<String>) {
+        if (isDestroyedFlag) return
+        val isOk = connectedNodeIds.isNotEmpty()
+        socialConnected = isOk
+        if (isOk) {
+            lastSocialLabel = if (connectedNodeIds.size > 1) {
+                "社交加密直连（${connectedNodeIds.size}节点）"
+            } else {
+                "社交加密直连"
+            }
+        }
+        val cfg = store.loadConnectionConfig()
+        val hasOwnerTransport = cfg.endpoints.isNotEmpty() && cfg.authToken.isNotBlank()
+        val netOffline = CatLinkNativeHelpers.isNetworkCompletelyOffline(
+            hasWifiTransport,
+            hasCellularTransport,
+            activeNetworkHandle,
+        )
+        val offlineFallback = when {
+            isOk || hasOwnerTransport -> null
+            netOffline -> "当前无网络连接，恢复后自动重连"
+            else -> "社交云节点重连中..."
+        }
+        syncStatusSnapshot(offlineFallback)
+        if (!lanWsConnected && !cloud5gConnected) {
+            if (!hasOwnerTransport) {
+                updateServiceStatus(if (isOk) "已连线 · $lastSocialLabel" else (offlineFallback ?: "社交云节点重连中..."))
+            } else if (isOk) {
+                updateServiceStatus("已连线 · $lastSocialLabel（电脑重连中）")
+            }
+        }
+        dispatchEventToUi(buildNativeStatusEventJson())
     }
 
     private fun closeActiveWs() {
@@ -908,21 +999,17 @@ class RelayPushService : Service() {
     private fun connectWebSocket() {
         if (isDestroyedFlag) return
         val cfg = store.loadConnectionConfig()
-        if (cfg.endpoints.isEmpty() || cfg.authToken.isBlank()) {
-            lastOfflineReason = "待配对 · 请粘贴配对串或填入网关"
-            syncStatusSnapshot(lastOfflineReason)
-            updateServiceStatus(lastOfflineReason)
-            dispatchEventToUi(buildNativeStatusEventJson(reasonOverride = "not_configured"))
-            return
-        }
-
-        if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
+        val hasOwnerTransport = cfg.endpoints.isNotEmpty() && cfg.authToken.isNotBlank()
+        val netOffline = CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)
+        if (netOffline) {
             probeInitialNetworkState()
             if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
                 mainHandler.removeCallbacks(connectRunnable)
                 mainHandler.removeCallbacks(pauseCloud5gRunnable)
                 closeActiveWs()
                 stopCloud5g()
+                io.github.jurybu.catlink.social.SocialManager.pauseForNoNetworkAsync()
+                socialConnected = false
                 lastOfflineReason = "当前无网络连接，恢复后自动重连"
                 syncStatusSnapshot(lastOfflineReason)
                 updateServiceStatus(lastOfflineReason)
@@ -930,6 +1017,47 @@ class RelayPushService : Service() {
                 CatLinkDiagLogger.log("INFO", "PushSvc", "No active network; skipping reconnect until onAvailable")
                 return
             }
+        }
+
+        // Dispatch SocialManager SQLite/Socket startup off the main thread to prevent ANR
+        val hasCachedSocial = io.github.jurybu.catlink.social.SocialManager.hasCachedSocialAccount()
+        io.github.jurybu.catlink.social.SocialManager.startIfConfiguredAsync(this, cfg) { started ->
+            if (isDestroyedFlag) return@startIfConfiguredAsync
+            if (!hasOwnerTransport && started) {
+                mainHandler.post {
+                    if (isDestroyedFlag) return@post
+                    val socialText = if (socialConnected) {
+                        lastSocialLabel.ifBlank { "社交加密直连" }
+                    } else {
+                        "正在连接社交云节点..."
+                    }
+                    syncStatusSnapshot(if (socialConnected) null else socialText)
+                    updateServiceStatus(if (socialConnected) "已连线 · $socialText" else socialText)
+                    dispatchEventToUi(buildNativeStatusEventJson())
+                }
+            }
+        }
+
+        if (!hasOwnerTransport && !hasCachedSocial && !socialConnected) {
+            lastOfflineReason = "待配对 · 请粘贴配对串或填入网关"
+            syncStatusSnapshot(lastOfflineReason)
+            updateServiceStatus(lastOfflineReason)
+            dispatchEventToUi(buildNativeStatusEventJson(reasonOverride = "not_configured"))
+            return
+        }
+
+        if (!hasOwnerTransport) {
+            closeActiveWs()
+            stopCloud5g()
+            val socialText = if (socialConnected) {
+                lastSocialLabel.ifBlank { "社交加密直连" }
+            } else {
+                "正在连接社交云节点..."
+            }
+            syncStatusSnapshot(if (socialConnected) null else socialText)
+            updateServiceStatus(if (socialConnected) "已连线 · $socialText" else socialText)
+            dispatchEventToUi(buildNativeStatusEventJson())
+            return
         }
 
         // Start 5G cloud-array TCP 443 encrypted transport unless LAN WS is already stably online on Wi-Fi
@@ -1208,7 +1336,14 @@ class RelayPushService : Service() {
             val data = root.optJSONObject("data") ?: return
             val originKind = data.optString("origin_kind", "")
             val fromPeer = data.optString("from_peer", "")
-            if (originKind == "human_owner" || fromPeer == cfg.ownerPeerId) return
+            if (originKind == "human_owner" || data.optBoolean("is_self", false)) return
+            if (cfg.ownerPeerId.isNotBlank() && fromPeer == cfg.ownerPeerId) return
+            val selfSocialDevId = io.github.jurybu.catlink.social.SocialManager.currentDeviceId()
+            val senderDeviceId = data.optString("sender_device_id", "").trim()
+            if (selfSocialDevId.isNotEmpty()) {
+                if (senderDeviceId == selfSocialDevId) return
+                if (fromPeer.contains(':') && fromPeer.substringAfterLast(':') == selfSocialDevId) return
+            }
 
             val entityId = CatLinkNativeHelpers.normalizeNotificationEntityId(
                 targetEntity = data.optString("target_entity", ""),
@@ -1236,7 +1371,14 @@ class RelayPushService : Service() {
                 "training" -> "训练机"
                 else -> rawMachine
             }
-            val title = if (machineLabel.isNotBlank()) "$senderTitle · $machineLabel" else senderTitle.ifBlank { "猫猫连线新消息" }
+            val isSocialEntity = entityId.startsWith("dm:") || entityId.startsWith("room:")
+            val title = if (isSocialEntity) {
+                senderTitle.ifBlank { "好友新消息" }
+            } else if (machineLabel.isNotBlank()) {
+                "$senderTitle · $machineLabel"
+            } else {
+                senderTitle.ifBlank { "猫猫连线新消息" }
+            }
             val body = if (showPreview) {
                 data.optString("body", "").trim().ifBlank { "[收到图片/文件]" }
             } else {
@@ -1692,6 +1834,9 @@ class RelayPushService : Service() {
         @Volatile
         private var snapshotCloud5gConnected: Boolean = false
 
+        @Volatile
+        private var snapshotSocialConnected: Boolean = false
+
         private val realtimeListeners = CopyOnWriteArraySet<(String) -> Unit>()
 
         fun registerRealtimeListener(listener: (String) -> Unit) {
@@ -1710,6 +1855,7 @@ class RelayPushService : Service() {
                 .put("local_bridge_port", localBridgePort)
                 .put("lan_connected", snapshotLanConnected)
                 .put("cloud_5g_connected", snapshotCloud5gConnected)
+                .put("social_connected", snapshotSocialConnected)
                 .put("has_wifi", hasWifiTransport)
                 .put("has_cellular", hasCellularTransport)
                 .put("has_pending_crash", CatLinkDiagLogger.hasPendingCrash())
@@ -1745,6 +1891,7 @@ class RelayPushService : Service() {
                 .put("reason", reasonOverride ?: if (connected) "" else label)
                 .put("lan_connected", snapshotLanConnected)
                 .put("cloud_5g_connected", snapshotCloud5gConnected)
+                .put("social_connected", snapshotSocialConnected)
                 .put("has_wifi", hasWifiTransport)
                 .put("has_cellular", hasCellularTransport)
             if (!extraEndpoint.isNullOrBlank()) {
@@ -1758,6 +1905,17 @@ class RelayPushService : Service() {
 
         fun broadcastRealtimeEvent(rawJson: String) {
             emitToListeners(rawJson)
+        }
+
+        fun onSocialRealtimeEvent(rawJson: String, allowNativeNotify: Boolean = true) {
+            emitToListeners(rawJson)
+            if (allowNativeNotify) {
+                activeInstance?.maybeNotifyIncoming(rawJson)
+            }
+        }
+
+        fun onSocialConnectionChanged(connectedNodeIds: List<String>) {
+            activeInstance?.handleSocialConnectionChanged(connectedNodeIds)
         }
 
         private fun emitToListeners(rawJson: String) {

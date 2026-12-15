@@ -118,4 +118,22 @@ describe("offlineFeedback — strict privacy sanitizer, offline ZIP & agent boot
     assert.ok(prompt.includes("严禁逆向/反代官方云端 API"));
     assert.ok(prompt.split("\n").length <= 16);
   });
+
+  it("redacts v0.7.0 social friend/migration URIs, recovery codes, and social secret keys", () => {
+    const dirty = [
+      "card=catlink://f1#AQFWu_dibSJjN54XTJEChckYUkLwj_apmszz",
+      "migrate=catlink://d1#AQBWu_dibSJjN54XTJEChckYUkLw",
+      "backup: 000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFT-71PS",
+      '{"account_master_seed":"deadbeef123456","file_key_b64":"AAAABBBBCCCC","device_enroll_token":"enr_secret999"}',
+    ].join("\n");
+    const clean = sanitizeFeedbackText(dirty);
+    assert.ok(!clean.includes("AQFWu_dibSJj"), "f1 card URI must be redacted");
+    assert.ok(!clean.includes("AQBWu_dibSJj"), "d1 migration URI must be redacted");
+    assert.ok(!clean.includes("000G-40R4-0M30"), "56-char recovery code must be redacted");
+    assert.ok(!clean.includes("deadbeef123456"), "account_master_seed must be redacted");
+    assert.ok(!clean.includes("AAAABBBBCCCC"), "file_key_b64 must be redacted");
+    assert.ok(!clean.includes("enr_secret999"), "device_enroll_token must be redacted");
+    assert.ok(clean.includes("catlink://[REDACTED]"));
+    assert.ok(clean.includes("[REDACTED_RECOVERY_CODE]"));
+  });
 });

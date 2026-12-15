@@ -13,7 +13,9 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
+  User,
   Users,
   X,
 } from "lucide-react";
@@ -34,7 +36,12 @@ import {
   formatMachineName,
   formatRelativeTimeShort,
   getFriendlyDisplayTitle,
+  isFriendEntity,
+  isFriendEntityId,
   isOwnerMessage,
+  isRoomEntity,
+  isSocialEntityId,
+  parseDmPeerUid,
   parseEntityCoordinates,
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
@@ -53,6 +60,7 @@ export interface MentionContextPickerProps {
   isBoard: boolean;
   activeEntityId?: string | null;
   ownerPeerId?: string;
+  selfUid?: string | null;
   boardMembers?: BoardMemberInfo[];
   loadingBoardMembers?: boolean;
   allEntities?: DirectoryEntity[];
@@ -102,6 +110,7 @@ export function MentionContextPicker({
   isBoard,
   activeEntityId = null,
   ownerPeerId,
+  selfUid = null,
   boardMembers = [],
   loadingBoardMembers = false,
   allEntities = [],
@@ -198,15 +207,31 @@ export function MentionContextPicker({
   }, [open, onClose]);
 
   const effectiveQuery = localQuery.trim().toLowerCase();
+  const isCurrentFriendChat = isFriendEntityId(activeEntityId);
+
+  // Hard isolation: boards are strictly AI-only and never include social friends/rooms
+  const nonSocialEntities = useMemo(
+    () =>
+      allEntities.filter(
+        (e) => !isFriendEntity(e) && !isRoomEntity(e) && !isSocialEntityId(e.entity_id)
+      ),
+    [allEntities]
+  );
 
   // Active board members with graceful fallback to directory entities if backend returns none
   const { resolvedBoardMembers, usingFallbackMembers } = useMemo(() => {
-    if (boardMembers.length > 0) {
-      return { resolvedBoardMembers: boardMembers, usingFallbackMembers: false };
+    const sanitizedBoardMembers = boardMembers.filter(
+      (m) =>
+        !isSocialEntityId(m.entity_id) &&
+        !isSocialEntityId(m.member_id) &&
+        !isSocialEntityId(m.member_key)
+    );
+    if (sanitizedBoardMembers.length > 0) {
+      return { resolvedBoardMembers: sanitizedBoardMembers, usingFallbackMembers: false };
     }
     const fallback: BoardMemberInfo[] = [];
     const seen = new Set<string>();
-    const candidates = allEntities
+    const candidates = nonSocialEntities
       .filter(
         (e) =>
           e.kind !== "inbox" &&
@@ -246,11 +271,11 @@ export function MentionContextPicker({
       if (fallback.length >= 12) break;
     }
     return { resolvedBoardMembers: fallback, usingFallbackMembers: true };
-  }, [activeEntityId, allEntities, boardMembers, safePersonalization]);
+  }, [activeEntityId, boardMembers, nonSocialEntities, safePersonalization]);
 
   const boardResolveCtx = useMemo<BoardResolveContext>(
     () => ({
-      entities: allEntities,
+      entities: nonSocialEntities,
       personalization: {
         entity_aliases: safePersonalization.entity_aliases || {},
         resolved_titles: safePersonalization.resolved_titles || {},
@@ -260,14 +285,21 @@ export function MentionContextPicker({
       },
       ownerPeerId,
     }),
-    [allEntities, ownerPeerId, safePersonalization]
+    [nonSocialEntities, ownerPeerId, safePersonalization]
   );
 
   const resolvedBoardEntries = useMemo(() => {
     return resolvedBoardMembers
       .map((member) => {
+        if (
+          isSocialEntityId(member.entity_id) ||
+          isSocialEntityId(member.member_id) ||
+          isSocialEntityId(member.member_key)
+        ) {
+          return null;
+        }
         const actor = resolveBoardMemberDisplay(member, boardResolveCtx);
-        if (actor.isOwner) return null;
+        if (actor.isOwner || isSocialEntityId(actor.entityId)) return null;
         // Prefer canonical member_key / entity_id for exact backend mention resolution (avoids duplicate title mismatch)
         const routeAlias =
           member.member_key?.trim() ||
@@ -275,6 +307,7 @@ export function MentionContextPicker({
           (member.alias && !member.alias.trim().startsWith("[") ? member.alias.trim() : "") ||
           member.member_id?.trim() ||
           actor.displayName;
+        if (isSocialEntityId(routeAlias)) return null;
         return { member, actor, routeAlias };
       })
       .filter((x): x is { member: BoardMemberInfo; actor: ReturnType<typeof resolveBoardMemberDisplay>; routeAlias: string } => Boolean(x));
@@ -288,8 +321,15 @@ export function MentionContextPicker({
   }, [effectiveQuery, showBoardMentionSection]);
 
   const filteredBoardMembers = useMemo(() => {
-    if (!effectiveQuery) return resolvedBoardEntries;
-    return resolvedBoardEntries.filter(({ member, actor }) => {
+    const safeEntries = resolvedBoardEntries.filter(
+      ({ member, actor }) =>
+        !isSocialEntityId(actor.entityId) &&
+        !isSocialEntityId(member.entity_id) &&
+        !isSocialEntityId(member.member_id) &&
+        !isSocialEntityId(member.member_key)
+    );
+    if (!effectiveQuery) return safeEntries;
+    return safeEntries.filter(({ member, actor }) => {
       const hay = [
         actor.displayName,
         member.title,
@@ -308,6 +348,44 @@ export function MentionContextPicker({
       return hay.includes(effectiveQuery);
     });
   }, [effectiveQuery, resolvedBoardEntries]);
+
+  // Human friends available as AI read-only context references (strictly excluded inside friend DMs & when blocked)
+  const availableFriendEntities = useMemo(() => {
+    if (isCurrentFriendChat) return [];
+    return allEntities.filter(
+      (ent) => isFriendEntity(ent) && !ent.blocked && ent.entity_id !== activeEntityId
+    );
+  }, [activeEntityId, allEntities, isCurrentFriendChat]);
+
+  const filteredFriendEntities = useMemo(() => {
+    if (availableFriendEntities.length === 0) return [];
+    const matched = effectiveQuery
+      ? availableFriendEntities.filter((ent) => {
+          const friendly = getFriendlyDisplayTitle(ent, safePersonalization);
+          const customAlias = safePersonalization.entity_aliases?.[ent.entity_id] || "";
+          const hay = [
+            friendly,
+            ent.title,
+            ent.alias,
+            customAlias,
+            ent.note,
+            ent.peer_uid,
+            ent.entity_id,
+            "好友 真人",
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(effectiveQuery);
+        })
+      : availableFriendEntities;
+
+    return [...matched].sort((a, b) => {
+      const onlineDiff = Number(Boolean(b.online)) - Number(Boolean(a.online));
+      if (onlineDiff !== 0) return onlineDiff;
+      return (b.last_message_at_ms || b.last_activity_ms || 0) - (a.last_message_at_ms || a.last_activity_ms || 0);
+    });
+  }, [availableFriendEntities, effectiveQuery, safePersonalization]);
 
   // Filterable transfer items
   const filteredTransferItems = useMemo(() => {
@@ -330,9 +408,9 @@ export function MentionContextPicker({
     });
   }, [effectiveQuery, transferItems]);
 
-  // Filterable conversation entities (strictly excluding inbox & transfer)
+  // Filterable AI conversation entities (strictly excluding inbox, transfer, and social friends/rooms)
   const filteredEntities = useMemo(() => {
-    const base = allEntities.filter(
+    const base = nonSocialEntities.filter(
       (ent) =>
         ent.kind !== "inbox" &&
         ent.kind !== "transfer" &&
@@ -372,7 +450,7 @@ export function MentionContextPicker({
       if (onlineDiff !== 0) return onlineDiff;
       return (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
     });
-  }, [activeEntityId, allEntities, effectiveQuery, safePersonalization]);
+  }, [activeEntityId, effectiveQuery, nonSocialEntities, safePersonalization]);
 
   if (!open) return null;
 
@@ -429,6 +507,24 @@ export function MentionContextPicker({
 
   const handleQuickAddSingleTransferItem = (item: TransferItem) => {
     onAddContextRef(buildTransferRefFromItems([item]));
+    onClose();
+  };
+
+  const handleAddFriendRef = (ent: DirectoryEntity, rounds: number) => {
+    const displayTitle = getFriendlyDisplayTitle(ent, safePersonalization);
+    const peerUid = ent.peer_uid?.trim() || parseDmPeerUid(ent.entity_id, selfUid);
+    const depthTag = rounds === 0 ? "仅名片" : `最近 ${rounds} 轮`;
+    const ref: ContextReference = {
+      id: makeRefId("ref_friend"),
+      kind: "friend",
+      entity_id: ent.entity_id,
+      ...(peerUid ? { peer_uid: peerUid } : {}),
+      title: displayTitle,
+      recent_rounds: rounds,
+      label: `${displayTitle} · ${depthTag}`,
+      ...(ent.last_preview?.trim() ? { preview: ent.last_preview.trim().slice(0, 80) } : {}),
+    };
+    onAddContextRef(ref);
     onClose();
   };
 
@@ -513,8 +609,6 @@ export function MentionContextPicker({
 
   const handleConfirmPickedMessages = (ent: DirectoryEntity) => {
     if (selectedConvMsgIds.length === 0) return;
-    const coords = parseEntityCoordinates(ent);
-    const resolvedConvId = coords.conversation_id || coords.board_id;
     const friendlyTitle = getFriendlyDisplayTitle(ent, safePersonalization);
     const allMsgs = convMessagesByEntity[ent.entity_id] || [];
     const chosenMsgs = allMsgs.filter((m) => selectedConvMsgIds.includes(m.msg_id));
@@ -522,6 +616,27 @@ export function MentionContextPicker({
       .map((m) => (m.body || "[附件]").replace(/\s+/g, " ").trim().slice(0, 36))
       .filter(Boolean)
       .join(" | ");
+
+    if (isFriendEntity(ent)) {
+      const peerUid = ent.peer_uid?.trim() || parseDmPeerUid(ent.entity_id, selfUid);
+      onAddContextRef({
+        id: makeRefId("ref_friend_msg"),
+        kind: "friend",
+        entity_id: ent.entity_id,
+        ...(peerUid ? { peer_uid: peerUid } : {}),
+        title: friendlyTitle,
+        message_ids: [...selectedConvMsgIds],
+        label: `${friendlyTitle} · 指定 ${selectedConvMsgIds.length} 条消息`,
+        preview: snippet || undefined,
+      });
+      setSelectedConvMsgIds([]);
+      setPickingMsgsEntityId(null);
+      onClose();
+      return;
+    }
+
+    const coords = parseEntityCoordinates(ent);
+    const resolvedConvId = coords.conversation_id || coords.board_id;
 
     onAddContextRef({
       id: makeRefId("ref_conv_msg"),
@@ -539,6 +654,146 @@ export function MentionContextPicker({
     setSelectedConvMsgIds([]);
     setPickingMsgsEntityId(null);
     onClose();
+  };
+
+  const renderSpecificMessagesSelector = (
+    ent: DirectoryEntity,
+    friendlyTitle: string,
+    accentTheme: "purple" | "green"
+  ): JSX.Element => {
+    const convMsgs = convMessagesByEntity[ent.entity_id] || [];
+    const isLoadingMsgs = loadingConvMsgsId === ent.entity_id;
+    const isGreen = accentTheme === "green";
+    const accentHex = isGreen ? "#10b981" : "#8b5cf6";
+    const pickedBg = isGreen ? "rgba(16, 185, 129, 0.16)" : "rgba(139, 92, 246, 0.18)";
+    const pickedBorder = isGreen ? "rgba(16, 185, 129, 0.44)" : "rgba(139, 92, 246, 0.42)";
+
+    return (
+      <div
+        className="rounded-xl p-2 space-y-1.5 min-w-0"
+        style={{
+          background: "rgba(var(--surface-rgb), 0.65)",
+          border: "1px solid var(--border-subtle)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 text-[10.5px] opacity-75">
+          <span className="truncate">
+            最近 15 条纯净消息（勾选 1~{MAX_PICKED_MESSAGES} 条）
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span>
+              已选 {selectedConvMsgIds.length}/{MAX_PICKED_MESSAGES}
+            </span>
+            {onFetchConversationMessages && (
+              <button
+                type="button"
+                disabled={isLoadingMsgs}
+                onClick={() => void fetchSpecificMessages(ent, true)}
+                title="刷新最近消息"
+                aria-label="刷新最近消息"
+                className="p-0.5 rounded-full hover:bg-black/10 cursor-pointer disabled:opacity-40"
+              >
+                <RefreshCw className={`w-3 h-3 ${isLoadingMsgs ? "animate-spin" : ""}`} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isLoadingMsgs ? (
+          <div className="py-3 flex items-center justify-center gap-1.5 text-[11px] opacity-70">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>正在读取该对话最近消息...</span>
+          </div>
+        ) : convMsgsError ? (
+          <div className="py-2 text-[11px] text-center space-y-1.5">
+            <div style={{ color: "var(--danger)" }}>{convMsgsError}</div>
+            {onFetchConversationMessages && (
+              <button
+                type="button"
+                onClick={() => void fetchSpecificMessages(ent, true)}
+                className="spring-btn px-2.5 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                style={{
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-strong)",
+                }}
+              >
+                重新拉取
+              </button>
+            )}
+          </div>
+        ) : convMsgs.length === 0 ? (
+          <div className="py-2 text-[11px] opacity-65 text-center">
+            该对话暂无可挑选的纯净消息记录
+          </div>
+        ) : (
+          <>
+            <div className="max-h-[160px] overflow-y-auto space-y-1 pr-0.5">
+              {convMsgs.map((m) => {
+                const picked = selectedConvMsgIds.includes(m.msg_id);
+                const disabled = !picked && selectedConvMsgIds.length >= MAX_PICKED_MESSAGES;
+                const who = isOwnerMessage(m, ownerPeerId, selfUid)
+                  ? isGreen
+                    ? "我"
+                    : "主人"
+                  : isGreen
+                    ? friendlyTitle
+                    : resolveSafeMessageSenderTitle(m, friendlyTitle, ent.conversation_id);
+                const snippet = (m.body || "").replace(/\s+/g, " ").trim() || "[附件消息]";
+                return (
+                  <button
+                    key={m.msg_id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => togglePickedConvMsg(m.msg_id)}
+                    className="w-full px-2 py-1.5 rounded-lg flex items-start gap-2 text-left cursor-pointer disabled:opacity-45 min-w-0"
+                    style={{
+                      background: picked ? pickedBg : "rgba(var(--surface-muted-rgb), 0.45)",
+                      border: `1px solid ${picked ? pickedBorder : "transparent"}`,
+                    }}
+                  >
+                    <span
+                      className="w-3.5 h-3.5 mt-0.5 rounded flex items-center justify-center shrink-0 border"
+                      style={
+                        picked
+                          ? {
+                              background: accentHex,
+                              borderColor: accentHex,
+                              color: "#ffffff",
+                            }
+                          : { borderColor: "var(--border-subtle)" }
+                      }
+                    >
+                      {picked && <Check className="w-2.5 h-2.5" />}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1 text-[10px] opacity-70">
+                        <span className="font-semibold truncate">{who}</span>
+                        <span className="shrink-0">
+                          {formatRelativeTimeShort(m.created_at_ms)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] truncate mt-0.5">{snippet}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex justify-end pt-0.5">
+              <button
+                type="button"
+                disabled={selectedConvMsgIds.length === 0}
+                onClick={() => handleConfirmPickedMessages(ent)}
+                className="spring-btn px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                style={{ background: accentHex, color: "#ffffff" }}
+              >
+                确认引用 ({selectedConvMsgIds.length})
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    );
   };
 
   const handleSubmitManualAlias = (rawAlias: string) => {
@@ -583,8 +838,8 @@ export function MentionContextPicker({
               onChange={(e) => setLocalQuery(e.target.value)}
               placeholder={
                 showBoardMentionSection
-                  ? "筛选成员、传输助手或其它对话..."
-                  : "按标题 / 备注 / 机器 / 宿主 / 工作区筛选..."
+                  ? "筛选 AI 成员、传输助手、好友或其它对话..."
+                  : "按标题 / 好友昵称 / 备注 / 机器 / 宿主筛选..."
               }
               className="flex-1 min-w-0 bg-transparent outline-none text-[12px] placeholder:opacity-55"
               style={{ color: "var(--text-primary)" }}
@@ -983,6 +1238,222 @@ export function MentionContextPicker({
             )}
           </section>
 
+          {/* SECTION 2.5 (Non-friend chats only): Human friend DM read-only context reference section */}
+          {!isCurrentFriendChat && availableFriendEntities.length > 0 && (
+            <section
+              className="rounded-[18px] p-2 space-y-1.5 min-w-0"
+              style={{
+                background:
+                  "linear-gradient(135deg, rgba(16, 185, 129, 0.10), rgba(6, 182, 212, 0.06))",
+                border: "1px solid rgba(16, 185, 129, 0.30)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 px-1 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <User className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                  <span className="text-[11.5px] font-semibold truncate">
+                    真人好友对话（仅 AI 只读参考）
+                  </span>
+                </div>
+                <span
+                  className="text-[10px] px-1.5 py-[1px] rounded-full font-medium shrink-0"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.16)",
+                    color: "var(--ok)",
+                  }}
+                >
+                  {filteredFriendEntities.length} 位好友
+                </span>
+              </div>
+
+              {filteredFriendEntities.length === 0 ? (
+                <div className="py-2.5 text-center text-[11px] opacity-65">
+                  未找到匹配「{localQuery.trim()}」的好友对话
+                </div>
+              ) : (
+                <div className="space-y-1.5 min-w-0">
+                  {filteredFriendEntities.slice(0, 20).map((ent) => {
+                    const friendlyTitle = getFriendlyDisplayTitle(ent, safePersonalization);
+                    const avatarUrl =
+                      sanitizeRasterImageDataUrl(safePersonalization.entity_avatars?.[ent.entity_id]) ||
+                      sanitizeRasterImageDataUrl(ent.avatar_url);
+                    const isExpanded = expandedEntityId === ent.entity_id;
+                    const isPickingMsgs = pickingMsgsEntityId === ent.entity_id;
+                    const statusHint = ent.last_preview?.trim()
+                      ? `${ent.online ? "在线" : "离线"} · ${ent.last_preview.trim()}`
+                      : ent.online
+                        ? "在线 · 端到端加密好友"
+                        : "离线 · 端到端加密好友";
+
+                    return (
+                      <div
+                        key={ent.entity_id}
+                        className="rounded-2xl overflow-hidden transition-colors min-w-0"
+                        style={{
+                          background: isExpanded
+                            ? "rgba(16, 185, 129, 0.13)"
+                            : "rgba(var(--surface-rgb), 0.62)",
+                          border: `1px solid ${
+                            isExpanded ? "rgba(16, 185, 129, 0.44)" : "rgba(16, 185, 129, 0.22)"
+                          }`,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isExpanded) {
+                              setExpandedEntityId(null);
+                              setPickingMsgsEntityId(null);
+                              setSelectedConvMsgIds([]);
+                            } else {
+                              setExpandedEntityId(ent.entity_id);
+                              setPickingMsgsEntityId(null);
+                              setSelectedConvMsgIds([]);
+                              setConvMsgsError(null);
+                            }
+                          }}
+                          className="w-full px-2.5 py-2 flex items-center gap-2 text-left cursor-pointer min-w-0"
+                        >
+                          <span
+                            className="w-7 h-7 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[11px] font-semibold"
+                            style={{
+                              background: avatarUrl ? "transparent" : "rgba(16, 185, 129, 0.20)",
+                              color: "var(--ok)",
+                            }}
+                          >
+                            {avatarUrl ? (
+                              <img
+                                src={avatarUrl}
+                                alt={friendlyTitle}
+                                className="w-7 h-7 object-cover"
+                              />
+                            ) : (
+                              friendlyTitle.slice(0, 1).toUpperCase()
+                            )}
+                          </span>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[12px] font-semibold truncate">
+                                {friendlyTitle}
+                              </span>
+                              <span
+                                className="text-[9.5px] px-1.5 py-[0.5px] rounded-full font-medium shrink-0"
+                                style={{
+                                  background: "rgba(16, 185, 129, 0.16)",
+                                  color: "var(--ok)",
+                                }}
+                              >
+                                真人好友
+                              </span>
+                              {ent.online && (
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                                  style={{ background: "var(--ok)" }}
+                                />
+                              )}
+                            </div>
+                            <div className="text-[10.5px] opacity-70 truncate">{statusHint}</div>
+                          </div>
+
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                          )}
+                        </button>
+
+                        {isExpanded && (
+                          <div
+                            className="anim-pop px-2.5 pb-2.5 pt-1.5 border-t space-y-2 min-w-0"
+                            style={{ borderColor: "rgba(16, 185, 129, 0.24)" }}
+                          >
+                            <div className="text-[10.5px] opacity-80 flex items-center gap-1">
+                              <ShieldCheck className="w-3 h-3 shrink-0" style={{ color: "var(--ok)" }} />
+                              <span>选择只读引用深度（仅给当前 AI 理解，绝不发给好友）：</span>
+                            </div>
+
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleAddFriendRef(ent, 0)}
+                                className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                                style={{
+                                  background: "rgba(var(--surface-rgb), 0.78)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                仅带名片坐标 (0 轮)
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleAddFriendRef(ent, 1)}
+                                className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                                style={{
+                                  background: "rgba(var(--surface-rgb), 0.78)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                最近 1 轮
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleAddFriendRef(ent, 3)}
+                                className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                                style={{
+                                  background: "#10b981",
+                                  color: "#ffffff",
+                                }}
+                              >
+                                <Sparkles className="w-3 h-3 shrink-0" />
+                                <span>最近 3 轮 (推荐)</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleAddFriendRef(ent, 5)}
+                                className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                                style={{
+                                  background: "rgba(var(--surface-rgb), 0.78)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                最近 5 轮
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenSpecificMessages(ent)}
+                                className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                                style={{
+                                  background: isPickingMsgs
+                                    ? "rgba(16, 185, 129, 0.24)"
+                                    : "rgba(16, 185, 129, 0.14)",
+                                  border: "1px solid rgba(16, 185, 129, 0.40)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                挑具体消息
+                              </button>
+                            </div>
+
+                            {isPickingMsgs &&
+                              renderSpecificMessagesSelector(ent, friendlyTitle, "green")}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* SECTION 3: Cross-conversation references with 2nd-level depth picker */}
           <section className="space-y-1.5 min-w-0">
             <div className="flex items-center justify-between gap-2 px-1 min-w-0">
@@ -1012,8 +1483,6 @@ export function MentionContextPicker({
                   );
                   const isExpanded = expandedEntityId === ent.entity_id;
                   const isPickingMsgs = pickingMsgsEntityId === ent.entity_id;
-                  const convMsgs = convMessagesByEntity[ent.entity_id] || [];
-                  const isLoadingMsgs = loadingConvMsgsId === ent.entity_id;
 
                   const parsedCoords = parseEntityCoordinates(ent);
                   const metaBits = [
@@ -1180,144 +1649,8 @@ export function MentionContextPicker({
                           </div>
 
                           {/* Specific message selector (latest 15 clean messages, pick 1~3) */}
-                          {isPickingMsgs && (
-                            <div
-                              className="rounded-xl p-2 space-y-1.5 min-w-0"
-                              style={{
-                                background: "rgba(var(--surface-rgb), 0.65)",
-                                border: "1px solid var(--border-subtle)",
-                              }}
-                            >
-                              <div className="flex items-center justify-between gap-2 text-[10.5px] opacity-75">
-                                <span className="truncate">
-                                  最近 15 条纯净消息（勾选 1~{MAX_PICKED_MESSAGES} 条）
-                                </span>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <span>
-                                    已选 {selectedConvMsgIds.length}/{MAX_PICKED_MESSAGES}
-                                  </span>
-                                  {onFetchConversationMessages && (
-                                    <button
-                                      type="button"
-                                      disabled={isLoadingMsgs}
-                                      onClick={() => void fetchSpecificMessages(ent, true)}
-                                      title="刷新最近消息"
-                                      aria-label="刷新最近消息"
-                                      className="p-0.5 rounded-full hover:bg-black/10 cursor-pointer disabled:opacity-40"
-                                    >
-                                      <RefreshCw
-                                        className={`w-3 h-3 ${isLoadingMsgs ? "animate-spin" : ""}`}
-                                      />
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-
-                              {isLoadingMsgs ? (
-                                <div className="py-3 flex items-center justify-center gap-1.5 text-[11px] opacity-70">
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  <span>正在读取该对话最近消息...</span>
-                                </div>
-                              ) : convMsgsError ? (
-                                <div className="py-2 text-[11px] text-center space-y-1.5">
-                                  <div style={{ color: "var(--danger)" }}>{convMsgsError}</div>
-                                  {onFetchConversationMessages && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void fetchSpecificMessages(ent, true)}
-                                      className="spring-btn px-2.5 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
-                                      style={{
-                                        background: "var(--accent-soft)",
-                                        color: "var(--accent-strong)",
-                                      }}
-                                    >
-                                      重新拉取
-                                    </button>
-                                  )}
-                                </div>
-                              ) : convMsgs.length === 0 ? (
-                                <div className="py-2 text-[11px] opacity-65 text-center">
-                                  该对话暂无可挑选的纯净消息记录
-                                </div>
-                              ) : (
-                                <>
-                                  <div className="max-h-[160px] overflow-y-auto space-y-1 pr-0.5">
-                                    {convMsgs.map((m) => {
-                                      const picked = selectedConvMsgIds.includes(m.msg_id);
-                                      const disabled =
-                                        !picked && selectedConvMsgIds.length >= MAX_PICKED_MESSAGES;
-                                      const who = isOwnerMessage(m, ownerPeerId)
-                                        ? "主人"
-                                        : resolveSafeMessageSenderTitle(
-                                            m,
-                                            friendlyTitle,
-                                            ent.conversation_id
-                                          );
-                                      const snippet =
-                                        (m.body || "").replace(/\s+/g, " ").trim() || "[附件消息]";
-                                      return (
-                                        <button
-                                          key={m.msg_id}
-                                          type="button"
-                                          disabled={disabled}
-                                          onClick={() => togglePickedConvMsg(m.msg_id)}
-                                          className="w-full px-2 py-1.5 rounded-lg flex items-start gap-2 text-left cursor-pointer disabled:opacity-45 min-w-0"
-                                          style={{
-                                            background: picked
-                                              ? "rgba(139, 92, 246, 0.18)"
-                                              : "rgba(var(--surface-muted-rgb), 0.45)",
-                                            border: `1px solid ${
-                                              picked
-                                                ? "rgba(139, 92, 246, 0.42)"
-                                                : "transparent"
-                                            }`,
-                                          }}
-                                        >
-                                          <span
-                                            className="w-3.5 h-3.5 mt-0.5 rounded flex items-center justify-center shrink-0 border"
-                                            style={
-                                              picked
-                                                ? {
-                                                    background: "#8b5cf6",
-                                                    borderColor: "#8b5cf6",
-                                                    color: "#ffffff",
-                                                  }
-                                                : { borderColor: "var(--border-subtle)" }
-                                            }
-                                          >
-                                            {picked && <Check className="w-2.5 h-2.5" />}
-                                          </span>
-                                          <div className="min-w-0 flex-1">
-                                            <div className="flex items-center justify-between gap-1 text-[10px] opacity-70">
-                                              <span className="font-semibold truncate">{who}</span>
-                                              <span className="shrink-0">
-                                                {formatRelativeTimeShort(m.created_at_ms)}
-                                              </span>
-                                            </div>
-                                            <div className="text-[11px] truncate mt-0.5">
-                                              {snippet}
-                                            </div>
-                                          </div>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-
-                                  <div className="flex justify-end pt-0.5">
-                                    <button
-                                      type="button"
-                                      disabled={selectedConvMsgIds.length === 0}
-                                      onClick={() => handleConfirmPickedMessages(ent)}
-                                      className="spring-btn px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40"
-                                      style={{ background: "#8b5cf6", color: "#ffffff" }}
-                                    >
-                                      确认引用 ({selectedConvMsgIds.length})
-                                    </button>
-                                  </div>
-                                </>
-                              )}
-                            </div>
-                          )}
+                          {isPickingMsgs &&
+                            renderSpecificMessagesSelector(ent, friendlyTitle, "purple")}
                         </div>
                       )}
                     </div>
@@ -1327,6 +1660,20 @@ export function MentionContextPicker({
             )}
           </section>
         </div>
+
+        {!isCurrentFriendChat && availableFriendEntities.length > 0 && (
+          <div
+            className="shrink-0 px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-[10.5px] leading-snug"
+            style={{
+              background: "rgba(16, 185, 129, 0.10)",
+              border: "1px solid rgba(16, 185, 129, 0.24)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+            <span>仅提供给当前 AI 对话查阅理解，AI 绝不会给好友发消息</span>
+          </div>
+        )}
       </div>
     </>
   );

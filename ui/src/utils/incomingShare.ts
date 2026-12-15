@@ -4,6 +4,9 @@ import {
   formatHostName,
   formatMachineName,
   getDisplayTitle,
+  isFriendEntity,
+  isFriendEntityId,
+  isRoomEntity,
 } from "./entityHelpers.ts";
 
 export interface IncomingShareFileItem {
@@ -17,8 +20,8 @@ export interface IncomingShareFileItem {
   file_id?: string;
   /** Safe relative gateway path (/api/v1/files/... or /api/v1/bundles/...) without query token */
   source_url?: string;
-  /** Origin storage domain of file_id so transfer-assistant forwards preserve durable 512 MiB storage */
-  source_scope?: "uploads" | "transfer";
+  /** Origin storage domain of file_id so transfer/social domains stay isolated */
+  source_scope?: "uploads" | "transfer" | "social";
 }
 
 export interface IncomingSharePayload {
@@ -43,7 +46,7 @@ export interface ShareTargetCandidate {
   entity_id: string;
   title: string;
   subtitle: string;
-  kind: "transfer" | "board" | "conversation";
+  kind: "transfer" | "friend" | "board" | "conversation";
   machine_id?: string;
   host?: string;
   is_pinned_quick?: boolean;
@@ -53,11 +56,17 @@ export interface ShareTargetCandidate {
 const ALLOWED_SHARED_URL_PREFIXES = [
   "https://appassets.androidplatform.net/shared-inbox/",
   "/shared-inbox/",
+  "https://appassets.androidplatform.net/social-media/",
+  "/social-media/",
+  "http://catlink-social-media.localhost/",
 ];
 
-const GATEWAY_FILE_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
+const GATEWAY_FILE_ID_RE = /^[A-Za-z0-9_.-]{4,96}$/;
 const GATEWAY_FILE_PATH_RE = /^\/api\/v1\/files\/([A-Za-z0-9_-]{6,80})(?:\/.*)?$/;
 const GATEWAY_BUNDLE_PATH_RE = /^\/api\/v1\/bundles\/[^\s"'<>?#]+$/;
+const SOCIAL_MEDIA_PATH_RE = /^\/api\/v1\/social\/media\/[^\s"'<>?#]+$/;
+const SOCIAL_LOCAL_URL_RE =
+  /^(?:https:\/\/appassets\.androidplatform\.net\/social-media\/|http:\/\/catlink-social-media\.localhost\/|\/social-media\/)[A-Za-z0-9_.-]{4,96}$/;
 const SAFE_RASTER_DATA_URL_RE = /^data:image\/(png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 const MAX_FORWARD_FILES = 10;
@@ -135,7 +144,11 @@ export function extractSafeGatewayRelativePath(rawUrl: unknown): string | null {
     return null;
   }
   if (!pathOnly || pathOnly.includes("..") || pathOnly.includes("\\")) return null;
-  if (GATEWAY_FILE_PATH_RE.test(pathOnly) || GATEWAY_BUNDLE_PATH_RE.test(pathOnly)) {
+  if (
+    GATEWAY_FILE_PATH_RE.test(pathOnly) ||
+    GATEWAY_BUNDLE_PATH_RE.test(pathOnly) ||
+    SOCIAL_MEDIA_PATH_RE.test(pathOnly)
+  ) {
     return pathOnly;
   }
   return null;
@@ -155,7 +168,11 @@ export function isValidIncomingShareUrl(rawUrl: unknown): rawUrl is string {
   if (ALLOWED_SHARED_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
     return true;
   }
-  if (trimmed.startsWith("/api/v1/files/") || trimmed.startsWith("/api/v1/bundles/")) {
+  if (
+    trimmed.startsWith("/api/v1/files/") ||
+    trimmed.startsWith("/api/v1/bundles/") ||
+    trimmed.startsWith("/api/v1/social/media/")
+  ) {
     return extractSafeGatewayRelativePath(trimmed) === trimmed;
   }
   return false;
@@ -287,6 +304,11 @@ export function buildInAppForwardPayloadFromFile(params: {
 }): IncomingSharePayload | null {
   const cleanName = params.name.trim() || (params.isImage ? "image.png" : "附件");
   const rawCandidate = (params.rawUrl || params.url || "").trim();
+  const safeSocialUrl = SOCIAL_LOCAL_URL_RE.test(rawCandidate)
+    ? rawCandidate
+    : params.url && SOCIAL_LOCAL_URL_RE.test(params.url.trim())
+      ? params.url.trim()
+      : null;
   const safeRelPath =
     extractSafeGatewayRelativePath(params.rawUrl) ||
     extractSafeGatewayRelativePath(params.url) ||
@@ -300,8 +322,18 @@ export function buildInAppForwardPayloadFromFile(params: {
     extractGatewayFileIdFromUrl(safeRelPath) ||
     extractGatewayFileIdFromUrl(rawCandidate) ||
     null;
+  const isSocialOrigin =
+    Boolean(safeSocialUrl) ||
+    Boolean(safeRelPath && SOCIAL_MEDIA_PATH_RE.test(safeRelPath)) ||
+    isFriendEntityId(params.sourceEntityId);
   const resolvedSourceUrl =
-    safeRelPath || (resolvedFileId ? `/api/v1/files/${resolvedFileId}` : null);
+    safeSocialUrl ||
+    safeRelPath ||
+    (resolvedFileId
+      ? isSocialOrigin
+        ? `/api/v1/social/media/${encodeURIComponent(resolvedFileId)}`
+        : `/api/v1/files/${resolvedFileId}`
+      : null);
   const safeDataUrl = SAFE_RASTER_DATA_URL_RE.test(rawCandidate) ? rawCandidate : null;
   const effectiveUrl = resolvedSourceUrl || safeDataUrl || "";
   if (!effectiveUrl) return null;
@@ -327,8 +359,11 @@ export function buildInAppForwardPayloadFromFile(params: {
     typeof params.bytes === "number" && Number.isFinite(params.bytes) && params.bytes > 0
       ? Math.floor(params.bytes)
       : 0;
-  const sourceScope: "uploads" | "transfer" =
-    params.sourceEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
+  const sourceScope: "uploads" | "transfer" | "social" = isSocialOrigin
+    ? "social"
+    : params.sourceEntityId === TRANSFER_ENTITY_ID
+      ? "transfer"
+      : "uploads";
   const now = Date.now();
   const nonce = Math.random().toString(36).slice(2, 8);
 
@@ -362,8 +397,12 @@ export function buildInAppForwardPayloadFromMessage(params: {
 }): IncomingSharePayload | null {
   const { message, sourceEntityId } = params;
   const effectiveSourceEntityId = sourceEntityId || message.target_entity || undefined;
-  const sourceScope: "uploads" | "transfer" =
-    effectiveSourceEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
+  const isSocialSource = isFriendEntityId(effectiveSourceEntityId);
+  const sourceScope: "uploads" | "transfer" | "social" = isSocialSource
+    ? "social"
+    : effectiveSourceEntityId === TRANSFER_ENTITY_ID
+      ? "transfer"
+      : "uploads";
 
   const files: IncomingShareFileItem[] = [];
   const skippedReasons: string[] = [];
@@ -395,7 +434,15 @@ export function buildInAppForwardPayloadFromMessage(params: {
     const isImage =
       att.kind === "image" ||
       (att.kind !== "voice" && att.kind !== "file" && isPreviewableRasterImage(mimeType, name));
-    const relPath = `/api/v1/files/${fid}`;
+    const attDirectUrl =
+      typeof att.url === "string" && SOCIAL_LOCAL_URL_RE.test(att.url.trim())
+        ? att.url.trim()
+        : typeof att.preview_url === "string" && SOCIAL_LOCAL_URL_RE.test(att.preview_url.trim())
+          ? att.preview_url.trim()
+          : null;
+    const relPath =
+      attDirectUrl ||
+      (isSocialSource ? `/api/v1/social/media/${encodeURIComponent(fid)}` : `/api/v1/files/${fid}`);
     files.push({
       id: `f_${files.length + 1}_${nonce}`,
       name,
@@ -455,7 +502,15 @@ export function buildInAppForwardPayloadFromMessage(params: {
       name,
       typeof rawVoice?.mime_type === "string" ? rawVoice.mime_type : "audio/webm"
     );
-    const relPath = `/api/v1/files/${voiceFileId}`;
+    const voiceDirectUrl =
+      typeof rawVoice?.url === "string" && SOCIAL_LOCAL_URL_RE.test(rawVoice.url.trim())
+        ? rawVoice.url.trim()
+        : null;
+    const relPath =
+      voiceDirectUrl ||
+      (isSocialSource
+        ? `/api/v1/social/media/${encodeURIComponent(voiceFileId)}`
+        : `/api/v1/files/${voiceFileId}`);
     files.push({
       id: `v_${files.length + 1}_${nonce}`,
       name,
@@ -611,8 +666,9 @@ export function buildShareTargetCandidates(params: {
   resolvedTitles: Record<string, string>;
   pinnedEntities: string[];
   query: string;
+  pureSocialMode?: boolean;
 }): ShareTargetCandidate[] {
-  const { entities, customAliases, resolvedTitles, pinnedEntities, query } = params;
+  const { entities, customAliases, resolvedTitles, pinnedEntities, query, pureSocialMode } = params;
   const q = query.trim().toLowerCase();
   const pinnedSet = new Set(pinnedEntities);
 
@@ -638,17 +694,23 @@ export function buildShareTargetCandidates(params: {
       entity_aliases: customAliases,
       resolved_titles: resolvedTitles,
     });
-    const isBoard = e.kind === "board" || e.entity_id.startsWith("board:");
+    const isFriend = isFriendEntity(e);
+    if (isFriend && e.blocked) continue;
+    if (isRoomEntity(e)) continue;
+    const isBoard = !isFriend && (e.kind === "board" || e.entity_id.startsWith("board:"));
     const machineLabel = e.machine_id ? formatMachineName(e.machine_id) : "";
     const hostLabel = e.host ? formatHostName(e.host) : "";
-    const subtitleParts = isBoard
-      ? ["交流板", machineLabel].filter(Boolean)
-      : [machineLabel, hostLabel, e.workspace ? e.workspace.split(/[/\\]/).pop() || "" : ""].filter(Boolean);
+    const subtitleParts = isFriend
+      ? ["真人好友 · 端到端加密", e.online ? "在线" : ""].filter(Boolean)
+      : isBoard
+        ? ["交流板", machineLabel].filter(Boolean)
+        : [machineLabel, hostLabel, e.workspace ? e.workspace.split(/[/\\]/).pop() || "" : ""].filter(Boolean);
 
-    const searchable = `${title} ${e.alias || ""} ${e.title || ""} ${subtitleParts.join(" ")} ${e.entity_id}`.toLowerCase();
+    const searchable = `${title} ${e.alias || ""} ${e.title || ""} ${isFriend ? "好友 friend" : ""} ${subtitleParts.join(" ")} ${e.entity_id}`.toLowerCase();
     if (q && !searchable.includes(q)) continue;
 
     const pinnedBoost = pinnedSet.has(e.entity_id) ? 100 : 0;
+    const friendBoost = isFriend ? 35 : 0;
     const hasRealMsgTs = typeof e.last_message_at_ms === "number" && e.last_message_at_ms > 0;
     const recentBoost = hasRealMsgTs ? 25 : e.last_activity_ms ? 20 : 0;
     const titleMatchBoost = q && title.toLowerCase().includes(q) ? 50 : 0;
@@ -657,13 +719,13 @@ export function buildShareTargetCandidates(params: {
       candidate: {
         entity_id: e.entity_id,
         title,
-        subtitle: subtitleParts.join(" · ") || (isBoard ? "交流板" : "私聊对话"),
-        kind: isBoard ? "board" : "conversation",
-        machine_id: e.machine_id,
-        host: e.host,
+        subtitle: subtitleParts.join(" · ") || (isFriend ? "真人好友" : isBoard ? "交流板" : "私聊对话"),
+        kind: isFriend ? "friend" : isBoard ? "board" : "conversation",
+        machine_id: isFriend ? undefined : e.machine_id,
+        host: isFriend ? undefined : e.host,
         entity: e,
       },
-      score: pinnedBoost + recentBoost + titleMatchBoost,
+      score: pinnedBoost + friendBoost + recentBoost + titleMatchBoost,
       ts: (hasRealMsgTs ? e.last_message_at_ms : e.last_activity_ms) || 0,
     });
   }
@@ -676,8 +738,8 @@ export function buildShareTargetCandidates(params: {
 
   const result: ShareTargetCandidate[] = [];
   const transferMatches =
-    !q ||
-    "文件传输助手 transfer 手机 电脑 传输".toLowerCase().includes(q);
+    !pureSocialMode &&
+    (!q || "文件传输助手 transfer 手机 电脑 传输".toLowerCase().includes(q));
   if (transferMatches) {
     result.push(transferCandidate);
   }

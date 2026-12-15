@@ -326,3 +326,52 @@ test("v0.5.13 buildInAppForwardPayloadFromFile and FromMessage preserve file_id,
     TRANSFER_ENTITY_ID
   );
 });
+
+test("buildShareTargetCandidates includes active social friends, excludes blocked friends, and allows social media URLs", () => {
+  const candidates = buildShareTargetCandidates({
+    entities: [
+      {
+        entity_id: "dm:u_11111111111111111111:u_22222222222222222222",
+        kind: "friend",
+        peer_uid: "u_22222222222222222222",
+        title: "小明",
+        online: true,
+        blocked: false,
+        unread_count: 0,
+      },
+      {
+        entity_id: "dm:u_11111111111111111111:u_33333333333333333333",
+        kind: "friend",
+        peer_uid: "u_33333333333333333333",
+        title: "拉黑的人",
+        online: false,
+        blocked: true,
+        unread_count: 0,
+      },
+      {
+        entity_id: "conv:development:antigravity:a",
+        kind: "conversation",
+        machine_id: "development",
+        host: "antigravity",
+        title: "AI 对话",
+        unread_count: 0,
+      },
+    ],
+    customAliases: {},
+    resolvedTitles: {},
+    pinnedEntities: [],
+    query: "",
+  });
+
+  const friendCand = candidates.find((c) => c.kind === "friend");
+  assert.ok(friendCand, "active friend must be listed in share/forward targets");
+  assert.equal(friendCand.title, "小明");
+  assert.ok(friendCand.subtitle.includes("真人好友"));
+  assert.equal(
+    candidates.some((c) => c.title === "拉黑的人"),
+    false,
+    "blocked friend must be excluded from share/forward targets"
+  );
+  assert.equal(isValidIncomingShareUrl("/api/v1/social/media/bnd_test_01"), true);
+  assert.equal(isValidIncomingShareUrl("https://appassets.androidplatform.net/social-media/bnd_test_01"), true);
+});

@@ -8,6 +8,7 @@ import {
   getAndroidLocalBridgeUrl,
 } from "./platform";
 import { appendDiagLog } from "../utils/diagLog";
+import { resolveAndroidSocialInvokeResult } from "../social/socialClient";
 import {
   TRANSFER_ENTITY_ID,
   hostFilterToApiValue,
@@ -130,6 +131,11 @@ export interface GatewayRealtimeEvent {
     | "voice_permission_result"
     | "transfer_item_deleted"
     | "remote_devices_updated"
+    | "social_friend_updated"
+    | "social_friend_removed"
+    | "social_device_revoked"
+    | "social_presence_updated"
+    | "social_room_updated"
     | string;
   data?: unknown;
 }
@@ -140,6 +146,8 @@ interface RawDirectoryResponse {
   sections?: {
     inbox?: Array<Record<string, unknown>>;
     transfer?: Array<Record<string, unknown>>;
+    friends?: Array<Record<string, unknown>>;
+    rooms?: Array<Record<string, unknown>>;
     boards?: Array<Record<string, unknown>>;
     conversations?: Array<Record<string, unknown>>;
     recent?: Array<Record<string, unknown>>;
@@ -431,6 +439,13 @@ export class CatLinkGatewayClient {
             emitAndroidVoicePermissionFromNative(parsed.data);
             return;
           }
+          if (parsed.type === "social_invoke_result") {
+            const d = (parsed.data || {}) as { req_id?: string; result?: string };
+            if (d.req_id && typeof d.result === "string") {
+              resolveAndroidSocialInvokeResult(d.req_id, d.result);
+            }
+            return;
+          }
           this.emitEvent(parsed);
         } catch {
           // ignore malformed native payload
@@ -520,6 +535,13 @@ export class CatLinkGatewayClient {
           }
           if (parsed.type === "voice_permission_result") {
             emitAndroidVoicePermissionFromNative(parsed.data);
+            return;
+          }
+          if (parsed.type === "social_invoke_result") {
+            const d = (parsed.data || {}) as { req_id?: string; result?: string };
+            if (d.req_id && typeof d.result === "string") {
+              resolveAndroidSocialInvokeResult(d.req_id, d.result);
+            }
             return;
           }
           this.emitEvent(parsed);
@@ -765,12 +787,34 @@ export class CatLinkGatewayClient {
       if (caps.boards === undefined) caps.boards = true;
     }
 
+    const rawAccount =
+      bootstrapData?.account && typeof bootstrapData.account === "object"
+        ? (bootstrapData.account as Record<string, unknown>)
+        : null;
+    const account =
+      rawAccount && typeof rawAccount.uid === "string" && rawAccount.uid.trim()
+        ? {
+            uid: rawAccount.uid.trim(),
+            safety_code:
+              typeof rawAccount.safety_code === "string" ? rawAccount.safety_code : undefined,
+            device_id:
+              typeof rawAccount.device_id === "string" ? rawAccount.device_id : undefined,
+            display_name:
+              typeof rawAccount.display_name === "string" ? rawAccount.display_name : undefined,
+            allow_direct_add:
+              typeof rawAccount.allow_direct_add === "boolean"
+                ? rawAccount.allow_direct_add
+                : undefined,
+          }
+        : undefined;
+
     const result: GatewayBootstrapPayload = {
       protocol_version:
         typeof bootstrapData?.protocol_version === "string" ? bootstrapData.protocol_version : undefined,
       bridge_name: bridgeName,
       bridge_version: bridgeVersion,
       machine_id: typeof bootstrapData?.machine_id === "string" ? bootstrapData.machine_id : undefined,
+      account,
       capabilities: caps,
       feedback_endpoint:
         typeof bootstrapData?.feedback_endpoint === "string" ? bootstrapData.feedback_endpoint : undefined,
@@ -887,6 +931,30 @@ export class CatLinkGatewayClient {
             source_kind: "transfer",
             unread_count: 0,
             note: "手机↔电脑双向极速互传文件、图片与备忘，512 MiB 独立空间",
+          });
+        }
+        for (const item of dir.sections?.friends || []) {
+          const norm = normalizeDirectoryItem(item, "friend");
+          upsert({
+            ...norm,
+            kind: "friend",
+            source_kind: "social_friend",
+            peer_uid: typeof item.peer_uid === "string" ? item.peer_uid : norm.peer_uid,
+            safety_code: typeof item.safety_code === "string" ? item.safety_code : norm.safety_code,
+            avatar_url: typeof item.avatar_url === "string" ? item.avatar_url : norm.avatar_url,
+            blocked: typeof item.blocked === "boolean" ? item.blocked : norm.blocked,
+            room_kind: "dm",
+            key_epoch: typeof item.key_epoch === "number" ? item.key_epoch : norm.key_epoch,
+          });
+        }
+        for (const item of dir.sections?.rooms || []) {
+          const norm = normalizeDirectoryItem(item, "room");
+          upsert({
+            ...norm,
+            kind: "room",
+            source_kind: "social_room",
+            room_kind: "mixed_group",
+            key_epoch: typeof item.key_epoch === "number" ? item.key_epoch : norm.key_epoch,
           });
         }
         for (const item of dir.sections?.boards || []) {

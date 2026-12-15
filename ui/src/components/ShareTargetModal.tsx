@@ -17,6 +17,7 @@ import {
   Send,
   Share2,
   Smartphone,
+  UserRound,
   X,
 } from "lucide-react";
 import type { DirectoryEntity } from "../api/types";
@@ -40,6 +41,8 @@ export interface ShareTargetModalProps {
   pinnedEntities: string[];
   defaultTargetEntityId?: string | null;
   connected: boolean;
+  socialConnected?: boolean;
+  pureSocialMode?: boolean;
   resolvePreviewUrl?: (file: IncomingShareFileItem) => string | null;
   onShareFileExternal?: (
     file: IncomingShareFileItem
@@ -90,6 +93,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   pinnedEntities,
   defaultTargetEntityId,
   connected,
+  socialConnected = false,
+  pureSocialMode = false,
   resolvePreviewUrl,
   onShareFileExternal,
   onClose,
@@ -113,8 +118,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
         resolvedTitles,
         pinnedEntities,
         query: "",
+        pureSocialMode,
       }),
-    [entities, customAliases, resolvedTitles, pinnedEntities]
+    [entities, customAliases, resolvedTitles, pinnedEntities, pureSocialMode]
   );
   const [selectedEntityId, setSelectedEntityId] = useState<string>(() =>
     pickDefaultShareTargetEntityId({
@@ -204,8 +210,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
         resolvedTitles,
         pinnedEntities,
         query: searchQuery,
+        pureSocialMode,
       }),
-    [entities, customAliases, resolvedTitles, pinnedEntities, searchQuery]
+    [entities, customAliases, resolvedTitles, pinnedEntities, searchQuery, pureSocialMode]
   );
 
   useEffect(() => {
@@ -234,16 +241,21 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     const batchId = payload.batch_id;
     const trimmedText = noteText.trim();
 
-    if (mode === "send" && !connected) {
+    const targetIsFriend = selectedCandidate.kind === "friend";
+    const targetConnected = targetIsFriend ? (socialConnected || connected) : connected;
+
+    if (mode === "send" && !targetConnected) {
       setErrorMsg(
-        keptFiles.length > 0
-          ? "当前尚未连接到猫猫连线网关，请稍候连线恢复后重试"
-          : "当前尚未连接到猫猫连线网关，请稍候恢复后重试，或点「填入输入框」暂存文字草稿"
+        targetIsFriend
+          ? "当前尚未连接到好友加密通道，请稍候重连后再试"
+          : keptFiles.length > 0
+            ? "当前尚未连接到猫猫连线网关，请稍候连线恢复后重试"
+            : "当前尚未连接到猫猫连线网关，请稍候恢复后重试，或点「填入输入框」暂存文字草稿"
       );
       return;
     }
-    if (mode === "fill" && keptFiles.length > 0 && !connected) {
-      setErrorMsg("带附件填入输入框需先上传到网关，当前未连线，请稍候连线恢复后重试");
+    if (mode === "fill" && keptFiles.length > 0 && !targetConnected) {
+      setErrorMsg("带附件填入输入框需先准备好发送通道，当前未连线，请稍候连线恢复后重试");
       return;
     }
 
@@ -645,11 +657,13 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                           background:
                             cand.kind === "transfer"
                               ? "rgba(18, 184, 134, 0.16)"
-                              : cand.kind === "board"
-                                ? "rgba(168, 85, 247, 0.16)"
-                                : "var(--accent-soft)",
+                              : cand.kind === "friend"
+                                ? "rgba(16, 185, 129, 0.16)"
+                                : cand.kind === "board"
+                                  ? "rgba(168, 85, 247, 0.16)"
+                                  : "var(--accent-soft)",
                           color:
-                            cand.kind === "transfer"
+                            cand.kind === "transfer" || cand.kind === "friend"
                               ? "var(--ok)"
                               : cand.kind === "board"
                                 ? "#a855f7"
@@ -658,6 +672,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                       >
                         {cand.kind === "transfer" ? (
                           <Smartphone className="w-4 h-4" />
+                        ) : cand.kind === "friend" ? (
+                          <UserRound className="w-4 h-4" />
                         ) : cand.kind === "board" ? (
                           <Hash className="w-4 h-4" />
                         ) : (

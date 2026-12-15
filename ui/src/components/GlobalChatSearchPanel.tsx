@@ -8,8 +8,10 @@ import {
   Hash,
   Inbox,
   Loader2,
+  Lock,
   MessageSquare,
   Search,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
@@ -29,7 +31,11 @@ import {
   formatHostName,
   formatMachineName,
   getFriendlyDisplayTitle,
+  isFriendEntity,
+  isFriendEntityId,
   isGenericOrRawTitle,
+  isRoomEntity,
+  isRoomEntityId,
   parseEntityCoordinates,
 } from "../utils/entityHelpers";
 import {
@@ -69,6 +75,10 @@ export interface GlobalChatSearchPanelProps {
   personalization: UiPersonalization;
   /** Owner peer ID for accurate sender attribution */
   ownerPeerId?: string;
+  /** Optional permanent social self uid (`u_...`) for E2EE friend attribution */
+  selfUid?: string;
+  /** Pure social friend mode (no paired computer gateway) */
+  pureSocialMode?: boolean;
   /** Opens the selected conversation directly (Section 1 click) */
   onSelectEntity: (entityId: string) => void;
   /** Opens the target conversation and scrolls/highlights the clicked message bubble */
@@ -110,6 +120,18 @@ function isBoardEntityId(entityId: string, kind?: DirectoryEntity["kind"]): bool
   return kind === "board" || entityId.startsWith("board:") || entityId.startsWith("L_board");
 }
 
+function resolveSafeAvatarUrl(url?: string | null): string | null {
+  const dataUrl = sanitizeRasterImageDataUrl(url);
+  if (dataUrl) return dataUrl;
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if ((trimmed.startsWith("/") && !trimmed.startsWith("//")) || trimmed.startsWith("blob:")) {
+    return trimmed;
+  }
+  return null;
+}
+
 function resolveEntityReadableTitle(
   entity: DirectoryEntity | undefined,
   entityId: string,
@@ -144,22 +166,29 @@ function entityMatchesTokens(
 ): boolean {
   if (tokens.length === 0) return false;
   const displayTitle = getFriendlyDisplayTitle(entity, personalization);
+  const friend = isFriendEntity(entity);
+  const room = isRoomEntity(entity);
   const transferKeywords = isTransferEntityId(entity.entity_id, entity.kind)
     ? "文件传输助手 手机 电脑 互传 备忘 transfer file"
     : "";
   const boardKeywords = isBoardEntityId(entity.entity_id, entity.kind) ? "交流板 board" : "";
+  const friendKeywords = friend ? "好友 真人 端到端加密 friend dm" : room ? "群聊 混合群聊 room" : "";
   const haystack = [
     displayTitle,
     personalization.entity_aliases?.[entity.entity_id] || "",
     entity.alias || "",
     entity.title || "",
-    entity.workspace || "",
-    entity.group || "",
     entity.note || "",
-    entity.machine_id || "",
-    formatMachineName(entity.machine_id),
-    entity.host || "",
-    formatHostName(entity.host),
+    ...(friend || room
+      ? [entity.peer_uid || "", entity.safety_code || "", friendKeywords]
+      : [
+          entity.workspace || "",
+          entity.group || "",
+          entity.machine_id || "",
+          entity.machine_id ? formatMachineName(entity.machine_id) : "",
+          entity.host || "",
+          formatHostName(entity.host),
+        ]),
     entity.entity_id,
     transferKeywords,
     boardKeywords,
@@ -222,10 +251,15 @@ function SearchEntityAvatar({
   const transfer = isTransferEntityId(entityId, entity?.kind);
   const inbox = isInboxEntityId(entityId, entity?.kind);
   const board = isBoardEntityId(entityId, entity?.kind);
+  const friend = isFriendEntityId(entityId) || entity?.kind === "friend";
+  const room = isRoomEntityId(entityId) || entity?.kind === "room";
   const roundedClass = board || inbox || transfer ? "rounded-[12px]" : "rounded-full";
   const boxSize = size === "sm" ? "w-7 h-7 text-[11.5px]" : "w-9 h-9 text-[13px]";
   const iconSize = size === "sm" ? "w-3.5 h-3.5" : "w-4 h-4";
-  const customAvatar = sanitizeRasterImageDataUrl(personalization.entity_avatars?.[entityId]);
+  const customAvatar = friend
+    ? resolveSafeAvatarUrl(entity?.avatar_url) ||
+      sanitizeRasterImageDataUrl(personalization.entity_avatars?.[entityId])
+    : sanitizeRasterImageDataUrl(personalization.entity_avatars?.[entityId]);
 
   return (
     <div
@@ -235,18 +269,23 @@ function SearchEntityAvatar({
           ? "transparent"
           : transfer
             ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
+            : friend
+              ? "linear-gradient(135deg, #34d399 0%, #059669 100%)"
+              : room
+                ? "linear-gradient(135deg, #38bdf8 0%, #10b981 100%)"
+                : board
+                  ? "rgba(16, 185, 129, 0.18)"
+                  : inbox
+                    ? "rgba(245, 158, 11, 0.20)"
+                    : "var(--accent-soft)",
+        color:
+          transfer || friend || room
+            ? "#ffffff"
             : board
-              ? "rgba(16, 185, 129, 0.18)"
-              : inbox
-                ? "rgba(245, 158, 11, 0.20)"
-                : "var(--accent-soft)",
-        color: transfer
-          ? "#ffffff"
-          : board
-            ? "var(--ok)"
-            : "var(--accent-strong)",
+              ? "var(--ok)"
+              : "var(--accent-strong)",
         boxShadow:
-          !customAvatar && transfer
+          !customAvatar && (transfer || friend)
             ? "0 3px 10px rgba(16, 185, 129, 0.24)"
             : undefined,
       }}
@@ -329,6 +368,8 @@ export function GlobalChatSearchPanel({
   remoteSearchSupported,
   personalization,
   ownerPeerId,
+  selfUid,
+  pureSocialMode = false,
   onSelectEntity,
   onJumpToMessage,
   onFetchScopedEntityHits,
@@ -508,6 +549,7 @@ export function GlobalChatSearchPanel({
       messagesByEntity,
       entityIdFilter: normalizedScopedEntityId ?? undefined,
       ownerPeerId,
+      selfUid,
       ownerDisplayName: personalization.owner_display_name || "主人",
       resolveEntityTitle,
     });
@@ -517,6 +559,7 @@ export function GlobalChatSearchPanel({
     messagesByEntity,
     normalizedScopedEntityId,
     ownerPeerId,
+    selfUid,
     personalization.owner_display_name,
     resolveEntityTitle,
   ]);
@@ -568,6 +611,7 @@ export function GlobalChatSearchPanel({
       remoteGroups: effectiveRemoteGroups,
       localHits,
       ownerPeerId,
+      selfUid,
       ownerDisplayName: personalization.owner_display_name || "主人",
       resolveEntityTitle,
     });
@@ -578,6 +622,7 @@ export function GlobalChatSearchPanel({
     effectiveRemoteGroups,
     localHits,
     ownerPeerId,
+    selfUid,
     personalization.owner_display_name,
     resolveEntityTitle,
   ]);
@@ -612,6 +657,27 @@ export function GlobalChatSearchPanel({
   }, [scopedFetchCache, trimmedQuery, remoteSearchSupported, effectiveRemoteHits.length, effectiveRemoteGroups.length]);
 
   const isAnyRemoteLoading = remoteSearching || scopedFetchLoading;
+  const isScopedFriend = Boolean(
+    normalizedScopedEntityId &&
+      (isFriendEntityId(normalizedScopedEntityId) ||
+        entityMap.get(normalizedScopedEntityId)?.kind === "friend")
+  );
+  const isDrillFriend = Boolean(
+    drillEntityId &&
+      (isFriendEntityId(drillEntityId) || entityMap.get(drillEntityId)?.kind === "friend")
+  );
+  const hasFriendHits =
+    isScopedFriend ||
+    isDrillFriend ||
+    mergedSearch.groups.some(
+      (g) => isFriendEntityId(g.entity_id) || entityMap.get(g.entity_id)?.kind === "friend"
+    ) ||
+    resolvedMatchedEntities.some((e) => isFriendEntity(e));
+  const allGroupsAreFriends =
+    mergedSearch.groups.length > 0 &&
+    mergedSearch.groups.every(
+      (g) => isFriendEntityId(g.entity_id) || entityMap.get(g.entity_id)?.kind === "friend"
+    );
 
   const handleOpenEntityGroup = useCallback(
     (group: AggregatedEntitySearchGroup) => {
@@ -644,7 +710,23 @@ export function GlobalChatSearchPanel({
           }}
         >
           <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
-          <span className="truncate">检索全机中</span>
+          <span className="truncate">
+            {pureSocialMode || isScopedFriend || isDrillFriend ? "检索本机加密记录中" : "检索全机中"}
+          </span>
+        </span>
+      );
+    }
+    if (pureSocialMode || isScopedFriend || isDrillFriend || (hasFriendHits && allGroupsAreFriends)) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 max-w-full"
+          style={{
+            background: "rgba(16, 185, 129, 0.14)",
+            color: "var(--ok)",
+          }}
+        >
+          <Lock className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">已搜本机加密记录</span>
         </span>
       );
     }
@@ -657,8 +739,28 @@ export function GlobalChatSearchPanel({
             color: "var(--ok)",
           }}
         >
-          <Database className="w-2.5 h-2.5 shrink-0" />
-          <span className="truncate">已搜全机历史</span>
+          {hasFriendHits ? (
+            <Lock className="w-2.5 h-2.5 shrink-0" />
+          ) : (
+            <Database className="w-2.5 h-2.5 shrink-0" />
+          )}
+          <span className="truncate">
+            {hasFriendHits ? "已搜本机加密记录" : "已搜全机历史"}
+          </span>
+        </span>
+      );
+    }
+    if (hasFriendHits) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 max-w-full"
+          style={{
+            background: "rgba(16, 185, 129, 0.14)",
+            color: "var(--ok)",
+          }}
+        >
+          <Lock className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">已搜本机加密记录</span>
         </span>
       );
     }
@@ -677,15 +779,65 @@ export function GlobalChatSearchPanel({
   };
 
   const renderEntityMetaBadges = (entity?: DirectoryEntity, entityId?: string) => {
+    const resolvedId = entityId || entity?.entity_id || "";
+    const friend = isFriendEntityId(resolvedId) || entity?.kind === "friend";
+    const room = isRoomEntityId(resolvedId) || entity?.kind === "room";
+
+    if (friend) {
+      return (
+        <div className="flex items-center gap-1 min-w-0 flex-wrap">
+          <span
+            className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0"
+            style={{
+              background: "rgba(16, 185, 129, 0.14)",
+              color: "var(--ok)",
+              border: "1px solid rgba(16, 185, 129, 0.22)",
+            }}
+          >
+            <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+            <span>真人好友 · 端到端加密</span>
+          </span>
+          {entity?.blocked && (
+            <span
+              className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0"
+              style={{
+                background: "rgba(148, 163, 184, 0.20)",
+                color: "var(--text-muted)",
+              }}
+            >
+              已拉黑
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    if (room) {
+      return (
+        <div className="flex items-center gap-1 min-w-0 flex-wrap">
+          <span
+            className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0"
+            style={{
+              background: "rgba(16, 185, 129, 0.14)",
+              color: "var(--ok)",
+            }}
+          >
+            <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+            <span>混合群聊 · 端到端加密</span>
+          </span>
+        </div>
+      );
+    }
+
     const coords = parseEntityCoordinates({
-      entity_id: entityId || entity?.entity_id || "",
+      entity_id: resolvedId,
       machine_id: entity?.machine_id,
       host: entity?.host,
     });
     const mTag = coords.machine_id ? formatMachineName(coords.machine_id) : "";
     const hTag = formatHostName(coords.host);
-    const board = entityId ? isBoardEntityId(entityId, entity?.kind) : false;
-    const transfer = entityId ? isTransferEntityId(entityId, entity?.kind) : false;
+    const board = resolvedId ? isBoardEntityId(resolvedId, entity?.kind) : false;
+    const transfer = resolvedId ? isTransferEntityId(resolvedId, entity?.kind) : false;
 
     if (!mTag && !hTag && !board && !transfer) return null;
 
@@ -1064,9 +1216,13 @@ export function GlobalChatSearchPanel({
         className={`w-full min-w-0 max-w-full flex-1 flex flex-col items-center justify-center px-4 py-10 text-center opacity-75 ${className}`}
       >
         <Sparkles className="w-5 h-5 mb-2 opacity-60" />
-        <div className="text-[12.5px] font-medium">全局搜会话与聊天记录</div>
+        <div className="text-[12.5px] font-medium">
+          {pureSocialMode ? "搜索好友与加密聊天记录" : "全局搜会话与聊天记录"}
+        </div>
         <p className="text-[11px] mt-1 leading-relaxed opacity-80">
-          输入关键词实时匹配会话标题、备注名与全机历史消息。
+          {pureSocialMode
+            ? "输入关键词实时匹配好友昵称、备注名与本机加密聊天记录。"
+            : "输入关键词实时匹配好友、会话标题、备注名与历史消息。"}
         </p>
       </div>
     );
@@ -1081,7 +1237,11 @@ export function GlobalChatSearchPanel({
         <div className="space-y-1 min-w-0">
           <div className="flex items-center justify-between gap-2 px-1.5 pt-1">
             <span className="text-[11px] font-semibold tracking-wide opacity-70 truncate">
-              会话与交流板
+              {pureSocialMode
+                ? "真人好友"
+                : resolvedMatchedEntities.some((e) => isFriendEntity(e))
+                  ? "好友与会话"
+                  : "会话与交流板"}
             </span>
             <span
               className="px-1.5 py-[1px] rounded-full text-[10px] font-semibold tabular-nums shrink-0"
@@ -1133,7 +1293,7 @@ export function GlobalChatSearchPanel({
 
                     <div className="flex items-center gap-1 min-w-0 flex-wrap">
                       {renderEntityMetaBadges(entity, entity.entity_id)}
-                      {entity.workspace && (
+                      {!isFriendEntity(entity) && !isRoomEntity(entity) && entity.workspace && (
                         <span
                           className="px-1.5 py-[1px] rounded-md text-[9.5px] opacity-80 max-w-[96px] truncate"
                           style={{ background: "rgba(var(--surface-rgb), 0.38)" }}
@@ -1204,11 +1364,20 @@ export function GlobalChatSearchPanel({
             {mergedSearch.groups.map((group) => {
               const entity = entityMap.get(group.entity_id);
               const displayTitle = resolveEntityTitle(group.entity_id);
-              const coords = parseEntityCoordinates({
-                entity_id: group.entity_id,
-                machine_id: entity?.machine_id,
-              });
-              const mTag = coords.machine_id ? formatMachineName(coords.machine_id) : "";
+              const isFriendGroup =
+                isFriendEntityId(group.entity_id) || entity?.kind === "friend";
+              const isRoomGroup = isRoomEntityId(group.entity_id) || entity?.kind === "room";
+              const coords =
+                isFriendGroup || isRoomGroup
+                  ? {}
+                  : parseEntityCoordinates({
+                      entity_id: group.entity_id,
+                      machine_id: entity?.machine_id,
+                    });
+              const mTag =
+                !isFriendGroup && !isRoomGroup && coords.machine_id
+                  ? formatMachineName(coords.machine_id)
+                  : "";
               const timeLabel = formatSearchHitTimestamp(group.latest_at_ms, { compact: true });
               const isMultiHit = group.count >= 2;
               const previewText = group.latest_hit.snippet || group.latest_hit.body;
@@ -1233,12 +1402,26 @@ export function GlobalChatSearchPanel({
                   />
 
                   <div className="min-w-0 flex-1 space-y-1">
-                    {/* Top row: entity title + machine tag + latest hit timestamp */}
+                    {/* Top row: entity title + machine/friend tag + latest hit timestamp */}
                     <div className="flex items-center justify-between gap-1.5 min-w-0">
                       <div className="flex items-center gap-1 min-w-0 flex-1">
                         <span className="font-semibold catlink-scaled-title truncate min-w-0">
                           {displayTitle}
                         </span>
+                        {isFriendGroup && (
+                          <span
+                            className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0 max-w-[126px] truncate"
+                            style={{
+                              background: "rgba(16, 185, 129, 0.14)",
+                              color: "var(--ok)",
+                              border: "1px solid rgba(16, 185, 129, 0.22)",
+                            }}
+                            title="真人好友 · 端到端加密"
+                          >
+                            <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                            <span className="truncate">真人好友 · 端到端加密</span>
+                          </span>
+                        )}
                         {mTag && (
                           <span
                             className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0 max-w-[54px] truncate"

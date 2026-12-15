@@ -20,6 +20,7 @@ import io.github.jurybu.catlink.CatLinkDiagLogger
 import io.github.jurybu.catlink.CatLinkNativeHelpers
 import io.github.jurybu.catlink.RelayConfigStore
 import io.github.jurybu.catlink.RelayPushService
+import io.github.jurybu.catlink.social.SocialManager
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -172,7 +173,12 @@ object CatLinkAttachmentManager {
 
     fun isCached(context: Context, rawUrl: String, fileName: String): Boolean {
         val f = resolveCachedFile(context, rawUrl, fileName)
-        return f.isFile && f.length() > 0L
+        if (f.isFile && f.length() > 0L) return true
+        val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(rawUrl)
+        if (socialBundleId != null && SocialManager.hasLocalMediaFile(context, socialBundleId)) {
+            return true
+        }
+        return false
     }
 
     fun queryCacheStatusMapJson(context: Context, itemsJson: String): String {
@@ -218,8 +224,9 @@ object CatLinkAttachmentManager {
         val appCtx = context.applicationContext
         val bridgePort = RelayPushService.localBridgePort
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
-        if (!CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, bridgePort)) {
-            throw IOException("仅允许从已认证的本地加密代理下载附件")
+        val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(cleanUrl)
+        if (socialBundleId == null && !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, bridgePort)) {
+            throw IOException("仅允许从已认证的本地加密代理或本地社交解密媒体库读取附件")
         }
         if (cancelHandle?.isCancelled() == true) {
             throw IOException("下载已取消")
@@ -256,6 +263,87 @@ object CatLinkAttachmentManager {
                 if (!bucketDir.exists()) bucketDir.mkdirs()
                 val tmpFile = File(bucketDir, "$safeName.${System.nanoTime()}.dl.tmp")
                 if (tmpFile.exists()) tmpFile.delete()
+
+                // Direct local decrypted read for /social-media/<bundle_id> (zero OkHttp, zero bridgePort dependency)
+                if (socialBundleId != null) {
+                    onProgress?.invoke(
+                        DownloadProgress(
+                            url = cleanUrl,
+                            fileName = safeName,
+                            phase = "downloading",
+                            percent = 10,
+                            downloadedBytes = 0L,
+                            totalBytes = expectedBytes.coerceAtLeast(0L),
+                            message = "正在准备已解密的社交附件...",
+                        )
+                    )
+                    var ok = false
+                    try {
+                        val localMedia = SocialManager.resolveOrDownloadLocalMediaFile(appCtx, socialBundleId)
+                        if (cancelHandle?.isCancelled() == true || Thread.currentThread().isInterrupted) {
+                            throw IOException("下载已取消")
+                        }
+                        val totalBytes = localMedia.length()
+                        if (totalBytes <= 0L) {
+                            throw IOException("社交附件内容为空")
+                        }
+                        if (totalBytes > MAX_SINGLE_FILE_BYTES) {
+                            throw IOException("文件大小超过安全下载上限 (${AttachmentFileHelpers.formatBytesReadable(MAX_SINGLE_FILE_BYTES)})")
+                        }
+                        var copied = 0L
+                        FileInputStream(localMedia).use { input ->
+                            FileOutputStream(tmpFile, false).use { fos ->
+                                val buf = ByteArray(STREAM_BUFFER_BYTES)
+                                while (true) {
+                                    if (cancelHandle?.isCancelled() == true || Thread.currentThread().isInterrupted) {
+                                        throw IOException("下载已取消")
+                                    }
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n > 0) {
+                                        copied += n.toLong()
+                                        if (copied > MAX_SINGLE_FILE_BYTES) {
+                                            throw IOException("文件大小超过安全下载上限")
+                                        }
+                                        fos.write(buf, 0, n)
+                                    }
+                                }
+                                fos.flush()
+                            }
+                        }
+                        if (copied <= 0L) {
+                            throw IOException("社交附件内容为空")
+                        }
+                        if (!tmpFile.renameTo(targetFile)) {
+                            tmpFile.copyTo(targetFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        val now = System.currentTimeMillis()
+                        targetFile.setLastModified(now)
+                        bucketDir.setLastModified(now)
+                        ok = true
+                        onProgress?.invoke(
+                            DownloadProgress(
+                                url = cleanUrl,
+                                fileName = safeName,
+                                phase = "ready",
+                                percent = 100,
+                                downloadedBytes = copied,
+                                totalBytes = copied,
+                                message = "已准备就绪",
+                            )
+                        )
+                    } finally {
+                        if (!ok) {
+                            try {
+                                if (tmpFile.exists()) tmpFile.delete()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    pruneCacheLruQuietly(appCtx, protectBucketId = bucketId)
+                    return targetFile
+                }
 
                 val store = RelayConfigStore(appCtx)
                 val bearerToken = store.loadConnectionConfig().authToken.trim()
@@ -386,8 +474,10 @@ object CatLinkAttachmentManager {
         expectedBytes: Long,
     ): JSONObject {
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
-        if (!CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort)) {
-            return JSONObject().put("ok", false).put("error", "不支持预览非本地加密网关文件")
+        if (!CatLinkNativeHelpers.isSocialMediaAssetUrl(cleanUrl) &&
+            !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort)
+        ) {
+            return JSONObject().put("ok", false).put("error", "不支持预览非本地加密网关或社交解密媒体文件")
         }
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
         val resolvedMime = AttachmentFileHelpers.resolveMimeType(safeName, mimeHint)

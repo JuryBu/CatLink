@@ -255,6 +255,8 @@ export function CreateBoardModal({
         e.kind !== "transfer" &&
         e.kind !== "board" &&
         e.kind !== "peer" &&
+        e.kind !== "friend" &&
+        e.kind !== "room" &&
         e.entity_id !== INBOX_ENTITY_ID &&
         e.entity_id !== TRANSFER_ENTITY_ID
     );

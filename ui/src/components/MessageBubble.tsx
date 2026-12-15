@@ -23,7 +23,10 @@ import {
   Play,
   Reply,
   Share2,
+  ShieldCheck,
   SmilePlus,
+  User,
+  Users,
   Volume2,
   X,
   Zap,
@@ -50,6 +53,7 @@ import {
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
+  isFriendEntityId,
   isGenericOrRawTitle,
   isOwnerMessage,
   parseEntityCoordinates,
@@ -105,6 +109,8 @@ export interface MessageBubbleProps {
   entityTitle: string;
   entityConversationId?: string;
   ownerPeerId?: string;
+  selfUid?: string | null;
+  isFriendChat?: boolean;
   ownerDisplayName: string;
   compactBubbles: boolean;
   autoDownloadMedia?: boolean;
@@ -246,7 +252,16 @@ function extractContextRefs(meta: Record<string, unknown> | undefined): ContextR
   for (const entry of raw) {
     if (!entry || typeof entry !== "object") continue;
     const rec = entry as Record<string, unknown>;
-    const kind = rec.kind === "transfer" ? "transfer" : rec.kind === "conversation" ? "conversation" : null;
+    const kind: ContextReference["kind"] | null =
+      rec.kind === "transfer"
+        ? "transfer"
+        : rec.kind === "conversation"
+          ? "conversation"
+          : rec.kind === "friend"
+            ? "friend"
+            : rec.kind === "room"
+              ? "room"
+              : null;
     if (!kind) continue;
     const fileIds = Array.isArray(rec.file_ids)
       ? rec.file_ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
@@ -255,6 +270,8 @@ function extractContextRefs(meta: Record<string, unknown> | undefined): ContextR
       ? rec.message_ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
       : undefined;
     const rawEntityId = typeof rec.entity_id === "string" ? rec.entity_id : undefined;
+    const rawPeerUid =
+      typeof rec.peer_uid === "string" && rec.peer_uid.trim() ? rec.peer_uid.trim() : undefined;
     const rawMachineId = typeof rec.machine_id === "string" ? rec.machine_id : undefined;
     const rawHost = typeof rec.host === "string" ? rec.host : undefined;
     const rawConvId = typeof rec.conversation_id === "string" ? rec.conversation_id : undefined;
@@ -271,6 +288,7 @@ function extractContextRefs(meta: Record<string, unknown> | undefined): ContextR
       id: typeof rec.id === "string" ? rec.id : undefined,
       kind,
       entity_id: rawEntityId,
+      ...(rawPeerUid ? { peer_uid: rawPeerUid } : {}),
       file_ids: fileIds && fileIds.length > 0 ? fileIds : undefined,
       message_ids: messageIds && messageIds.length > 0 ? messageIds : undefined,
       recent_rounds: typeof rec.recent_rounds === "number" ? rec.recent_rounds : undefined,
@@ -287,6 +305,15 @@ function extractContextRefs(meta: Record<string, unknown> | undefined): ContextR
 }
 
 function formatContextRefDepth(ref: ContextReference): string {
+  if (ref.kind === "friend" || ref.kind === "room") {
+    if (ref.message_ids && ref.message_ids.length > 0) {
+      return `指定消息 (${ref.message_ids.length} 条)`;
+    }
+    if (typeof ref.recent_rounds === "number" && ref.recent_rounds > 0) {
+      return `最近 ${ref.recent_rounds} 轮`;
+    }
+    return "仅名片";
+  }
   if (ref.message_ids && ref.message_ids.length > 0) {
     return `指定 ${ref.message_ids.length} 条`;
   }
@@ -419,7 +446,7 @@ async function copyImageSourceToClipboard(url: string, rawUrl?: string): Promise
 
 export function MessageBubble({
   message,
-  isOut,
+  isOut: isOutProp,
   hasSubsequentReply = false,
   hasDirectReply = false,
   isBoard = false,
@@ -431,6 +458,8 @@ export function MessageBubble({
   entityTitle,
   entityConversationId,
   ownerPeerId,
+  selfUid,
+  isFriendChat = false,
   ownerDisplayName,
   compactBubbles,
   autoDownloadMedia = true,
@@ -465,6 +494,30 @@ export function MessageBubble({
   onSubmitApproval,
   submittingApprovalId,
 }: MessageBubbleProps): JSX.Element {
+  const isFriendMessage = Boolean(isFriendChat || isFriendEntityId(message.target_entity));
+  const isOut = useMemo(() => {
+    if (
+      isFriendMessage ||
+      typeof message.is_self === "boolean" ||
+      (Boolean(selfUid) && Boolean(message.sender_uid))
+    ) {
+      return isOwnerMessage(message, ownerPeerId, selfUid);
+    }
+    return isOutProp;
+  }, [isFriendMessage, isOutProp, message, ownerPeerId, selfUid]);
+
+  const socialReceipt = useMemo<"sending" | "sent" | "delivered" | "read" | "failed">(() => {
+    if (message.social_receipt) return message.social_receipt;
+    const states = message.states || [];
+    if (states.some((st) => st.result === "failed")) return "failed";
+    const maxStage = states.reduce((acc, st) => Math.max(acc, st.stage || 0), 0);
+    if (maxStage >= 5) return "read";
+    if (maxStage >= 3) return "delivered";
+    if (maxStage >= 2) return "sent";
+    if (maxStage === 1) return "sending";
+    return "sent";
+  }, [message.social_receipt, message.states]);
+
   const isBackfill = useMemo(() => isBackfilledMessage(message), [message]);
   const stageSummary = useMemo(
     () =>
@@ -481,6 +534,9 @@ export function MessageBubble({
       const trimmed = rawSrc.trim();
       if (!trimmed) return null;
       if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      if (isFriendMessage) {
+        return null;
+      }
       const fileMatch = /^\/api\/v1\/files\/([^/?#]+)(?:\?([^#]*))?$/i.exec(trimmed);
       if (fileMatch) {
         try {
@@ -516,8 +572,14 @@ export function MessageBubble({
 
   const sticker = useMemo(() => extractStickerMeta(message.meta), [message.meta]);
   const voiceMeta = useMemo(() => extractVoiceMeta(message.meta), [message.meta]);
-  const mentions = useMemo(() => extractMentions(message.meta), [message.meta]);
-  const contextRefs = useMemo(() => extractContextRefs(message.meta), [message.meta]);
+  const mentions = useMemo(
+    () => (isFriendMessage ? [] : extractMentions(message.meta)),
+    [isFriendMessage, message.meta]
+  );
+  const contextRefs = useMemo(
+    () => (isFriendMessage ? [] : extractContextRefs(message.meta)),
+    [isFriendMessage, message.meta]
+  );
   const quoteExcerpts = useMemo(() => extractQuoteExcerptsFromMeta(message.meta), [message.meta]);
 
   const clearStickerLongPress = useCallback(() => {
@@ -535,9 +597,9 @@ export function MessageBubble({
     message.meta?.logical_entity === TRANSFER_ENTITY_ID ||
     message.meta?.conversation_entity === TRANSFER_ENTITY_ID;
 
-  // Live 1s elapsed timer while message is delivered / processing (auto-stops after 2h to save battery)
+  // Live 1s elapsed timer while message is delivered / processing (auto-stops after 2h to save battery; disabled for transfer & friend chats)
   useEffect(() => {
-    if (!isOut || isTransferMessage || !stageSummary.isLiveTicking) return;
+    if (!isOut || isTransferMessage || isFriendMessage || !stageSummary.isLiveTicking) return;
     if (Date.now() - stageSummary.startedAtMs > 2 * 60 * 60 * 1000) return;
     setLiveNowMs(Date.now());
     const timer = window.setInterval(() => {
@@ -548,14 +610,16 @@ export function MessageBubble({
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [isOut, isTransferMessage, stageSummary.isLiveTicking, stageSummary.startedAtMs]);
+  }, [isFriendMessage, isOut, isTransferMessage, stageSummary.isLiveTicking, stageSummary.startedAtMs]);
 
   const displayElapsedMs = useMemo(() => {
+    if (isFriendMessage) return null;
     if (stageSummary.isLiveTicking && !isTransferMessage) {
       return Math.max(stageSummary.latencyMs ?? 0, Math.max(0, liveNowMs - stageSummary.startedAtMs));
     }
     return stageSummary.latencyMs;
   }, [
+    isFriendMessage,
     isTransferMessage,
     liveNowMs,
     stageSummary.isLiveTicking,
@@ -569,9 +633,10 @@ export function MessageBubble({
   );
 
   const isInterruptedMidTurn = useMemo(() => {
+    if (isFriendMessage) return false;
     if (Boolean(message.meta?.interrupted_mid_turn)) return true;
     return (message.states || []).some((st) => Boolean(st.meta?.interrupted_mid_turn));
-  }, [message.meta, message.states]);
+  }, [isFriendMessage, message.meta, message.states]);
 
   // Build deduplicated & categorized attachments (images, voices, files)
   const { images, voices, files } = useMemo(() => {
@@ -594,14 +659,33 @@ export function MessageBubble({
       }
 
       const matchesVoiceMeta = Boolean(voiceMeta?.file_id && voiceMeta.file_id === att.file_id);
-      const rawUrl = buildFileUrl(att.file_id, "original");
+      const rawAttObj = att as unknown as { url?: string; preview_url?: string };
+      const directSocialUrl =
+        typeof rawAttObj.url === "string" &&
+        (rawAttObj.url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+          rawAttObj.url.startsWith("http://catlink-social-media.localhost/") ||
+          rawAttObj.url.startsWith("/social-media/") ||
+          rawAttObj.url.includes("/api/v1/social/media/"))
+          ? rawAttObj.url
+          : typeof rawAttObj.preview_url === "string" &&
+              (rawAttObj.preview_url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+                rawAttObj.preview_url.startsWith("http://catlink-social-media.localhost/") ||
+                rawAttObj.preview_url.startsWith("/social-media/") ||
+                rawAttObj.preview_url.includes("/api/v1/social/media/"))
+            ? rawAttObj.preview_url
+            : "";
+      const rawUrl = directSocialUrl || buildFileUrl(att.file_id, "original");
       const isLikelyImage =
         att.kind === "image" ||
         (typeof att.mime_type === "string" &&
           att.mime_type.toLowerCase().startsWith("image/") &&
           !att.mime_type.toLowerCase().includes("svg")) ||
         IMAGE_EXT_RE.test(att.name || "");
-      const thumbUrl = isLikelyImage && !matchesVoiceMeta ? buildFileUrl(att.file_id, "thumb") : rawUrl;
+      const thumbUrl = directSocialUrl
+        ? directSocialUrl
+        : isLikelyImage && !matchesVoiceMeta
+          ? buildFileUrl(att.file_id, "thumb")
+          : rawUrl;
       unified.push({
         key: `f_${att.file_id}`,
         fileId: att.file_id,
@@ -640,7 +724,15 @@ export function MessageBubble({
 
     // If meta.voice references a file_id not already in attachments, append a voice bar
     if (voiceMeta?.file_id && !unified.some((u) => u.fileId === voiceMeta.file_id)) {
-      const rawUrl = buildFileUrl(voiceMeta.file_id);
+      const voiceDirect =
+        typeof (voiceMeta as unknown as { url?: string }).url === "string" &&
+        ((voiceMeta as unknown as { url: string }).url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+          (voiceMeta as unknown as { url: string }).url.startsWith("http://catlink-social-media.localhost/") ||
+          (voiceMeta as unknown as { url: string }).url.startsWith("/social-media/") ||
+          (voiceMeta as unknown as { url: string }).url.includes("/api/v1/social/media/"))
+          ? (voiceMeta as unknown as { url: string }).url
+          : "";
+      const rawUrl = voiceDirect || buildFileUrl(voiceMeta.file_id);
       unified.push({
         key: `v_${voiceMeta.file_id}`,
         fileId: voiceMeta.file_id,
@@ -703,30 +795,50 @@ export function MessageBubble({
     return filtered.join("\n").trim();
   }, [message.body, quoteExcerpts, sticker, voices.length]);
 
-  const nativeParsed = useMemo(() => parseNativeAgentMessage(effectiveBody), [effectiveBody]);
+  const nativeParsed = useMemo(
+    () =>
+      isFriendMessage
+        ? {
+            body: effectiveBody,
+            annotations: [],
+            contextChips: [],
+            collapsedBlocks: [],
+            commCoreEnvelope: null,
+          }
+        : parseNativeAgentMessage(effectiveBody),
+    [effectiveBody, isFriendMessage]
+  );
   const [expandedSystemIdx, setExpandedSystemIdx] = useState<Record<number, boolean>>({});
   const interactivePrompt = useMemo(
-    () => parseInteractivePrompt(message.meta?.interactive_prompt, message.msg_id),
-    [message.meta?.interactive_prompt, message.msg_id]
+    () =>
+      isFriendMessage
+        ? null
+        : parseInteractivePrompt(message.meta?.interactive_prompt, message.msg_id),
+    [isFriendMessage, message.meta?.interactive_prompt, message.msg_id]
   );
-  const streamStatus =
-    message.meta?.stream_status === "streaming" || message.meta?.stream_status === "aborted"
+  const streamStatus = isFriendMessage
+    ? null
+    : message.meta?.stream_status === "streaming" || message.meta?.stream_status === "aborted"
       ? (message.meta.stream_status as "streaming" | "aborted")
       : null;
 
   const inlineThinkSplit = useMemo(
     () =>
-      extractInlineThinkBlocks(nativeParsed.body, {
-        isStreaming: streamStatus === "streaming",
-      }),
-    [nativeParsed.body, streamStatus]
+      isFriendMessage
+        ? { body: nativeParsed.body, thinkBlocks: [] }
+        : extractInlineThinkBlocks(nativeParsed.body, {
+            isStreaming: streamStatus === "streaming",
+          }),
+    [isFriendMessage, nativeParsed.body, streamStatus]
   );
   const agentBlocks = useMemo(
     () =>
-      extractAgentBlocksFromMessage(message, {
-        inlineThinkBlocks: inlineThinkSplit.thinkBlocks,
-      }),
-    [inlineThinkSplit.thinkBlocks, message]
+      isFriendMessage
+        ? []
+        : extractAgentBlocksFromMessage(message, {
+            inlineThinkBlocks: inlineThinkSplit.thinkBlocks,
+          }),
+    [inlineThinkSplit.thinkBlocks, isFriendMessage, message]
   );
   const leadingAgentBlocks = useMemo(
     () =>
@@ -844,17 +956,21 @@ export function MessageBubble({
   const senderTitle =
     isBoard && resolvedBoardAuthor
       ? resolvedBoardAuthor.displayName
-      : resolveSafeMessageSenderTitle(message, entityTitle, entityConversationId);
+      : isFriendMessage && entityTitle?.trim()
+        ? entityTitle.trim()
+        : resolveSafeMessageSenderTitle(message, entityTitle, entityConversationId);
   const incomingAvatarUrl =
     isBoard && resolvedBoardAuthor
       ? resolvedBoardAuthor.avatarDataUrl
       : entityAvatarDataUrl;
-  const senderMachineId =
-    (isBoard && resolvedBoardAuthor?.machineId) || message.sender_display?.machine_id || message.from_machine;
-  const senderHost =
-    (isBoard && resolvedBoardAuthor?.host) || message.sender_display?.host;
+  const senderMachineId = isFriendMessage
+    ? ""
+    : (isBoard && resolvedBoardAuthor?.machineId) || message.sender_display?.machine_id || message.from_machine;
+  const senderHost = isFriendMessage
+    ? ""
+    : (isBoard && resolvedBoardAuthor?.host) || message.sender_display?.host;
   const senderHostTag =
-    isBoard && senderHost && senderHost !== "board" && senderHost !== "owner"
+    !isFriendMessage && isBoard && senderHost && senderHost !== "board" && senderHost !== "owner"
       ? formatHostName(senderHost)
       : "";
   const canOpenAuthorProfile = Boolean(
@@ -1071,7 +1187,7 @@ export function MessageBubble({
               }}
             >
               <div className="font-semibold text-[0.92em] truncate" style={{ color: "var(--accent-strong)" }}>
-                {isOwnerMessage(repliedMessage, ownerPeerId)
+                {isOwnerMessage(repliedMessage, ownerPeerId, selfUid)
                   ? ownerDisplayName
                   : resolveSafeMessageSenderTitle(repliedMessage, entityTitle, entityConversationId)}
               </div>
@@ -1087,7 +1203,7 @@ export function MessageBubble({
                   excerpt.is_owner === true
                     ? ownerDisplayName || excerpt.sender_title || "主人"
                     : repliedMessage && repliedMessage.msg_id === excerpt.msg_id
-                      ? isOwnerMessage(repliedMessage, ownerPeerId)
+                      ? isOwnerMessage(repliedMessage, ownerPeerId, selfUid)
                         ? ownerDisplayName
                         : resolveSafeMessageSenderTitle(
                             repliedMessage,
@@ -1270,6 +1386,161 @@ export function MessageBubble({
                       style={{
                         background: "rgba(var(--surface-rgb), 0.50)",
                         border: "1px solid rgba(245, 158, 11, 0.34)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {inner}
+                    </div>
+                  );
+                }
+
+                if (ref.kind === "friend") {
+                  const friendTitle =
+                    ref.title?.trim() ||
+                    ref.label?.trim().replace(/\s*·\s*(?:仅名片|最近\s*\d+\s*轮|指定.*)$/, "") ||
+                    "好友";
+                  const depthLabel = formatContextRefDepth(ref);
+                  const canJump = Boolean(onJumpToEntity && ref.entity_id);
+                  const inner = (
+                    <>
+                      <span
+                        className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                        style={{
+                          background: "rgba(16, 185, 129, 0.16)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        <User className="w-3.5 h-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1 text-left">
+                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                          <span className="text-[11.5px] font-semibold truncate">
+                            引用好友对话：{friendTitle}
+                          </span>
+                          <span
+                            className="text-[10px] px-1.5 py-[0.5px] rounded-full shrink-0 font-medium"
+                            style={{
+                              background: "rgba(16, 185, 129, 0.16)",
+                              color: "var(--ok)",
+                            }}
+                          >
+                            {depthLabel}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 flex-wrap min-w-0">
+                          <span
+                            className="inline-flex items-center gap-0.5 text-[9.5px] px-1.5 py-[0.5px] rounded-full font-semibold shrink-0"
+                            style={{
+                              background: "rgba(16, 185, 129, 0.12)",
+                              border: "1px solid rgba(16, 185, 129, 0.28)",
+                              color: "var(--ok)",
+                            }}
+                          >
+                            <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                            <span>仅 AI 只读参考</span>
+                          </span>
+                          {ref.preview && (
+                            <span className="text-[10px] opacity-70 truncate min-w-0 flex-1">
+                              {ref.preview}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {canJump && (
+                        <ArrowUpRight className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                      )}
+                    </>
+                  );
+
+                  return canJump ? (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => onJumpToEntity?.(ref.entity_id!, ref)}
+                      title={`点击跳转到与「${friendTitle}」的好友聊天`}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer max-w-full min-w-0"
+                      style={{
+                        background: "rgba(16, 185, 129, 0.08)",
+                        border: "1px solid rgba(16, 185, 129, 0.36)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {inner}
+                    </button>
+                  ) : (
+                    <div
+                      key={key}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl max-w-full min-w-0"
+                      style={{
+                        background: "rgba(16, 185, 129, 0.08)",
+                        border: "1px solid rgba(16, 185, 129, 0.36)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {inner}
+                    </div>
+                  );
+                }
+
+                if (ref.kind === "room") {
+                  const roomTitle = ref.title?.trim() || ref.label?.trim() || "混合群聊";
+                  const depthLabel = formatContextRefDepth(ref);
+                  const canJump = Boolean(onJumpToEntity && ref.entity_id);
+                  const inner = (
+                    <>
+                      <span
+                        className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                        style={{
+                          background: "rgba(16, 185, 129, 0.16)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1 text-left">
+                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                          <span className="text-[11.5px] font-semibold truncate">{roomTitle}</span>
+                          <span
+                            className="text-[10px] px-1.5 py-[0.5px] rounded-full shrink-0 font-medium"
+                            style={{
+                              background: "rgba(16, 185, 129, 0.16)",
+                              color: "var(--ok)",
+                            }}
+                          >
+                            {depthLabel}
+                          </span>
+                        </div>
+                        {ref.preview && (
+                          <div className="text-[10px] opacity-70 truncate mt-0.5">{ref.preview}</div>
+                        )}
+                      </div>
+                      {canJump && (
+                        <ArrowUpRight className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                      )}
+                    </>
+                  );
+                  return canJump ? (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => onJumpToEntity?.(ref.entity_id!, ref)}
+                      title={`点击跳转到群聊「${roomTitle}」`}
+                      className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer max-w-full min-w-0"
+                      style={{
+                        background: "rgba(16, 185, 129, 0.08)",
+                        border: "1px solid rgba(16, 185, 129, 0.34)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {inner}
+                    </button>
+                  ) : (
+                    <div
+                      key={key}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl max-w-full min-w-0"
+                      style={{
+                        background: "rgba(16, 185, 129, 0.08)",
+                        border: "1px solid rgba(16, 185, 129, 0.34)",
                         color: "var(--text-primary)",
                       }}
                     >
@@ -1478,8 +1749,8 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Native hybrid envelope origin badge (never mislabels agent_message/external_event as direct owner input) */}
-          {(() => {
+          {/* Native hybrid envelope origin badge (never mislabels agent_message/external_event as direct owner input; disabled in friend chats) */}
+          {!isFriendMessage && (() => {
             const metaEnv = message.meta?.comm_core_envelope as
               | { sourceKind?: string; sourceLabel?: string; machineId?: string }
               | undefined;
@@ -1798,7 +2069,7 @@ export function MessageBubble({
             </div>
           )}
 
-          {/* Footer meta: mid-turn interrupt badge + reply action + timestamp + 5-stage tick */}
+          {/* Footer meta: mid-turn interrupt badge + reply action + timestamp + delivery tick */}
           <div
             className={`mt-1.5 flex items-center gap-1.5 sm:gap-2 catlink-scaled-preview flex-wrap ${
               isPureSticker
@@ -1872,6 +2143,8 @@ export function MessageBubble({
                     </>
                   )}
                 </span>
+              ) : isFriendMessage ? (
+                <SocialReceiptIndicator receipt={socialReceipt} />
               ) : (
                 <button
                   type="button"
@@ -1908,8 +2181,8 @@ export function MessageBubble({
           </div>
         </div>
 
-        {/* Expandable 5-stage progress pill with per-stage hover notes */}
-        {isOut && !isTransferMessage && expandedTrack && (
+        {/* Expandable 5-stage progress pill with per-stage hover notes (strictly disabled in transfer & friend chats) */}
+        {isOut && !isTransferMessage && !isFriendMessage && expandedTrack && (
           <div className="anim-pop mt-1 glass-panel px-3 py-1.5 rounded-2xl flex flex-col gap-1 catlink-scaled-preview max-w-full">
             <div className="flex items-center gap-1 flex-wrap justify-end">
               {([1, 2, 3, 4, 5] as const).map((step, i) => {
@@ -3536,6 +3809,68 @@ function FileAttachmentCard({
       )}
     </div>
   );
+}
+
+function SocialReceiptIndicator({
+  receipt,
+}: {
+  receipt: "sending" | "sent" | "delivered" | "read" | "failed";
+}): JSX.Element {
+  switch (receipt) {
+    case "sending":
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 text-[0.9em] opacity-70"
+          title="发送中"
+          aria-label="发送中"
+        >
+          <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+        </span>
+      );
+    case "sent":
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 text-[0.9em] opacity-70"
+          title="已发至云"
+          aria-label="已发至云"
+        >
+          <Check className="w-3.5 h-3.5 shrink-0" />
+        </span>
+      );
+    case "delivered":
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 text-[0.9em] opacity-75"
+          title="对方已收"
+          aria-label="对方已收"
+        >
+          <CheckCheck className="w-3.5 h-3.5 shrink-0" />
+        </span>
+      );
+    case "read":
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 text-[0.9em]"
+          style={{ color: "#0ea5e9" }}
+          title="对方已读"
+          aria-label="对方已读"
+        >
+          <CheckCheck className="w-3.5 h-3.5 shrink-0" />
+        </span>
+      );
+    case "failed":
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 font-medium text-[0.9em]"
+          style={{ color: "var(--danger)" }}
+          title="发送失败"
+          aria-label="发送失败"
+        >
+          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+          <span>发送失败</span>
+        </span>
+      );
+  }
 }
 
 function StageTickIcon({ summary }: { summary: StageSummary }): JSX.Element {

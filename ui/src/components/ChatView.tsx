@@ -2,6 +2,7 @@ import {
   ArrowDown,
   ArrowLeft,
   AtSign,
+  Ban,
   Bell,
   BellMinus,
   BellOff,
@@ -16,17 +17,20 @@ import {
   Inbox,
   Layers,
   Loader2,
+  Lock,
   Mic,
   Paperclip,
   Pencil,
   Plus,
   Quote,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
   Smile,
   Sparkles,
   Square,
   Trash2,
+  User,
   X,
   Zap,
 } from "lucide-react";
@@ -75,7 +79,9 @@ import {
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
+  isFriendEntity,
   isOwnerMessage,
+  isRoomEntity,
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
 import { normalizeWorkspaceLabel } from "../utils/conversationFolders";
@@ -142,6 +148,8 @@ export interface ChatViewProps {
   displayTitle: string;
   messages: CleanMessageView[];
   ownerPeerId: string;
+  selfUid?: string | null;
+  onOpenFriendSafetyInfo?: () => void;
   ownerDisplayName: string;
   compactBubbles: boolean;
   autoDownloadMedia?: boolean;
@@ -234,7 +242,7 @@ export interface ChatViewProps {
   onUploadFile: (
     file: File | Blob,
     explicitName?: string,
-    options?: { scope?: "uploads" | "transfer" }
+    options?: { scope?: "uploads" | "transfer"; targetEntityId?: string }
   ) => Promise<{ file_id: string; name: string; bytes: number; mime_type?: string; sha256?: string }>;
   onSendMessage: (payload: {
     target_entity_id: string;
@@ -268,6 +276,9 @@ export interface ChatViewProps {
     block: AgentApprovalBlock;
   }) => Promise<void> | void;
   submittingApprovalId?: string | null;
+  pureSocialMode?: boolean;
+  onOpenAddFriend?: () => void;
+  onOpenFriendCard?: () => void;
 }
 
 export interface PendingUpload {
@@ -413,7 +424,15 @@ function collectMessageFileItems(
           att.kind !== "file" &&
           ((mime.startsWith("image/") && !mime.includes("svg")) || CHAT_IMAGE_EXT_RE.test(name)));
       if (isImage) continue;
-      const rawUrl = buildFileUrl(att.file_id, "original");
+      const attDirectUrl =
+        typeof (att as unknown as { url?: string }).url === "string" &&
+        ((att as unknown as { url: string }).url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+          (att as unknown as { url: string }).url.startsWith("http://catlink-social-media.localhost/") ||
+          (att as unknown as { url: string }).url.startsWith("/social-media/") ||
+          (att as unknown as { url: string }).url.includes("/api/v1/social/media/"))
+          ? (att as unknown as { url: string }).url
+          : "";
+      const rawUrl = attDirectUrl || buildFileUrl(att.file_id, "original");
       if (!rawUrl) continue;
       seenKeys.add(key);
       out.push({
@@ -425,7 +444,15 @@ function collectMessageFileItems(
     }
 
     if (voiceFileId && !seenKeys.has(`f_${voiceFileId}`) && !seenKeys.has(`v_${voiceFileId}`)) {
-      const rawUrl = buildFileUrl(voiceFileId, "original");
+      const voiceDirect =
+        typeof (rawMeta?.voice as unknown as { url?: string } | undefined)?.url === "string" &&
+        ((rawMeta?.voice as unknown as { url: string }).url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+          (rawMeta?.voice as unknown as { url: string }).url.startsWith("http://catlink-social-media.localhost/") ||
+          (rawMeta?.voice as unknown as { url: string }).url.startsWith("/social-media/") ||
+          (rawMeta?.voice as unknown as { url: string }).url.includes("/api/v1/social/media/"))
+          ? (rawMeta?.voice as unknown as { url: string }).url
+          : "";
+      const rawUrl = voiceDirect || buildFileUrl(voiceFileId, "original");
       if (rawUrl) {
         const vKey = `v_${voiceFileId}`;
         seenKeys.add(vKey);
@@ -577,6 +604,16 @@ function formatContextChipCaption(ref: ContextReference): string {
   if (ref.kind === "transfer") {
     return ref.label || ref.title || "已选文件";
   }
+  if (ref.kind === "friend" || ref.kind === "room") {
+    const title = ref.title || ref.label || (ref.kind === "friend" ? "好友对话" : "混合群聊");
+    const depth =
+      ref.message_ids && ref.message_ids.length > 0
+        ? `${ref.message_ids.length}条消息`
+        : typeof ref.recent_rounds === "number" && ref.recent_rounds > 0
+          ? `近${ref.recent_rounds}轮`
+          : "仅名片";
+    return [title, depth].filter(Boolean).join(" · ");
+  }
   const title = ref.title || ref.label || ref.conversation_id || "对话引用";
   const envParts = [
     ref.machine_id ? formatMachineName(ref.machine_id) : "",
@@ -596,6 +633,8 @@ export function ChatView({
   displayTitle,
   messages,
   ownerPeerId,
+  selfUid = null,
+  onOpenFriendSafetyInfo,
   ownerDisplayName,
   compactBubbles,
   autoDownloadMedia = true,
@@ -678,12 +717,20 @@ export function ChatView({
   submittingPromptId = null,
   onSubmitApproval,
   submittingApprovalId = null,
+  pureSocialMode = false,
+  onOpenAddFriend,
+  onOpenFriendCard,
 }: ChatViewProps): JSX.Element {
   const activeEntityId = entity?.entity_id ?? null;
   const isTransferEntity = Boolean(
     entity && (entity.entity_id === TRANSFER_ENTITY_ID || entity.kind === "transfer")
   );
   const isBoardEntity = Boolean(entity && entity.kind === "board");
+  const isFriendChat = isFriendEntity(entity);
+  const isRoomChat = isRoomEntity(entity);
+  const isFriendBlocked = Boolean(isFriendChat && entity?.blocked);
+  const effectiveEntityAvatarUrl =
+    entityAvatarDataUrl || (isFriendChat ? sanitizeRasterImageDataUrl(entity?.avatar_url) : null);
 
   // Per-conversation isolated draft, uploads, reply target, @mentions & context refs (lifted to App when controlled)
   const [localDraftByEntity, setLocalDraftByEntity] = useState<Record<string, string>>({});
@@ -1047,10 +1094,10 @@ export function ChatView({
     []
   );
 
-  // Hydrate bottom done banner from either live presence or the trailing persisted done message
+  // Hydrate bottom done banner from either live presence or the trailing persisted done message (disabled in transfer & friend chats)
   const trailingDoneBanner = useMemo(
-    () => (isTransferEntity ? null : deriveTrailingDoneBanner(messages, ownerPeerId)),
-    [isTransferEntity, messages, ownerPeerId]
+    () => (isTransferEntity || isFriendChat ? null : deriveTrailingDoneBanner(messages, ownerPeerId)),
+    [isFriendChat, isTransferEntity, messages, ownerPeerId]
   );
 
   const syncTextareaHeight = useCallback(() => {
@@ -1250,13 +1297,13 @@ export function ChatView({
     const directIds = new Set<string>();
     const isAggregatedInbox =
       activeEntityId === "owner:inbox" || entity?.kind === "inbox";
-    if (isBoardEntity || isTransferEntity || isAggregatedInbox) {
+    if (isBoardEntity || isTransferEntity || isFriendChat || isAggregatedInbox) {
       return { hasSubsequentReplyByMsgId: subsequentIds, hasDirectReplyByMsgId: directIds };
     }
     let seenNonOwnerReply = false;
     for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
       const m = messages[idx];
-      if (isOwnerMessage(m, ownerPeerId)) {
+      if (isOwnerMessage(m, ownerPeerId, selfUid)) {
         if (seenNonOwnerReply) {
           subsequentIds.add(m.msg_id);
         }
@@ -1274,7 +1321,7 @@ export function ChatView({
       }
     }
     return { hasSubsequentReplyByMsgId: subsequentIds, hasDirectReplyByMsgId: directIds };
-  }, [activeEntityId, entity?.kind, isBoardEntity, isTransferEntity, messages, ownerPeerId]);
+  }, [activeEntityId, entity?.kind, isBoardEntity, isFriendChat, isTransferEntity, messages, ownerPeerId, selfUid]);
 
   // Measure floating bottom composer height dynamically so attachment strips / banners never cover messages
   useEffect(() => {
@@ -1371,8 +1418,7 @@ export function ChatView({
 
     if (appendedNewMsg) {
       const lastMsg = messages[messages.length - 1];
-      const isSelfSent =
-        lastMsg?.origin_kind === "human_owner" || lastMsg?.from_peer === ownerPeerId;
+      const isSelfSent = isOwnerMessage(lastMsg, ownerPeerId, selfUid);
       if (isNearBottomRef.current || isSelfSent) {
         scrollToBottom("smooth");
       }
@@ -1384,7 +1430,7 @@ export function ChatView({
       msgCount: curCount,
       visibleKey: mobileVisibleKey,
     };
-  }, [entity?.entity_id, jumpTarget, messages, mobileVisibleKey, ownerPeerId, scrollToBottom]);
+  }, [entity?.entity_id, jumpTarget, messages, mobileVisibleKey, ownerPeerId, scrollToBottom, selfUid]);
 
   // Keep latest message visible when Android IME keyboard opens (immune to transient layout height shrink race)
   useEffect(() => {
@@ -1400,7 +1446,7 @@ export function ChatView({
 
   // Smoothly scroll to bottom when live "thinking / typing / queued" bubble appears while already near bottom
   useEffect(() => {
-    if (isTransferEntity) return;
+    if (isTransferEntity || isFriendChat) return;
     const phase = presence?.phase;
     if (phase !== "thinking" && phase !== "typing" && phase !== "queued") return;
     const container = scrollContainerRef.current;
@@ -1409,7 +1455,7 @@ export function ChatView({
     if (distanceToBottom <= 180) {
       listEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [isTransferEntity, presence?.phase, presence?.text, entity?.entity_id]);
+  }, [isFriendChat, isTransferEntity, presence?.phase, presence?.text, entity?.entity_id]);
 
   // Reset transient overlays when switching conversations (per-entity drafts/uploads/reply/refs/mentions/errors remain intact)
   useEffect(() => {
@@ -1525,10 +1571,10 @@ export function ChatView({
 
   // Re-expand local fallback done banner whenever a fresh done_no_reply event arrives
   useEffect(() => {
-    if (!isTransferEntity && presence?.phase === "done_no_reply") {
+    if (!isTransferEntity && !isFriendChat && presence?.phase === "done_no_reply") {
       setLocalDoneBannerCollapsed(false);
     }
-  }, [isTransferEntity, presence?.phase, presence?.updated_at_ms, presence?.text]);
+  }, [isFriendChat, isTransferEntity, presence?.phase, presence?.updated_at_ms, presence?.text]);
 
   const refreshTransferItems = useCallback(async () => {
     if (!onFetchTransferItems) return;
@@ -1639,7 +1685,7 @@ export function ChatView({
   }, [activeEntityId]);
 
   const filteredSlashCommands = useMemo(() => {
-    if (!slashTrigger || isTransferEntity) return [];
+    if (!slashTrigger || isTransferEntity || isFriendChat) return [];
     const hostTag = normalizeHostTagForSlash(entity?.host);
     return mergeAndFilterSlashCommands({
       remoteCommands: slashCommands,
@@ -1647,11 +1693,12 @@ export function ChatView({
       customCommands: customSlashCommands,
       query: slashTrigger.query,
     });
-  }, [customSlashCommands, entity?.host, isTransferEntity, slashCommands, slashTrigger]);
+  }, [customSlashCommands, entity?.host, isFriendChat, isTransferEntity, slashCommands, slashTrigger]);
 
   const slashPickerOpen = Boolean(
     slashTrigger &&
       !isTransferEntity &&
+      !isFriendChat &&
       (!isBoardEntity || (slashCommands && slashCommands.length > 0)) &&
       (filteredSlashCommands.length > 0 || loadingSlashCommands || slashTrigger.query.length > 0)
   );
@@ -1719,6 +1766,14 @@ export function ChatView({
   const syncInlineMentionFromTextarea = useCallback(
     (value: string, cursorPos: number) => {
       if (!activeEntityId) return;
+      // Never pop AI slash command picker or cross-conversation @/# context picker inside a human friend chat
+      if (isFriendChat) {
+        dismissedSlashKeyRef.current = null;
+        dismissedTriggerKeyRef.current = null;
+        setSlashTrigger(null);
+        setMentionTrigger(null);
+        return;
+      }
       const detectedSlash = !isTransferEntity ? detectSlashTrigger(value, cursorPos) : null;
       if (detectedSlash) {
         const slashAnchor = `${activeEntityId}:${detectedSlash.startIndex}`;
@@ -1753,7 +1808,7 @@ export function ChatView({
         endIndex: detected.endIndex,
       });
     },
-    [activeEntityId, isTransferEntity]
+    [activeEntityId, isFriendChat, isTransferEntity]
   );
 
   const handleAddMention = useCallback(
@@ -1802,7 +1857,7 @@ export function ChatView({
 
   const handleAddContextRef = useCallback(
     (ref: ContextReference) => {
-      if (!activeEntityId) return;
+      if (!activeEntityId || isFriendChat) return;
       const withId: ContextReference = ref.id
         ? ref
         : { ...ref, id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
@@ -1835,7 +1890,7 @@ export function ChatView({
       dismissedTriggerKeyRef.current = null;
       setMentionTrigger(null);
     },
-    [activeEntityId, mentionTrigger, updateContextRefsForEntity, updateDraftForEntity]
+    [activeEntityId, isFriendChat, mentionTrigger, updateContextRefsForEntity, updateDraftForEntity]
   );
 
   const removeSelectedMention = (targetEntityId: string, alias: string) => {
@@ -1903,7 +1958,7 @@ export function ChatView({
     }));
     try {
       for (const file of validFiles) {
-        const res = await onUploadFile(file, file.name, uploadOptions);
+        const res = await onUploadFile(file, file.name, { ...uploadOptions, targetEntityId });
         if (!mountedRef.current) return;
         const isPreviewableImage =
           (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
@@ -1963,12 +2018,22 @@ export function ChatView({
   const handleSubmit = async () => {
     if (!entity) return;
     const targetEntityId = entity.entity_id;
+    const isTargetFriend = isFriendEntity(entity);
+    if (isTargetFriend && entity.blocked) {
+      setEntityErrorTip(targetEntityId, "你已拉黑该好友，解除拉黑后可恢复聊天");
+      return;
+    }
     if (submittingEntitiesRef.current.has(targetEntityId)) return;
     const currentDraft = draftByEntity[targetEntityId] || "";
     const text = currentDraft.trim();
     const submittedUploads = [...(uploadsByEntityRef.current[targetEntityId] || [])];
-    const submittedMentions = [...(mentionsByEntityRef.current[targetEntityId] || [])];
-    const submittedContextRefs = [...(contextRefsByEntityRef.current[targetEntityId] || [])];
+    // Security boundary: never attach internal AI conversation context_refs or board mentions to external human friend messages
+    const submittedMentions = isTargetFriend
+      ? []
+      : [...(mentionsByEntityRef.current[targetEntityId] || [])];
+    const submittedContextRefs = isTargetFriend
+      ? []
+      : [...(contextRefsByEntityRef.current[targetEntityId] || [])];
     const submittedQuoteExcerpts = (quoteExcerptsByEntityRef.current[targetEntityId] || []).map(
       (q) => {
         const cleanComment = normalizeQuoteCommentText(q.comment);
@@ -2013,7 +2078,7 @@ export function ChatView({
       submittedQuoteExcerpts.length > 0 &&
       !submittedQuoteExcerpts.some((q) => q.msg_id === submittedReplyTarget.msg_id)
     ) {
-      const replySender = isOwnerMessage(submittedReplyTarget, ownerPeerId)
+      const replySender = isOwnerMessage(submittedReplyTarget, ownerPeerId, selfUid)
         ? ownerDisplayName
         : resolveSafeMessageSenderTitle(submittedReplyTarget, resolvedTitle, entity.conversation_id);
       const replySnippet = (submittedReplyTarget.body || "[附件]")
@@ -2047,12 +2112,14 @@ export function ChatView({
     onClearSendError?.(targetEntityId);
     const isCurrentlyRunning =
       !isTransferEntity &&
+      !isTargetFriend &&
       (isRunStateActive(runState) ||
         (presence !== null &&
           (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued")));
     const shouldAttachDeliveryMode = Boolean(
       !isTransferEntity &&
         !isBoardEntity &&
+        !isTargetFriend &&
         capabilities?.explicit_interrupt &&
         isCurrentlyRunning &&
         (deliveryMode === "interrupt" || deliveryMode === "queue")
@@ -2208,6 +2275,10 @@ export function ChatView({
   const handleSendSticker = async (sticker: CustomSticker) => {
     if (!entity || sending) return;
     const targetEntityId = entity.entity_id;
+    if (isFriendEntity(entity) && entity.blocked) {
+      setEntityErrorTip(targetEntityId, "你已拉黑该好友，解除拉黑后可恢复聊天");
+      return;
+    }
     const submittedReplyTarget = replyTargetByEntityRef.current[targetEntityId] ?? null;
     const submittedReplyId = submittedReplyTarget?.msg_id ?? null;
     setEntityErrorTip(targetEntityId, null);
@@ -2269,7 +2340,9 @@ export function ChatView({
         const uploaded = await onUploadFile(
           blob,
           fileName,
-          isTransferAtRecord ? { scope: "transfer" } : undefined
+          isTransferAtRecord
+            ? { scope: "transfer", targetEntityId }
+            : { targetEntityId }
         );
         await onSendMessage({
           target_entity_id: targetEntityId,
@@ -2350,6 +2423,10 @@ export function ChatView({
   const handleStartVoiceRecording = async () => {
     if (!entity || recording || sendingVoice || requestingMicRef.current) return;
     const targetEntityId = entity.entity_id;
+    if (isFriendEntity(entity) && entity.blocked) {
+      setEntityErrorTip(targetEntityId, "你已拉黑该好友，解除拉黑后可恢复聊天");
+      return;
+    }
     const isTransferAtRecord =
       targetEntityId === TRANSFER_ENTITY_ID || entity.kind === "transfer";
     const replyTargetSnapshot = replyTargetByEntityRef.current[targetEntityId] ?? null;
@@ -3192,19 +3269,49 @@ export function ChatView({
   );
 
   const trailingProcessingNote = useMemo(
-    () => (isTransferEntity ? null : deriveTrailingProcessingNote(messages, ownerPeerId)),
-    [isTransferEntity, messages, ownerPeerId]
+    () => (isTransferEntity || isFriendChat ? null : deriveTrailingProcessingNote(messages, ownerPeerId)),
+    [isFriendChat, isTransferEntity, messages, ownerPeerId]
   );
 
   if (!entity) {
     return (
       <main className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center">
-        <div className="glass-panel rounded-[26px] px-8 py-7 max-w-md space-y-2.5">
+        <div className="glass-panel rounded-[26px] px-8 py-7 max-w-md space-y-3">
           <Sparkles className="w-8 h-8 mx-auto" style={{ color: "var(--accent)" }} />
           <h2 className="text-[16px] font-semibold">欢迎来到猫猫连线 CatLink</h2>
-          <p className="text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            在左侧挑选任意机器对话、交流板或提醒收件箱开始纯净沟通。通过右侧设置调整本会话备注、头像与提醒，或在左侧「外观」调全局透明度。
-          </p>
+          {pureSocialMode ? (
+            <>
+              <p className="text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                在左侧点击好友即可开启端到端加密私聊，或者直接扫一扫朋友的名片码、出示自己的好友名片随时开聊。
+              </p>
+              <div className="flex items-center justify-center gap-2.5 pt-1 flex-wrap">
+                {onOpenAddFriend && (
+                  <button
+                    type="button"
+                    onClick={onOpenAddFriend}
+                    className="spring-btn px-4 py-2 rounded-full text-[12.5px] font-semibold cursor-pointer"
+                    style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                  >
+                    扫码 / 粘贴加好友
+                  </button>
+                )}
+                {onOpenFriendCard && (
+                  <button
+                    type="button"
+                    onClick={onOpenFriendCard}
+                    className="glass-chrome spring-btn px-4 py-2 rounded-full text-[12.5px] font-medium cursor-pointer"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    出示我的好友名片
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className="text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              在左侧挑选任意好友私聊、机器对话、交流板或提醒收件箱开始纯净沟通。通过右侧设置调整本会话备注、头像与提醒，或在左侧「外观」调全局透明度。
+            </p>
+          )}
         </div>
       </main>
     );
@@ -3219,10 +3326,18 @@ export function ChatView({
     ? isOwnerSubscribedToBoard(entity, activeBoardMembers.length > 0 ? activeBoardMembers : entity.members)
     : true;
 
-  // Build default metadata subtitle (machine · host · workspace)
+  // Build default metadata subtitle (friend E2EE status OR machine · host · workspace)
   const defaultSubtitleParts: string[] = [];
   if (isTransferEntity) {
     defaultSubtitleParts.push("手机↔电脑双向互传 · 512 MiB 独立空间（不随清缓存误删）");
+  } else if (isFriendChat) {
+    if (entity.blocked) {
+      defaultSubtitleParts.push("已拉黑，暂不接收对方消息");
+    } else {
+      defaultSubtitleParts.push(`${entity.online ? "在线" : "离线"} · 端到端加密`);
+    }
+  } else if (isRoomChat) {
+    defaultSubtitleParts.push("混合群聊 · 端到端加密");
   } else if (entity.kind === "inbox") {
     defaultSubtitleParts.push("全机重要提醒直达");
   } else {
@@ -3241,13 +3356,29 @@ export function ChatView({
   }
   const defaultSubtitle = defaultSubtitleParts.join(" · ") || resolvedTitle;
 
-  // Header subtitle prioritizes live presence state (and restores rich persisted ACK note when generic heartbeat arrives after restart)
+  // Header subtitle prioritizes live presence state (strictly clean E2EE status for human friend DMs)
   const headerPresenceInfo = (() => {
     if (isTransferEntity) {
       return {
         text: defaultSubtitle,
         color: "#0ea5e9",
         dotColor: "#06b6d4",
+        pulse: false,
+      };
+    }
+    if (isFriendChat) {
+      if (entity.blocked) {
+        return {
+          text: "已拉黑，暂不接收对方消息",
+          color: "var(--danger)",
+          dotColor: "var(--danger)",
+          pulse: false,
+        };
+      }
+      return {
+        text: entity.online ? "在线 · 端到端加密" : "离线 · 端到端加密",
+        color: entity.online ? "var(--ok)" : "var(--text-secondary)",
+        dotColor: entity.online ? "var(--ok)" : null,
         pulse: false,
       };
     }
@@ -3329,6 +3460,7 @@ export function ChatView({
 
   const isPresenceWorking =
     !isTransferEntity &&
+    !isFriendChat &&
     (isRunStateActive(runState) ||
       (presence !== null &&
         (presence.phase === "thinking" || presence.phase === "typing" || presence.phase === "queued")) ||
@@ -3337,16 +3469,18 @@ export function ChatView({
     onStopGeneration &&
       activeEntityId &&
       !isTransferEntity &&
+      !isFriendChat &&
       (runState?.can_stop || (isPresenceWorking && capabilities?.stop_generation))
   );
   const showExplicitDeliveryToggle = Boolean(
     !isTransferEntity &&
       !isBoardEntity &&
+      !isFriendChat &&
       capabilities?.explicit_interrupt &&
       isPresenceWorking
   );
   const activeDoneBanner = (() => {
-    if (isTransferEntity || isPresenceWorking) return null;
+    if (isTransferEntity || isFriendChat || isPresenceWorking) return null;
     if (isLatestMessageFromAgent(messages, ownerPeerId)) return null;
     if (presence !== null && presence.phase === "done_no_reply") {
       const txt = presence.text?.trim() || "";
@@ -3386,15 +3520,23 @@ export function ChatView({
     return "对方正在准备回复...";
   })();
 
-  const composerPlaceholder = isCompactComposer
-    ? isTransferEntity
-      ? "发文字或文件..."
-      : "发消息或 @引用..."
-    : isTransferEntity
-      ? "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传"
-      : sendOnEnter
-        ? "输入消息（@ 引用文件/对话，Enter 发送，Shift+Enter 换行）"
-        : "输入消息（@ 引用文件/对话，Ctrl+Enter 发送，Enter 换行）";
+  const composerPlaceholder = isFriendChat
+    ? isFriendBlocked
+      ? "已拉黑该好友，解除拉黑后可恢复聊天"
+      : isCompactComposer
+        ? "输入消息（端到端加密）…"
+        : sendOnEnter
+          ? "输入消息（端到端加密）…（Enter 发送，Shift+Enter 换行）"
+          : "输入消息（端到端加密）…（Ctrl+Enter 发送，Enter 换行）"
+    : isCompactComposer
+      ? isTransferEntity
+        ? "发文字或文件..."
+        : "发消息或 @引用..."
+      : isTransferEntity
+        ? "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传"
+        : sendOnEnter
+          ? "输入消息（@ 引用文件/对话，Enter 发送，Shift+Enter 换行）"
+          : "输入消息（@ 引用文件/对话，Ctrl+Enter 发送，Enter 换行）";
 
   const currentErrorTip = activeEntityId ? errorTipByEntity[activeEntityId] || null : null;
   const activeErrorMessage = currentErrorTip || sendError || null;
@@ -3481,22 +3623,22 @@ export function ChatView({
             title="点击为当前对话裁剪并设置头像"
             className="group/av relative w-8 h-8 rounded-full shrink-0 flex items-center justify-center font-semibold text-[12.5px] overflow-hidden cursor-pointer ring-1 ring-white/25"
             style={{
-              background: entityAvatarDataUrl
+              background: effectiveEntityAvatarUrl
                 ? "transparent"
                 : isTransferEntity
                   ? "linear-gradient(135deg, rgba(6, 182, 212, 0.24), rgba(59, 130, 246, 0.22))"
-                  : entity.kind === "board"
+                  : isFriendChat || entity.kind === "board"
                     ? "rgba(16, 185, 129, 0.20)"
                     : "var(--accent-soft)",
               color: isTransferEntity
                 ? "#06b6d4"
-                : entity.kind === "board"
+                : isFriendChat || entity.kind === "board"
                   ? "var(--ok)"
                   : "var(--accent-strong)",
             }}
           >
-            {entityAvatarDataUrl ? (
-              <img src={entityAvatarDataUrl} alt={resolvedTitle} className="w-8 h-8 object-cover" />
+            {effectiveEntityAvatarUrl ? (
+              <img src={effectiveEntityAvatarUrl} alt={resolvedTitle} className="w-8 h-8 object-cover" />
             ) : isTransferEntity ? (
               <FolderSync className="w-4 h-4" />
             ) : entity.kind === "board" ? (
@@ -3510,25 +3652,43 @@ export function ChatView({
           </button>
 
           <div
-            role={isBoardEntity ? "button" : undefined}
-            tabIndex={isBoardEntity ? 0 : undefined}
-            onClick={isBoardEntity ? onToggleRightDrawer : undefined}
+            role={isBoardEntity || isFriendChat ? "button" : undefined}
+            tabIndex={isBoardEntity || isFriendChat ? 0 : undefined}
+            onClick={
+              isFriendChat
+                ? () => (onOpenFriendSafetyInfo ? onOpenFriendSafetyInfo() : onToggleRightDrawer())
+                : isBoardEntity
+                  ? onToggleRightDrawer
+                  : undefined
+            }
             onKeyDown={
-              isBoardEntity
+              isBoardEntity || isFriendChat
                 ? (e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      onToggleRightDrawer();
+                      if (isFriendChat && onOpenFriendSafetyInfo) {
+                        onOpenFriendSafetyInfo();
+                      } else {
+                        onToggleRightDrawer();
+                      }
                     }
                   }
                 : undefined
             }
-            title={isBoardEntity ? "点击查看交流板成员与详情" : undefined}
-            className={`min-w-0 flex-1 overflow-hidden ${isBoardEntity ? "cursor-pointer" : ""}`}
+            title={
+              isFriendChat
+                ? entity.safety_code?.trim()
+                  ? `点击在右侧抽屉核验安全短码：${entity.safety_code.trim()}`
+                  : "点击查看好友端到端加密与资料"
+                : isBoardEntity
+                  ? "点击查看交流板成员与详情"
+                  : undefined
+            }
+            className={`min-w-0 flex-1 overflow-hidden ${isBoardEntity || isFriendChat ? "cursor-pointer" : ""}`}
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <h1 className="font-semibold text-[13px] sm:text-[13.5px] truncate">{resolvedTitle}</h1>
-              {entity.online && (
+              {entity.online && !isFriendBlocked && (
                 <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--ok)" }} />
               )}
             </div>
@@ -3536,15 +3696,22 @@ export function ChatView({
               className="flex items-center gap-1 text-[10.5px] sm:text-[11px] min-w-0"
               style={{ color: headerPresenceInfo.color }}
             >
-              {headerPresenceInfo.dotColor && (
+              {isFriendChat && !isFriendBlocked ? (
+                <Lock className="w-2.5 h-2.5 shrink-0" />
+              ) : headerPresenceInfo.dotColor ? (
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     headerPresenceInfo.pulse ? "animate-pulse" : ""
                   }`}
                   style={{ background: headerPresenceInfo.dotColor }}
                 />
-              )}
-              <span className="truncate">{headerPresenceInfo.text}</span>
+              ) : null}
+              <span className="truncate">
+                {headerPresenceInfo.text}
+                {isFriendChat && !isFriendBlocked && entity.safety_code?.trim()
+                  ? " · 点此核验安全码"
+                  : ""}
+              </span>
             </div>
           </div>
         </div>
@@ -3711,13 +3878,17 @@ export function ChatView({
           ) : (
             <div className="flex justify-center py-12">
               <div className="glass-chrome px-4 py-2 rounded-full text-[12px] opacity-80">
-                暂无消息记录，发一句话开启纯净直连吧
+                {isFriendBlocked
+                  ? "你已拉黑该好友，解除拉黑后可恢复聊天"
+                  : isFriendChat
+                    ? "暂无消息记录，发一句话开启端到端加密聊天吧"
+                    : "暂无消息记录，发一句话开启纯净直连吧"}
               </div>
             </div>
           )
         ) : (
           messages.map((msg, idx) => {
-            const isOut = isOwnerMessage(msg, ownerPeerId);
+            const isOut = isOwnerMessage(msg, ownerPeerId, selfUid);
             const replied = msg.in_reply_to ? msgMap.get(msg.in_reply_to) : undefined;
             const expanded = expandedTrackMsgId === msg.msg_id;
             const dayKey = getLocalDayKey(msg.created_at_ms);
@@ -3748,6 +3919,7 @@ export function ChatView({
                 hasSubsequentReply={isOut && hasSubsequentReplyByMsgId.has(msg.msg_id)}
                 hasDirectReply={isOut && hasDirectReplyByMsgId.has(msg.msg_id)}
                 isBoard={isBoardEntity}
+                isFriendChat={isFriendChat}
                 boardMembers={activeBoardMembers}
                 allEntities={allEntities}
                 personalization={personalization}
@@ -3756,11 +3928,12 @@ export function ChatView({
                 entityTitle={resolvedTitle}
                 entityConversationId={entity.conversation_id}
                 ownerPeerId={ownerPeerId}
+                selfUid={selfUid}
                 ownerDisplayName={ownerDisplayName}
                 compactBubbles={compactBubbles}
                 autoDownloadMedia={autoDownloadMedia}
                 voiceToTextEnabled={voiceToTextEnabled}
-                entityAvatarDataUrl={entityAvatarDataUrl}
+                entityAvatarDataUrl={effectiveEntityAvatarUrl}
                 ownerAvatarDataUrl={ownerAvatarDataUrl}
                 expandedTrack={expanded}
                 copiedKey={copiedKey}
@@ -3917,9 +4090,9 @@ export function ChatView({
         style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
       >
         <div className="max-w-4xl mx-auto space-y-1.5 pointer-events-auto relative min-w-0">
-          {/* / Slash Command & Skill Picker */}
+          {/* / Slash Command & Skill Picker (strictly disabled in friend chats) */}
           <SlashCommandPicker
-            open={slashPickerOpen}
+            open={slashPickerOpen && !isFriendChat}
             query={slashTrigger?.query || ""}
             commands={filteredSlashCommands}
             loading={loadingSlashCommands}
@@ -3927,14 +4100,15 @@ export function ChatView({
             onClose={closeSlashPicker}
           />
 
-          {/* @ / # Cross-window Context & Board Member Mention Picker */}
+          {/* @ / # Cross-window Context & Board Member Mention Picker (strictly disabled in friend chats) */}
           <MentionContextPicker
-            open={mentionPickerOpen}
+            open={mentionPickerOpen && !isFriendChat}
             triggerChar={mentionTrigger?.triggerChar || "@"}
             query={mentionTrigger?.query || ""}
             isBoard={isBoardEntity}
             activeEntityId={activeEntityId}
             ownerPeerId={ownerPeerId}
+            selfUid={selfUid}
             boardMembers={activeBoardMembers}
             loadingBoardMembers={loadingBoardMembers}
             allEntities={allEntities}
@@ -4057,7 +4231,9 @@ export function ChatView({
                           onChange={(e) =>
                             setDraftSticker((prev) => (prev ? { ...prev, label: e.target.value } : null))
                           }
-                          placeholder="输入表情短标签（发给 AI 识别）"
+                          placeholder={
+                            isFriendChat ? "输入表情名称（发送表情）" : "输入表情短标签（发给 AI 识别）"
+                          }
                           className="w-full px-2 py-1 rounded-lg text-[12px] outline-none"
                           style={{
                             background: "rgba(var(--surface-rgb), 0.75)",
@@ -4118,7 +4294,9 @@ export function ChatView({
                     <div className="py-5 text-center text-[11.5px] opacity-65">
                       还没有收藏表情包，点上方按钮上传一张吧～
                       <br />
-                      发送时会自动给 AI 附带轻量语义标签
+                      {isFriendChat
+                        ? "点选即可发送表情，支持多设备同步收藏"
+                        : "发送时会自动给 AI 附带轻量语义标签"}
                     </div>
                   ) : (
                     <div className="grid grid-cols-4 gap-2">
@@ -4134,7 +4312,7 @@ export function ChatView({
                           <button
                             type="button"
                             onClick={() => void handleSendSticker(stk)}
-                            title={`发送表情包：${stk.label}`}
+                            title={isFriendChat ? `发送表情：${stk.label}` : `发送表情包：${stk.label}`}
                             className="spring-btn w-full flex flex-col items-center gap-1 cursor-pointer"
                           >
                             <img
@@ -4318,6 +4496,37 @@ export function ChatView({
             </div>
           )}
 
+          {/* Blocked friend notice banner anchored above composer */}
+          {isFriendBlocked && (
+            <div
+              className="anim-pop glass-panel rounded-2xl px-3.5 py-2 flex items-center justify-between gap-2.5 shadow-md"
+              style={{
+                border: "1px solid rgba(229, 72, 77, 0.42)",
+                background: "rgba(var(--surface-elevated-rgb), 0.94)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <div className="min-w-0 flex-1 flex items-center gap-2">
+                <Ban className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
+                <span className="text-[12px] font-medium leading-snug">
+                  你已拉黑该好友，解除拉黑后可恢复聊天
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleRightDrawer}
+                className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 cursor-pointer"
+                style={{
+                  background: "rgba(229, 72, 77, 0.14)",
+                  color: "var(--danger)",
+                  border: "1px solid rgba(229, 72, 77, 0.30)",
+                }}
+              >
+                去设置解除
+              </button>
+            </div>
+          )}
+
           {/* Error banner (local or async sendError) */}
           {activeErrorMessage && (
             <div
@@ -4405,7 +4614,7 @@ export function ChatView({
               <div className="min-w-0 truncate">
                 <span className="font-semibold mr-1.5" style={{ color: "var(--accent-strong)" }}>
                   回复{" "}
-                  {isOwnerMessage(replyTarget, ownerPeerId)
+                  {isOwnerMessage(replyTarget, ownerPeerId, selfUid)
                     ? ownerDisplayName
                     : resolveSafeMessageSenderTitle(replyTarget, resolvedTitle, entity.conversation_id)}
                   :
@@ -4563,8 +4772,8 @@ export function ChatView({
             </div>
           )}
 
-          {/* Selected @mentions & cross-window / transfer context chips (per-entity isolated) */}
-          {(activeMentions.length > 0 || activeContextRefs.length > 0) && (
+          {/* Selected @mentions & cross-window / transfer / friend context chips (per-entity isolated; hidden in friend chats) */}
+          {!isFriendChat && (activeMentions.length > 0 || activeContextRefs.length > 0) && (
             <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl flex items-center gap-1.5 flex-wrap max-w-full min-w-0">
               {activeMentions.map((m) => (
                 <span
@@ -4592,11 +4801,19 @@ export function ChatView({
               {activeContextRefs.map((ref, idx) => {
                 const refKey = ref.id || String(idx);
                 const isTransferRef = ref.kind === "transfer";
+                const isFriendRef = ref.kind === "friend";
+                const isRoomRef = ref.kind === "room";
                 const caption = formatContextChipCaption(ref);
                 return (
                   <span
                     key={`ref_${refKey}`}
-                    title={ref.preview ? `${caption}\n${ref.preview}` : caption}
+                    title={
+                      isFriendRef
+                        ? `仅 AI 查阅 · ${caption}${ref.preview ? `\n${ref.preview}` : ""}`
+                        : ref.preview
+                          ? `${caption}\n${ref.preview}`
+                          : caption
+                    }
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
                     style={
                       isTransferRef
@@ -4605,19 +4822,41 @@ export function ChatView({
                             border: "1px solid rgba(245, 158, 11, 0.38)",
                             color: "var(--text-primary)",
                           }
-                        : {
-                            background: "rgba(139, 92, 246, 0.16)",
-                            border: "1px solid rgba(139, 92, 246, 0.38)",
-                            color: "var(--text-primary)",
-                          }
+                        : isFriendRef || isRoomRef
+                          ? {
+                              background: "rgba(16, 185, 129, 0.16)",
+                              border: "1px solid rgba(16, 185, 129, 0.40)",
+                              color: "var(--text-primary)",
+                            }
+                          : {
+                              background: "rgba(139, 92, 246, 0.16)",
+                              border: "1px solid rgba(139, 92, 246, 0.38)",
+                              color: "var(--text-primary)",
+                            }
                     }
                   >
-                    <span className="shrink-0" aria-hidden="true">
-                      {isTransferRef ? "📎" : "💬"}
-                    </span>
-                    <span className="truncate max-w-[210px] sm:max-w-[280px]">
+                    {isFriendRef ? (
+                      <User className="w-3 h-3 shrink-0" style={{ color: "var(--ok)" }} />
+                    ) : (
+                      <span className="shrink-0" aria-hidden="true">
+                        {isTransferRef ? "📎" : "💬"}
+                      </span>
+                    )}
+                    <span className="truncate max-w-[200px] sm:max-w-[260px]">
                       {isTransferRef ? `传输助手 · ${caption}` : caption}
                     </span>
+                    {isFriendRef && (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                        style={{
+                          background: "rgba(16, 185, 129, 0.18)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                        <span>仅 AI 查阅</span>
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => removeSelectedContextRef(entity.entity_id, refKey)}
@@ -4888,41 +5127,43 @@ export function ChatView({
                   )}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStickerPanelOpen(false);
-                    setComposerMoreOpen(false);
-                    setSlashTrigger(null);
-                    dismissedTriggerKeyRef.current = null;
-                    setMentionTrigger((prev) =>
-                      prev
-                        ? null
-                        : {
-                            mode: "button",
-                            triggerChar: "@",
-                            query: "",
-                            startIndex: -1,
-                            endIndex: -1,
-                          }
-                    );
-                  }}
-                  title={
-                    isBoardEntity
-                      ? "唤醒本板成员 / 引用文件传输助手或其它对话 (@)"
-                      : "引用文件传输助手或其它对话窗口 (@)"
-                  }
-                  aria-label="打开 @ 引用与唤醒面板"
-                  aria-expanded={mentionPickerOpen}
-                  className="spring-btn p-1.5 rounded-full opacity-80 hover:opacity-100 cursor-pointer shrink-0"
-                  style={
-                    mentionPickerOpen
-                      ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
-                      : undefined
-                  }
-                >
-                  <AtSign className="w-[17px] h-[17px]" />
-                </button>
+                {!isFriendChat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStickerPanelOpen(false);
+                      setComposerMoreOpen(false);
+                      setSlashTrigger(null);
+                      dismissedTriggerKeyRef.current = null;
+                      setMentionTrigger((prev) =>
+                        prev
+                          ? null
+                          : {
+                              mode: "button",
+                              triggerChar: "@",
+                              query: "",
+                              startIndex: -1,
+                              endIndex: -1,
+                            }
+                      );
+                    }}
+                    title={
+                      isBoardEntity
+                        ? "唤醒本板成员 / 引用文件传输助手或其它对话 (@)"
+                        : "引用文件传输助手或其它对话窗口 (@)"
+                    }
+                    aria-label="打开 @ 引用与唤醒面板"
+                    aria-expanded={mentionPickerOpen}
+                    className="spring-btn p-1.5 rounded-full opacity-80 hover:opacity-100 cursor-pointer shrink-0"
+                    style={
+                      mentionPickerOpen
+                        ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
+                        : undefined
+                    }
+                  >
+                    <AtSign className="w-[17px] h-[17px]" />
+                  </button>
+                )}
               </div>
 
               {/* Desktop / Tablet Full Toolbar (sm+) */}
@@ -4948,41 +5189,43 @@ export function ChatView({
                   <Smile className="w-[18px] h-[18px]" />
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStickerPanelOpen(false);
-                    setComposerMoreOpen(false);
-                    setSlashTrigger(null);
-                    dismissedTriggerKeyRef.current = null;
-                    setMentionTrigger((prev) =>
-                      prev
-                        ? null
-                        : {
-                            mode: "button",
-                            triggerChar: "@",
-                            query: "",
-                            startIndex: -1,
-                            endIndex: -1,
-                          }
-                    );
-                  }}
-                  title={
-                    isBoardEntity
-                      ? "唤醒本板成员 / 引用文件传输助手或其它对话 (@)"
-                      : "引用文件传输助手或其它对话窗口 (@)"
-                  }
-                  aria-label="打开 @ 引用与唤醒面板"
-                  aria-expanded={mentionPickerOpen}
-                  className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-                  style={
-                    mentionPickerOpen
-                      ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
-                      : undefined
-                  }
-                >
-                  <AtSign className="w-[18px] h-[18px]" />
-                </button>
+                {!isFriendChat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStickerPanelOpen(false);
+                      setComposerMoreOpen(false);
+                      setSlashTrigger(null);
+                      dismissedTriggerKeyRef.current = null;
+                      setMentionTrigger((prev) =>
+                        prev
+                          ? null
+                          : {
+                              mode: "button",
+                              triggerChar: "@",
+                              query: "",
+                              startIndex: -1,
+                              endIndex: -1,
+                            }
+                      );
+                    }}
+                    title={
+                      isBoardEntity
+                        ? "唤醒本板成员 / 引用文件传输助手或其它对话 (@)"
+                        : "引用文件传输助手或其它对话窗口 (@)"
+                    }
+                    aria-label="打开 @ 引用与唤醒面板"
+                    aria-expanded={mentionPickerOpen}
+                    className="spring-btn p-2 rounded-full opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                    style={
+                      mentionPickerOpen
+                        ? { color: "var(--accent-strong)", background: "var(--accent-soft)", opacity: 1 }
+                        : undefined
+                    }
+                  >
+                    <AtSign className="w-[18px] h-[18px]" />
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -5108,14 +5351,14 @@ export function ChatView({
               <button
                 type="button"
                 disabled={
+                  isFriendBlocked ||
                   uploading ||
                   sendingVoice ||
                   isSubmitting ||
                   (sending && (burstMergeMs <= 0 || uploads.length > 0)) ||
                   (!draft.trim() &&
                     uploads.length === 0 &&
-                    activeContextRefs.length === 0 &&
-                    activeMentions.length === 0 &&
+                    (isFriendChat || (activeContextRefs.length === 0 && activeMentions.length === 0)) &&
                     activeQuoteExcerpts.length === 0)
                 }
                 onClick={() => void handleSubmit()}

@@ -1,6 +1,7 @@
 import {
   Archive,
   ArrowLeftRight,
+  Ban,
   Bell,
   BellOff,
   Camera,
@@ -8,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   Database,
   Edit3,
   EyeOff,
@@ -16,6 +18,7 @@ import {
   Image as ImageIcon,
   Inbox,
   Loader2,
+  Lock,
   MessageCircle,
   Palette,
   Pin,
@@ -23,8 +26,10 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Trash2,
   UserMinus,
   UserPlus,
@@ -58,7 +63,10 @@ import {
   formatHostName,
   formatMachineName,
   getFriendlyDisplayTitle,
+  isFriendEntity,
+  isRoomEntity,
   looksLikeRawConversationId,
+  parseDmPeerUid,
 } from "../utils/entityHelpers";
 import { normalizeWorkspaceLabel } from "../utils/conversationFolders";
 import { cleanNativeConversationTitle } from "../utils/nativeAgentFormat";
@@ -103,6 +111,12 @@ export interface RightDrawerProps {
   onDrainNode: (nodeId: string) => Promise<void>;
   onClearMemoryCache: () => Promise<void>;
   onClose: () => void;
+  pureSocialMode?: boolean;
+  socialConnected?: boolean;
+  selfUid?: string | null;
+  onUpdateFriendAlias?: (peerUid: string, alias: string) => Promise<void> | void;
+  onToggleBlockFriend?: (peerUid: string, blocked: boolean) => Promise<void> | void;
+  onRemoveFriend?: (peerUid: string) => Promise<void> | void;
 }
 
 const NOTIFY_GRID_ITEMS: Array<{
@@ -132,6 +146,8 @@ function formatBudgetMiB(bytes: number): string {
 }
 
 function formatSourceKindLabel(sourceKind?: DirectorySourceKind, kind?: DirectoryEntity["kind"]): string {
+  if (kind === "friend" || sourceKind === "social_friend") return "真人好友";
+  if (kind === "room" || sourceKind === "social_room") return "混合群聊";
   if (kind === "transfer" || sourceKind === "transfer") return "内置双向传输";
   if (kind === "board" || sourceKind === "board") return "协作交流板";
   if (kind === "inbox" || sourceKind === "inbox") return "系统收件箱";
@@ -179,10 +195,20 @@ export function RightDrawer({
   onDrainNode,
   onClearMemoryCache,
   onClose,
+  pureSocialMode = false,
+  socialConnected = false,
+  selfUid = null,
+  onUpdateFriendAlias,
+  onToggleBlockFriend,
+  onRemoveFriend,
 }: RightDrawerProps) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [aliasInput, setAliasInput] = useState("");
+  const [savingFriendAlias, setSavingFriendAlias] = useState(false);
+  const [copiedSafetyCode, setCopiedSafetyCode] = useState(false);
+  const [confirmFriendAction, setConfirmFriendAction] = useState<"block" | "unblock" | "remove" | null>(null);
+  const [friendActionBusy, setFriendActionBusy] = useState(false);
   const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
   const [pendingWallpaperFile, setPendingWallpaperFile] = useState<File | null>(null);
   const [membersExpanded, setMembersExpanded] = useState(false);
@@ -203,7 +229,9 @@ export function RightDrawer({
   }, []);
 
   const entityId = entity?.entity_id || null;
-  const savedAlias = entityId ? personalization.entity_aliases?.[entityId] || "" : "";
+  const savedAlias = entityId
+    ? personalization.entity_aliases?.[entityId] || entity?.alias || ""
+    : "";
 
   useEffect(() => {
     setAliasInput(savedAlias);
@@ -211,6 +239,9 @@ export function RightDrawer({
     setMembersExpanded(false);
     setEditingMemberId(null);
     setEditingMemberDraft("");
+    setConfirmFriendAction(null);
+    setFriendActionBusy(false);
+    setCopiedSafetyCode(false);
   }, [entityId, savedAlias]);
 
   const effectiveBoardMembers = useMemo(() => {
@@ -250,6 +281,12 @@ export function RightDrawer({
   const isInbox = Boolean(
     entity && (entity.kind === "inbox" || entity.entity_id === INBOX_ENTITY_ID)
   );
+  const isFriend = isFriendEntity(entity);
+  const isRoom = isRoomEntity(entity);
+  const friendPeerUid =
+    isFriend && entity
+      ? entity.peer_uid?.trim() || parseDmPeerUid(entity.entity_id, selfUid) || ""
+      : "";
 
   const transferUsedBytes = Math.max(0, backendStorage?.transfer_store?.bytes ?? 0);
   const rawTransferBudget = backendStorage?.transfer_store?.budget_bytes ?? 0;
@@ -277,9 +314,11 @@ export function RightDrawer({
     ? getFriendlyDisplayTitle(entity, personalization)
     : displayTitle;
 
-  const activeEntityAvatar = entityId
+  const customEntityAvatar = entityId
     ? sanitizeRasterImageDataUrl(personalization.entity_avatars?.[entityId])
     : null;
+  const activeEntityAvatar =
+    customEntityAvatar || (isFriend ? sanitizeRasterImageDataUrl(entity?.avatar_url) : null);
   const rawEntityWallpaper = entityId
     ? personalization.entity_wallpapers?.[entityId] || null
     : null;
@@ -315,11 +354,67 @@ export function RightDrawer({
     };
   }, [messages]);
 
-  const handleSaveAlias = () => {
+  const handleSaveAlias = async () => {
     if (!entityId) return;
     const trimmed = aliasInput.trim();
     onRenameAlias(entityId, trimmed);
+    if (isFriend && friendPeerUid && onUpdateFriendAlias) {
+      setSavingFriendAlias(true);
+      try {
+        await onUpdateFriendAlias(friendPeerUid, trimmed);
+        setNotice(trimmed ? `已保存好友备注「${trimmed}」` : "已恢复好友默认昵称");
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : "好友备注同步失败");
+      } finally {
+        setSavingFriendAlias(false);
+      }
+      return;
+    }
     setNotice(trimmed ? `已保存备注名「${trimmed}」` : "已恢复默认显示名称");
+  };
+
+  const handleCopySafetyCode = async () => {
+    const code = entity?.safety_code?.trim();
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedSafetyCode(true);
+      setNotice("已复制安全核验短码");
+      window.setTimeout(() => setCopiedSafetyCode(false), 1800);
+    } catch {
+      setNotice("复制失败，请手动核对短码");
+    }
+  };
+
+  const handleExecuteFriendAction = async () => {
+    if (!confirmFriendAction || !friendPeerUid || friendActionBusy) return;
+    setFriendActionBusy(true);
+    try {
+      if (confirmFriendAction === "block" || confirmFriendAction === "unblock") {
+        if (!onToggleBlockFriend) {
+          setNotice("当前尚未接通拉黑操作接口");
+          setConfirmFriendAction(null);
+          return;
+        }
+        const nextBlocked = confirmFriendAction === "block";
+        await onToggleBlockFriend(friendPeerUid, nextBlocked);
+        setNotice(nextBlocked ? "已拉黑该好友，将暂不接收对方消息" : "已解除拉黑，可恢复正常聊天");
+        setConfirmFriendAction(null);
+      } else if (confirmFriendAction === "remove") {
+        if (!onRemoveFriend) {
+          setNotice("当前尚未接通删除好友接口");
+          setConfirmFriendAction(null);
+          return;
+        }
+        await onRemoveFriend(friendPeerUid);
+        setNotice("已删除该好友");
+        setConfirmFriendAction(null);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "好友操作失败，请稍后重试");
+    } finally {
+      setFriendActionBusy(false);
+    }
   };
 
   const handlePickAvatarFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -410,8 +505,17 @@ export function RightDrawer({
                 color: mode === "cloud" ? "var(--accent-text)" : "var(--text-secondary)",
               }}
             >
-              <Cloud className="w-3 h-3" />
-              <span>云阵列</span>
+              {pureSocialMode ? (
+                <>
+                  <Lock className="w-3 h-3" />
+                  <span>加密通道</span>
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-3 h-3" />
+                  <span>云阵列</span>
+                </>
+              )}
             </button>
           </div>
           <button
@@ -438,7 +542,9 @@ export function RightDrawer({
                 <div className="space-y-1">
                   <div className="font-semibold text-[13px]">尚未选中对话</div>
                   <p className="text-[11.5px] opacity-70 leading-relaxed">
-                    在左侧选择一个对话或交流板后，可在此定制它的圆形头像、备注名、4 档提醒策略与专属壁纸。
+                    {pureSocialMode
+                      ? "在左侧选择一个好友对话后，可在此核验安全码、定制备注、圆形头像、提醒策略与专属壁纸。"
+                      : "在左侧选择一个对话或交流板后，可在此定制它的圆形头像、备注名、4 档提醒策略与专属壁纸。"}
                   </p>
                 </div>
                 <button
@@ -555,14 +661,16 @@ export function RightDrawer({
                           style={{
                             background: isTransfer
                               ? "linear-gradient(135deg, #06b6d4 0%, #10b981 100%)"
-                              : entity.kind === "board"
+                              : isFriend
                                 ? "rgba(16, 185, 129, 0.18)"
-                                : isInbox
-                                  ? "rgba(245, 158, 11, 0.2)"
-                                  : "var(--accent-soft)",
+                                : entity.kind === "board"
+                                  ? "rgba(16, 185, 129, 0.18)"
+                                  : isInbox
+                                    ? "rgba(245, 158, 11, 0.2)"
+                                    : "var(--accent-soft)",
                             color: isTransfer
                               ? "#ffffff"
-                              : entity.kind === "board"
+                              : isFriend || entity.kind === "board"
                                 ? "var(--ok)"
                                 : "var(--accent-strong)",
                             border: "2px solid var(--border-color)",
@@ -580,7 +688,7 @@ export function RightDrawer({
                           )}
                         </div>
                       )}
-                      {entity.online && (
+                      {entity.online && !entity.blocked && (
                         <span
                           className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full border-2"
                           style={{
@@ -595,18 +703,20 @@ export function RightDrawer({
                       <div className="font-semibold text-[13.5px] truncate">{resolvedDisplayTitle}</div>
                       {(() => {
                         const cleanOrigTitle = entity.title?.trim()
-                          ? cleanNativeConversationTitle(entity.title.trim())
+                          ? isFriend
+                            ? entity.title.trim()
+                            : cleanNativeConversationTitle(entity.title.trim())
                           : "";
                         if (
                           !cleanOrigTitle ||
                           cleanOrigTitle === resolvedDisplayTitle ||
-                          looksLikeRawConversationId(cleanOrigTitle, entity.conversation_id)
+                          (!isFriend && looksLikeRawConversationId(cleanOrigTitle, entity.conversation_id))
                         ) {
                           return null;
                         }
                         return (
                           <div className="text-[10.5px] opacity-65 truncate" title={cleanOrigTitle}>
-                            原对话：{cleanOrigTitle}
+                            {isFriend ? `好友昵称：${cleanOrigTitle}` : `原对话：${cleanOrigTitle}`}
                           </div>
                         );
                       })()}
@@ -618,9 +728,9 @@ export function RightDrawer({
                           style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                         >
                           <Camera className="w-3 h-3" />
-                          <span>{activeEntityAvatar ? "更换" : "换头像"}</span>
+                          <span>{customEntityAvatar ? "更换" : "换头像"}</span>
                         </button>
-                        {activeEntityAvatar && (
+                        {customEntityAvatar && (
                           <button
                             type="button"
                             onClick={() => {
@@ -643,10 +753,12 @@ export function RightDrawer({
                   {/* Remark Name Input + Save Button */}
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-[11px] font-medium opacity-75">会话备注名</label>
+                      <label className="text-[11px] font-medium opacity-75">
+                        {isFriend ? "好友备注名" : "会话备注名"}
+                      </label>
                       {savedAlias ? (
                         <span className="text-[10px] opacity-70">已设个人备注</span>
-                      ) : entity.alias?.trim() ? (
+                      ) : !isFriend && entity.alias?.trim() ? (
                         <span className="text-[10px] opacity-70 truncate">
                           当前用共有名「{entity.alias.trim()}」
                         </span>
@@ -660,13 +772,15 @@ export function RightDrawer({
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
                             e.preventDefault();
-                            handleSaveAlias();
+                            void handleSaveAlias();
                           }
                         }}
                         placeholder={
-                          entity.alias?.trim()
-                            ? `留空沿用共有名「${entity.alias.trim()}」`
-                            : "给会话起个顺手的名字..."
+                          isFriend
+                            ? "给好友设置顺手的备注名..."
+                            : entity.alias?.trim()
+                              ? `留空沿用共有名「${entity.alias.trim()}」`
+                              : "给会话起个顺手的名字..."
                         }
                         className="flex-1 min-w-0 w-0 px-2.5 py-1.5 rounded-xl text-[12px] outline-none selectable-text"
                         style={{
@@ -677,46 +791,81 @@ export function RightDrawer({
                       />
                       <button
                         type="button"
-                        onClick={handleSaveAlias}
-                        className="spring-btn px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium shrink-0 whitespace-nowrap cursor-pointer"
+                        disabled={savingFriendAlias}
+                        onClick={() => void handleSaveAlias()}
+                        className="spring-btn px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium shrink-0 whitespace-nowrap cursor-pointer disabled:opacity-55"
                         style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                       >
-                        保存
+                        {savingFriendAlias ? "保存中" : "保存"}
                       </button>
                     </div>
                   </div>
 
                   {/* Metadata Tags */}
                   <div className="flex items-center gap-1 flex-wrap pt-0.5">
-                    {entity.machine_id && (
-                      <span
-                        className="px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
-                      >
-                        {formatMachineName(entity.machine_id)}
-                      </span>
-                    )}
-                    {entity.host && (
-                      <span
-                        className="px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
-                        style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
-                      >
-                        {formatHostName(entity.host)}
-                      </span>
-                    )}
-                    {(() => {
-                      const cleanWs = normalizeWorkspaceLabel(entity);
-                      if (!cleanWs) return null;
-                      return (
+                    {isFriend ? (
+                      <>
                         <span
-                          className="px-2 py-0.5 rounded-lg text-[10.5px] max-w-[148px] truncate"
-                          style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
-                          title={entity.workspace || cleanWs}
+                          className="px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
+                          style={{
+                            background: entity.blocked
+                              ? "rgba(229, 72, 77, 0.14)"
+                              : entity.online
+                                ? "rgba(16, 185, 129, 0.16)"
+                                : "rgba(var(--surface-rgb), 0.56)",
+                            color: entity.blocked
+                              ? "var(--danger)"
+                              : entity.online
+                                ? "var(--ok)"
+                                : "var(--text-secondary)",
+                          }}
                         >
-                          {cleanWs}
+                          {entity.blocked ? "已拉黑" : entity.online ? "在线" : "离线"}
                         </span>
-                      );
-                    })()}
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
+                          style={{
+                            background: "rgba(16, 185, 129, 0.12)",
+                            color: "var(--ok)",
+                          }}
+                        >
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>端到端加密</span>
+                        </span>
+                      </>
+                    ) : !isRoom ? (
+                      <>
+                        {entity.machine_id && (
+                          <span
+                            className="px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                          >
+                            {formatMachineName(entity.machine_id)}
+                          </span>
+                        )}
+                        {entity.host && (
+                          <span
+                            className="px-2 py-0.5 rounded-lg text-[10.5px] font-medium"
+                            style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                          >
+                            {formatHostName(entity.host)}
+                          </span>
+                        )}
+                        {(() => {
+                          const cleanWs = normalizeWorkspaceLabel(entity);
+                          if (!cleanWs) return null;
+                          return (
+                            <span
+                              className="px-2 py-0.5 rounded-lg text-[10.5px] max-w-[148px] truncate"
+                              style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
+                              title={entity.workspace || cleanWs}
+                            >
+                              {cleanWs}
+                            </span>
+                          );
+                        })()}
+                      </>
+                    ) : null}
                     <span
                       className="px-2 py-0.5 rounded-lg text-[10.5px] opacity-75"
                       style={{ background: "rgba(var(--surface-rgb), 0.36)" }}
@@ -725,6 +874,92 @@ export function RightDrawer({
                     </span>
                   </div>
                 </div>
+
+                {/* 1.25. Friend E2EE Safety Code & Multi-Device Roaming Card */}
+                {isFriend && (
+                  <div
+                    className="p-3 rounded-2xl space-y-2.5"
+                    style={{
+                      background:
+                        "linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(6, 182, 212, 0.09) 100%)",
+                      border: "1px solid rgba(16, 185, 129, 0.30)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-semibold text-[12px] flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                        <span>端到端加密安全核验</span>
+                      </span>
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                        style={{
+                          background: "rgba(16, 185, 129, 0.16)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        <Lock className="w-2.5 h-2.5" />
+                        <span>端到端加密</span>
+                      </span>
+                    </div>
+
+                    <div
+                      className="px-2.5 py-2 rounded-xl flex items-center justify-between gap-2"
+                      style={{
+                        background: "rgba(var(--surface-elevated-rgb), 0.72)",
+                        border: "1px solid rgba(16, 185, 129, 0.24)",
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[10px] opacity-65">安全核验短码</div>
+                        <div className="font-mono font-bold text-[13px] tracking-wider selectable-text truncate mt-0.5">
+                          {entity.safety_code?.trim() || "建立加密会话后生成"}
+                        </div>
+                      </div>
+                      {entity.safety_code?.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySafetyCode()}
+                          title="复制安全核验短码"
+                          className="spring-btn px-2 py-1 rounded-lg text-[10.5px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                          style={{
+                            background: "rgba(16, 185, 129, 0.16)",
+                            color: "var(--ok)",
+                          }}
+                        >
+                          {copiedSafetyCode ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>复制</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+
+                    <p
+                      className="text-[11px] leading-relaxed break-words m-0"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      线下当面核对这串字符可确认零中间人。消息全程端到端加密，服务器不留存明文。
+                    </p>
+
+                    <div
+                      className="px-2.5 py-1.5 rounded-xl flex items-start gap-1.5 text-[10.5px] leading-snug"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.45)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <Smartphone className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: "var(--ok)" }} />
+                      <span>已开启多设备密文漫游，手机与电脑端均可安全收发与同步记录。</span>
+                    </div>
+                  </div>
+                )}
 
                 {/* 1.5. QQ-Group Style Board Members Wall & Detailed Member Roster */}
                 {entity.kind === "board" && (
@@ -1216,31 +1451,150 @@ export function RightDrawer({
                     </button>
                   )}
 
-                  {!isInbox && !isTransfer && entity.kind !== "board" && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onToggleMyContact(entity.entity_id, !isInMyContacts);
-                        setNotice(
-                          isInMyContacts ? "已从我的通讯录移出" : "已加入我的通讯录"
-                        );
-                      }}
-                      className="spring-btn w-full py-1.5 px-2.5 rounded-xl text-[11.5px] font-medium flex items-center justify-between cursor-pointer"
-                      style={{
-                        background: "rgba(var(--surface-elevated-rgb), 0.55)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        {isInMyContacts ? (
-                          <UserMinus className="w-3.5 h-3.5 opacity-75" />
-                        ) : (
-                          <UserPlus className="w-3.5 h-3.5" style={{ color: "var(--ok)" }} />
-                        )}
-                        <span>{isInMyContacts ? "移出我的通讯录" : "加入我的通讯录"}</span>
-                      </span>
-                      <ChevronRight className="w-3.5 h-3.5 opacity-55" />
-                    </button>
+                  {isFriend ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!friendPeerUid || friendActionBusy}
+                        onClick={() =>
+                          setConfirmFriendAction(entity.blocked ? "unblock" : "block")
+                        }
+                        className="spring-btn w-full py-1.5 px-2.5 rounded-xl text-[11.5px] font-medium flex items-center justify-between cursor-pointer disabled:opacity-45"
+                        style={{
+                          background: entity.blocked
+                            ? "rgba(16, 185, 129, 0.12)"
+                            : "rgba(245, 158, 11, 0.12)",
+                          color: entity.blocked ? "var(--ok)" : "var(--warn)",
+                          border: entity.blocked
+                            ? "1px solid rgba(16, 185, 129, 0.28)"
+                            : "1px solid rgba(245, 158, 11, 0.28)",
+                        }}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          {entity.blocked ? (
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                          ) : (
+                            <Ban className="w-3.5 h-3.5" />
+                          )}
+                          <span>{entity.blocked ? "解除拉黑好友" : "拉黑好友"}</span>
+                        </span>
+                        <ChevronRight className="w-3.5 h-3.5 opacity-70" />
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!friendPeerUid || friendActionBusy}
+                        onClick={() => setConfirmFriendAction("remove")}
+                        className="spring-btn w-full py-1.5 px-2.5 rounded-xl text-[11.5px] font-medium flex items-center justify-between cursor-pointer disabled:opacity-45"
+                        style={{
+                          background: "rgba(229, 72, 77, 0.10)",
+                          color: "var(--danger)",
+                          border: "1px solid rgba(229, 72, 77, 0.22)",
+                        }}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <UserMinus className="w-3.5 h-3.5" />
+                          <span>删除好友</span>
+                        </span>
+                        <ChevronRight className="w-3.5 h-3.5 opacity-70" />
+                      </button>
+
+                      {confirmFriendAction && (
+                        <div
+                          className="anim-pop p-2.5 rounded-xl space-y-2"
+                          style={{
+                            background:
+                              confirmFriendAction === "unblock"
+                                ? "rgba(16, 185, 129, 0.10)"
+                                : "rgba(229, 72, 77, 0.10)",
+                            border:
+                              confirmFriendAction === "unblock"
+                                ? "1px solid rgba(16, 185, 129, 0.30)"
+                                : "1px solid rgba(229, 72, 77, 0.30)",
+                          }}
+                        >
+                          <div className="flex items-start gap-1.5 text-[11px] leading-snug">
+                            <ShieldAlert
+                              className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                              style={{
+                                color:
+                                  confirmFriendAction === "unblock"
+                                    ? "var(--ok)"
+                                    : "var(--danger)",
+                              }}
+                            />
+                            <span>
+                              {confirmFriendAction === "block"
+                                ? `确认拉黑「${resolvedDisplayTitle}」？拉黑后将暂不接收对方消息。`
+                                : confirmFriendAction === "unblock"
+                                  ? `确认解除拉黑「${resolvedDisplayTitle}」并恢复聊天？`
+                                  : `确认删除好友「${resolvedDisplayTitle}」？删除后将解除好友关系，后续可重新添加。`}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={friendActionBusy}
+                              onClick={() => setConfirmFriendAction(null)}
+                              className="spring-btn px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                              style={{ background: "rgba(var(--surface-rgb), 0.65)" }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={friendActionBusy}
+                              onClick={() => void handleExecuteFriendAction()}
+                              className="spring-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                              style={{
+                                background:
+                                  confirmFriendAction === "unblock"
+                                    ? "var(--ok)"
+                                    : "var(--danger)",
+                                color: "#ffffff",
+                              }}
+                            >
+                              {friendActionBusy
+                                ? "处理中..."
+                                : confirmFriendAction === "block"
+                                  ? "确认拉黑"
+                                  : confirmFriendAction === "unblock"
+                                    ? "确认解除"
+                                    : "确认删除"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    !isInbox &&
+                    !isTransfer &&
+                    entity.kind !== "board" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleMyContact(entity.entity_id, !isInMyContacts);
+                          setNotice(
+                            isInMyContacts ? "已从我的通讯录移出" : "已加入我的通讯录"
+                          );
+                        }}
+                        className="spring-btn w-full py-1.5 px-2.5 rounded-xl text-[11.5px] font-medium flex items-center justify-between cursor-pointer"
+                        style={{
+                          background: "rgba(var(--surface-elevated-rgb), 0.55)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          {isInMyContacts ? (
+                            <UserMinus className="w-3.5 h-3.5 opacity-75" />
+                          ) : (
+                            <UserPlus className="w-3.5 h-3.5" style={{ color: "var(--ok)" }} />
+                          )}
+                          <span>{isInMyContacts ? "移出我的通讯录" : "加入我的通讯录"}</span>
+                        </span>
+                        <ChevronRight className="w-3.5 h-3.5 opacity-55" />
+                      </button>
+                    )
                   )}
 
                   {!isInbox && !isTransfer && (
@@ -1371,6 +1725,93 @@ export function RightDrawer({
                 </div>
               </>
             )
+          ) : pureSocialMode ? (
+            /* Pure Social Mode: Concise 443 E2EE Relay Channel Status (no empty desktop gateway metrics) */
+            <div className="space-y-3">
+              <div
+                className="p-3 rounded-2xl space-y-2.5"
+                style={{
+                  background: socialConnected
+                    ? "linear-gradient(135deg, rgba(16, 185, 129, 0.14) 0%, rgba(6, 182, 212, 0.10) 100%)"
+                    : "rgba(245, 158, 11, 0.10)",
+                  border: socialConnected
+                    ? "1px solid rgba(16, 185, 129, 0.32)"
+                    : "1px solid rgba(245, 158, 11, 0.30)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[12.5px] flex items-center gap-1.5">
+                    <Lock
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{ color: socialConnected ? "var(--ok)" : "var(--warn)" }}
+                    />
+                    <span>443 加密通道状态</span>
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                    style={{
+                      background: socialConnected
+                        ? "rgba(16, 185, 129, 0.18)"
+                        : "rgba(245, 158, 11, 0.18)",
+                      color: socialConnected ? "var(--ok)" : "var(--warn)",
+                    }}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${socialConnected ? "" : "animate-pulse"}`}
+                      style={{ background: socialConnected ? "var(--ok)" : "var(--warn)" }}
+                    />
+                    <span>{socialConnected ? "已加密直连" : "等待连接"}</span>
+                  </span>
+                </div>
+
+                <p
+                  className="text-[11px] leading-relaxed m-0"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  当前处于纯好友加密聊天模式，消息通过标准 HTTPS 443 通道端到端加密传输，服务器无法查看任何消息明文。
+                </p>
+
+                <div
+                  className="px-2.5 py-1.5 rounded-xl flex items-start gap-1.5 text-[10.5px] leading-snug"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.45)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: "var(--ok)" }} />
+                  <span>无需绑定电脑网关即可与好友端到端聊天；后续如需连接个人电脑 AI 助手，随时可在连接设置中扫码加入。</span>
+                </div>
+              </div>
+
+              <div
+                className="p-2.5 rounded-2xl space-y-2"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.4)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] font-medium">本地缓存速览</div>
+                    <div className="text-[10.5px] opacity-70 tabular-nums">
+                      本地配置 {formatBytes(storageBytes)} · 临时缓存 {formatBytes(imageCacheBytes)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onClearMemoryCache();
+                      setNotice("已清理本地图片与临时预览缓存");
+                    }}
+                    className="spring-btn px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>清缓存</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           ) : (
             /* Cloud Array Health Tab */
             <div className="space-y-3">

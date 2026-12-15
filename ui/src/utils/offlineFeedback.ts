@@ -83,7 +83,7 @@ const SAFE_LOOPBACK_IPV4 = new Set(["127.0.0.1", "0.0.0.0"]);
  * - Redacts pairing URIs, bearer tokens, secrets, and CSRF tokens while keeping timestamps (`HH:MM:SS`) and SemVer intact.
  */
 const SENSITIVE_KEY_ALT =
-  "auth_token|access_token|refresh_token|cluster_secret|token_proof_v2|token_proof|x-codeium-csrf-token|csrf_token|x-api-key|api_key|set-cookie|cookie|secret|token|hmac|password";
+  "auth_token|access_token|refresh_token|cluster_secret|token_proof_v2|token_proof|x-codeium-csrf-token|csrf_token|x-api-key|api_key|set-cookie|cookie|secret|token|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|identity_priv|private_key|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|social_read_token|socialReadToken";
 
 const JSON_SENSITIVE_DOUBLE_RE = new RegExp(
   `("(?:${SENSITIVE_KEY_ALT})"\\s*:\\s*")([^"\\\\]|\\\\.)*"`,
@@ -116,10 +116,12 @@ export function sanitizeFeedbackText(raw: string): string {
   if (!raw || typeof raw !== "string") return "";
   let s = raw;
 
-  // 1. Pairing URIs & explicit credentials (quoted, unquoted, JSON, HTTP Cookie headers)
-  s = s.replace(/catlink:\/\/(?:p2|pair)[^\s"'<>]+/gi, "catlink://[REDACTED]");
+  // 1. Pairing/social URIs, 56-char recovery codes & explicit credentials (quoted, unquoted, JSON, HTTP Cookie headers)
+  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
+  s = s.replace(/\b[0-9A-HJKMNP-TV-Z]{4}(?:[\s_-][0-9A-HJKMNP-TV-Z]{4}){13}\b/gi, "[REDACTED_RECOVERY_CODE]");
+  s = s.replace(/(?<![A-Za-z0-9])[0-9A-HJKMNP-TV-Z]{56}(?![A-Za-z0-9])/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");
-  s = s.replace(/([?&](?:token|auth_token|access_token|secret|cluster_secret|api_key)=)[^&\s"']+/gi, "$1[REDACTED]");
+  s = s.replace(/([?&](?:token|auth_token|access_token|secret|cluster_secret|api_key|device_enroll_token)=)[^&\s"']+/gi, "$1[REDACTED]");
   s = s.replace(/^((?:Set-)?Cookie\s*:\s*)[^\r\n]+/gim, "$1[REDACTED]");
   s = s.replace(JSON_SENSITIVE_DOUBLE_RE, '$1[REDACTED]"');
   s = s.replace(JSON_SENSITIVE_SINGLE_RE, "$1[REDACTED]'");

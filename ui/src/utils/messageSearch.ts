@@ -46,6 +46,7 @@ export interface SearchLocalMessagesParams {
   messagesByEntity: Record<string, CleanMessageView[]>;
   entityIdFilter?: string;
   ownerPeerId?: string;
+  selfUid?: string;
   ownerDisplayName?: string;
   resolveEntityTitle?: (entityId: string) => string;
   maxHits?: number;
@@ -57,6 +58,7 @@ export interface MergeMessageSearchHitsParams {
   remoteGroups?: MessageSearchGroup[];
   localHits?: UnifiedMessageHit[];
   ownerPeerId?: string;
+  selfUid?: string;
   ownerDisplayName?: string;
   resolveEntityTitle?: (entityId: string) => string;
 }
@@ -516,7 +518,7 @@ export function searchLocalMessages(params: SearchLocalMessagesParams): UnifiedM
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
-      const owner = isOwnerMessage(msg, params.ownerPeerId);
+      const owner = isOwnerMessage(msg, params.ownerPeerId, params.selfUid);
       const fallbackTitle = params.resolveEntityTitle?.(entityId);
       const senderTitle = owner
         ? ownerDisplayName
@@ -576,6 +578,7 @@ function normalizeRemoteHit(
   hit: MessageSearchHit,
   query: string,
   ownerPeerId: string | undefined,
+  selfUid: string | undefined,
   ownerDisplayName: string,
   resolveEntityTitle?: (entityId: string) => string
 ): UnifiedMessageHit | null {
@@ -589,9 +592,16 @@ function normalizeRemoteHit(
   const body = rawBody || rawSnippet;
   if (!body) return null;
 
+  const socialAwareHit = hit as MessageSearchHit & { is_self?: boolean; sender_uid?: string };
   const isOwner = isOwnerMessage(
-    { origin_kind: hit.origin_kind ?? "", from_peer: "" },
-    ownerPeerId
+    {
+      origin_kind: hit.origin_kind ?? "",
+      from_peer: "",
+      is_self: socialAwareHit.is_self,
+      sender_uid: socialAwareHit.sender_uid,
+    },
+    ownerPeerId,
+    selfUid
   );
   const senderTitle = resolveRemoteSenderTitle(hit, isOwner, ownerDisplayName, resolveEntityTitle);
   const snippet = rawSnippet || buildPlainSnippet(body, query);
@@ -656,6 +666,7 @@ export function mergeAndGroupMessageSearchHits(
         raw,
         params.query,
         params.ownerPeerId,
+        params.selfUid,
         ownerDisplayName,
         params.resolveEntityTitle
       );

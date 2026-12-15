@@ -55,6 +55,21 @@ const FORBIDDEN_PATTERNS = [
     name: "Phone number literal",
     regex: /\+86[\s-]?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}\b/,
   },
+  {
+    name: "Hardcoded CatLink pairing/friend/migration URI payload",
+    regex: /catlink:\/\/(?:p2|pair|f1|friend|d1)#[A-Za-z0-9_-]{32,}/i,
+    skipInTests: true,
+  },
+  {
+    name: "Hardcoded 56-char Crockford recovery code literal",
+    regex: /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){13}\b/,
+    skipInTests: true,
+  },
+  {
+    name: "Hardcoded cluster_secret literal",
+    regex: /"cluster_secret"\s*:\s*"(?!<|\$|demo|test|example|\[REDACTED)[A-Za-z0-9_\-+/=]{24,}"/i,
+    skipInTests: true,
+  },
 ];
 
 // Optional caller-supplied local patterns (never committed to public repository)
@@ -95,7 +110,14 @@ function walk(dir) {
     }
     scannedFiles += 1;
 
+    const isTestOrFixtureFile =
+      rel.startsWith("tests/fixtures/") ||
+      /\.test\.[cm]?[jt]sx?$/i.test(rel) ||
+      /Test\.kt$/i.test(rel) ||
+      rel.includes("/src/test/");
+
     for (const rule of FORBIDDEN_PATTERNS) {
+      if (rule.skipInTests && isTestOrFixtureFile) continue;
       if (rule.regex.test(content)) {
         violations.push({ file: rel, rule: rule.name });
       }

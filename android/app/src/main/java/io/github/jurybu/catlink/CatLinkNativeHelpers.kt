@@ -66,13 +66,22 @@ object CatLinkNativeHelpers {
     const val RECONNECT_BACKOFF_MAX_BACKGROUND_MS = 180_000L
 
     private val PAIRING_URI_REGEX = Regex(
-        "^catlink://(?:pair|p2)(?:$|[/#?].*)$",
+        "^catlink://(?:pair|p2|f1|friend|d1)(?:$|[/#?].*)$",
         RegexOption.IGNORE_CASE,
     )
 
     private val PAIRING_URI_SECRET_REGEX = Regex(
-        "catlink://(?:p2|pair)[^\\s\"'<>]+",
+        "catlink://(?:p2|pair|f1|friend|d1)[^\\s\"'<>]+",
         RegexOption.IGNORE_CASE,
+    )
+
+    private val RECOVERY_CODE_REGEX = Regex(
+        "(?<![0-9A-Za-z])(?:[0-9A-HJKMNP-TV-Z]{4}(?:[-_\\s]+[0-9A-HJKMNP-TV-Z]{4}){13}|[0-9A-HJKMNP-TV-Z]{56})(?![0-9A-Za-z])",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SOCIAL_MEDIA_BUNDLE_ID_REGEX = Regex(
+        "^[A-Za-z0-9_.-]{4,96}$"
     )
 
     private val THUMB_PUT_PATH_REGEX = Regex(
@@ -85,17 +94,17 @@ object CatLinkNativeHelpers {
     )
 
     private val QUERY_SECRET_REGEX = Regex(
-        "([?&](?:token|auth_token|access_token|secret|cluster_secret|hmac|signature|password)=)[^&\\s\"'<>]+",
+        "([?&](?:token|auth_token|access_token|secret|cluster_secret|hmac|signature|password|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|file_key_b64|device_enroll_token)=)[^&\\s\"'<>]+",
         RegexOption.IGNORE_CASE,
     )
 
     private val JSON_SECRET_REGEX = Regex(
-        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token)\"\\s*:\\s*\")[^\"]*(\")",
+        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key)\"\\s*:\\s*\")[^\"]*(\")",
         RegexOption.IGNORE_CASE,
     )
 
     private val KV_SECRET_REGEX = Regex(
-        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
+        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -247,6 +256,32 @@ object CatLinkNativeHelpers {
             false
         }
     }
+
+    fun extractSocialMediaBundleId(rawUrl: String?): String? {
+        if (rawUrl.isNullOrBlank()) return null
+        return try {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme != "https") return null
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            if (host != "appassets.androidplatform.net") return null
+            if (uri.port != -1 && uri.port != 443) return null
+            val rawPath = uri.rawPath.orEmpty()
+            val prefix = "/social-media/"
+            if (!rawPath.startsWith(prefix)) return null
+            val seg = rawPath.substring(prefix.length)
+            if (seg.isEmpty() || seg.contains('/') || seg.contains('\\') || seg.contains("..") || seg.contains('%')) {
+                return null
+            }
+            if (!SOCIAL_MEDIA_BUNDLE_ID_REGEX.matches(seg)) return null
+            seg
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun isSocialMediaAssetUrl(rawUrl: String?): Boolean =
+        extractSocialMediaBundleId(rawUrl) != null
 
     fun extractQueryToken(rawUrl: String?): String {
         if (rawUrl.isNullOrBlank()) return ""
@@ -685,6 +720,7 @@ object CatLinkNativeHelpers {
     fun redactSensitiveText(raw: String?, preserveNewlines: Boolean = false): String {
         if (raw.isNullOrEmpty()) return ""
         var s = PAIRING_URI_SECRET_REGEX.replace(raw, "catlink://[REDACTED]")
+        s = RECOVERY_CODE_REGEX.replace(s, "[REDACTED_RECOVERY_CODE]")
         s = BEARER_TOKEN_REGEX.replace(s, "Bearer [REDACTED]")
         s = QUERY_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]" }
         s = JSON_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]${m.groupValues[2]}" }

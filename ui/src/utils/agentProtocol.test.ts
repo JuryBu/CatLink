@@ -114,10 +114,14 @@ describe("agentProtocol — open desktop agent compatibility layer", () => {
     assert.equal(list[0].command, "/my-skill");
   });
 
-  it("exposes all 13 protocol capabilities including structured_blocks & boards and guards terminal deltas against replay/resurrection", () => {
-    assert.equal(CAPABILITY_CATALOG.length, 13);
+  it("exposes all 17 protocol capabilities including social v2 & structured_blocks and guards terminal deltas against replay/resurrection", () => {
+    assert.equal(CAPABILITY_CATALOG.length, 17);
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "boards"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "structured_blocks"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "p2p_friends"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "direct_relay_v2"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "mixed_rooms_reserved"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "friend_context_refs"));
 
     const dFinal = normalizeMessageDeltaEvent({
       message_id: "stream_term",

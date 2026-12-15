@@ -1,6 +1,12 @@
 export type DeliveryStage = 1 | 2 | 3 | 4 | 5;
 
-export type OriginKind = "human_owner" | "agent_peer" | "external_event" | string;
+export type OriginKind =
+  | "human_owner"
+  | "human_peer"
+  | "agent_peer"
+  | "agent_in_room"
+  | "external_event"
+  | string;
 
 export type NotifyMode = "notify" | "quiet" | "assistant" | "mute";
 
@@ -65,6 +71,12 @@ export interface CleanMessageView {
   from_peer: string;
   from_machine: string;
   origin_kind: OriginKind;
+  /** Social E2EE normalized self flag (`env.from_uid === self_uid`) */
+  is_self?: boolean;
+  /** Sender permanent social account uid (`u_...`) for friend/room chats */
+  sender_uid?: string;
+  /** Simplified delivery receipt for P2P social chats (replaces AI 5-stage tracker) */
+  social_receipt?: "sending" | "sent" | "delivered" | "read" | "failed";
   external_event_id?: string | null;
   created_at_ms: number;
   local_cursor_seq?: number | null;
@@ -81,7 +93,15 @@ export interface CleanMessageView {
   states: StateTrackEntry[];
 }
 
-export type EntityKind = "inbox" | "transfer" | "board" | "conversation" | "peer" | "event";
+export type EntityKind =
+  | "inbox"
+  | "transfer"
+  | "board"
+  | "conversation"
+  | "peer"
+  | "event"
+  | "friend"
+  | "room";
 
 export type DirectorySourceKind =
   | "shared_contact"
@@ -89,13 +109,17 @@ export type DirectorySourceKind =
   | "binding"
   | "board"
   | "inbox"
-  | "transfer";
+  | "transfer"
+  | "social_friend"
+  | "social_room";
 
 export interface ContextReference {
   id?: string;
-  kind: "transfer" | "conversation";
-  /** Target entity id (owner:transfer or conv:...) */
+  kind: "transfer" | "conversation" | "friend" | "room";
+  /** Target entity id (owner:transfer, conv:..., dm:<min>:<max>, or room:<rid>) */
   entity_id?: string;
+  /** Permanent peer uid (`u_...`) when referencing a human friend DM */
+  peer_uid?: string;
   /** File ids referenced from File Transfer Assistant */
   file_ids?: string[];
   /** Specific message ids referenced from Transfer Assistant or another conversation */
@@ -281,6 +305,18 @@ export interface DirectoryEntity {
   surface?: string;
   conversation_id?: string;
   board_id?: string;
+  /** Permanent peer account uid (`u_...`) for kind === "friend" */
+  peer_uid?: string;
+  /** 12-char human safety verification code (`XXXX-XXXX-XXXX`) */
+  safety_code?: string;
+  /** Social peer avatar URL or data URL */
+  avatar_url?: string;
+  /** Whether this friend is currently blocked */
+  blocked?: boolean;
+  /** Reserved room kind for Phase-2 mixed human+agent rooms */
+  room_kind?: "dm" | "mixed_group";
+  /** Current E2EE key epoch for friend DM or mixed room */
+  key_epoch?: number;
   workspace?: string;
   group?: string;
   alias?: string;

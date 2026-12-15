@@ -6,6 +6,9 @@ import {
   formatHostName,
   getDisplayTitle,
   getEffectiveNotifyMode,
+  isFriendEntity,
+  isRoomEntity,
+  isSocialEntityId,
   normalizeMachineIdKey,
   parseEntityCoordinates,
 } from "./entityHelpers.ts";
@@ -50,7 +53,7 @@ export interface ConversationFolderGroup {
   /** Distinct software host tags present inside this folder (useful when merged across hosts) */
   hostTags?: string[];
   label: string;
-  kind: "workspace" | "board" | "unassigned";
+  kind: "friend" | "room" | "workspace" | "board" | "unassigned";
   items: DirectoryEntity[];
   unreadTotal: number;
   unreadNotifyTotal: number;
@@ -67,6 +70,8 @@ export interface FolderPartitionResult {
 const HOST_CANONICAL_ORDER = ["AG", "Codex", "WSF", "CC", "DSH"];
 const UNASSIGNED_WORKSPACE_TOKEN = "__unassigned__";
 const BOARDS_FOLDER_KEY = "__boards__";
+export const SOCIAL_FRIENDS_FOLDER_KEY = "social::friends";
+export const SOCIAL_ROOMS_FOLDER_KEY = "social::rooms";
 const MERGED_SCOPE_PREFIX = "merged::";
 
 function sortHostTagsCanonically(tags: Iterable<string>): string[] {
@@ -163,12 +168,20 @@ export function buildDynamicHostTabs(
 
   for (const e of entities) {
     if (
+      e.entity_id === TRANSFER_ENTITY_ID ||
+      e.entity_id === INBOX_ENTITY_ID ||
+      e.kind === "friend" ||
+      e.kind === "room" ||
+      isSocialEntityId(e.entity_id)
+    ) {
+      continue;
+    }
+    if (
       machineFilter !== "all" &&
       normalizeMachineIdKey(e.machine_id) !== machineFilter
     ) {
       continue;
     }
-    if (e.entity_id === TRANSFER_ENTITY_ID || e.entity_id === INBOX_ENTITY_ID) continue;
     const h = resolveEntityHostTag(e);
     if (!h) continue;
     counts.set(h, (counts.get(h) || 0) + 1);
@@ -206,7 +219,15 @@ export function buildScopedWorkspaceOptions(
   const mergeAcrossHosts = !splitByHost && hostFilter === "all";
 
   for (const e of entities) {
-    if (e.entity_id === TRANSFER_ENTITY_ID || e.entity_id === INBOX_ENTITY_ID) continue;
+    if (
+      e.entity_id === TRANSFER_ENTITY_ID ||
+      e.entity_id === INBOX_ENTITY_ID ||
+      e.kind === "friend" ||
+      e.kind === "room" ||
+      isSocialEntityId(e.entity_id)
+    ) {
+      continue;
+    }
     if (
       machineFilter !== "all" &&
       normalizeMachineIdKey(e.machine_id) !== machineFilter
@@ -360,7 +381,7 @@ export function groupConversationsIntoFolders(
       workspace: string;
       hostTag: string;
       hostTagSet: Set<string>;
-      kind: "workspace" | "board" | "unassigned";
+      kind: "friend" | "room" | "workspace" | "board" | "unassigned";
       items: DirectoryEntity[];
     }
   >();
@@ -369,6 +390,40 @@ export function groupConversationsIntoFolders(
   for (const e of entities) {
     if (e.entity_id === TRANSFER_ENTITY_ID || e.entity_id === INBOX_ENTITY_ID || e.kind === "transfer" || e.kind === "inbox") {
       pinnedUtilities.push(e);
+      continue;
+    }
+
+    if (isFriendEntity(e)) {
+      let bucket = folderMap.get(SOCIAL_FRIENDS_FOLDER_KEY);
+      if (!bucket) {
+        bucket = {
+          key: SOCIAL_FRIENDS_FOLDER_KEY,
+          workspace: "真人好友",
+          hostTag: "",
+          hostTagSet: new Set<string>(),
+          kind: "friend",
+          items: [],
+        };
+        folderMap.set(SOCIAL_FRIENDS_FOLDER_KEY, bucket);
+      }
+      bucket.items.push(e);
+      continue;
+    }
+
+    if (isRoomEntity(e)) {
+      let bucket = folderMap.get(SOCIAL_ROOMS_FOLDER_KEY);
+      if (!bucket) {
+        bucket = {
+          key: SOCIAL_ROOMS_FOLDER_KEY,
+          workspace: "混合群聊",
+          hostTag: "",
+          hostTagSet: new Set<string>(),
+          kind: "room",
+          items: [],
+        };
+        folderMap.set(SOCIAL_ROOMS_FOLDER_KEY, bucket);
+      }
+      bucket.items.push(e);
       continue;
     }
 
@@ -500,15 +555,19 @@ export function groupConversationsIntoFolders(
       bucket.kind === "workspace" &&
       (hostsPerWorkspace.get(bucket.workspace.toLowerCase())?.size || 0) > 1;
     const label =
-      bucket.kind === "board"
-        ? "协作交流板"
-        : bucket.kind === "unassigned"
-          ? showHostDisambiguator && bucket.hostTag !== "通用"
-            ? `${bucket.hostTag} · 其他对话`
-            : "其他对话"
-          : showHostDisambiguator && multiHostCollision
-            ? `${bucket.hostTag} · ${bucket.workspace}`
-            : bucket.workspace;
+      bucket.kind === "friend"
+        ? "真人好友"
+        : bucket.kind === "room"
+          ? "混合群聊"
+          : bucket.kind === "board"
+            ? "协作交流板"
+            : bucket.kind === "unassigned"
+              ? showHostDisambiguator && bucket.hostTag !== "通用"
+                ? `${bucket.hostTag} · 其他对话`
+                : "其他对话"
+              : showHostDisambiguator && multiHostCollision
+                ? `${bucket.hostTag} · ${bucket.workspace}`
+                : bucket.workspace;
 
     return {
       key: bucket.key,
@@ -532,7 +591,7 @@ export function groupConversationsIntoFolders(
     if (ra !== rb) return ra - rb;
 
     const kindRank = (k: ConversationFolderGroup["kind"]) =>
-      k === "workspace" ? 0 : k === "board" ? 1 : 2;
+      k === "friend" ? 0 : k === "room" ? 1 : k === "workspace" ? 2 : k === "board" ? 3 : 4;
     const kr = kindRank(a.kind) - kindRank(b.kind);
     if (kr !== 0) return kr;
 
