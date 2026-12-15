@@ -1475,24 +1475,28 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun putMetaValue(key: String, value: String) = synchronized(dbLock) {
-        if (key.isBlank()) return
-        val cv = ContentValues().apply {
-            put("k", key)
-            put("v", value)
-            put("updated_at_ms", System.currentTimeMillis())
+    fun putMetaValue(key: String, value: String) {
+        synchronized(dbLock) {
+            if (key.isBlank()) return
+            val cv = ContentValues().apply {
+                put("k", key)
+                put("v", value)
+                put("updated_at_ms", System.currentTimeMillis())
+            }
+            writableDatabase.insertWithOnConflict(
+                "social_meta",
+                null,
+                cv,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
         }
-        writableDatabase.insertWithOnConflict(
-            "social_meta",
-            null,
-            cv,
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
     }
 
-    fun deleteMetaValue(key: String) = synchronized(dbLock) {
-        if (key.isBlank()) return
-        writableDatabase.delete("social_meta", "k = ?", arrayOf(key))
+    fun deleteMetaValue(key: String) {
+        synchronized(dbLock) {
+            if (key.isBlank()) return
+            writableDatabase.delete("social_meta", "k = ?", arrayOf(key))
+        }
     }
 
     companion object {
