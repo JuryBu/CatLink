@@ -57,7 +57,8 @@ function normalizeAdminRole(raw: unknown): DomainAdminRole {
 }
 
 function normalizeScope(raw: unknown): ArrayTenantScope {
-  return String(raw ?? "").trim() === "full_tenant" ? "full_tenant" : "chat_only";
+  const s = String(raw ?? "").trim();
+  return s === "full_tenant" || s === "owner" ? "full_tenant" : "chat_only";
 }
 
 function normalizePermissions(raw: unknown): DomainAdminPermission[] {
@@ -95,25 +96,43 @@ function normalizeNodeHealthList(raw: unknown): ArrayNodeHealth[] {
 
 export function normalizeLogicalArrayStatus(rawInput: unknown): LogicalArrayStatus {
   const r = asRecord(rawInput);
+  const quotaUsage = asRecord(r.quota_usage);
   const domainId = String(r.domain_id ?? "").trim();
-  const quotaBytes = Number(r.quota_bytes ?? 0) || 0;
-  const usedBytes = Number(r.used_bytes ?? 0) || 0;
-  const msgBytes = Number(r.msg_bytes ?? 0) || 0;
-  const bundleBytes = Number(r.bundle_bytes ?? 0) || 0;
+  const statusStr = String(r.status ?? "").trim();
+  const quotaBytes = Number(r.quota_bytes ?? quotaUsage.quota_bytes ?? 0) || 0;
+  const msgBytes = Number(r.msg_bytes ?? quotaUsage.msg_bytes ?? 0) || 0;
+  const bundleBytes = Number(r.bundle_bytes ?? quotaUsage.bundle_bytes ?? 0) || 0;
+  const usedBytes =
+    Number(r.used_bytes ?? quotaUsage.total_bytes ?? msgBytes + bundleBytes) || 0;
   const nodes = normalizeNodeHealthList(r.nodes ?? r.active_nodes);
   const adminRole = normalizeAdminRole(r.admin_role ?? r.role);
-  const grantExpRaw = r.grant_expires_at_ms ?? r.grant_exp_ms;
+  const grantExpRaw =
+    r.grant_expires_at_ms ?? r.grant_cert_expires_at_ms ?? r.grant_exp_ms;
   const epochRaw = r.domain_epoch ?? r.topology_epoch ?? r.epoch;
   const initRaw = typeof r.initialized === "boolean" ? r.initialized : r.domain_initialized;
+  const joined =
+    typeof r.joined === "boolean"
+      ? r.joined
+      : Boolean(domainId) &&
+        statusStr !== "left" &&
+        statusStr !== "kicked" &&
+        statusStr !== "unjoined";
+  const scopeRaw = String(r.scope ?? "").trim();
+  const scope: ArrayTenantScope =
+    scopeRaw === "chat_only"
+      ? "chat_only"
+      : scopeRaw === "full_tenant" || scopeRaw === "owner" || adminRole === "domain_root"
+        ? "full_tenant"
+        : "chat_only";
   return {
     initialized: typeof initRaw === "boolean" ? initRaw : Boolean(domainId),
-    joined: typeof r.joined === "boolean" ? r.joined : Boolean(domainId),
+    joined,
     domain_id: domainId,
     display_name:
       String(r.display_name ?? r.domain_name ?? "").trim() ||
       (domainId ? `逻辑阵列 ${domainId.slice(4, 10)}` : "未接入逻辑阵列"),
     domain_safety_code: String(r.domain_safety_code ?? "").trim(),
-    scope: normalizeScope(r.scope),
+    scope,
     allow_remote_relay: Boolean(r.allow_remote_relay),
     quota_bytes: quotaBytes,
     used_bytes: usedBytes,
@@ -134,28 +153,53 @@ export function normalizeLogicalArrayStatus(rawInput: unknown): LogicalArrayStat
 
 export function normalizeDomainAdminOverview(rawInput: unknown): DomainAdminOverview {
   const r = asRecord(rawInput);
-  const stats = asRecord(r.stats);
-  const domainId = String(r.domain_id ?? "").trim();
-  const activeTenants = Number(r.active_tenants_count ?? stats.tenants ?? stats.active_tenants ?? 0) || 0;
-  const activePasses = Number(r.active_passes_count ?? stats.passes ?? stats.active_passes ?? 0) || 0;
+  const topo = asRecord(r.domain_topology);
+  const cloudOverview = asRecord(r.cloud_overview);
+  const stats = asRecord(r.stats ?? cloudOverview.stats);
+  const localDelegations = Array.isArray(r.local_delegations) ? r.local_delegations : null;
+  const activeLocalDelegations = localDelegations
+    ? localDelegations.filter((d) => !asRecord(d).revoked).length
+    : 0;
+  const domainId = String(r.domain_id ?? topo.domain_id ?? "").trim();
+  const activeTenants =
+    Number(r.active_tenants_count ?? stats.tenants ?? stats.active_tenants ?? 0) || 0;
+  const activePasses =
+    Number(r.active_passes_count ?? stats.passes ?? stats.active_passes ?? 0) || 0;
   const activeDelegations =
-    Number(r.active_delegations_count ?? stats.delegations ?? stats.active_delegations ?? 0) || 0;
+    Number(
+      r.active_delegations_count ??
+        stats.delegations ??
+        stats.active_delegations ??
+        activeLocalDelegations
+    ) || 0;
   const guestPoolQuota =
-    Number(r.guest_pool_quota_bytes ?? stats.guest_pool_quota_bytes ?? 512 * 1024 * 1024) || 512 * 1024 * 1024;
+    Number(
+      r.guest_pool_quota_bytes ??
+        stats.guest_pool_quota_bytes ??
+        topo.guest_pool_quota_bytes ??
+        512 * 1024 * 1024
+    ) || 512 * 1024 * 1024;
   const guestPoolUsed =
     Number(r.guest_pool_used_bytes ?? stats.guest_pool_used_bytes ?? 0) || 0;
+  const routingPolicyRaw = r.default_routing_policy ?? topo.default_routing_policy;
+  const expRaw = r.expires_at_ms ?? r.topology_expires_at_ms ?? topo.expires_at_ms;
   return {
     initialized: typeof r.initialized === "boolean" ? r.initialized : Boolean(domainId),
     domain_id: domainId,
-    display_name: String(r.display_name ?? r.domain_name ?? "").trim() || "我的逻辑阵列",
+    display_name:
+      String(r.display_name ?? r.domain_name ?? topo.display_name ?? "").trim() || "我的逻辑阵列",
     domain_safety_code: String(r.domain_safety_code ?? "").trim(),
-    domain_epoch: Number(r.domain_epoch ?? r.epoch ?? 0) || 0,
+    domain_epoch: Number(r.domain_epoch ?? r.epoch ?? topo.epoch ?? 0) || 0,
     admin_role: normalizeAdminRole(r.admin_role ?? r.role),
     admin_permissions: normalizePermissions(r.admin_permissions),
     default_routing_policy:
-      r.default_routing_policy === "full_mesh" ? "full_mesh" : "home_first_failover",
+      routingPolicyRaw === "full_mesh" ? "full_mesh" : "home_first_failover",
     default_tenant_quota_bytes:
-      Number(r.default_tenant_quota_bytes ?? 256 * 1024 * 1024) || 256 * 1024 * 1024,
+      Number(
+        r.default_tenant_quota_bytes ??
+          topo.default_tenant_quota_bytes ??
+          256 * 1024 * 1024
+      ) || 256 * 1024 * 1024,
     guest_pool_quota_bytes: guestPoolQuota,
     guest_pool_used_bytes: guestPoolUsed,
     active_tenants_count: activeTenants,
@@ -163,9 +207,7 @@ export function normalizeDomainAdminOverview(rawInput: unknown): DomainAdminOver
     active_delegations_count: activeDelegations,
     nodes: normalizeNodeHealthList(r.nodes),
     expires_at_ms:
-      typeof r.expires_at_ms === "number" && Number.isFinite(r.expires_at_ms)
-        ? r.expires_at_ms
-        : null,
+      typeof expRaw === "number" && Number.isFinite(expRaw) ? expRaw : null,
   };
 }
 
@@ -384,6 +426,32 @@ export class CatLinkLogicalArrayClient {
       const remote = asRecord(
         await this.requestJson<unknown>("POST", "/api/v1/array/pass/inspect", { uri: uri.trim() })
       );
+      const remoteQuotaBytes =
+        Number(
+          remote.quota_bytes ??
+            (typeof remote.quota_mb === "number" && remote.quota_mb > 0
+              ? remote.quota_mb * 1024 * 1024
+              : undefined) ??
+            localCheck.preview.quota_bytes
+        ) || localCheck.preview.quota_bytes;
+      const remoteIssuedAtMs =
+        Number(
+          remote.issued_at_ms ??
+            (typeof remote.issued_at_sec === "number" ? remote.issued_at_sec * 1000 : undefined) ??
+            localCheck.preview.issued_at_ms
+        ) || localCheck.preview.issued_at_ms;
+      const remoteExpiresAtMs =
+        Number(
+          remote.expires_at_ms ??
+            (typeof remote.exp_sec === "number" ? remote.exp_sec * 1000 : undefined) ??
+            localCheck.preview.expires_at_ms
+        ) || localCheck.preview.expires_at_ms;
+      const remoteNodesCount =
+        Number(
+          remote.bootstrap_nodes_count ??
+            (Array.isArray(remote.bootstrap_nodes) ? remote.bootstrap_nodes.length : undefined) ??
+            localCheck.preview.bootstrap_nodes_count
+        ) || localCheck.preview.bootstrap_nodes_count;
       return {
         valid: Boolean(remote.valid ?? true),
         error_code: remote.error_code ? String(remote.error_code) : undefined,
@@ -394,16 +462,14 @@ export class CatLinkLogicalArrayClient {
         pass_id: String(remote.pass_id ?? localCheck.preview.pass_id),
         scope: normalizeScope(remote.scope ?? localCheck.preview.scope),
         allow_remote_relay: Boolean(remote.allow_remote_relay ?? localCheck.preview.allow_remote_relay),
-        quota_bytes: Number(remote.quota_bytes ?? localCheck.preview.quota_bytes) || localCheck.preview.quota_bytes,
+        quota_bytes: remoteQuotaBytes,
         max_uses: Number(remote.max_uses ?? localCheck.preview.max_uses) || localCheck.preview.max_uses,
         bound_uid: remote.bound_uid !== undefined ? (remote.bound_uid ? String(remote.bound_uid) : null) : localCheck.preview.bound_uid,
         label: String(remote.label ?? localCheck.preview.label ?? ""),
-        issued_at_ms: Number(remote.issued_at_ms ?? localCheck.preview.issued_at_ms) || localCheck.preview.issued_at_ms,
-        expires_at_ms: Number(remote.expires_at_ms ?? localCheck.preview.expires_at_ms) || localCheck.preview.expires_at_ms,
+        issued_at_ms: remoteIssuedAtMs,
+        expires_at_ms: remoteExpiresAtMs,
         signed_by_operator: Boolean(remote.signed_by_operator ?? localCheck.preview.signed_by_operator),
-        bootstrap_nodes_count:
-          Number(remote.bootstrap_nodes_count ?? localCheck.preview.bootstrap_nodes_count) ||
-          localCheck.preview.bootstrap_nodes_count,
+        bootstrap_nodes_count: remoteNodesCount,
       };
     } catch (err) {
       // Fallback to structural preview if running against an older bridge that lacks /pass/inspect
@@ -469,10 +535,14 @@ export class CatLinkLogicalArrayClient {
   // ---- Domain Admin Console Endpoints (/api/v1/admin/domain/*) ----
 
   async initDomain(req: InitDomainRequest): Promise<DomainAdminOverview> {
+    const defaultQuotaMb = req.default_tenant_quota_mb ?? 256;
+    const guestPoolMb = req.guest_pool_quota_mb ?? 512;
     const data = await this.requestJson<unknown>("POST", "/api/v1/admin/domain/init", {
       display_name: req.display_name,
-      default_tenant_quota_mb: req.default_tenant_quota_mb ?? 256,
-      guest_pool_quota_mb: req.guest_pool_quota_mb ?? 512,
+      default_tenant_quota_mb: defaultQuotaMb,
+      guest_pool_quota_mb: guestPoolMb,
+      default_tenant_quota_bytes: Math.round(defaultQuotaMb * 1024 * 1024),
+      guest_pool_quota_bytes: Math.round(guestPoolMb * 1024 * 1024),
     });
     return normalizeDomainAdminOverview(data);
   }
@@ -501,18 +571,38 @@ export class CatLinkLogicalArrayClient {
       })
     );
     const passObj = asRecord(raw.pass ?? raw);
+    const issuedQuotaBytes =
+      Number(
+        passObj.quota_bytes ??
+          (typeof passObj.quota_mb === "number" && passObj.quota_mb > 0
+            ? passObj.quota_mb * 1024 * 1024
+            : undefined) ??
+          (req.quota_mb ?? 256) * 1024 * 1024
+      ) || 0;
+    const issuedAtMs =
+      Number(
+        passObj.issued_at_ms ??
+          (typeof passObj.issued_at_sec === "number" ? passObj.issued_at_sec * 1000 : undefined) ??
+          Date.now()
+      ) || Date.now();
+    const expiresAtMs =
+      Number(
+        passObj.expires_at_ms ??
+          (typeof passObj.exp_sec === "number" ? passObj.exp_sec * 1000 : undefined) ??
+          0
+      ) || 0;
     return {
       pass_id: String(passObj.pass_id ?? ""),
       uri: String(raw.uri ?? passObj.uri ?? ""),
       label: String(passObj.label ?? req.label ?? ""),
       scope: normalizeScope(passObj.scope ?? req.scope),
       allow_remote_relay: Boolean(passObj.allow_remote_relay ?? req.allow_remote_relay),
-      quota_bytes: Number(passObj.quota_bytes ?? (req.quota_mb ?? 256) * 1024 * 1024) || 0,
+      quota_bytes: issuedQuotaBytes,
       max_uses: Number(passObj.max_uses ?? req.max_uses ?? 1) || 1,
       used_count: Number(passObj.used_count ?? 0) || 0,
       bound_uid: passObj.bound_uid ? String(passObj.bound_uid) : null,
-      issued_at_ms: Number(passObj.issued_at_ms ?? Date.now()) || Date.now(),
-      expires_at_ms: Number(passObj.expires_at_ms ?? 0) || 0,
+      issued_at_ms: issuedAtMs,
+      expires_at_ms: expiresAtMs,
       revoked: Boolean(passObj.revoked),
       revoked_at_ms: typeof passObj.revoked_at_ms === "number" ? passObj.revoked_at_ms : null,
       signed_by_operator: Boolean(passObj.signed_by_operator),
@@ -677,13 +767,15 @@ export class CatLinkLogicalArrayClient {
   }
 
   async issueOperatorDelegation(req: IssueDomainOperatorRequest): Promise<AdminDelegationCert> {
+    const ttlDays = req.ttl_days ?? 365;
     const raw = asRecord(
       await this.requestJson<unknown>("POST", "/api/v1/admin/domain/delegations", {
         device_id: req.device_id,
         delegatee_pk: req.delegatee_pk,
         label: req.label,
         permissions: req.permissions ?? ["issue_pass", "revoke_pass", "set_quota", "kick_tenant"],
-        ttl_days: req.ttl_days ?? 365,
+        ttl_days: ttlDays,
+        ttl_sec: Math.round(ttlDays * 86_400),
       })
     );
     const d = asRecord(raw.delegation ?? raw.cert ?? raw);

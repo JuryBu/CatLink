@@ -2029,7 +2029,7 @@ export function App() {
               applySocialRecallToMessages(
                 payload.data as { entity_id?: string; msg_id?: string; body?: string }
               );
-            } else if (evType === "array_status_updated" || evType === "domain_topology_updated") {
+            } else if (evType === "array_status_updated" || evType === "domain_topology_updated" || evType === "tenant_grant_updated") {
               bumpArrayRefresh();
               void handleRefreshCapabilities();
             } else if (evType === "tenant_kicked") {
@@ -3603,7 +3603,7 @@ export function App() {
         ev.type === "social_room_updated"
       ) {
         void social.refreshSocialState();
-      } else if (ev.type === "array_status_updated" || ev.type === "domain_topology_updated") {
+      } else if (ev.type === "array_status_updated" || ev.type === "domain_topology_updated" || ev.type === "tenant_grant_updated") {
         bumpArrayRefresh();
         void social.refreshSocialState();
         void handleRefreshCapabilities();

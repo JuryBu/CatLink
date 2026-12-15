@@ -45,7 +45,7 @@ export interface GatewayBootstrapArraySummary {
   domain_safety_code?: string;
   admin_role?: "domain_root" | "domain_operator" | "delegated_admin" | "none";
   admin_permissions?: string[];
-  scope?: "chat_only" | "full_tenant";
+  scope?: "owner" | "chat_only" | "full_tenant" | "none";
   allow_remote_relay?: boolean;
   connected_nodes_count?: number;
 }

@@ -432,8 +432,12 @@ export function SettingsLogicalArraySection({
                   我的接入档位
                 </div>
                 <div className="text-[12.5px] font-semibold truncate">
-                  {status.scope === "full_tenant" ? "全功能个人空间" : "仅好友聊天"} ·{" "}
-                  {status.allow_remote_relay ? "含 5G 远控" : "未开 5G 远控"}
+                  {isRootAdmin
+                    ? "主管理员（全部功能）"
+                    : status.scope === "full_tenant"
+                      ? "全功能个人空间"
+                      : "仅好友聊天"}{" "}
+                  · {status.allow_remote_relay ? "含 5G 远控" : "未开 5G 远控"}
                 </div>
               </div>
               <div
