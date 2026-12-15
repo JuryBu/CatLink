@@ -328,6 +328,29 @@ test("CatLinkLogicalArrayClient aligns 100% with Bridge v3.0 domain-service nest
 
     await client.issueOperatorDelegation({ device_id: "d_phone", label: "RedMagic", ttl_days: 30 });
     assert.equal(sentBodies.delegation?.ttl_sec, 30 * 86_400);
+
+    // Derive readable permission names from perm_mask when Bridge returns bitmask without string array
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            delegations: [
+              {
+                delegation_id: "dlg_mask_only",
+                domain_id: "dom_init1234567890",
+                kind: "domain_operator",
+                perm_mask: 15,
+                revoked: false,
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+    const dlgs = await client.listDelegations();
+    assert.equal(dlgs.length, 1);
+    assert.deepEqual(dlgs[0]?.permissions, ["issue_pass", "revoke_pass", "set_quota", "kick_tenant"]);
   } finally {
     globalThis.fetch = origFetch;
   }

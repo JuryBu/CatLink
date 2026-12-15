@@ -281,6 +281,29 @@ class SocialWireClient(
             }
         }
 
+        @Volatile
+        private var forcedWindowStartMs: Long = 0L
+
+        @Volatile
+        private var forcedBurstCount: Int = 0
+
+        private fun computeForcedSleepMs(fallbackBackoffMs: Long): Long {
+            val now = System.currentTimeMillis()
+            if (now - forcedWindowStartMs > 15_000L) {
+                forcedWindowStartMs = now
+                forcedBurstCount = 1
+                return 200L
+            }
+            forcedBurstCount += 1
+            // Storm-breaker: if forced reconnect happens >= 3 times within 15s,
+            // fall back to exponential backoff so a bug or flapping topology can NEVER drain battery.
+            return if (forcedBurstCount >= 3) {
+                fallbackBackoffMs.coerceAtLeast(2_000L)
+            } else {
+                200L
+            }
+        }
+
         private fun runLoop() {
             var backoffMs = INITIAL_BACKOFF_MS
             try {
@@ -398,8 +421,12 @@ class SocialWireClient(
                             "SocialWire",
                             "Node $nodeKey disconnected (forced=$forced): ${t.javaClass.simpleName}: ${t.message ?: "err"}"
                         )
-                        val sleepMs = if (forced) 200L else backoffMs
-                        if (forced) backoffMs = INITIAL_BACKOFF_MS
+                        val sleepMs = if (forced) computeForcedSleepMs(backoffMs) else backoffMs
+                        if (forced && sleepMs <= 200L) {
+                            backoffMs = INITIAL_BACKOFF_MS
+                        } else if (forced) {
+                            backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(backoffMs, backgroundPowerSave)
+                        }
                         try {
                             Thread.sleep(sleepMs)
                         } catch (_: InterruptedException) {
@@ -654,10 +681,12 @@ class SocialWireClient(
                 val cert = n.optString("cert_sha256", "").trim().lowercase(Locale.ROOT)
                 val eps = n.optJSONArray("endpoints") ?: continue
                 if (nodeId.isEmpty() || !SocialCrypto.isHexExact(cert, 32) || eps.length() == 0) continue
-                val ep0 = eps.optJSONObject(0) ?: continue
+                val ep0 = LogicalArrayCodec.selectPreferredEndpointJson(eps) ?: continue
                 val host = ep0.optString("host", "").trim()
                 val port = ep0.optInt("port", 443)
-                val sni = ep0.optString("servername", "").trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                val sni = ep0.optString("servername", "").trim().ifBlank {
+                    ep0.optString("sni", "").trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                }
                 if (host.isNotEmpty() && port in 1..65535) {
                     activeRelays.add(
                         SocialRelayEndpoint(
@@ -743,10 +772,12 @@ class SocialWireClient(
                                 continue
                             }
                             val eps = n.optJSONArray("endpoints") ?: continue
-                            val ep0 = eps.optJSONObject(0) ?: continue
+                            val ep0 = LogicalArrayCodec.selectPreferredEndpointJson(eps) ?: continue
                             val host = ep0.optString("host", "").trim()
                             val port = ep0.optInt("port", 443)
-                            val sni = ep0.optString("servername", "").trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                            val sni = ep0.optString("servername", "").trim().ifBlank {
+                                ep0.optString("sni", "").trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                            }
                             if (nodeId.isNotEmpty() && host.isNotEmpty() && port in 1..65535) {
                                 trustedRelays.add(SocialRelayEndpoint(nodeId, host, port, cert, sni))
                             }
@@ -1028,6 +1059,25 @@ class SocialWireClient(
         }
     }
 
+    private fun isSameNormalizedEndpoint(a: SocialRelayEndpoint, b: SocialRelayEndpoint): Boolean {
+        return a.nodeId == b.nodeId &&
+            a.host.trim().equals(b.host.trim(), ignoreCase = true) &&
+            a.port == b.port &&
+            ConnectionConfig.normalizeSha256(a.certSha256) == ConnectionConfig.normalizeSha256(b.certSha256) &&
+            a.sni.trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                .equals(b.sni.trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }, ignoreCase = true)
+    }
+
+    private fun isPortDowngradeOnly(cur: SocialRelayEndpoint, next: SocialRelayEndpoint): Boolean {
+        return cur.nodeId == next.nodeId &&
+            cur.host.trim().equals(next.host.trim(), ignoreCase = true) &&
+            ConnectionConfig.normalizeSha256(cur.certSha256) == ConnectionConfig.normalizeSha256(next.certSha256) &&
+            cur.sni.trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                .equals(next.sni.trim().ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }, ignoreCase = true) &&
+            cur.port == 443 &&
+            next.port == 80
+    }
+
     fun updateRelays(relays: List<SocialRelayEndpoint>) {
         val desiredById = LinkedHashMap<String, SocialRelayEndpoint>()
         for (r in relays) {
@@ -1039,7 +1089,8 @@ class SocialWireClient(
                 sessions.remove(key)?.stop()
             } else {
                 val nextEp = desiredById[key]!!
-                if (sess.endpoint != nextEp) {
+                val curEp = sess.endpoint
+                if (!isSameNormalizedEndpoint(curEp, nextEp) && !isPortDowngradeOnly(curEp, nextEp)) {
                     sess.endpoint = nextEp
                     sess.forceReconnect("endpoint_updated")
                 }
@@ -1708,9 +1759,16 @@ class SocialWireClient(
         rescheduleHeartbeat(timing.pingIntervalMs)
     }
 
+    @Volatile
+    private var lastNotifiedConnectedIds: List<String>? = null
+
     private fun notifyConnectionStateChanged() {
         try {
-            listener.onConnectionChanged(connectedNodeIds())
+            val current = connectedNodeIds()
+            val prev = lastNotifiedConnectedIds
+            if (prev != null && prev == current) return
+            lastNotifiedConnectedIds = current
+            listener.onConnectionChanged(current)
         } catch (_: Throwable) {
         }
     }

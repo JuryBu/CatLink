@@ -2,6 +2,7 @@ import {
   translateArrayErrorMessage,
   parseArrayPassUriPreview,
 } from "./arrayPassUri.ts";
+import { DOMAIN_PERM_BITS } from "./arrayTypes.ts";
 import type {
   AdminDelegationCert,
   ArrayLeaveResult,
@@ -61,8 +62,7 @@ function normalizeScope(raw: unknown): ArrayTenantScope {
   return s === "full_tenant" || s === "owner" ? "full_tenant" : "chat_only";
 }
 
-function normalizePermissions(raw: unknown): DomainAdminPermission[] {
-  if (!Array.isArray(raw)) return [];
+function normalizePermissions(raw: unknown, permMask?: number): DomainAdminPermission[] {
   const valid = new Set<DomainAdminPermission>([
     "issue_pass",
     "revoke_pass",
@@ -73,9 +73,18 @@ function normalizePermissions(raw: unknown): DomainAdminPermission[] {
     "manage_delegations",
   ]);
   const out: DomainAdminPermission[] = [];
-  for (const item of raw) {
-    const s = String(item ?? "").trim() as DomainAdminPermission;
-    if (valid.has(s) && !out.includes(s)) out.push(s);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const s = String(item ?? "").trim() as DomainAdminPermission;
+      if (valid.has(s) && !out.includes(s)) out.push(s);
+    }
+  }
+  if (out.length === 0 && typeof permMask === "number" && permMask > 0) {
+    for (const [perm, bit] of Object.entries(DOMAIN_PERM_BITS) as Array<[DomainAdminPermission, number]>) {
+      if ((permMask & bit) !== 0 && !out.includes(perm)) {
+        out.push(perm);
+      }
+    }
   }
   return out;
 }
@@ -757,7 +766,7 @@ export class CatLinkLogicalArrayClient {
         label: d.label ? String(d.label) : undefined,
         scope_nodes: Array.isArray(d.scope_nodes) ? d.scope_nodes.map(String) : ["*"],
         perm_mask: Number(d.perm_mask ?? 0) || 0,
-        permissions: normalizePermissions(d.permissions),
+        permissions: normalizePermissions(d.permissions, Number(d.perm_mask ?? 0) || 0),
         issued_at_sec: Number(d.issued_at_sec ?? 0) || 0,
         exp_sec: Number(d.exp_sec ?? 0) || 0,
         root_sig_hex: String(d.root_sig_hex ?? ""),
@@ -789,7 +798,7 @@ export class CatLinkLogicalArrayClient {
       label: d.label ? String(d.label) : req.label,
       scope_nodes: Array.isArray(d.scope_nodes) ? d.scope_nodes.map(String) : ["*"],
       perm_mask: Number(d.perm_mask ?? 15) || 15,
-      permissions: normalizePermissions(d.permissions),
+      permissions: normalizePermissions(d.permissions, Number(d.perm_mask ?? 15) || 15),
       issued_at_sec: Number(d.issued_at_sec ?? 0) || 0,
       exp_sec: Number(d.exp_sec ?? 0) || 0,
       root_sig_hex: String(d.root_sig_hex ?? ""),

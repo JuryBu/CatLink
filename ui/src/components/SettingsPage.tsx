@@ -1204,7 +1204,7 @@ export function SettingsPage({
 
                 {/* Desktop Prominent Compact QR Pairing Card */}
                 {platform !== "android" && (
-                  <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3.5">
+                  <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-3.5 min-w-0 overflow-hidden">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="min-w-0">
                         <h2 className="text-[14px] font-semibold flex items-center gap-1.5">
@@ -2682,7 +2682,7 @@ export function SettingsPage({
                 supportsLogicalArrayV3={supportsLogicalArrayV3}
                 refreshNonce={arrayRefreshNonce}
                 onOpenJoinPassModal={(initialUri) => onOpenJoinArrayPass?.(initialUri)}
-                onNotifyTip={(msg) => setTip(msg)}
+                onNotifyTip={setTip}
               />
             )}
 
@@ -2693,6 +2693,7 @@ export function SettingsPage({
                 quota={socialQuota}
                 socialClient={socialClient}
                 loading={socialLoading}
+                ownerAvatarDataUrl={safeOwnerAvatarUrl}
                 onRefresh={async () => {
                   await onRefreshSocial?.();
                 }}

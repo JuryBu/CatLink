@@ -1638,6 +1638,28 @@ object LogicalArrayCodec {
         return trusted
     }
 
+    /**
+     * Deterministically selects the preferred TLS endpoint from a node's `endpoints` array:
+     * always prefers `:443` (canonical CatRelay TLS port) over fallback `:80`, preventing
+     * `public_topology` ([80, 443]) and `domain_topology` ([443, 80]) from fighting and
+     * triggering endless `endpoint_updated` reconnect loops.
+     */
+    fun selectPreferredEndpointJson(endpoints: JSONArray?): JSONObject? {
+        if (endpoints == null || endpoints.length() == 0) return null
+        var firstValid: JSONObject? = null
+        var firstNon80: JSONObject? = null
+        for (i in 0 until endpoints.length()) {
+            val ep = endpoints.optJSONObject(i) ?: continue
+            val host = optCleanString(ep, "host")
+            val port = ep.optInt("port", 443)
+            if (host.isEmpty() || port !in 1..65535) continue
+            if (port == 443) return ep
+            if (firstNon80 == null && port != 80) firstNon80 = ep
+            if (firstValid == null) firstValid = ep
+        }
+        return firstNon80 ?: firstValid
+    }
+
     fun extractActiveRelaysFromTopology(topo: JSONObject): List<SocialRelayEndpoint> {
         val compromised = HashSet<String>()
         topo.optJSONArray("compromised_node_pks")?.let { arr ->
@@ -1658,7 +1680,7 @@ object LogicalArrayCodec {
             val cert = optCleanString(n, "cert_sha256").lowercase(Locale.ROOT)
             val eps = n.optJSONArray("endpoints") ?: continue
             if (nodeId.isEmpty() || !LOWER_HEX_64_RE.matches(cert) || eps.length() == 0) continue
-            val ep0 = eps.optJSONObject(0) ?: continue
+            val ep0 = selectPreferredEndpointJson(eps) ?: continue
             val host = optCleanString(ep0, "host")
             val port = ep0.optInt("port", 443)
             val sni = optCleanString(ep0, "servername").ifBlank {

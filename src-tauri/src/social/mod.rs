@@ -1355,9 +1355,16 @@ impl SocialEngine {
         let topo = outcome.topology;
 
         // Sync verified domain topology nodes into local relay list & wire pool
+        // Deterministically prefer port 443 over fallback 80 to match public_topology normalization.
         let mut stored_relays = Vec::new();
         for n in &topo.nodes {
-            if let Some(ep) = n.endpoints.first() {
+            let preferred_ep = n
+                .endpoints
+                .iter()
+                .find(|ep| !ep.host.trim().is_empty() && ep.port == 443)
+                .or_else(|| n.endpoints.iter().find(|ep| !ep.host.trim().is_empty() && ep.port != 80))
+                .or_else(|| n.endpoints.first());
+            if let Some(ep) = preferred_ep {
                 stored_relays.push(StoredRelay {
                     node_id: n.node_id.clone(),
                     host: ep.host.clone(),
@@ -2164,7 +2171,13 @@ impl SocialEngine {
         let now = now_ms();
         let mut stored = Vec::new();
         for n in &topo.nodes {
-            if let Some(ep) = n.endpoints.first() {
+            let preferred_ep = n
+                .endpoints
+                .iter()
+                .find(|ep| !ep.host.trim().is_empty() && ep.port == 443)
+                .or_else(|| n.endpoints.iter().find(|ep| !ep.host.trim().is_empty() && ep.port != 80))
+                .or_else(|| n.endpoints.first());
+            if let Some(ep) = preferred_ep {
                 stored.push(StoredRelay {
                     node_id: n.node_id.clone(),
                     host: ep.host.clone(),

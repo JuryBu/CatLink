@@ -48,6 +48,7 @@ import type {
 } from "../../social/socialTypes";
 import { formatRelativeTimeSmart, formatSyncDateTime } from "../../utils/dateFormat";
 import { formatBytes } from "../../utils/themeSchedule";
+import { AvatarCropModal } from "../AvatarCropModal";
 import { PairingQrSvg } from "../PairingQrModal";
 
 export interface IdentityCenterSectionProps {
@@ -55,6 +56,7 @@ export interface IdentityCenterSectionProps {
   quota: SocialQuotaSummary | null;
   socialClient: CatLinkSocialClient;
   loading?: boolean;
+  ownerAvatarDataUrl?: string | null;
   onRefresh: () => Promise<void>;
   onOpenFriendCard: () => void;
   onOpenAddFriend: () => void;
@@ -268,6 +270,7 @@ export function IdentityCenterSection({
   quota,
   socialClient,
   loading = false,
+  ownerAvatarDataUrl = null,
   onRefresh,
   onOpenFriendCard,
   onOpenAddFriend,
@@ -292,7 +295,53 @@ export function IdentityCenterSection({
   const [nicknameDraft, setNicknameDraft] = useState<string>(identity?.display_name ?? "");
   const [savingNickname, setSavingNickname] = useState<boolean>(false);
   const [savingAvatar, setSavingAvatar] = useState<boolean>(false);
+  const [cropAvatarFile, setCropAvatarFile] = useState<File | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const commitAvatarDataUrl = useCallback(
+    async (dataUrl: string, successToast = "好友展示头像已更新并同步给好友") => {
+      setSavingAvatar(true);
+      setIdentityError(null);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error("头像图片读取失败"));
+          el.src = dataUrl;
+        });
+        const compressToLimit = (size: number, quality: number): string | null => {
+          const canvas = document.createElement("canvas");
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("浏览器不支持画布压缩");
+          ctx.drawImage(img, 0, 0, size, size);
+          let out = canvas.toDataURL("image/webp", quality);
+          if (!out.startsWith("data:image/webp")) {
+            out = canvas.toDataURL("image/jpeg", quality);
+          }
+          const b64 = out.includes(",") ? out.split(",")[1] : out;
+          return Math.ceil((b64.length * 3) / 4) <= 24 * 1024 ? b64 : null;
+        };
+        const fittedB64 =
+          compressToLimit(128, 0.82) ??
+          compressToLimit(128, 0.62) ??
+          compressToLimit(96, 0.6) ??
+          compressToLimit(80, 0.52);
+        if (!fittedB64) {
+          throw new Error("图片压缩后仍超过 24 KB，请换一张更简洁的头像");
+        }
+        await socialClient.updateSettings({ avatar_webp_b64: fittedB64 });
+        await onRefresh();
+        onToast?.(successToast);
+      } catch (err) {
+        setIdentityError(err instanceof Error ? err.message : "头像更新失败");
+      } finally {
+        setSavingAvatar(false);
+      }
+    },
+    [socialClient, onRefresh, onToast]
+  );
   const [initNickname, setInitNickname] = useState<string>("");
   const [initializing, setInitializing] = useState<boolean>(false);
   const [identityError, setIdentityError] = useState<string | null>(null);
@@ -819,7 +868,7 @@ export function IdentityCenterSection({
             </div>
 
             {/* Avatar + Nickname Editor */}
-            <div className="flex items-center gap-3 pt-0.5">
+            <div className="flex items-center gap-3 pt-0.5 flex-wrap">
               <input
                 ref={avatarFileInputRef}
                 type="file"
@@ -833,55 +882,8 @@ export function IdentityCenterSection({
                     setIdentityError("暂不支持 SVG 矢量图作为头像，请选择 JPG/PNG/WebP 图片");
                     return;
                   }
-                  setSavingAvatar(true);
                   setIdentityError(null);
-                  void (async () => {
-                    try {
-                      const bmpUrl = URL.createObjectURL(file);
-                      try {
-                        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-                          const el = new Image();
-                          el.onload = () => resolve(el);
-                          el.onerror = () => reject(new Error("图片读取失败"));
-                          el.src = bmpUrl;
-                        });
-                        const size = 128;
-                        const canvas = document.createElement("canvas");
-                        canvas.width = size;
-                        canvas.height = size;
-                        const ctx = canvas.getContext("2d");
-                        if (!ctx) throw new Error("浏览器不支持画布压缩");
-                        const side = Math.min(img.width, img.height);
-                        const sx = Math.max(0, (img.width - side) / 2);
-                        const sy = Math.max(0, (img.height - side) / 2);
-                        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
-                        let dataUrl = canvas.toDataURL("image/webp", 0.8);
-                        if (!dataUrl.startsWith("data:image/webp")) {
-                          dataUrl = canvas.toDataURL("image/jpeg", 0.78);
-                        }
-                        const rawB64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-                        const approxBytes = Math.ceil((rawB64.length * 3) / 4);
-                        if (approxBytes > 24 * 1024) {
-                          const smaller = canvas.toDataURL("image/webp", 0.55);
-                          const smallerB64 = smaller.includes(",") ? smaller.split(",")[1] : smaller;
-                          if (Math.ceil((smallerB64.length * 3) / 4) > 24 * 1024) {
-                            throw new Error("图片压缩后仍超过 24 KB，请换一张更简洁的头像");
-                          }
-                          await socialClient.updateSettings({ avatar_webp_b64: smallerB64 });
-                        } else {
-                          await socialClient.updateSettings({ avatar_webp_b64: rawB64 });
-                        }
-                        await onRefresh();
-                        onToast?.("好友展示头像已更新并同步给好友");
-                      } finally {
-                        URL.revokeObjectURL(bmpUrl);
-                      }
-                    } catch (err) {
-                      setIdentityError(err instanceof Error ? err.message : "头像更新失败");
-                    } finally {
-                      setSavingAvatar(false);
-                    }
-                  })();
+                  setCropAvatarFile(file);
                 }}
               />
               {identity?.avatar_url &&
@@ -904,23 +906,38 @@ export function IdentityCenterSection({
                   展示给好友的头像
                 </div>
                 <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  自动裁成方图并压缩在 24 KB 内，多设备自动同步
+                  支持拖拽缩放裁剪，自动压缩至 24 KB 内并多设备同步
                 </div>
               </div>
-              <button
-                type="button"
-                disabled={savingAvatar}
-                onClick={() => avatarFileInputRef.current?.click()}
-                className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-45"
-                style={{ color: "var(--text-primary)" }}
-              >
-                {savingAvatar ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                ) : (
-                  <ImagePlus className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+              <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                {ownerAvatarDataUrl && (
+                  <button
+                    type="button"
+                    disabled={savingAvatar}
+                    onClick={() => void commitAvatarDataUrl(ownerAvatarDataUrl, "已一键同步你的个人头像给好友")}
+                    className="glass-chrome spring-btn px-2.5 py-1.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-45"
+                    style={{ color: "var(--accent-strong)" }}
+                    title="直接复用你在「个人资料」里设置好的头像"
+                  >
+                    <Sparkles className="w-3 h-3 shrink-0" />
+                    <span>同步个人头像</span>
+                  </button>
                 )}
-                <span>更换头像</span>
-              </button>
+                <button
+                  type="button"
+                  disabled={savingAvatar}
+                  onClick={() => avatarFileInputRef.current?.click()}
+                  className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-45"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {savingAvatar ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <ImagePlus className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  )}
+                  <span>裁剪更换</span>
+                </button>
+              </div>
             </div>
 
             {/* Nickname Editor */}
@@ -1867,6 +1884,18 @@ export function IdentityCenterSection({
             </div>
           </div>
         </CollapsibleSubCard>
+      )}
+
+      {cropAvatarFile && (
+        <AvatarCropModal
+          file={cropAvatarFile}
+          title="裁剪好友展示头像"
+          onCancel={() => setCropAvatarFile(null)}
+          onConfirm={({ dataUrl }) => {
+            setCropAvatarFile(null);
+            void commitAvatarDataUrl(dataUrl);
+          }}
+        />
       )}
     </section>
   );

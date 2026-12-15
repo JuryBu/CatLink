@@ -1371,4 +1371,26 @@ class LogicalArrayCodecTest {
             ),
         )
     }
+
+    @Test
+    fun selectPreferredEndpointJsonDeterministicallyPrefers443Over80AcrossBothTopologies() {
+        val publicOrder = JSONArray()
+            .put(JSONObject().put("host", "198.51.100.10").put("port", 80))
+            .put(JSONObject().put("host", "198.51.100.10").put("port", 443).put("servername", "catrelay-v1.internal"))
+        val domainOrder = JSONArray()
+            .put(JSONObject().put("host", "198.51.100.10").put("port", 443).put("servername", "catrelay-v1.internal"))
+            .put(JSONObject().put("host", "198.51.100.10").put("port", 80))
+
+        val pickedPublic = LogicalArrayCodec.selectPreferredEndpointJson(publicOrder)
+        val pickedDomain = LogicalArrayCodec.selectPreferredEndpointJson(domainOrder)
+        assertNotNull(pickedPublic)
+        assertNotNull(pickedDomain)
+        assertEquals(443, pickedPublic!!.getInt("port"))
+        assertEquals(443, pickedDomain!!.getInt("port"))
+        assertEquals(pickedPublic.getString("host"), pickedDomain.getString("host"))
+
+        // Fallback to non-80 custom port or 80 when 443 is absent
+        val only80 = JSONArray().put(JSONObject().put("host", "198.51.100.11").put("port", 80))
+        assertEquals(80, LogicalArrayCodec.selectPreferredEndpointJson(only80)!!.getInt("port"))
+    }
 }

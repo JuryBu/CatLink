@@ -18,7 +18,7 @@ import {
   UserX,
   Users,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type JSX } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { copyTextToClipboard, detectPlatform } from "../../api/platform";
 import { formatDomainPermissionLabel } from "../../social/arrayPassUri";
 import type {
@@ -75,6 +75,9 @@ export function SettingsLogicalArraySection({
   const [tenants, setTenants] = useState<DomainTenantRecord[]>([]);
   const [delegations, setDelegations] = useState<AdminDelegationCert[]>([]);
   const [adminTab, setAdminTab] = useState<AdminSubTab>("passes");
+  const [showArchivedPasses, setShowArchivedPasses] = useState(false);
+  const [showArchivedTenants, setShowArchivedTenants] = useState(false);
+  const [showRevokedDelegations, setShowRevokedDelegations] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
 
@@ -99,8 +102,16 @@ export function SettingsLogicalArraySection({
   ) || Boolean(overview && overview.admin_role !== "none");
   const isRootAdmin = status?.admin_role === "domain_root" || overview?.admin_role === "domain_root";
 
-  const refreshAll = useCallback(async () => {
-    setLoading(true);
+  const onNotifyTipRef = useRef(onNotifyTip);
+  onNotifyTipRef.current = onNotifyTip;
+  const refreshInFlightRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
+
+  const refreshAll = useCallback(async (options?: { silent?: boolean }) => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    const showSpinner = !options?.silent || !hasLoadedOnceRef.current;
+    if (showSpinner) setLoading(true);
     try {
       const nextStatus = await arrayClient.getArrayStatus();
       setStatus(nextStatus);
@@ -131,16 +142,18 @@ export function SettingsLogicalArraySection({
       } else {
         setOverview(null);
       }
+      hasLoadedOnceRef.current = true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "加载逻辑阵列状态失败";
-      onNotifyTip(msg);
+      onNotifyTipRef.current(msg);
     } finally {
-      setLoading(false);
+      refreshInFlightRef.current = false;
+      if (showSpinner) setLoading(false);
     }
-  }, [arrayClient, supportsLogicalArrayV3, isDesktopLoopbackHost, gatewayConnected, onNotifyTip]);
+  }, [arrayClient, supportsLogicalArrayV3, isDesktopLoopbackHost, gatewayConnected]);
 
   useEffect(() => {
-    void refreshAll();
+    void refreshAll({ silent: hasLoadedOnceRef.current });
   }, [refreshAll, refreshNonce]);
 
   const quotaRatio = useMemo(() => {
@@ -321,7 +334,31 @@ export function SettingsLogicalArraySection({
   };
 
   const roleBadge = ROLE_LABELS[status?.admin_role || "none"] || ROLE_LABELS.none;
-  const activeDelegations = delegations.filter((d) => !d.revoked);
+  const nowMs = Date.now();
+  const activePasses = useMemo(
+    () =>
+      passes.filter(
+        (p) =>
+          !p.revoked &&
+          (!p.expires_at_ms || p.expires_at_ms > nowMs) &&
+          (p.max_uses <= 0 || p.used_count < p.max_uses)
+      ),
+    [passes, nowMs]
+  );
+  const archivedPasses = useMemo(
+    () =>
+      passes.filter(
+        (p) =>
+          p.revoked ||
+          (p.expires_at_ms > 0 && p.expires_at_ms <= nowMs) ||
+          (p.max_uses > 0 && p.used_count >= p.max_uses)
+      ),
+    [passes, nowMs]
+  );
+  const activeTenants = useMemo(() => tenants.filter((t) => t.status === "active"), [tenants]);
+  const archivedTenants = useMemo(() => tenants.filter((t) => t.status !== "active"), [tenants]);
+  const activeDelegations = useMemo(() => delegations.filter((d) => !d.revoked), [delegations]);
+  const revokedDelegations = useMemo(() => delegations.filter((d) => Boolean(d.revoked)), [delegations]);
   const candidateDevices = (socialIdentity?.devices || []).filter((d) => !d.revoked && !d.is_current);
 
   return (
@@ -649,9 +686,9 @@ export function SettingsLogicalArraySection({
                 </span>
               </div>
               <div className="text-[11.5px] flex items-center gap-2 flex-wrap" style={{ color: "var(--text-secondary)" }}>
-                <span>成员 {overview.active_tenants_count} 人</span>
+                <span>成员 {activeTenants.length} 人</span>
                 <span>·</span>
-                <span>有效通行证 {overview.active_passes_count} 张</span>
+                <span>有效通行证 {activePasses.length} 张</span>
                 <span>·</span>
                 <span>
                   访客池 {formatBytes(overview.guest_pool_used_bytes)} / {formatBytes(overview.guest_pool_quota_bytes)}（{guestPoolRatio}%）
@@ -688,8 +725,8 @@ export function SettingsLogicalArraySection({
           <div className="flex flex-wrap gap-1.5 min-w-0">
             {(
               [
-                { id: "passes" as const, label: "分享通行证", icon: <QrCode className="w-3.5 h-3.5" /> },
-                { id: "tenants" as const, label: `已接入成员 (${tenants.length})`, icon: <Users className="w-3.5 h-3.5" /> },
+                { id: "passes" as const, label: `分享通行证 (${activePasses.length})`, icon: <QrCode className="w-3.5 h-3.5" /> },
+                { id: "tenants" as const, label: `已接入成员 (${activeTenants.length})`, icon: <Users className="w-3.5 h-3.5" /> },
                 ...(isRootAdmin
                   ? [
                       {
@@ -938,13 +975,13 @@ export function SettingsLogicalArraySection({
                 </div>
               )}
 
-              {/* Existing issued passes */}
-              {passes.length > 0 && (
+              {/* Active issued passes */}
+              {activePasses.length > 0 && (
                 <div className="space-y-2 min-w-0">
                   <div className="text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
-                    已签发通行证记录
+                    当前有效通行证（{activePasses.length}）
                   </div>
-                  {passes.map((p) => (
+                  {activePasses.map((p) => (
                     <div
                       key={p.pass_id}
                       className="p-3 rounded-2xl flex items-center justify-between gap-2.5 flex-wrap min-w-0"
@@ -955,31 +992,72 @@ export function SettingsLogicalArraySection({
                           <span className="truncate">{p.label || p.pass_id}</span>
                           <span
                             className="px-2 py-0.5 rounded-full text-[10px]"
-                            style={{
-                              background: p.revoked ? "rgba(239,68,68,0.12)" : "var(--accent-soft)",
-                              color: p.revoked ? "var(--danger)" : "var(--accent-strong)",
-                            }}
+                            style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                           >
-                            {p.revoked ? "已撤销" : p.scope === "full_tenant" ? "全功能空间" : "仅聊天"}
+                            {p.scope === "full_tenant" ? "全功能空间" : "仅聊天"}
                           </span>
                         </div>
                         <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                           已用 {p.used_count}/{p.max_uses} · 配额 {formatBytes(p.quota_bytes)} · 截止 {formatSyncDateTime(p.expires_at_ms)}
                         </div>
                       </div>
-                      {!p.revoked && (
-                        <button
-                          type="button"
-                          disabled={actionBusy === `revoke_pass:${p.pass_id}`}
-                          onClick={() => void handleRevokePass(p.pass_id)}
-                          className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer shrink-0"
-                          style={{ color: "var(--danger)" }}
-                        >
-                          撤销
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={actionBusy === `revoke_pass:${p.pass_id}`}
+                        onClick={() => void handleRevokePass(p.pass_id)}
+                        className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer shrink-0"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        撤销
+                      </button>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* Collapsible archived/revoked passes */}
+              {archivedPasses.length > 0 && (
+                <div className="space-y-2 min-w-0 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowArchivedPasses((v) => !v)}
+                    className="text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer opacity-80 hover:opacity-100"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span>
+                      {showArchivedPasses ? "收起" : "查看"}已撤销 / 已失效通行证记录（{archivedPasses.length}）
+                    </span>
+                  </button>
+                  {showArchivedPasses &&
+                    archivedPasses.map((p) => {
+                      const statusText = p.revoked
+                        ? "已撤销"
+                        : p.max_uses > 0 && p.used_count >= p.max_uses
+                          ? "已用完"
+                          : "已过期";
+                      return (
+                        <div
+                          key={p.pass_id}
+                          className="p-2.5 rounded-2xl flex items-center justify-between gap-2 flex-wrap min-w-0 opacity-75"
+                          style={{ background: "rgba(var(--surface-rgb), 0.36)", border: "1px solid var(--border-subtle)" }}
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="text-[12px] font-semibold flex items-center gap-1.5 flex-wrap">
+                              <span className="truncate">{p.label || p.pass_id}</span>
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[10px]"
+                                style={{ background: "rgba(239,68,68,0.12)", color: "var(--danger)" }}
+                              >
+                                {statusText}
+                              </span>
+                            </div>
+                            <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                              已用 {p.used_count}/{p.max_uses} · 配额 {formatBytes(p.quota_bytes)} · 截止 {formatSyncDateTime(p.expires_at_ms)}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                 </div>
               )}
             </div>
@@ -988,7 +1066,7 @@ export function SettingsLogicalArraySection({
           {/* Sub-tab 2: Active Tenants & Quota Governance */}
           {adminTab === "tenants" && (
             <div className="space-y-2.5 min-w-0">
-              {tenants.length === 0 ? (
+              {activeTenants.length === 0 ? (
                 <div
                   className="p-4 rounded-2xl text-center text-[12px]"
                   style={{ background: "rgba(var(--surface-rgb), 0.45)", color: "var(--text-secondary)" }}
@@ -996,7 +1074,7 @@ export function SettingsLogicalArraySection({
                   当前还没有外部亲友接入你的逻辑阵列
                 </div>
               ) : (
-                tenants.map((t) => {
+                activeTenants.map((t) => {
                   const pct = t.quota_bytes > 0 ? Math.min(100, Math.round((t.used_bytes / t.quota_bytes) * 100)) : 0;
                   return (
                     <div
@@ -1065,6 +1143,45 @@ export function SettingsLogicalArraySection({
                     </div>
                   );
                 })
+              )}
+
+              {/* Collapsible historical left/kicked tenant records (audit tombstones) */}
+              {archivedTenants.length > 0 && (
+                <div className="space-y-2 min-w-0 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowArchivedTenants((v) => !v)}
+                    className="text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer opacity-80 hover:opacity-100"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span>
+                      {showArchivedTenants ? "收起" : "查看"}已移出 / 已退出成员历史记录（{archivedTenants.length}）
+                    </span>
+                  </button>
+                  {showArchivedTenants &&
+                    archivedTenants.map((t) => (
+                      <div
+                        key={t.uid}
+                        className="p-2.5 rounded-2xl flex items-center justify-between gap-2 flex-wrap min-w-0 opacity-75"
+                        style={{ background: "rgba(var(--surface-rgb), 0.36)", border: "1px solid var(--border-subtle)" }}
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="text-[12px] font-semibold flex items-center gap-1.5 flex-wrap">
+                            <span className="truncate">{t.alias || t.display_name || t.uid}</span>
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[10px]"
+                              style={{ background: "rgba(239,68,68,0.12)", color: "var(--danger)" }}
+                            >
+                              {t.status === "left" ? "已主动退出" : "已移出阵列"}
+                            </span>
+                          </div>
+                          <div className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                            云端缓存已清 · 账号 {(t.uid || "").slice(0, 14)}…
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                </div>
               )}
             </div>
           )}
@@ -1139,17 +1256,17 @@ export function SettingsLogicalArraySection({
 
               <div className="space-y-2">
                 <div className="text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
-                  已授权手机运维列表
+                  已授权手机运维列表（{activeDelegations.length}）
                 </div>
-                {delegations.length === 0 ? (
+                {activeDelegations.length === 0 ? (
                   <div
                     className="p-3.5 rounded-2xl text-center text-[12px]"
                     style={{ background: "rgba(var(--surface-rgb), 0.45)", color: "var(--text-secondary)" }}
                   >
-                    暂未签发任何手机日常运维证
+                    暂未签发任何生效中的手机日常运维证
                   </div>
                 ) : (
-                  delegations.map((dlg) => (
+                  activeDelegations.map((dlg) => (
                     <div
                       key={dlg.delegation_id}
                       className="p-3 rounded-2xl flex items-center justify-between gap-2.5 flex-wrap"
@@ -1158,33 +1275,58 @@ export function SettingsLogicalArraySection({
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="text-[12.5px] font-semibold flex items-center gap-1.5 flex-wrap">
                           <span className="truncate">{dlg.label || dlg.delegation_id}</span>
-                          {dlg.revoked && (
-                            <span
-                              className="px-2 py-0.5 rounded-full text-[10px]"
-                              style={{ background: "rgba(239,68,68,0.12)", color: "var(--danger)" }}
-                            >
-                              已挂失吊销
-                            </span>
-                          )}
                         </div>
                         <div className="text-[11px] break-words" style={{ color: "var(--text-secondary)" }}>
-                          权限：{(dlg.permissions || []).map(formatDomainPermissionLabel).join("、")}
+                          权限：{(dlg.permissions || []).map(formatDomainPermissionLabel).join("、") || "日常运维基础权限"}
                         </div>
                       </div>
-                      {!dlg.revoked && (
-                        <button
-                          type="button"
-                          disabled={actionBusy === `revoke_dlg:${dlg.delegation_id}`}
-                          onClick={() => void handleRevokeDelegation(dlg.delegation_id)}
-                          className="spring-btn px-3 py-1.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
-                          style={{ background: "var(--danger)", color: "#ffffff" }}
-                        >
-                          <ShieldAlert className="w-3.5 h-3.5" />
-                          <span>1 秒挂失</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={actionBusy === `revoke_dlg:${dlg.delegation_id}`}
+                        onClick={() => void handleRevokeDelegation(dlg.delegation_id)}
+                        className="spring-btn px-3 py-1.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        style={{ background: "var(--danger)", color: "#ffffff" }}
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        <span>1 秒挂失</span>
+                      </button>
                     </div>
                   ))
+                )}
+
+                {revokedDelegations.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowRevokedDelegations((v) => !v)}
+                      className="text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer opacity-80 hover:opacity-100"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <span>
+                        {showRevokedDelegations ? "收起" : "查看"}已挂失吊销历史记录（{revokedDelegations.length}）
+                      </span>
+                    </button>
+                    {showRevokedDelegations &&
+                      revokedDelegations.map((dlg) => (
+                        <div
+                          key={dlg.delegation_id}
+                          className="p-2.5 rounded-2xl flex items-center justify-between gap-2 flex-wrap opacity-75"
+                          style={{ background: "rgba(var(--surface-rgb), 0.36)", border: "1px solid var(--border-subtle)" }}
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="text-[12px] font-semibold flex items-center gap-1.5 flex-wrap">
+                              <span className="truncate">{dlg.label || dlg.delegation_id}</span>
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[10px]"
+                                style={{ background: "rgba(239,68,68,0.12)", color: "var(--danger)" }}
+                              >
+                                已挂失吊销
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
                 )}
               </div>
             </div>
