@@ -1144,7 +1144,7 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
         localSeq = c.getLong(c.getColumnIndexOrThrow("local_seq")),
     )
 
-    fun recordEnvelopeDigest(msgId: String, entityId: String, plainSha256: String, createdAtMs: Long) =
+    fun recordEnvelopeDigest(msgId: String, entityId: String, plainSha256: String, createdAtMs: Long) {
         synchronized(dbLock) {
             if (msgId.isBlank() || plainSha256.length != 64) return
             val cv = ContentValues().apply {
@@ -1160,6 +1160,7 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
                 SQLiteDatabase.CONFLICT_REPLACE,
             )
         }
+    }
 
     fun buildRangeSyncSummary(
         entities: List<String>,
