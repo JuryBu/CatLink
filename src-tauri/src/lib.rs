@@ -2524,7 +2524,8 @@ pub fn run() {
             desktop_remote::desktop_remote_notify_clipboard,
             desktop_remote::desktop_remote_toggle_privacy,
             desktop_remote::desktop_remote_sync_privacy,
-            social::social_invoke
+            social::social_invoke,
+            social::social_local_http_proxy
         ])
         .build(tauri::generate_context!())
         .expect("error while building CatLink desktop application")

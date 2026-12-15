@@ -31,7 +31,23 @@ export interface GatewayCapabilities {
   direct_relay_v2?: boolean;
   mixed_rooms_reserved?: boolean;
   friend_context_refs?: boolean;
+  logical_array_v3?: boolean;
+  tenant_isolation_v3?: boolean;
+  domain_admin_console?: boolean;
+  array_access_pass_v3?: boolean;
+  remote_relay_tenant_tickets?: boolean;
   [extra: string]: boolean | undefined;
+}
+
+export interface GatewayBootstrapArraySummary {
+  domain_id?: string;
+  display_name?: string;
+  domain_safety_code?: string;
+  admin_role?: "domain_root" | "domain_operator" | "delegated_admin" | "none";
+  admin_permissions?: string[];
+  scope?: "chat_only" | "full_tenant";
+  allow_remote_relay?: boolean;
+  connected_nodes_count?: number;
 }
 
 export interface GatewayBootstrapAccountSummary {
@@ -48,6 +64,7 @@ export interface GatewayBootstrapPayload {
   bridge_version?: string;
   machine_id?: string;
   account?: GatewayBootstrapAccountSummary;
+  array_summary?: GatewayBootstrapArraySummary;
   capabilities?: GatewayCapabilities;
   feedback_endpoint?: string;
   docs_url?: string;
@@ -227,6 +244,36 @@ export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
     key: "friend_context_refs",
     label: "AI 对话只读引用好友",
     description: "在 AI 对话中 @ 好友对话作为只读参考，物理禁止 AI 越权发信",
+    category: "ecosystem",
+  },
+  {
+    key: "logical_array_v3",
+    label: "逻辑阵列一等抽象",
+    description: "锚定不可变管理域身份与动态签名拓扑，增删换云全程无感热漂移",
+    category: "ecosystem",
+  },
+  {
+    key: "tenant_isolation_v3",
+    label: "原生零信任多租户隔离",
+    description: "同阵列不同用户各自独立端到端加密空间，管理员盲态且物理分库防连坐",
+    category: "ecosystem",
+  },
+  {
+    key: "domain_admin_console",
+    label: "逻辑阵列分权管理台",
+    description: "电脑冷根 + 手机日常操作证（1 秒挂失）分级签发通行证、调配额与移出成员",
+    category: "ecosystem",
+  },
+  {
+    key: "array_access_pass_v3",
+    label: "可撤销逻辑阵列通行证",
+    description: "支持扫码/粘贴 catlink://a1# 受限接入、同号多机自动漫游与自主退阵留本地史",
+    category: "ecosystem",
+  },
+  {
+    key: "remote_relay_tenant_tickets",
+    label: "多租户远控单次票据",
+    description: "由本域云节点按次代签带流量熔断的短期远控票据，零共享主机密钥",
     category: "ecosystem",
   },
 ];

@@ -412,11 +412,11 @@ class LocalHttpProxyBridge(
             val configuredToken = tokenProvider().trim()
             if (configuredToken.isNotEmpty() && pathOnly != "/api/v1/health") {
                 val providedToken = extractCallerToken(method, pathOnly, headers, queryMap)
-                val authorized = providedToken != null && MessageDigest.isEqual(
+                val tokenOk = providedToken != null && MessageDigest.isEqual(
                     providedToken.toByteArray(Charsets.UTF_8),
                     configuredToken.toByteArray(Charsets.UTF_8),
                 )
-                if (!authorized) {
+                if (!tokenOk) {
                     writeJsonError(output, 401, "Unauthorized", "UNAUTHORIZED", "Missing or invalid caller authorization")
                     return
                 }
@@ -1355,7 +1355,7 @@ class LocalHttpProxyBridge(
         }
         sb.append("Access-Control-Allow-Origin: https://appassets.androidplatform.net\r\n")
         sb.append("Vary: Origin\r\n")
-        sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\r\n")
+        sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n")
         sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range, If-None-Match\r\n")
         sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-CatLink-Variant\r\n")
         sb.append("Cache-Control: no-store\r\n")

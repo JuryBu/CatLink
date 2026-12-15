@@ -1,5 +1,7 @@
+pub mod array_pass;
 pub mod crypto;
 pub mod store;
+pub mod tenant_admin;
 pub mod wire;
 
 use base64::engine::general_purpose::STANDARD as B64_STD;
@@ -709,6 +711,7 @@ impl EventEmitter {
 
 pub struct SocialEngine {
     pub store: Arc<SocialStore>,
+    pub array_store: Arc<tenant_admin::TenantArrayStore>,
     media_dir: PathBuf,
     emitter: EventEmitter,
     wire_pool: StdMutex<Option<Arc<SocialWirePool>>>,
@@ -730,8 +733,11 @@ impl SocialEngine {
             .map_err(|e| format!("failed to create social media dir: {e}"))?;
         let db_path = social_dir.join("catlink_social.db");
         let store = Arc::new(SocialStore::open(&db_path)?);
+        let array_db_path = social_dir.join("catlink_array.db");
+        let array_store = Arc::new(tenant_admin::TenantArrayStore::open(&array_db_path)?);
         let engine = Arc::new(Self {
             store,
+            array_store,
             media_dir,
             emitter,
             wire_pool: StdMutex::new(None),
@@ -959,6 +965,667 @@ impl SocialEngine {
             }
         }
         self.store.close();
+        self.array_store.close();
+    }
+
+    /// Thin local HTTP router delegation for standalone logical-array endpoints (`/api/v1/array/*`).
+    pub fn handle_local_array_http(
+        self: &Arc<Self>,
+        method: &str,
+        path: &str,
+        body_json: Option<&str>,
+        is_loopback: bool,
+    ) -> tenant_admin::ArrayHttpResponse {
+        let now = now_ms();
+        let acct = self.store.load_account().ok().flatten();
+        let connected = self.connected_relays();
+        let relays = self.store.list_relays().unwrap_or_default();
+        let ctx = tenant_admin::ArrayHttpContext {
+            account_uid: acct.as_ref().map(|a| a.uid.as_str()),
+            device_ed25519_pk: acct.as_ref().map(|a| a.device_ed25519_pk.as_str()),
+            connected_relays: &connected,
+            stored_relays: &relays,
+            is_loopback,
+            is_domain_root: false,
+            now_ms: now,
+        };
+        let (resp, effects) =
+            tenant_admin::dispatch_local_array_http(&self.array_store, &ctx, method, path, body_json);
+        for effect in effects {
+            match effect {
+                tenant_admin::ArrayHttpSideEffect::UpsertRelaysAndReconnect { relays } => {
+                    let stored: Vec<StoredRelay> = relays
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, r)| StoredRelay {
+                            node_id: r.node_id,
+                            host: r.host,
+                            port: r.port,
+                            cert_sha256: r.cert_sha256,
+                            sni: r.sni,
+                            state: "ACTIVE".to_string(),
+                            priority: 100u32.saturating_sub(i as u32),
+                            topology_epoch: 0,
+                            topology_ed25519_pk: None,
+                            updated_at_ms: now,
+                        })
+                        .collect();
+                    let _ = self.store.upsert_relays(&stored);
+                    let _ = self.ensure_connected_if_ready(true);
+                }
+                tenant_admin::ArrayHttpSideEffect::EmitArrayStatusUpdated { status_payload } => {
+                    self.emitter.emit("array_status_updated", status_payload);
+                }
+            }
+        }
+        resp
+    }
+
+    /// Async local HTTP router for standalone logical-array endpoints (`/api/v1/array/*`),
+    /// sending signed `0x60 leave_tenant` when online before clearing local credentials.
+    pub async fn handle_local_array_http_async(
+        self: &Arc<Self>,
+        method: &str,
+        path: &str,
+        body_json: Option<&str>,
+        is_loopback: bool,
+    ) -> tenant_admin::ArrayHttpResponse {
+        let clean_method = method.trim().to_ascii_uppercase();
+        let clean_path = path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(path)
+            .trim()
+            .trim_end_matches('/');
+
+        if clean_path == "/api/v1/array/leave" && clean_method == "POST" {
+            if !is_loopback {
+                return tenant_admin::ArrayHttpResponse::err_code(
+                    "LOOPBACK_ONLY",
+                    "退出逻辑阵列仅允许在本机桌面端直接操作",
+                );
+            }
+            let body_val = match tenant_admin::parse_optional_json_body(body_json) {
+                Ok(v) => v,
+                Err(err) => return tenant_admin::ArrayHttpResponse::err(err),
+            };
+            if body_val.get("confirm").and_then(|v| v.as_bool()) == Some(false) {
+                return tenant_admin::ArrayHttpResponse::err_code(
+                    "DOMAIN_FIELD_INVALID",
+                    "已取消退出逻辑阵列操作",
+                );
+            }
+            let purge_cloud_data = body_val
+                .get("purge_cloud_data")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let prev_state = self.array_store.load_array_state().unwrap_or_default();
+            let acct = self.store.load_account().ok().flatten();
+            let mut purged_bytes: u64 = 0;
+            let mut cleared_msgs: u64 = 0;
+            let mut cleared_bundles: u64 = 0;
+            let mut cloud_notified = false;
+
+            if !prev_state.domain_id.is_empty() {
+                if let (Some(acct_ref), Some(pool)) = (acct.as_ref(), self.current_pool()) {
+                    if pool.is_connected() {
+                        let domain_id_for_sig = prev_state.domain_id.clone();
+                        let dev_seed = acct_ref.device_ed25519_seed;
+                        if let Ok(res) = pool
+                            .send_domain_control_signed(
+                                tenant_admin::ACTION_LEAVE_TENANT,
+                                |target_node_id| {
+                                    array_pass::sign_domain_control_value(
+                                        &dev_seed,
+                                        &domain_id_for_sig,
+                                        target_node_id,
+                                        tenant_admin::ACTION_LEAVE_TENANT,
+                                        None,
+                                        now_ms(),
+                                        &json!({ "purge_cloud_data": purge_cloud_data }),
+                                        None,
+                                    )
+                                    .map_err(|e| e.to_string())
+                                },
+                                Some(Duration::from_secs(8)),
+                            )
+                            .await
+                        {
+                            if res.ok {
+                                cloud_notified = true;
+                                if let Some(ref d) = res.data {
+                                    purged_bytes = d
+                                        .get("purged_bytes")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    cleared_msgs = d
+                                        .get("cleared_msgs")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    cleared_bundles = d
+                                        .get("cleared_bundles")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Disconnect cloud relays belonging to this logical array before clearing local credentials
+            self.disconnect_domain_relays(&prev_state.domain_id, &prev_state);
+
+            let now = now_ms();
+            if let Err(e) = self.array_store.clear_active_membership_preserve_history(now) {
+                return tenant_admin::ArrayHttpResponse::err_code("INTERNAL_ERROR", e);
+            }
+            self.sync_pool_array_auth_credentials();
+            self.emit_array_status_updated();
+
+            return tenant_admin::ArrayHttpResponse::ok(json!({
+                "ok": true,
+                "local_history_preserved": true,
+                "purged_bytes": purged_bytes,
+                "cleared_msgs": cleared_msgs,
+                "cleared_bundles": cleared_bundles,
+                "purge_cloud_data": purge_cloud_data,
+                "cloud_notified": cloud_notified,
+            }));
+        }
+
+        self.handle_local_array_http(method, path, body_json, is_loopback)
+    }
+
+    fn build_array_status_snapshot(&self) -> Value {
+        let now = now_ms();
+        let acct = self.store.load_account().ok().flatten();
+        let connected = self.connected_relays();
+        let relays = self.store.list_relays().unwrap_or_default();
+        let ctx = tenant_admin::ArrayHttpContext {
+            account_uid: acct.as_ref().map(|a| a.uid.as_str()),
+            device_ed25519_pk: acct.as_ref().map(|a| a.device_ed25519_pk.as_str()),
+            connected_relays: &connected,
+            stored_relays: &relays,
+            is_loopback: true,
+            is_domain_root: false,
+            now_ms: now,
+        };
+        tenant_admin::build_logical_array_status_payload(&self.array_store, &ctx)
+            .unwrap_or_else(|_| json!({ "initialized": false, "joined": false }))
+    }
+
+    fn emit_array_status_updated(&self) {
+        self.emitter
+            .emit("array_status_updated", self.build_array_status_snapshot());
+    }
+
+    fn collect_domain_node_ids(
+        &self,
+        domain_id: &str,
+        state: &tenant_admin::StoredArrayState,
+    ) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for n in &state.bootstrap_nodes {
+            if !n.node_id.trim().is_empty() {
+                set.insert(n.node_id.clone());
+            }
+        }
+        if !domain_id.trim().is_empty() {
+            if let Ok(Some(topo)) = self.array_store.load_domain_topology(domain_id) {
+                for n in topo.nodes {
+                    if !n.node_id.trim().is_empty() {
+                        set.insert(n.node_id);
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn disconnect_domain_relays(&self, domain_id: &str, state: &tenant_admin::StoredArrayState) {
+        let domain_nodes = self.collect_domain_node_ids(domain_id, state);
+        let stored_relays = self.store.list_relays().unwrap_or_default();
+        let has_non_domain_relays = stored_relays
+            .iter()
+            .any(|r| !domain_nodes.iter().any(|dn| dn == &r.node_id));
+
+        if let Some(pool) = self.current_pool() {
+            pool.update_auth_params(|a| {
+                a.array_domain_id = None;
+                a.array_access_pass_a1 = None;
+                a.array_tenant_grant_cert = None;
+                a.array_operator_delegation_cert = None;
+            });
+            if !has_non_domain_relays || domain_nodes.is_empty() {
+                self.stop_wire_pool();
+            } else {
+                pool.remove_relays(&domain_nodes);
+            }
+        }
+    }
+
+    fn build_array_auth_credentials(
+        &self,
+        acct: &StoredAccount,
+        now: i64,
+    ) -> (Option<String>, Option<String>, Option<Value>, Option<Value>) {
+        let state = self.array_store.load_array_state().unwrap_or_default();
+        let mut domain_id = if state.joined && !state.domain_id.trim().is_empty() {
+            Some(state.domain_id.clone())
+        } else {
+            None
+        };
+        let pending_pass_uri = if state.joined {
+            state
+                .pending_pass_uri
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let tenant_grant_val = if state.joined {
+            self.array_store
+                .load_tenant_grant_cert()
+                .ok()
+                .flatten()
+                .filter(|g| {
+                    g.domain_id == state.domain_id
+                        && g.uid == acct.uid
+                        && g.exp_ms > now
+                })
+                .and_then(|g| serde_json::to_value(g).ok())
+        } else {
+            None
+        };
+
+        let now_sec = (now.max(0) / 1000) as u64;
+        let operator_cert_opt = if let Some(ref did) = domain_id {
+            self.array_store
+                .load_domain_operator_cert(did)
+                .ok()
+                .flatten()
+                .filter(|rec| {
+                    !rec.revoked
+                        && rec.cert.kind == "domain_operator"
+                        && now_sec <= rec.cert.exp_sec as u64
+                        && rec
+                            .cert
+                            .delegatee_pk
+                            .eq_ignore_ascii_case(&acct.device_ed25519_pk)
+                })
+                .and_then(|rec| {
+                    let topo = self.array_store.load_domain_topology(did).ok().flatten();
+                    let root_pk_hex = topo
+                        .as_ref()
+                        .map(|t| t.domain_root_pk.as_str())
+                        .or_else(|| {
+                            (!state.domain_root_pk.is_empty())
+                                .then_some(state.domain_root_pk.as_str())
+                        })
+                        .unwrap_or(rec.cert.delegator_root_pk.as_str());
+                    let root_pk =
+                        array_pass::hex_to_fixed_lower::<32>(root_pk_hex, "domain_root_pk").ok()?;
+                    array_pass::verify_delegation_cert(
+                        &rec.cert,
+                        &root_pk,
+                        &array_pass::DelegationVerifyOptions {
+                            now_sec: Some(now_sec),
+                            revoked_delegations: topo
+                                .as_ref()
+                                .map(|t| t.revoked_delegations.as_slice()),
+                            ..Default::default()
+                        },
+                    )
+                    .ok()?;
+                    Some(rec.cert)
+                })
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.array_store
+                .load_any_active_operator_cert(&acct.device_ed25519_pk, now)
+                .ok()
+                .flatten()
+        });
+
+        if domain_id.is_none() {
+            if let Some(ref op) = operator_cert_opt {
+                domain_id = Some(op.domain_id.clone());
+            }
+        }
+        let operator_cert_val = operator_cert_opt.and_then(|c| serde_json::to_value(c).ok());
+        (domain_id, pending_pass_uri, tenant_grant_val, operator_cert_val)
+    }
+
+    fn sync_pool_array_auth_credentials(&self) {
+        let Ok(Some(acct)) = self.store.load_account() else {
+            return;
+        };
+        let Some(pool) = self.current_pool() else {
+            return;
+        };
+        let (domain_id, pass_a1, grant_val, op_val) =
+            self.build_array_auth_credentials(&acct, now_ms());
+        pool.update_auth_params(|a| {
+            a.array_domain_id = domain_id;
+            a.array_access_pass_a1 = pass_a1;
+            a.array_tenant_grant_cert = grant_val;
+            a.array_operator_delegation_cert = op_val;
+        });
+    }
+
+    fn apply_incoming_domain_topology_value(
+        &self,
+        topo_val: &Value,
+        emit_topology_event: bool,
+        now: i64,
+    ) -> Result<array_pass::DomainTopology, array_pass::ArrayError> {
+        let state_before = self.array_store.load_array_state().unwrap_or_default();
+        let incoming_did = topo_val
+            .get("domain_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let expected_root_pk = if !incoming_did.is_empty() {
+            if let Ok(Some(existing)) = self.array_store.load_domain_topology(incoming_did) {
+                array_pass::hex_to_fixed_lower::<32>(&existing.domain_root_pk, "domain_root_pk")
+                    .ok()
+            } else if state_before.domain_id == incoming_did
+                && !state_before.domain_root_pk.is_empty()
+            {
+                array_pass::hex_to_fixed_lower::<32>(
+                    &state_before.domain_root_pk,
+                    "state.domain_root_pk",
+                )
+                .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let outcome = self.array_store.save_verified_domain_topology_with_effects(
+            topo_val,
+            expected_root_pk.as_ref(),
+            now,
+        )?;
+        let topo = outcome.topology;
+
+        // Sync verified domain topology nodes into local relay list & wire pool
+        let mut stored_relays = Vec::new();
+        for n in &topo.nodes {
+            if let Some(ep) = n.endpoints.first() {
+                stored_relays.push(StoredRelay {
+                    node_id: n.node_id.clone(),
+                    host: ep.host.clone(),
+                    port: ep.port,
+                    cert_sha256: n.cert_sha256.clone(),
+                    sni: ep
+                        .servername
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| DEFAULT_RELAY_SNI.to_string()),
+                    state: n.state.clone(),
+                    priority: n.priority,
+                    topology_epoch: topo.epoch,
+                    topology_ed25519_pk: None,
+                    updated_at_ms: now,
+                });
+            }
+        }
+        if !stored_relays.is_empty() && self.store.upsert_relays(&stored_relays).is_ok() {
+            if let Some(pool) = self.current_pool() {
+                let active: Vec<CardRelayEndpoint> = stored_relays
+                    .iter()
+                    .filter(|r| {
+                        !r.state.eq_ignore_ascii_case("RETIRED")
+                            && !r.state.eq_ignore_ascii_case("IDLE")
+                    })
+                    .map(|r| r.to_card_endpoint())
+                    .collect();
+                if !active.is_empty() {
+                    pool.ensure_relays(&active);
+                }
+            }
+        }
+
+        // Refresh display_name / routing_policy in array_state if joined to this domain
+        if let Ok(mut cur_state) = self.array_store.load_array_state() {
+            if cur_state.joined && cur_state.domain_id == topo.domain_id {
+                if !topo.display_name.trim().is_empty() {
+                    cur_state.display_name = topo.display_name.clone();
+                }
+                if !topo.default_routing_policy.trim().is_empty() {
+                    cur_state.routing_policy = topo.default_routing_policy.clone();
+                }
+                cur_state.updated_at_ms = now;
+                let _ = self.array_store.save_array_state(&cur_state);
+            }
+        }
+
+        if let Some(revoked_dlg_id) = outcome.revoked_local_delegation_id {
+            self.sync_pool_array_auth_credentials();
+            self.emitter.emit(
+                "delegation_revoked",
+                json!({
+                    "domain_id": topo.domain_id,
+                    "delegation_id": revoked_dlg_id,
+                }),
+            );
+        }
+
+        // If topology itself revokes/blocks our current UID, clear membership while preserving history
+        if let Ok(Some(acct)) = self.store.load_account() {
+            let kicked_in_topo = topo.revoked_tenants.iter().any(|u| u == &acct.uid)
+                || topo.local_blocked_uids.iter().any(|u| u == &acct.uid);
+            if kicked_in_topo && state_before.joined && state_before.domain_id == topo.domain_id {
+                let _ = self.array_store.clear_active_membership_preserve_history(now);
+                self.disconnect_domain_relays(&topo.domain_id, &state_before);
+                self.emitter.emit(
+                    "tenant_kicked",
+                    json!({
+                        "domain_id": topo.domain_id,
+                        "target_uid": acct.uid,
+                        "local_history_preserved": true,
+                    }),
+                );
+            }
+        }
+
+        if emit_topology_event {
+            self.emitter.emit(
+                "domain_topology_updated",
+                json!({
+                    "domain_id": topo.domain_id,
+                    "epoch": topo.epoch,
+                    "display_name": topo.display_name,
+                }),
+            );
+        }
+        self.emit_array_status_updated();
+        Ok(topo)
+    }
+
+    async fn handle_server_domain_event(
+        self: &Arc<Self>,
+        event_name: &str,
+        domain_id: &str,
+        payload: &Value,
+        _created_at_ms: i64,
+    ) {
+        let Ok(Some(acct)) = self.store.load_account() else {
+            return;
+        };
+        let now = now_ms();
+        match event_name {
+            tenant_admin::DOMAIN_EVENT_TENANT_GRANT_UPDATED => {
+                let grant_val = payload.get("tenant_grant_cert").unwrap_or(payload);
+                let grant_uid = grant_val
+                    .get("uid")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if grant_uid != acct.uid {
+                    return;
+                }
+                if !domain_id.trim().is_empty()
+                    && grant_val.get("domain_id").and_then(|v| v.as_str()) != Some(domain_id)
+                {
+                    return;
+                }
+                if let Ok(grant) = self
+                    .array_store
+                    .save_verified_tenant_grant_cert(grant_val, now)
+                {
+                    let mut st = self.array_store.load_array_state().unwrap_or_default();
+                    st.joined = true;
+                    st.domain_id = grant.domain_id.clone();
+                    st.domain_root_pk = grant.domain_root_pk.clone();
+                    if st.domain_safety_code.is_empty() {
+                        if let Ok(rpk) = array_pass::hex_to_fixed_lower::<32>(
+                            &grant.domain_root_pk,
+                            "domain_root_pk",
+                        ) {
+                            st.domain_safety_code = array_pass::derive_domain_safety_code(&rpk);
+                        }
+                    }
+                    st.scope = grant.scope.clone();
+                    st.allow_remote_relay = grant.allow_remote_relay;
+                    st.quota_bytes = grant.quota_bytes;
+                    st.pass_id = Some(grant.pass_id.clone());
+                    st.pending_pass_uri = None;
+                    st.updated_at_ms = now;
+                    let _ = self.array_store.save_array_state(&st);
+                    self.sync_pool_array_auth_credentials();
+                    self.emit_array_status_updated();
+                }
+            }
+            tenant_admin::DOMAIN_EVENT_TENANT_KICKED => {
+                let frame = tenant_admin::DomainEventFrame {
+                    event: event_name.to_string(),
+                    domain_id: domain_id.to_string(),
+                    payload: payload.clone(),
+                    created_at_ms: _created_at_ms,
+                };
+                // Strictly refuse empty target_uid from wiping local credentials!
+                let Some(target_uid) = frame.extract_kick_target_uid() else {
+                    return;
+                };
+                if target_uid != acct.uid {
+                    return;
+                }
+                let prev_state = self.array_store.load_array_state().unwrap_or_default();
+                let notice_opt = payload
+                    .get("kick_notice")
+                    .filter(|v| v.is_object())
+                    .or_else(|| {
+                        payload
+                            .get("sig_hex")
+                            .is_some()
+                            .then_some(payload)
+                    });
+
+                if let Some(notice_val) = notice_opt {
+                    let eff_did = notice_val
+                        .get("domain_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| (!domain_id.trim().is_empty()).then_some(domain_id))
+                        .unwrap_or(prev_state.domain_id.as_str());
+                    if eff_did.is_empty() {
+                        return;
+                    }
+                    let root_pk_hex = self
+                        .array_store
+                        .load_domain_topology(eff_did)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.domain_root_pk)
+                        .or_else(|| {
+                            (prev_state.domain_id == eff_did && !prev_state.domain_root_pk.is_empty())
+                                .then(|| prev_state.domain_root_pk.clone())
+                        });
+                    let Some(rpk_hex) = root_pk_hex else {
+                        return;
+                    };
+                    let Ok(root_pk) =
+                        array_pass::hex_to_fixed_lower::<32>(&rpk_hex, "domain_root_pk")
+                    else {
+                        return;
+                    };
+                    if self
+                        .array_store
+                        .apply_verified_tenant_kick_notice(notice_val, &root_pk, Some(&acct.uid), now)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    self.disconnect_domain_relays(eff_did, &prev_state);
+                    self.sync_pool_array_auth_credentials();
+                    self.emitter.emit(
+                        "tenant_kicked",
+                        json!({
+                            "domain_id": eff_did,
+                            "target_uid": target_uid,
+                            "local_history_preserved": true,
+                        }),
+                    );
+                    self.emit_array_status_updated();
+                } else {
+                    // Unsigned relay push without kick_notice: only clear active session when domain_id
+                    // explicitly matches the currently joined array (never touch kick anti-resurrection table).
+                    if domain_id.trim().is_empty()
+                        || !prev_state.joined
+                        || prev_state.domain_id != domain_id
+                    {
+                        return;
+                    }
+                    let _ = self.array_store.clear_active_membership_preserve_history(now);
+                    self.disconnect_domain_relays(domain_id, &prev_state);
+                    self.sync_pool_array_auth_credentials();
+                    self.emitter.emit(
+                        "tenant_kicked",
+                        json!({
+                            "domain_id": domain_id,
+                            "target_uid": target_uid,
+                            "local_history_preserved": true,
+                        }),
+                    );
+                    self.emit_array_status_updated();
+                }
+            }
+            tenant_admin::DOMAIN_EVENT_DELEGATION_REVOKED => {
+                let frame = tenant_admin::DomainEventFrame {
+                    event: event_name.to_string(),
+                    domain_id: domain_id.to_string(),
+                    payload: payload.clone(),
+                    created_at_ms: _created_at_ms,
+                };
+                // Strictly refuse empty delegation_id from wiping local operator credentials!
+                let Some(delegation_id) = frame.extract_revoked_delegation_id() else {
+                    return;
+                };
+                let dom_filter = (!domain_id.trim().is_empty()).then_some(domain_id);
+                if let Ok(Some(matched_domain)) = self
+                    .array_store
+                    .delete_domain_operator_cert_by_delegation_id(delegation_id, dom_filter, now)
+                {
+                    self.sync_pool_array_auth_credentials();
+                    self.emitter.emit(
+                        "delegation_revoked",
+                        json!({
+                            "domain_id": matched_domain,
+                            "delegation_id": delegation_id,
+                        }),
+                    );
+                    self.emit_array_status_updated();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn stop_wire_pool(&self) {
@@ -1014,6 +1681,14 @@ impl SocialEngine {
             if existing.is_revoked_halted() {
                 return Ok(false);
             }
+            let (arr_dom, arr_pass, arr_grant, arr_op) =
+                self.build_array_auth_credentials(&acct, now_ms());
+            existing.update_auth_params(|a| {
+                a.array_domain_id = arr_dom;
+                a.array_access_pass_a1 = arr_pass;
+                a.array_tenant_grant_cert = arr_grant;
+                a.array_operator_delegation_cert = arr_op;
+            });
             existing.ensure_relays(&active_relays);
             return Ok(true);
         }
@@ -1029,6 +1704,8 @@ impl SocialEngine {
             .account_cert_json
             .as_deref()
             .and_then(|s| serde_json::from_str::<AccountAdmissionCert>(s).ok());
+        let (array_domain_id, array_access_pass_a1, array_tenant_grant_cert, array_operator_delegation_cert) =
+            self.build_array_auth_credentials(&acct, now_ms());
         let id = acct.identity();
         let auth_params = SocialAuthParams {
             uid: acct.uid.clone(),
@@ -1041,6 +1718,10 @@ impl SocialEngine {
             device_enroll_token: acct.pending_enroll_token.clone(),
             recovery_enroll: acct.pending_recovery_enroll,
             subscribed_entities: subs,
+            array_domain_id,
+            array_access_pass_a1,
+            array_tenant_grant_cert,
+            array_operator_delegation_cert,
         };
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<WireEvent>(256);
@@ -1221,6 +1902,21 @@ impl SocialEngine {
                 self.handle_server_social_event(&event.event, &event.data)
                     .await;
             }
+            WireEvent::DomainTopologyUpdated { raw_json, .. } => {
+                if let Ok(topo_val) = tenant_admin::parse_domain_topology_jcs(&raw_json) {
+                    let _ = self.apply_incoming_domain_topology_value(&topo_val, true, now_ms());
+                }
+            }
+            WireEvent::DomainEvent {
+                event,
+                domain_id,
+                payload,
+                created_at_ms,
+                ..
+            } => {
+                self.handle_server_domain_event(&event, &domain_id, &payload, created_at_ms)
+                    .await;
+            }
             WireEvent::SelfDeviceRevoked {
                 node_id,
                 uid,
@@ -1269,6 +1965,80 @@ impl SocialEngine {
 
         if let Some(ref topo) = auth_ok.public_topology {
             self.apply_public_topology(topo);
+        }
+
+        if let Some(ref dctx) = auth_ok.domain_context {
+            if let Some(topo_val) = dctx.get("domain_topology").filter(|v| v.is_object()) {
+                let _ = self.apply_incoming_domain_topology_value(topo_val, false, now);
+            }
+            if let Ok(Some(acct)) = self.store.load_account() {
+                if let Some(grant_val) = dctx.get("tenant_grant_cert").filter(|v| v.is_object()) {
+                    if grant_val.get("uid").and_then(|v| v.as_str()) == Some(acct.uid.as_str()) {
+                        if let Ok(grant) = self
+                            .array_store
+                            .save_verified_tenant_grant_cert(grant_val, now)
+                        {
+                            let mut st = self.array_store.load_array_state().unwrap_or_default();
+                            st.joined = true;
+                            st.domain_id = grant.domain_id.clone();
+                            st.domain_root_pk = grant.domain_root_pk.clone();
+                            if st.domain_safety_code.is_empty() {
+                                if let Ok(rpk) = array_pass::hex_to_fixed_lower::<32>(
+                                    &grant.domain_root_pk,
+                                    "domain_root_pk",
+                                ) {
+                                    st.domain_safety_code =
+                                        array_pass::derive_domain_safety_code(&rpk);
+                                }
+                            }
+                            if st.display_name.is_empty() {
+                                if let Ok(Some(t)) =
+                                    self.array_store.load_domain_topology(&grant.domain_id)
+                                {
+                                    st.display_name = t.display_name;
+                                }
+                            }
+                            st.scope = grant.scope.clone();
+                            st.allow_remote_relay = grant.allow_remote_relay;
+                            st.quota_bytes = grant.quota_bytes;
+                            st.pass_id = Some(grant.pass_id.clone());
+                            st.pending_pass_uri = None;
+                            if st.joined_at_ms == 0 {
+                                st.joined_at_ms = grant.issued_at_ms;
+                            }
+                            st.updated_at_ms = now;
+                            let _ = self.array_store.save_array_state(&st);
+                        }
+                    }
+                }
+            }
+            if let Some(quota) = dctx.get("quota_usage").filter(|v| v.is_object()) {
+                if let Ok(mut st) = self.array_store.load_array_state() {
+                    if st.joined {
+                        st.msg_bytes = quota
+                            .get("msg_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(st.msg_bytes);
+                        st.bundle_bytes = quota
+                            .get("bundle_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(st.bundle_bytes);
+                        st.used_bytes = quota
+                            .get("total_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or_else(|| st.msg_bytes.saturating_add(st.bundle_bytes));
+                        if let Some(qb) = quota.get("quota_bytes").and_then(|v| v.as_u64()) {
+                            if qb > 0 {
+                                st.quota_bytes = qb;
+                            }
+                        }
+                        st.updated_at_ms = now;
+                        let _ = self.array_store.save_array_state(&st);
+                    }
+                }
+            }
+            self.sync_pool_array_auth_credentials();
+            self.emit_array_status_updated();
         }
 
         // Hydrate authorized DM rooms discovered on the relay
@@ -2176,9 +2946,11 @@ impl SocialEngine {
                     return Err(e);
                 }
             };
-            let val: Value = serde_json::from_slice(&plain)
+            let plain_str = std::str::from_utf8(&plain)
+                .map_err(|e| format!("invalid account_sync utf8: {e}"))?;
+            let val: Value = serde_json::from_str(plain_str)
                 .map_err(|e| format!("invalid account_sync json: {e}"))?;
-            self.apply_account_sync_payload(&acct, &val, allow_network_fetch)
+            self.apply_account_sync_payload(&acct, &val, Some(plain_str), allow_network_fetch)
                 .await?;
             let _ = self.store.record_verified_envelope_digest(
                 &env.target_entity,
@@ -2505,6 +3277,7 @@ impl SocialEngine {
         &self,
         acct: &StoredAccount,
         payload: &Value,
+        raw_plain_json: Option<&str>,
         allow_network_sub_update: bool,
     ) -> Result<(), String> {
         let now = now_ms();
@@ -2705,6 +3478,159 @@ impl SocialEngine {
                         fresh.updated_at_ms = now;
                         let _ = self.store.save_account(&fresh);
                     }
+                }
+            }
+            "sync_domain_operator_cert" => {
+                // Enforce JCS-Lite strict JSON on raw plaintext to block duplicate keys / floats
+                let strict_payload = if let Some(raw) = raw_plain_json {
+                    match array_pass::parse_jcs_lite_json(raw) {
+                        Ok(v) => v,
+                        Err(_) => return Ok(()),
+                    }
+                } else {
+                    payload.clone()
+                };
+                if let Some(target_dev) = strict_payload
+                    .get("target_device_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if target_dev != acct.device_id {
+                        return Ok(());
+                    }
+                }
+                let Some(cert_val) = strict_payload
+                    .get("delegation_cert")
+                    .or_else(|| strict_payload.get("cert"))
+                    .or_else(|| strict_payload.get("operator_cert"))
+                else {
+                    return Ok(());
+                };
+                let Ok(cert) =
+                    serde_json::from_value::<array_pass::AdminDelegationCert>(cert_val.clone())
+                else {
+                    return Ok(());
+                };
+
+                // Strict guards: self device_ed25519_pk, kind=domain_operator, zero bit6 / unknown bits
+                if cert.kind != "domain_operator"
+                    || !cert
+                        .delegatee_pk
+                        .eq_ignore_ascii_case(&acct.device_ed25519_pk)
+                    || (cert.perm_mask & array_pass::PERM_MANAGE_DELEGATIONS) != 0
+                    || (cert.perm_mask & array_pass::PERM_UNKNOWN_MASK) != 0
+                {
+                    return Ok(());
+                }
+
+                if let Some(topo_val) = strict_payload
+                    .get("domain_topology")
+                    .filter(|v| v.is_object())
+                {
+                    let _ = self.apply_incoming_domain_topology_value(topo_val, false, now);
+                }
+
+                let existing_topo = self
+                    .array_store
+                    .load_domain_topology(&cert.domain_id)
+                    .ok()
+                    .flatten();
+                let state = self.array_store.load_array_state().unwrap_or_default();
+                let expected_root_hex = if let Some(ref t) = existing_topo {
+                    if !cert
+                        .delegator_root_pk
+                        .eq_ignore_ascii_case(&t.domain_root_pk)
+                    {
+                        return Ok(());
+                    }
+                    if t.revoked_delegations
+                        .iter()
+                        .any(|r| r == &cert.delegation_id)
+                    {
+                        return Ok(());
+                    }
+                    t.domain_root_pk.clone()
+                } else if state.domain_id == cert.domain_id && !state.domain_root_pk.is_empty() {
+                    if !cert
+                        .delegator_root_pk
+                        .eq_ignore_ascii_case(&state.domain_root_pk)
+                    {
+                        return Ok(());
+                    }
+                    state.domain_root_pk.clone()
+                } else {
+                    cert.delegator_root_pk.clone()
+                };
+                let Ok(expected_root_pk) =
+                    array_pass::hex_to_fixed_lower::<32>(&expected_root_hex, "domain_root_pk")
+                else {
+                    return Ok(());
+                };
+                if self
+                    .array_store
+                    .save_verified_domain_operator_cert(&cert, &expected_root_pk, now)
+                    .is_ok()
+                {
+                    self.sync_pool_array_auth_credentials();
+                    self.emit_array_status_updated();
+                }
+            }
+            "revoke_domain_operator_cert" => {
+                let target_dev = payload
+                    .get("target_device_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(td) = target_dev {
+                    if td != acct.device_id {
+                        return Ok(());
+                    }
+                }
+                let delegation_id = payload
+                    .get("delegation_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let domain_id = payload
+                    .get("domain_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let mut revoked_domain: Option<String> = None;
+                let mut revoked_dlg_out = delegation_id.unwrap_or("").to_string();
+                if let Some(did_str) = delegation_id {
+                    if let Ok(Some(dom)) = self
+                        .array_store
+                        .delete_domain_operator_cert_by_delegation_id(did_str, domain_id, now)
+                    {
+                        revoked_domain = Some(dom);
+                    }
+                } else if target_dev == Some(acct.device_id.as_str()) {
+                    if let Some(dom) = domain_id {
+                        if let Ok(Some(existing)) = self.array_store.load_domain_operator_cert(dom) {
+                            revoked_dlg_out = existing.cert.delegation_id;
+                        }
+                        if self
+                            .array_store
+                            .delete_domain_operator_cert(dom, now)
+                            .unwrap_or(false)
+                        {
+                            revoked_domain = Some(dom.to_string());
+                        }
+                    }
+                }
+                if let Some(dom) = revoked_domain {
+                    self.sync_pool_array_auth_credentials();
+                    self.emitter.emit(
+                        "delegation_revoked",
+                        json!({
+                            "domain_id": dom,
+                            "delegation_id": revoked_dlg_out,
+                        }),
+                    );
+                    self.emit_array_status_updated();
                 }
             }
             _ => {}
@@ -4762,6 +5688,90 @@ impl SocialEngine {
                 Ok(json!({ "ok": true }))
             }
 
+            // Thin logical-array v3 delegation
+            "array_status" => {
+                let resp = self.handle_local_array_http("GET", "/api/v1/array/status", None, true);
+                if resp.body["ok"].as_bool() == Some(true) {
+                    Ok(resp.body["data"].clone())
+                } else {
+                    Err(format!(
+                        "{}: {}",
+                        resp.body["error_code"].as_str().unwrap_or("API_ERROR"),
+                        resp.body["error_message"].as_str().unwrap_or("array_status failed")
+                    ))
+                }
+            }
+            "array_pass_inspect" => {
+                let body = params.to_string();
+                let resp = self.handle_local_array_http(
+                    "POST",
+                    "/api/v1/array/pass/inspect",
+                    Some(&body),
+                    true,
+                );
+                if resp.body["ok"].as_bool() == Some(true) {
+                    Ok(resp.body["data"].clone())
+                } else {
+                    Err(format!(
+                        "{}: {}",
+                        resp.body["error_code"].as_str().unwrap_or("A1_INVALID"),
+                        resp.body["error_message"].as_str().unwrap_or("array_pass_inspect failed")
+                    ))
+                }
+            }
+            "array_join" => {
+                let body = params.to_string();
+                let resp =
+                    self.handle_local_array_http("POST", "/api/v1/array/join", Some(&body), true);
+                if resp.body["ok"].as_bool() == Some(true) {
+                    Ok(resp.body["data"].clone())
+                } else {
+                    Err(format!(
+                        "{}: {}",
+                        resp.body["error_code"].as_str().unwrap_or("A1_INVALID"),
+                        resp.body["error_message"].as_str().unwrap_or("array_join failed")
+                    ))
+                }
+            }
+            "array_leave" => {
+                let body = params.to_string();
+                let resp = self
+                    .handle_local_array_http_async("POST", "/api/v1/array/leave", Some(&body), true)
+                    .await;
+                if resp.body["ok"].as_bool() == Some(true) {
+                    Ok(resp.body["data"].clone())
+                } else {
+                    Err(format!(
+                        "{}: {}",
+                        resp.body["error_code"].as_str().unwrap_or("API_ERROR"),
+                        resp.body["error_message"].as_str().unwrap_or("退出逻辑阵列失败")
+                    ))
+                }
+            }
+            "local_array_http" => {
+                let http_method = params
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET");
+                let http_path = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let body_str = params.get("body").map(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| v.to_string())
+                });
+                let resp = self
+                    .handle_local_array_http_async(http_method, http_path, body_str.as_deref(), true)
+                    .await;
+                Ok(json!({
+                    "http_status": resp.status,
+                    "status": resp.status,
+                    "body": resp.body,
+                }))
+            }
+
             other => Err(format!("UNKNOWN_SOCIAL_METHOD: {other}")),
         }
     }
@@ -4836,6 +5846,7 @@ pub fn extract_catlink_uris_from_args<I: IntoIterator<Item = String>>(args: I) -
         if lower.starts_with("catlink://f1#")
             || lower.starts_with("catlink://friend#")
             || lower.starts_with("catlink://d1#")
+            || lower.starts_with("catlink://a1#")
             || lower.starts_with("catlink://p2#")
             || lower.starts_with("catlink://pair/")
         {
@@ -4891,6 +5902,37 @@ pub async fn social_invoke(
         Ok(data) => Ok(json!({ "ok": true, "data": data }).to_string()),
         Err(err) => Ok(json!({ "ok": false, "error": err }).to_string()),
     }
+}
+
+pub(crate) async fn format_social_local_http_proxy_response(
+    engine: &Arc<SocialEngine>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> String {
+    let resp = engine
+        .handle_local_array_http_async(method, path, body, true)
+        .await;
+    resp.to_proxy_envelope_json_string()
+}
+
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn social_local_http_proxy(
+    state: State<'_, SocialState>,
+    app: AppHandle,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<String, String> {
+    let engine = match state.get_or_init(&app) {
+        Ok(e) => e,
+        Err(e) => {
+            return Ok(tenant_admin::ArrayHttpResponse::err_code("INTERNAL_ERROR", e)
+                .to_proxy_envelope_json_string());
+        }
+    };
+    Ok(format_social_local_http_proxy_response(&engine, &method, &path, body.as_deref()).await)
 }
 
 #[cfg(test)]
@@ -5948,6 +6990,10 @@ mod tests {
             device_enroll_token: None,
             recovery_enroll: false,
             subscribed_entities: vec![format!("u:{}", acct_a.uid), dm_id.clone()],
+            array_domain_id: None,
+            array_access_pass_a1: None,
+            array_tenant_grant_cert: None,
+            array_operator_delegation_cert: None,
         };
         let (ev_tx, _ev_rx) = mpsc::channel(32);
         let (mock_pool, mut out_rx) = SocialWirePool::start_mock_for_test(auth_a, "mock-relay-1", ev_tx);
@@ -6107,5 +7153,743 @@ mod tests {
         eng_b.shutdown();
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn logical_array_local_http_and_dispatch_end_to_end() {
+        let (eng, dir) = temp_engine("logical_array_e2e");
+        eng.dispatch("init_identity", json!({ "display_name": "ArrayGuest" }))
+            .await
+            .unwrap();
+        let acct = eng.store.load_account().unwrap().unwrap();
+        let now = now_ms();
+        let now_sec = (now / 1000) as u32;
+
+        // Seed a local chat message so we can assert leave preserves full local history
+        let peer_id = derive_account_identity(&random_bytes::<32>());
+        let dm_id = canonical_dm_id(&acct.uid, &peer_id.uid).unwrap();
+        eng.store
+            .upsert_friend(
+                &acct.uid,
+                &StoredFriend {
+                    entity_id: dm_id.clone(),
+                    peer_uid: peer_id.uid.clone(),
+                    peer_ed25519_pk: hex::encode(peer_id.ed25519_pk),
+                    peer_x25519_pk: hex::encode(peer_id.x25519_pk),
+                    safety_code: peer_id.safety_code.clone(),
+                    display_name: "Peer".to_string(),
+                    alias: None,
+                    avatar_webp_b64: None,
+                    profile_ver: 1,
+                    blocked: false,
+                    muted: false,
+                    pinned: false,
+                    status: "active".to_string(),
+                    key_epoch: 1,
+                    dm_epoch_keys: BTreeMap::new(),
+                    dm_grant_cert_json: None,
+                    read_until_ts_ms: 0,
+                    read_msg_id: None,
+                    peer_read_until_ts_ms: 0,
+                    unread_count: 0,
+                    last_message_at_ms: None,
+                    last_preview: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )
+            .unwrap();
+        eng.store
+            .insert_message(&StoredMessage {
+                msg_id: "msg_keep_after_leave".to_string(),
+                dedupe_key: "dk_keep_1".to_string(),
+                entity_id: dm_id.clone(),
+                from_uid: acct.uid.clone(),
+                from_peer: acct.peer_id(),
+                from_machine: "windows".to_string(),
+                origin_kind: "human_owner".to_string(),
+                is_self: true,
+                op: "dm_msg".to_string(),
+                body: "local history must survive leave".to_string(),
+                in_reply_to: None,
+                reply_preview_json: None,
+                sticker_json: None,
+                attachments_json: None,
+                meta_json: "{}".to_string(),
+                plain_sha256: "a".repeat(64),
+                key_epoch: 1,
+                social_receipt: "sent".to_string(),
+                recalled: false,
+                created_at_ms: now,
+                local_seq: 0,
+                updated_at_ms: now,
+            })
+            .unwrap();
+
+        let root_seed = [0x24u8; 32];
+        let root_pk = ed25519_pk_from_seed(&root_seed);
+        let bootstrap = CardRelayEndpoint {
+            node_id: "node-array-1".to_string(),
+            host: "198.51.100.20".to_string(),
+            port: 443,
+            cert_sha256: "ab".repeat(32),
+            sni: DEFAULT_RELAY_SNI.to_string(),
+        };
+        let encoded = array_pass::encode_array_access_pass_a1(&array_pass::ArrayAccessPassInput {
+            domain_root_pk: Some(root_pk),
+            signer_seed: root_seed,
+            operator_cert: None,
+            pass_id_raw16: Some([0x5Au8; 16]),
+            issued_at_sec: now_sec.saturating_sub(30),
+            exp_sec: now_sec.saturating_add(3600),
+            max_uses: 1,
+            quota_mb: 256,
+            allow_full_tenant: true,
+            allow_remote_relay: false,
+            bound_uid: Some(&acct.uid),
+            label: "Desktop Invite",
+            domain_name: "Test Array",
+            bootstrap_nodes: &[bootstrap],
+        })
+        .unwrap();
+
+        // Launch args extractor recognizes catlink://a1#
+        let extracted = extract_catlink_uris_from_args(vec![
+            "CatLink.exe".to_string(),
+            encoded.uri.clone(),
+        ]);
+        assert_eq!(extracted, vec![encoded.uri.clone()]);
+
+        // 1. array_status before join
+        let st0 = eng.dispatch("array_status", json!({})).await.unwrap();
+        assert_eq!(st0["joined"], false);
+
+        // 2. array_pass_inspect
+        let insp = eng
+            .dispatch("array_pass_inspect", json!({ "uri": encoded.uri }))
+            .await
+            .unwrap();
+        assert_eq!(insp["valid"], true);
+        assert_eq!(insp["display_name"], "Test Array");
+        assert_eq!(insp["label"], "Desktop Invite");
+
+        // 3. Non-loopback join rejected by handle_local_array_http
+        let non_lb = eng.handle_local_array_http(
+            "POST",
+            "/api/v1/array/join",
+            Some(&json!({ "uri": encoded.uri }).to_string()),
+            false,
+        );
+        assert_eq!(non_lb.status, 403);
+        assert_eq!(non_lb.body["error_code"], "LOOPBACK_ONLY");
+
+        // 4. Loopback array_join persists state and syncs bootstrap relays
+        let joined = eng
+            .dispatch("array_join", json!({ "uri": encoded.uri }))
+            .await
+            .unwrap();
+        assert_eq!(joined["joined"], true);
+        assert_eq!(joined["array_summary"]["domain_id"], encoded.domain_id);
+        assert!(eng
+            .store
+            .list_relays()
+            .unwrap()
+            .iter()
+            .any(|r| r.node_id == "node-array-1"));
+
+        // 5. local_array_http proxy route returns joined status
+        let http_st = eng
+            .dispatch(
+                "local_array_http",
+                json!({ "method": "GET", "path": "/api/v1/array/status" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(http_st["status"], 200);
+        assert_eq!(http_st["body"]["data"]["joined"], true);
+
+        // 6. array_leave clears membership while preserving local messages
+        let left = eng
+            .dispatch(
+                "array_leave",
+                json!({ "confirm": true, "purge_cloud_data": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(left["ok"], true);
+        assert_eq!(left["local_history_preserved"], true);
+        let st_after = eng.dispatch("array_status", json!({})).await.unwrap();
+        assert_eq!(st_after["joined"], false);
+        let msgs_after = eng.store.fetch_messages(&dm_id, 10, None).unwrap();
+        assert_eq!(msgs_after.len(), 1);
+        assert_eq!(msgs_after[0].msg_id, "msg_keep_after_leave");
+
+        eng.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn logical_array_v3_online_wire_events_account_sync_proxy_status_and_signed_leave() {
+        use std::io::Cursor;
+
+        let captured_events: Arc<StdMutex<Vec<(String, Value)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let captured_for_emit = Arc::clone(&captured_events);
+        let emitter = EventEmitter {
+            emit_fn: Arc::new(move |ev: &str, data: Value| {
+                if let Ok(mut list) = captured_for_emit.lock() {
+                    list.push((ev.to_string(), data));
+                }
+            }),
+        };
+
+        let seq = ENGINE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "catlink-social-engine-v3-online-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = SocialEngine::new(dir.clone(), emitter).expect("create engine");
+
+        eng.dispatch("init_identity", json!({ "display_name": "V3Desktop" }))
+            .await
+            .unwrap();
+        let acct = eng.store.load_account().unwrap().unwrap();
+        let now = now_ms();
+        let now_sec = (now / 1000) as u32;
+
+        // 1. social_local_http_proxy MUST preserve exact HTTP status codes (404 / 405 / 410 / 503 / 200)
+        let p404: Value = serde_json::from_str(
+            &format_social_local_http_proxy_response(&eng, "GET", "/api/v1/array/nonexistent", None)
+                .await,
+        )
+        .unwrap();
+        assert_eq!(p404["http_status"], 404);
+        assert_eq!(p404["body"]["error_code"], "NOT_FOUND");
+
+        let p405: Value = serde_json::from_str(
+            &format_social_local_http_proxy_response(&eng, "DELETE", "/api/v1/array/status", None)
+                .await,
+        )
+        .unwrap();
+        assert_eq!(p405["http_status"], 405);
+        assert_eq!(p405["body"]["error_code"], "METHOD_NOT_ALLOWED");
+
+        let p503: Value = serde_json::from_str(
+            &format_social_local_http_proxy_response(
+                &eng,
+                "GET",
+                "/api/v1/admin/domain/overview",
+                None,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(p503["http_status"], 503);
+        assert_eq!(p503["body"]["error_code"], "DOMAIN_NOT_INITIALIZED");
+
+        // Expired pass via proxy returns HTTP 410 PASS_EXPIRED
+        let root_seed = [0x31u8; 32];
+        let root_pk = ed25519_pk_from_seed(&root_seed);
+        let domain_id = array_pass::derive_domain_id(&root_pk);
+        let node_seed = [0x33u8; 32];
+        let node_pk = ed25519_pk_from_seed(&node_seed);
+        let bootstrap = CardRelayEndpoint {
+            node_id: "node-v3-1".to_string(),
+            host: "198.51.100.30".to_string(),
+            port: 443,
+            cert_sha256: "ab".repeat(32),
+            sni: DEFAULT_RELAY_SNI.to_string(),
+        };
+        let expired_a1 = array_pass::encode_array_access_pass_a1(&array_pass::ArrayAccessPassInput {
+            domain_root_pk: Some(root_pk),
+            signer_seed: root_seed,
+            operator_cert: None,
+            pass_id_raw16: Some([0x12u8; 16]),
+            issued_at_sec: now_sec.saturating_sub(7200),
+            exp_sec: now_sec.saturating_sub(3600),
+            max_uses: 1,
+            quota_mb: 256,
+            allow_full_tenant: false,
+            allow_remote_relay: false,
+            bound_uid: Some(&acct.uid),
+            label: "Expired",
+            domain_name: "V3 Test",
+            bootstrap_nodes: &[bootstrap.clone()],
+        })
+        .unwrap();
+        let p410: Value = serde_json::from_str(
+            &format_social_local_http_proxy_response(
+                &eng,
+                "POST",
+                "/api/v1/array/join",
+                Some(&json!({ "uri": expired_a1.uri }).to_string()),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(p410["http_status"], 410);
+        assert_eq!(p410["body"]["error_code"], "PASS_EXPIRED");
+
+        // 2. Seed local chat history so we verify leave/kick never deletes messages or min_seen_epoch
+        let peer_id = derive_account_identity(&random_bytes::<32>());
+        let dm_id = canonical_dm_id(&acct.uid, &peer_id.uid).unwrap();
+        eng.store
+            .upsert_friend(
+                &acct.uid,
+                &StoredFriend {
+                    entity_id: dm_id.clone(),
+                    peer_uid: peer_id.uid.clone(),
+                    peer_ed25519_pk: hex::encode(peer_id.ed25519_pk),
+                    peer_x25519_pk: hex::encode(peer_id.x25519_pk),
+                    safety_code: peer_id.safety_code.clone(),
+                    display_name: "Peer".to_string(),
+                    alias: None,
+                    avatar_webp_b64: None,
+                    profile_ver: 1,
+                    blocked: false,
+                    muted: false,
+                    pinned: false,
+                    status: "active".to_string(),
+                    key_epoch: 1,
+                    dm_epoch_keys: BTreeMap::new(),
+                    dm_grant_cert_json: None,
+                    read_until_ts_ms: 0,
+                    read_msg_id: None,
+                    peer_read_until_ts_ms: 0,
+                    unread_count: 0,
+                    last_message_at_ms: None,
+                    last_preview: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )
+            .unwrap();
+        eng.store
+            .insert_message(&StoredMessage {
+                msg_id: "msg_v3_keep_1".to_string(),
+                dedupe_key: "dk_v3_keep_1".to_string(),
+                entity_id: dm_id.clone(),
+                from_uid: acct.uid.clone(),
+                from_peer: acct.peer_id(),
+                from_machine: "windows".to_string(),
+                origin_kind: "human_owner".to_string(),
+                is_self: true,
+                op: "dm_msg".to_string(),
+                body: "history preserved across online leave".to_string(),
+                in_reply_to: None,
+                reply_preview_json: None,
+                sticker_json: None,
+                attachments_json: None,
+                meta_json: "{}".to_string(),
+                plain_sha256: "b".repeat(64),
+                key_epoch: 1,
+                social_receipt: "sent".to_string(),
+                recalled: false,
+                created_at_ms: now,
+                local_seq: 0,
+                updated_at_ms: now,
+            })
+            .unwrap();
+
+        // 3. Deliver bare 0x62 DomainTopology -> verified, persisted, advances min_seen_epoch & emits domain_topology_updated
+        let topo_ep2 = array_pass::sign_domain_topology_value(
+            &root_seed,
+            &json!({
+                "display_name": "V3 Cloud Cluster",
+                "epoch": 2,
+                "updated_at_ms": now,
+                "expires_at_ms": now + 86_400_000,
+                "default_routing_policy": "home_first_failover",
+                "default_tenant_quota_bytes": 268435456,
+                "guest_pool_quota_bytes": 536870912,
+                "nodes": [{
+                    "node_id": "node-v3-1",
+                    "endpoints": [{"host": "198.51.100.30", "port": 443, "servername": "catrelay-v1.internal", "high_bandwidth": true}],
+                    "cert_sha256": "ab".repeat(32),
+                    "node_ed25519_pk": hex::encode(node_pk),
+                    "prev_node_ed25519_pk": null,
+                    "state": "ACTIVE",
+                    "priority": 100
+                }]
+            }),
+        )
+        .unwrap();
+        eng.handle_wire_event(WireEvent::DomainTopologyUpdated {
+            node_id: "node-v3-1".to_string(),
+            raw_json: topo_ep2.to_string(),
+        })
+        .await;
+        assert_eq!(eng.array_store.get_min_seen_epoch(&domain_id).unwrap(), 2);
+        assert!(captured_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, d)| t == "domain_topology_updated" && d["epoch"] == 2));
+
+        // 4. Deliver 0x63 tenant_grant_updated -> verified against topology node_pk & persisted
+        let grant_val = array_pass::sign_tenant_grant_cert_value(
+            &node_seed,
+            &json!({
+                "grant_id": "tg_aabbccddeeff001122334455",
+                "domain_id": domain_id,
+                "domain_root_pk": hex::encode(root_pk),
+                "uid": acct.uid,
+                "pass_id": "ap_0102030405060708090a0b0c0d0e0f10",
+                "scope": "full_tenant",
+                "allow_remote_relay": false,
+                "quota_bytes": 268435456,
+                "rejoin_epoch": 0,
+                "issued_at_ms": now - 1_000,
+                "exp_ms": now + 86_400_000,
+                "issuer_node_id": "node-v3-1"
+            }),
+        )
+        .unwrap();
+        eng.handle_wire_event(WireEvent::DomainEvent {
+            node_id: "node-v3-1".to_string(),
+            event: tenant_admin::DOMAIN_EVENT_TENANT_GRANT_UPDATED.to_string(),
+            domain_id: domain_id.clone(),
+            payload: json!({ "tenant_grant_cert": grant_val }),
+            created_at_ms: now,
+        })
+        .await;
+        assert!(eng.array_store.load_tenant_grant_cert().unwrap().is_some());
+        assert!(eng.array_store.load_array_state().unwrap().joined);
+
+        // 5. account_sync_v2 sync_domain_operator_cert: reject wrong delegatee_pk & bit6, accept valid self cert
+        let wrong_dev_pk = hex::encode(ed25519_pk_from_seed(&[0x99u8; 32]));
+        let wrong_op = array_pass::sign_delegation_cert(
+            &root_seed,
+            Some("dlg_9999999999999999"),
+            &wrong_dev_pk,
+            "domain_operator",
+            "Other Device",
+            &["*".to_string()],
+            &["issue_pass"],
+            now_sec - 60,
+            now_sec + 86_400,
+        )
+        .unwrap();
+        let sync_wrong = json!({
+            "v": 2,
+            "op": "sync_domain_operator_cert",
+            "delegation_cert": wrong_op,
+        });
+        eng.apply_account_sync_payload(&acct, &sync_wrong, Some(&sync_wrong.to_string()), false)
+            .await
+            .unwrap();
+        assert!(eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .is_none());
+
+        // Reject domain_operator cert attempting to smuggle bit6 (`manage_delegations`)
+        let bit6_op_json = json!({
+            "v": 2,
+            "op": "sync_domain_operator_cert",
+            "delegation_cert": {
+                "v": 1,
+                "delegation_id": "dlg_6666666666666666",
+                "domain_id": domain_id,
+                "delegator_root_pk": hex::encode(root_pk),
+                "delegatee_pk": acct.device_ed25519_pk,
+                "kind": "domain_operator",
+                "label": "Bit6 Escalation",
+                "scope_nodes": ["*"],
+                "perm_mask": 0x0041,
+                "permissions": ["issue_pass", "manage_delegations"],
+                "issued_at_sec": now_sec - 60,
+                "exp_sec": now_sec + 86_400,
+                "root_sig_hex": "aa".repeat(64)
+            }
+        });
+        eng.apply_account_sync_payload(&acct, &bit6_op_json, Some(&bit6_op_json.to_string()), false)
+            .await
+            .unwrap();
+        assert!(eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .is_none());
+
+        let valid_op = array_pass::sign_delegation_cert(
+            &root_seed,
+            Some("dlg_1020304050607080"),
+            &acct.device_ed25519_pk,
+            "domain_operator",
+            "Self Desktop Op",
+            &["*".to_string()],
+            &["issue_pass", "kick_tenant"],
+            now_sec - 60,
+            now_sec + 86_400,
+        )
+        .unwrap();
+        let sync_valid = json!({
+            "v": 2,
+            "op": "sync_domain_operator_cert",
+            "delegation_cert": valid_op,
+        });
+        eng.apply_account_sync_payload(&acct, &sync_valid, Some(&sync_valid.to_string()), false)
+            .await
+            .unwrap();
+        let loaded_op = eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .expect("valid operator cert persisted");
+        assert_eq!(loaded_op.cert.delegation_id, "dlg_1020304050607080");
+
+        // account_sync_v2 revoke_domain_operator_cert revokes & physically deletes matching cert, then re-sync for leave test
+        let revoke_sync = json!({
+            "v": 2,
+            "op": "revoke_domain_operator_cert",
+            "domain_id": domain_id,
+            "delegation_id": "dlg_1020304050607080",
+        });
+        eng.apply_account_sync_payload(&acct, &revoke_sync, Some(&revoke_sync.to_string()), false)
+            .await
+            .unwrap();
+        assert!(eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .is_none());
+        assert!(captured_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, d)| t == "delegation_revoked" && d["delegation_id"] == "dlg_1020304050607080"));
+        eng.apply_account_sync_payload(&acct, &sync_valid, Some(&sync_valid.to_string()), false)
+            .await
+            .unwrap();
+        assert!(eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .is_some());
+
+        // 5b. AuthOkV2.domain_context ingestion clears pending_pass_uri and updates quota_usage
+        {
+            let mut st = eng.array_store.load_array_state().unwrap();
+            st.pending_pass_uri = Some(concat!("catlink://", "a1#placeholder_pending").to_string());
+            eng.array_store.save_array_state(&st).unwrap();
+        }
+        let dummy_auth_ok = AuthOkV2 {
+            ok: true,
+            protocol: wire::PROTOCOL_VERSION_V2.to_string(),
+            auth_mode: "tenant_ed25519_v3".to_string(),
+            node_id: "node-v3-1".to_string(),
+            node_state: "ACTIVE".to_string(),
+            epoch: 2,
+            server_time_ms: now,
+            public_topology: None,
+            social_context: wire::SocialContextSummary {
+                uid: acct.uid.clone(),
+                device_id: acct.device_id.clone(),
+                role: "friend".to_string(),
+                account_cert: AccountAdmissionCert {
+                    v: 2,
+                    uid: acct.uid.clone(),
+                    account_ed25519_pk: acct.ed25519_pk.clone(),
+                    account_x25519_pk: acct.x25519_pk.clone(),
+                    role: "friend".to_string(),
+                    issued_at_ms: now,
+                    issuer_sig_hex: "aa".repeat(64),
+                },
+                authorized_entities: vec![format!("u:{}", acct.uid)],
+                authorized_rooms: Vec::new(),
+                quota_policy: wire::UserQuotaPolicy::default(),
+                quota_usage: wire::QuotaUsageRecord::default(),
+            },
+            limits: None,
+            domain_context: Some(json!({
+                "domain_topology": topo_ep2,
+                "tenant_grant_cert": grant_val,
+                "admin_role": "domain_operator",
+                "admin_permissions": ["issue_pass", "kick_tenant"],
+                "quota_usage": {
+                    "msg_bytes": 1234,
+                    "bundle_bytes": 5678,
+                    "total_bytes": 6912,
+                    "quota_bytes": 268435456
+                }
+            })),
+        };
+        eng.on_node_connected("node-v3-1", dummy_auth_ok, "").await;
+        let st_after_auth = eng.array_store.load_array_state().unwrap();
+        assert!(st_after_auth.pending_pass_uri.is_none());
+        assert_eq!(st_after_auth.msg_bytes, 1234);
+        assert_eq!(st_after_auth.bundle_bytes, 5678);
+        assert_eq!(st_after_auth.used_bytes, 6912);
+
+        // 6. Empty target_uid & empty delegation_id 0x63 events MUST NOT wipe credentials
+        eng.handle_wire_event(WireEvent::DomainEvent {
+            node_id: "node-v3-1".to_string(),
+            event: tenant_admin::DOMAIN_EVENT_TENANT_KICKED.to_string(),
+            domain_id: domain_id.clone(),
+            payload: json!({ "target_uid": "" }),
+            created_at_ms: now,
+        })
+        .await;
+        assert!(eng.array_store.load_array_state().unwrap().joined);
+
+        eng.handle_wire_event(WireEvent::DomainEvent {
+            node_id: "node-v3-1".to_string(),
+            event: tenant_admin::DOMAIN_EVENT_DELEGATION_REVOKED.to_string(),
+            domain_id: domain_id.clone(),
+            payload: json!({ "delegation_id": "" }),
+            created_at_ms: now,
+        })
+        .await;
+        assert!(eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .is_some());
+
+        // Expired operator kick_notice MUST NOT wipe credentials
+        let exp_op_seed = [0x42u8; 32];
+        let exp_op_pk = hex::encode(ed25519_pk_from_seed(&exp_op_seed));
+        let exp_op_cert = array_pass::sign_delegation_cert(
+            &root_seed,
+            Some("dlg_eeeeeeeeeeeeeeee"),
+            &exp_op_pk,
+            "domain_operator",
+            "Expired Op",
+            &["*".to_string()],
+            &["kick_tenant"],
+            now_sec - 7200,
+            now_sec - 3600,
+        )
+        .unwrap();
+        let forged_exp_kick = array_pass::sign_tenant_kick_notice_value(
+            &exp_op_seed,
+            &json!({
+                "domain_id": domain_id,
+                "target_uid": acct.uid,
+                "rejoin_epoch": 1,
+                "kicked_at_ms": now,
+                "purge_cloud_data": true,
+                "delegation_cert": exp_op_cert,
+            }),
+        )
+        .unwrap();
+        eng.handle_wire_event(WireEvent::DomainEvent {
+            node_id: "node-v3-1".to_string(),
+            event: tenant_admin::DOMAIN_EVENT_TENANT_KICKED.to_string(),
+            domain_id: domain_id.clone(),
+            payload: json!({ "target_uid": acct.uid, "kick_notice": forged_exp_kick }),
+            created_at_ms: now,
+        })
+        .await;
+        assert!(
+            eng.array_store.load_array_state().unwrap().joined,
+            "kick_notice with expired operator delegation must be rejected"
+        );
+
+        // 7. Online POST /api/v1/array/leave sends device-signed 0x60 leave_tenant, parses purged_bytes,
+        //    disconnects domain pool, clears credentials, and preserves history + min_seen_epoch!
+        let id = acct.identity();
+        let auth_mock = SocialAuthParams {
+            uid: acct.uid.clone(),
+            device_id: acct.device_id.clone(),
+            device_ed25519_seed: acct.device_ed25519_seed,
+            account_ed25519_seed: id.ed25519_seed,
+            device_cert: acct.device_cert.clone(),
+            account_cert: None,
+            admission_card_b64: None,
+            device_enroll_token: None,
+            recovery_enroll: false,
+            subscribed_entities: vec![format!("u:{}", acct.uid)],
+            array_domain_id: Some(domain_id.clone()),
+            array_access_pass_a1: None,
+            array_tenant_grant_cert: Some(grant_val.clone()),
+            array_operator_delegation_cert: Some(serde_json::to_value(&valid_op).unwrap()),
+        };
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let (mock_pool, mut out_rx) =
+            SocialWirePool::start_mock_for_test(auth_mock, "node-v3-1", ev_tx);
+        *eng.wire_pool.lock().unwrap() = Some(Arc::clone(&mock_pool));
+
+        let pool_srv = Arc::clone(&mock_pool);
+        let domain_id_srv = domain_id.clone();
+        let dev_pk_srv = acct.device_ed25519_pk.clone();
+        let leave_srv = tokio::spawn(async move {
+            let raw_frame = out_rx.recv().await.expect("expected 0x60 leave_tenant frame");
+            let mut cur = Cursor::new(raw_frame);
+            let (ft, pl) = wire::read_frame_with_limit(&mut cur, 65536).await.unwrap().unwrap();
+            assert_eq!(ft, wire::FRAME_DOMAIN_CONTROL);
+            let req: wire::DomainControlWireReq = serde_json::from_slice(&pl).unwrap();
+            assert_eq!(req.action, "leave_tenant");
+            let verified = array_pass::verify_domain_control_value(
+                &domain_id_srv,
+                "node-v3-1",
+                "leave_tenant",
+                &req.params,
+                None,
+                None,
+                None,
+                Some(now_ms()),
+            )
+            .expect("leave_tenant must carry valid CAT-DOMAIN-CTL-V3 device signature");
+            assert_eq!(verified.signer_pk, dev_pk_srv);
+
+            let res = wire::DomainControlWireRes {
+                req_id: req.req_id,
+                action: req.action,
+                ok: true,
+                data: Some(json!({
+                    "uid": "u_done",
+                    "status": "left",
+                    "purged_bytes": 65536,
+                    "cleared_msgs": 7,
+                    "cleared_bundles": 2
+                })),
+                error_code: None,
+                error_message: None,
+            };
+            pool_srv
+                .inject_mock_inbound_frame(
+                    "node-v3-1",
+                    wire::FRAME_DOMAIN_RESULT,
+                    serde_json::to_vec(&res).unwrap(),
+                )
+                .await;
+        });
+
+        let leave_proxy_raw = format_social_local_http_proxy_response(
+            &eng,
+            "POST",
+            "/api/v1/array/leave",
+            Some(r#"{"confirm":true,"purge_cloud_data":true}"#),
+        )
+        .await;
+        let _ = leave_srv.await;
+        let leave_proxy: Value = serde_json::from_str(&leave_proxy_raw).unwrap();
+        assert_eq!(leave_proxy["http_status"], 200);
+        assert_eq!(leave_proxy["body"]["data"]["purged_bytes"], 65536);
+        assert_eq!(leave_proxy["body"]["data"]["cleared_msgs"], 7);
+        assert_eq!(leave_proxy["body"]["data"]["cleared_bundles"], 2);
+        assert_eq!(leave_proxy["body"]["data"]["cloud_notified"], true);
+        assert_eq!(leave_proxy["body"]["data"]["local_history_preserved"], true);
+
+        // Domain connection closed, all array credentials erased, local history & min_seen_epoch preserved!
+        assert!(eng.connected_relays().is_empty());
+        assert!(!eng.array_store.load_array_state().unwrap().joined);
+        assert!(eng.array_store.load_tenant_grant_cert().unwrap().is_none());
+        assert!(eng
+            .array_store
+            .load_domain_operator_cert(&domain_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(eng.array_store.get_min_seen_epoch(&domain_id).unwrap(), 2);
+        let msgs_after = eng.store.fetch_messages(&dm_id, 10, None).unwrap();
+        assert_eq!(msgs_after.len(), 1);
+        assert_eq!(msgs_after[0].msg_id, "msg_v3_keep_1");
+
+        eng.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

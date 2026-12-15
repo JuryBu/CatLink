@@ -85,7 +85,7 @@ function decodeImageElementWithMultiScale(img: HTMLImageElement): string | null 
 
 export function QrScannerModal({
   title = "扫一扫",
-  hint = "支持扫描好友名片码、电脑配对码或新设备迁移码",
+  hint = "支持扫描好友名片码、逻辑阵列通行证、电脑配对码或新设备迁移码",
   onScanned,
   onClose,
 }: QrScannerModalProps): JSX.Element {

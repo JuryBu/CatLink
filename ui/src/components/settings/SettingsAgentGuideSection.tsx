@@ -47,7 +47,7 @@ const BOOTSTRAP_MODES: Array<{
   {
     mode: "cloud_array_join",
     label: "逻辑阵列选型与新朋友接入",
-    subtitle: "零成本扫码加入逻辑阵列体验，或自租轻量云搭建专属阵列",
+    subtitle: "凭 catlink://a1# 零成本安全接入逻辑阵列，或自租轻量云搭建专属阵列",
   },
   {
     mode: "setup_relay_cloud",

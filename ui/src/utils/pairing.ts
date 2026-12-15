@@ -5,6 +5,10 @@ export interface ParsedPairingResult {
   auth_token: string;
   cluster_secret?: string;
   owner_peer_id: string;
+  protocol_version?: number;
+  domain_id?: string;
+  tenant_uid?: string;
+  bridge_peer_id?: string;
 }
 
 export interface CompactPairingBuildInput {
@@ -100,7 +104,8 @@ function isCommonVirtualSubnetHost(rawHost: string): boolean {
 }
 
 function parseCompactV2Payload(obj: Record<string, unknown>): ParsedPairingResult {
-  if (obj.v !== undefined && Number(obj.v) !== 2) {
+  const ver = obj.v !== undefined ? Number(obj.v) : 2;
+  if (ver !== 2 && ver !== 3) {
     throw new Error(`不支持的紧凑配对版本: ${String(obj.v)}`);
   }
   const authToken = String(obj.t || "").trim();
@@ -108,7 +113,11 @@ function parseCompactV2Payload(obj: Record<string, unknown>): ParsedPairingResul
     throw new Error("配对数据缺少 auth_token");
   }
 
-  const clusterSecret = obj.s ? String(obj.s).trim() : undefined;
+  // v3 tenant pairing omits cluster_secret (`s`) and binds to (domain_id `d`, tenant_uid `u`)
+  const clusterSecret = ver === 3 ? undefined : (obj.s ? String(obj.s).trim() : undefined);
+  const domainId = obj.d ? String(obj.d).trim() : undefined;
+  const tenantUid = obj.u ? String(obj.u).trim() : undefined;
+  const bridgePeerId = obj.b ? String(obj.b).trim() : undefined;
   const ownerPeerId = String(obj.o || "P_owner").trim() || "P_owner";
   const cloudSni = String(obj.n || DEFAULT_CLOUD_SNI).trim() || DEFAULT_CLOUD_SNI;
 
@@ -166,6 +175,10 @@ function parseCompactV2Payload(obj: Record<string, unknown>): ParsedPairingResul
     auth_token: authToken,
     cluster_secret: clusterSecret || undefined,
     owner_peer_id: ownerPeerId,
+    protocol_version: ver,
+    domain_id: domainId || undefined,
+    tenant_uid: tenantUid || undefined,
+    bridge_peer_id: bridgePeerId || undefined,
   };
 }
 
@@ -232,8 +245,8 @@ export function parseCatLinkPairingInput(rawInput: string): ParsedPairingResult 
         : parsed;
   }
 
-  // Also accept direct compact v2 JSON payloads
-  if (Number(obj.v) === 2 && typeof obj.t === "string" && !obj.auth_token) {
+  // Also accept direct compact v2/v3 JSON payloads
+  if ((Number(obj.v) === 2 || Number(obj.v) === 3) && typeof obj.t === "string" && !obj.auth_token) {
     return parseCompactV2Payload(obj);
   }
 
@@ -458,11 +471,29 @@ export function mergePairingIntoConnection(
   prev: ConnectionProfile,
   parsed: ParsedPairingResult
 ): ConnectionProfile {
+  if (parsed.protocol_version === 3) {
+    return {
+      ...prev,
+      endpoints: parsed.endpoints,
+      auth_token: parsed.auth_token,
+      // Explicitly strip any stale cluster_secret when switching to a v3 zero-cluster-secret tenant pairing
+      cluster_secret: undefined,
+      owner_peer_id: parsed.owner_peer_id || prev.owner_peer_id,
+      protocol_version: 3,
+      domain_id: parsed.domain_id,
+      tenant_uid: parsed.tenant_uid,
+      bridge_peer_id: parsed.bridge_peer_id,
+    };
+  }
   return {
     ...prev,
     endpoints: parsed.endpoints,
     auth_token: parsed.auth_token,
     cluster_secret: parsed.cluster_secret || prev.cluster_secret,
     owner_peer_id: parsed.owner_peer_id || prev.owner_peer_id,
+    protocol_version: parsed.protocol_version,
+    domain_id: undefined,
+    tenant_uid: undefined,
+    bridge_peer_id: undefined,
   };
 }

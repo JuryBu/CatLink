@@ -130,6 +130,7 @@ import { ShareTargetModal } from "./components/ShareTargetModal";
 import { QrScannerModal } from "./components/QrScannerModal";
 import { FriendCardModal } from "./components/social/FriendCardModal";
 import { AddFriendModal } from "./components/social/AddFriendModal";
+import { ArrayPassJoinModal } from "./components/social/ArrayPassJoinModal";
 import { useSocialController } from "./social/useSocialController";
 import {
   applyAgentBlockUpsertToList,
@@ -1809,12 +1810,30 @@ export function App() {
   );
   const pureSocialMode = !hasGatewayCreds;
   const activeGatewayBaseUrl = clientRef.current?.getEffectiveBaseUrl() || connection.endpoints[0]?.url || null;
+  const [arrayRefreshNonce, setArrayRefreshNonce] = useState(0);
+  const bumpArrayRefresh = useCallback(() => setArrayRefreshNonce((n) => n + 1), []);
+  const supportsLogicalArrayV3 = Boolean(
+    gatewayCapabilities?.logical_array_v3 ||
+      (detectPlatform() === "android" &&
+        (() => {
+          try {
+            const raw = window.CatLinkAndroid?.getPlatformInfo?.();
+            if (!raw) return true;
+            const parsed = JSON.parse(raw) as { supports_logical_array_v3?: boolean };
+            return parsed.supports_logical_array_v3 !== false;
+          } catch {
+            return true;
+          }
+        })()) ||
+      detectPlatform() === "tauri"
+  );
 
   const social = useSocialController({
     gatewayBaseUrl: hasGatewayCreds ? activeGatewayBaseUrl : null,
     gatewayAuthToken: hasGatewayCreds ? connection.auth_token : null,
     gatewayConnected: connected,
     bridgeSupportsSocial: Boolean(gatewayCapabilities?.p2p_friends),
+    bridgeSupportsLogicalArray: Boolean(gatewayCapabilities?.logical_array_v3),
     bridgeAccountUid: gatewayBootstrap?.account?.uid ?? null,
     bridgeAccountDisplayName: gatewayBootstrap?.account?.display_name ?? null,
     bridgeAccountSafetyCode: gatewayBootstrap?.account?.safety_code ?? null,
@@ -2010,6 +2029,16 @@ export function App() {
               applySocialRecallToMessages(
                 payload.data as { entity_id?: string; msg_id?: string; body?: string }
               );
+            } else if (evType === "array_status_updated" || evType === "domain_topology_updated") {
+              bumpArrayRefresh();
+              void handleRefreshCapabilities();
+            } else if (evType === "tenant_kicked") {
+              showSocialToast("你已被当前逻辑阵列管理员移出，本地历史记录已完整保留");
+              bumpArrayRefresh();
+            } else if (evType === "delegation_revoked") {
+              showSocialToast("本设备的逻辑阵列日常运维证已被主力电脑挂失吊销");
+              bumpArrayRefresh();
+              void handleRefreshCapabilities();
             }
             void social.refreshSocialState();
           }
@@ -3574,6 +3603,18 @@ export function App() {
         ev.type === "social_room_updated"
       ) {
         void social.refreshSocialState();
+      } else if (ev.type === "array_status_updated" || ev.type === "domain_topology_updated") {
+        bumpArrayRefresh();
+        void social.refreshSocialState();
+        void handleRefreshCapabilities();
+      } else if (ev.type === "tenant_kicked") {
+        showSocialToast("你已被当前逻辑阵列管理员移出，本地历史记录已完整保留");
+        bumpArrayRefresh();
+        void social.refreshSocialState();
+      } else if (ev.type === "delegation_revoked") {
+        showSocialToast("本设备的逻辑阵列日常运维证已被主力电脑挂失吊销");
+        bumpArrayRefresh();
+        void handleRefreshCapabilities();
       } else if (ev.type === "open_entity" && ev.data) {
         const d = ev.data as { entity_id?: string };
         if (d.entity_id) {
@@ -8111,12 +8152,17 @@ export function App() {
               onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
               onRefreshCapabilities={handleRefreshCapabilities}
               socialClient={social.socialClient}
+              arrayClient={social.arrayClient}
               socialIdentity={social.socialIdentity}
+              socialFriends={social.socialFriends}
               socialQuota={social.socialQuota}
               socialLoading={social.socialLoading}
+              supportsLogicalArrayV3={supportsLogicalArrayV3}
+              arrayRefreshNonce={arrayRefreshNonce}
               onRefreshSocial={social.refreshSocialState}
               onOpenFriendCard={social.openFriendCard}
               onOpenAddFriend={social.openAddFriend}
+              onOpenJoinArrayPass={social.openJoinArrayPass}
               onHandleScannedCatLinkUri={social.handleRouteCatLinkUri}
             />
           )}
@@ -8267,11 +8313,32 @@ export function App() {
         onFriendAdded={social.handleFriendAdded}
       />
 
-      {/* Global Unified QR Scanner (Friend Card f1# / Device Migration d1# / Computer Pairing p2#) */}
+      {/* Join Logical Array by Pass (catlink://a1#) Modal */}
+      <ArrayPassJoinModal
+        open={social.arrayPassModalOpen}
+        initialUri={social.arrayPassInitialUri}
+        arrayClient={social.arrayClient}
+        onClose={() => {
+          social.setArrayPassModalOpen(false);
+          social.setArrayPassInitialUri("");
+        }}
+        onOpenScanner={() => {
+          social.setArrayPassModalOpen(false);
+          social.setUnifiedScannerOpen(true);
+        }}
+        onJoined={(summary) => {
+          showSocialToast(`已安全接入逻辑阵列「${summary.display_name || summary.domain_id}」`);
+          bumpArrayRefresh();
+          void social.refreshSocialState();
+          void handleRefreshCapabilities();
+        }}
+      />
+
+      {/* Global Unified QR Scanner (Friend Card f1# / Array Pass a1# / Device Migration d1# / Computer Pairing p2#) */}
       {social.unifiedScannerOpen && (
         <QrScannerModal
           title="扫一扫"
-          hint="支持扫描好友名片码、电脑配对码或新设备迁移码"
+          hint="支持扫描好友名片码、逻辑阵列通行证、电脑配对码或新设备迁移码"
           onScanned={(text) => {
             social.setUnifiedScannerOpen(false);
             if (!social.handleRouteCatLinkUri(text)) {

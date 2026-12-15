@@ -416,7 +416,7 @@ export function parseMigrationUriPreview(uri: string, nowMs = Date.now()): Parse
 export function isSupportedCatLinkScanPayload(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  if (/^catlink:\/\/(?:p2|pair|f1|friend|d1)(?:$|[/#?].*)/i.test(trimmed)) return true;
+  if (/^catlink:\/\/(?:p2|p3|pair|f1|friend|d1|a1)(?:$|[/#?].*)/i.test(trimmed)) return true;
   if (validateRecoveryCode(trimmed).valid) return true;
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     try {
@@ -445,7 +445,10 @@ export function classifyCatLinkUri(raw: string, nowMs = Date.now()): CatLinkUriC
       preview: parseMigrationUriPreview(trimmed, nowMs),
     };
   }
-  if (/^catlink:\/\/(?:p2|pair)/i.test(trimmed)) {
+  if (/^catlink:\/\/a1#/i.test(trimmed)) {
+    return { kind: "array_pass", raw: trimmed };
+  }
+  if (/^catlink:\/\/(?:p2|p3|pair)/i.test(trimmed)) {
     return { kind: "gateway_pairing", raw: trimmed };
   }
   const rec = validateRecoveryCode(trimmed);
@@ -455,11 +458,11 @@ export function classifyCatLinkUri(raw: string, nowMs = Date.now()): CatLinkUriC
   return { kind: "unknown", raw: trimmed };
 }
 
-/** Redacts all CatLink sensitive URIs (`p2|pair|f1|d1`) and 56-char Crockford recovery codes in logs/feedback. */
+/** Redacts all CatLink sensitive URIs (`p2|p3|pair|f1|d1|a1`) and 56-char Crockford recovery codes in logs/feedback. */
 export function redactSocialSecretsInText(input: string): string {
   if (!input) return input;
   let out = input.replace(
-    /catlink:\/\/(?:p2|pair|f1|friend|d1)[^\s"'<>)]*/gi,
+    /catlink:\/\/(?:p2|p3|pair|f1|friend|d1|a1)[^\s"'<>)]*/gi,
     "catlink://<redacted>"
   );
   // Mask 56-char Crockford recovery codes (hyphenated, space/underscore separated, or contiguous)

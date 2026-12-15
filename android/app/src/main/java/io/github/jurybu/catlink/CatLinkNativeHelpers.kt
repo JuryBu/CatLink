@@ -66,12 +66,12 @@ object CatLinkNativeHelpers {
     const val RECONNECT_BACKOFF_MAX_BACKGROUND_MS = 180_000L
 
     private val PAIRING_URI_REGEX = Regex(
-        "^catlink://(?:pair|p2|f1|friend|d1)(?:$|[/#?].*)$",
+        "^catlink://(?:pair|p2|p3|f1|friend|d1|a1)(?:$|[/#?].*)$",
         RegexOption.IGNORE_CASE,
     )
 
     private val PAIRING_URI_SECRET_REGEX = Regex(
-        "catlink://(?:p2|pair|f1|friend|d1)[^\\s\"'<>]+",
+        "catlink://(?:p2|p3|pair|f1|friend|d1|a1)[^\\s\"'<>]+",
         RegexOption.IGNORE_CASE,
     )
 
@@ -94,17 +94,27 @@ object CatLinkNativeHelpers {
     )
 
     private val QUERY_SECRET_REGEX = Regex(
-        "([?&](?:token|auth_token|access_token|secret|cluster_secret|hmac|signature|password|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|file_key_b64|device_enroll_token)=)[^&\\s\"'<>]+",
+        "([?&](?:token|auth_token|access_token|secret|cluster_secret|hmac|signature|password|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|file_key_b64|file_key_hex|device_enroll_token|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)=)[^&\\s\"'<>]+",
         RegexOption.IGNORE_CASE,
     )
 
     private val JSON_SECRET_REGEX = Regex(
-        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key)\"\\s*:\\s*\")[^\"]*(\")",
+        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)\"\\s*:\\s*\")[^\"]*(\")",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val JSON_OBJECT_SECRET_REGEX = Regex(
+        "(\"(?:operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert)\"\\s*:\\s*)\\{[^{}]*\\}",
         RegexOption.IGNORE_CASE,
     )
 
     private val KV_SECRET_REGEX = Regex(
-        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
+        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val TENANT_HOOK_TOKEN_REGEX = Regex(
+        "\\bthk_[0-9a-f]{16,64}\\b",
         RegexOption.IGNORE_CASE,
     )
 
@@ -724,7 +734,9 @@ object CatLinkNativeHelpers {
         s = BEARER_TOKEN_REGEX.replace(s, "Bearer [REDACTED]")
         s = QUERY_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]" }
         s = JSON_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]${m.groupValues[2]}" }
+        s = JSON_OBJECT_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}\"[REDACTED]\"" }
         s = KV_SECRET_REGEX.replace(s) { m -> "${m.groupValues[1]}[REDACTED]" }
+        s = TENANT_HOOK_TOKEN_REGEX.replace(s, "[REDACTED_HOOK_TOKEN]")
         if (!preserveNewlines) {
             s = s.replace('\r', ' ')
                 .replace('\n', ' ')

@@ -56,8 +56,8 @@ const FORBIDDEN_PATTERNS = [
     regex: /\+86[\s-]?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}\b/,
   },
   {
-    name: "Hardcoded CatLink pairing/friend/migration URI payload",
-    regex: /catlink:\/\/(?:p2|pair|f1|friend|d1)#[A-Za-z0-9_-]{32,}/i,
+    name: "Hardcoded CatLink pairing/friend/migration/array-pass URI payload",
+    regex: /catlink:\/\/(?:p2|p3|pair|f1|friend|d1|a1)#[A-Za-z0-9_-]{32,}/i,
     skipInTests: true,
   },
   {
@@ -114,7 +114,8 @@ function walk(dir) {
       rel.startsWith("tests/fixtures/") ||
       /\.test\.[cm]?[jt]sx?$/i.test(rel) ||
       /Test\.kt$/i.test(rel) ||
-      rel.includes("/src/test/");
+      rel.includes("/src/test/") ||
+      rel.startsWith("src-tauri/tests/");
 
     for (const rule of FORBIDDEN_PATTERNS) {
       if (rule.skipInTests && isTestOrFixtureFile) continue;

@@ -86,6 +86,7 @@ import { PairingQrModal, PairingQrSvg } from "./PairingQrModal";
 import { QrScannerModal } from "./QrScannerModal";
 import { SettingsStorageSection } from "./settings/SettingsStorageSection";
 import { SettingsAgentGuideSection } from "./settings/SettingsAgentGuideSection";
+import { SettingsLogicalArraySection } from "./settings/SettingsLogicalArraySection";
 import { SettingsUpdatesSection } from "./settings/SettingsUpdatesSection";
 import type { FeedbackEnvironmentSummary } from "../utils/offlineFeedback";
 import {
@@ -94,13 +95,19 @@ import {
   type PhoneDiagProbeReport,
 } from "../utils/phoneAdb";
 import { classifyCatLinkUri } from "../social/cardUri";
+import type { CatLinkLogicalArrayClient } from "../social/logicalArrayClient";
 import type { CatLinkSocialClient } from "../social/socialClient";
-import type { SocialIdentityProfile, SocialQuotaSummary } from "../social/socialTypes";
+import type {
+  SocialFriendRecord,
+  SocialIdentityProfile,
+  SocialQuotaSummary,
+} from "../social/socialTypes";
 import { FriendOnboardingCard } from "./social/FriendOnboardingCard";
 import { IdentityCenterSection } from "./social/IdentityCenterSection";
 
 export type SettingsSectionId =
   | "connection"
+  | "logical_array"
   | "identity"
   | "notifications"
   | "general"
@@ -154,12 +161,17 @@ export interface SettingsPageProps {
   onOpenFeedbackModal?: () => void;
   onRefreshCapabilities?: () => Promise<void> | void;
   socialClient?: CatLinkSocialClient;
+  arrayClient?: CatLinkLogicalArrayClient;
   socialIdentity?: SocialIdentityProfile | null;
+  socialFriends?: SocialFriendRecord[];
   socialQuota?: SocialQuotaSummary | null;
   socialLoading?: boolean;
+  supportsLogicalArrayV3?: boolean;
+  arrayRefreshNonce?: number;
   onRefreshSocial?: () => Promise<void>;
   onOpenFriendCard?: () => void;
   onOpenAddFriend?: (initialUri?: string) => void;
+  onOpenJoinArrayPass?: (initialUri?: string) => void;
   onHandleScannedCatLinkUri?: (rawUri: string) => boolean;
 }
 
@@ -176,6 +188,13 @@ const SECTIONS: Array<{
     shortLabel: "电脑连线",
     desc: "自用电脑网关、令牌与扫码（勿发他人）",
     icon: (cls) => <Link2 className={cls} />,
+  },
+  {
+    id: "logical_array",
+    label: "逻辑阵列",
+    shortLabel: "逻辑阵列",
+    desc: "接入分享阵列、空间配额与日常管理",
+    icon: (cls) => <Cloud className={cls} />,
   },
   {
     id: "identity",
@@ -379,12 +398,17 @@ export function SettingsPage({
   onOpenFeedbackModal,
   onRefreshCapabilities,
   socialClient,
+  arrayClient,
   socialIdentity = null,
+  socialFriends = [],
   socialQuota = null,
   socialLoading = false,
+  supportsLogicalArrayV3 = false,
+  arrayRefreshNonce = 0,
   onRefreshSocial,
   onOpenFriendCard,
   onOpenAddFriend,
+  onOpenJoinArrayPass,
   onHandleScannedCatLinkUri,
 }: SettingsPageProps) {
   const platform = detectPlatform();
@@ -535,7 +559,8 @@ export function SettingsPage({
       if (
         classified.kind === "friend_card" ||
         classified.kind === "device_migration" ||
-        classified.kind === "recovery_code"
+        classified.kind === "recovery_code" ||
+        classified.kind === "array_pass"
       ) {
         if (onHandleScannedCatLinkUri?.(raw)) {
           setImportText("");
@@ -2645,6 +2670,20 @@ export function SettingsPage({
                   </div>
                 </section>
               </>
+            )}
+
+            {/* ==================== 1A. LOGICAL ARRAY & MULTI-TENANT ACCESS ==================== */}
+            {activeSection === "logical_array" && arrayClient && (
+              <SettingsLogicalArraySection
+                arrayClient={arrayClient}
+                socialIdentity={socialIdentity}
+                friends={socialFriends}
+                gatewayConnected={connected}
+                supportsLogicalArrayV3={supportsLogicalArrayV3}
+                refreshNonce={arrayRefreshNonce}
+                onOpenJoinPassModal={(initialUri) => onOpenJoinArrayPass?.(initialUri)}
+                onNotifyTip={(msg) => setTip(msg)}
+              />
             )}
 
             {/* ==================== 1B. SOCIAL IDENTITY, FRIEND CARD & MULTI-DEVICE ==================== */}

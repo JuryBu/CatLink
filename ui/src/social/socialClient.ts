@@ -64,10 +64,12 @@ function normalizeDeviceList(raw: unknown, currentDeviceId?: string): SocialDevi
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
     .map((d) => {
       const devId = String(d.device_id ?? "").trim();
+      const devPk = String(d.device_ed25519_pk ?? d.device_pk ?? "").trim();
       return {
         device_id: devId,
         label: String(d.label ?? devId ?? "未知设备"),
         platform: String(d.platform ?? "unknown"),
+        device_ed25519_pk: devPk || undefined,
         issued_at_ms: Number(d.issued_at_ms ?? 0) || 0,
         last_seen_ms: d.last_seen_ms !== undefined ? Number(d.last_seen_ms) || 0 : undefined,
         online: Boolean(d.online),
@@ -309,7 +311,7 @@ async function invokeTauriSocial<T>(method: string, params: Record<string, unkno
   }
 }
 
-async function invokeAndroidSocial<T>(
+export async function invokeAndroidSocial<T>(
   method: string,
   params: Record<string, unknown> = {},
   timeoutMs = 90_000

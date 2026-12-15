@@ -858,5 +858,64 @@ class LocalHttpProxyBridgeTest {
             shutdownOkHttpClient(okClient)
         }
     }
+
+    @Test
+    fun rejectsForgedWebViewOriginWithoutValidBearerTokenOnLogicalArrayRoutes() {
+        val fake5g = FakeProxy5gTransport(initialConnected = true)
+        val okClient = buildTestOkHttpClient()
+        val bridge = LocalHttpProxyBridge(
+            endpointProvider = { null },
+            tokenProvider = { "strong-local-secret-token" },
+            clientProvider = { okClient },
+            rpcTransportProvider = { fake5g },
+        )
+        val port = bridge.start()
+        try {
+            val sensitivePaths = listOf(
+                "/api/v1/array/status",
+                "/api/v1/admin/domain/overview",
+            )
+            for (path in sensitivePaths) {
+                // 1. Missing Authorization header with forged WebView Origin MUST fail 401
+                val missingAuthResp = Socket("127.0.0.1", port).use { sock ->
+                    sock.soTimeout = 5000
+                    val out = sock.getOutputStream()
+                    out.write(
+                        (
+                            "GET $path HTTP/1.1\r\n" +
+                                "Host: 127.0.0.1:$port\r\n" +
+                                "Origin: https://appassets.androidplatform.net\r\n" +
+                                "Connection: close\r\n\r\n"
+                            ).toByteArray(Charsets.ISO_8859_1)
+                    )
+                    out.flush()
+                    sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+                }
+                assertTrue("missing Bearer token must return 401 on $path, got: $missingAuthResp", missingAuthResp.startsWith("HTTP/1.1 401"))
+
+                // 2. Wrong Bearer token with forged WebView Origin MUST fail 401
+                val wrongAuthResp = Socket("127.0.0.1", port).use { sock ->
+                    sock.soTimeout = 5000
+                    val out = sock.getOutputStream()
+                    out.write(
+                        (
+                            "GET $path HTTP/1.1\r\n" +
+                                "Host: 127.0.0.1:$port\r\n" +
+                                "Origin: https://appassets.androidplatform.net\r\n" +
+                                "Authorization: Bearer wrong-token\r\n" +
+                                "Connection: close\r\n\r\n"
+                            ).toByteArray(Charsets.ISO_8859_1)
+                    )
+                    out.flush()
+                    sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+                }
+                assertTrue("wrong Bearer token must return 401 on $path, got: $wrongAuthResp", wrongAuthResp.startsWith("HTTP/1.1 401"))
+            }
+            assertEquals("unauthenticated requests must never reach 5G transport", 0, fake5g.dispatchRpcCalls.get())
+        } finally {
+            bridge.stop()
+            shutdownOkHttpClient(okClient)
+        }
+    }
 }
 

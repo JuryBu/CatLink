@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DirectoryEntity } from "../api/types.ts";
 import { classifyCatLinkUri } from "./cardUri.ts";
+import { CatLinkLogicalArrayClient } from "./logicalArrayClient.ts";
 import { CatLinkSocialClient } from "./socialClient.ts";
 import {
   friendRecordToDirectoryEntity,
@@ -15,6 +16,7 @@ export interface UseSocialControllerParams {
   gatewayAuthToken?: string | null;
   gatewayConnected: boolean;
   bridgeSupportsSocial?: boolean;
+  bridgeSupportsLogicalArray?: boolean;
   bridgeAccountUid?: string | null;
   bridgeAccountDisplayName?: string | null;
   bridgeAccountSafetyCode?: string | null;
@@ -33,6 +35,7 @@ export function useSocialController({
   gatewayAuthToken,
   gatewayConnected,
   bridgeSupportsSocial,
+  bridgeSupportsLogicalArray,
   bridgeAccountUid,
   bridgeAccountDisplayName,
   bridgeAccountSafetyCode,
@@ -52,6 +55,18 @@ export function useSocialController({
     bridgeAccountSafetyCode,
   });
 
+  const arrayClient = useMemo(() => new CatLinkLogicalArrayClient(), []);
+  arrayClient.updateContext({
+    baseUrl: gatewayBaseUrl,
+    authToken: gatewayAuthToken,
+    gatewayConnected,
+    bridgeSupportsSocial: Boolean(bridgeSupportsSocial),
+    bridgeSupportsLogicalArray: Boolean(bridgeSupportsLogicalArray),
+    bridgeAccountUid,
+    bridgeAccountDisplayName,
+    bridgeAccountSafetyCode,
+  });
+
   const [socialSupported, setSocialSupported] = useState(false);
   const [socialIdentity, setSocialIdentity] = useState<SocialIdentityProfile | null>(null);
   const [socialQuota, setSocialQuota] = useState<SocialQuotaSummary | null>(null);
@@ -61,6 +76,8 @@ export function useSocialController({
   const [friendCardModalOpen, setFriendCardModalOpen] = useState(false);
   const [addFriendModalOpen, setAddFriendModalOpen] = useState(false);
   const [addFriendInitialUri, setAddFriendInitialUri] = useState<string>("");
+  const [arrayPassModalOpen, setArrayPassModalOpen] = useState(false);
+  const [arrayPassInitialUri, setArrayPassInitialUri] = useState<string>("");
   const [unifiedScannerOpen, setUnifiedScannerOpen] = useState(false);
 
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
@@ -203,6 +220,11 @@ export function useSocialController({
         onShowToast?.("已识别到 56 位应急恢复码，请在「好友名片与电子身份证 → 恢复旧账号」中确认导入");
         return true;
       }
+      if (classified.kind === "array_pass") {
+        setArrayPassInitialUri(trimmed);
+        setArrayPassModalOpen(true);
+        return true;
+      }
       if (classified.kind === "gateway_pairing") {
         onOpenGatewayPairingUri(trimmed);
         return true;
@@ -212,8 +234,14 @@ export function useSocialController({
     [onOpenGatewayPairingUri, onOpenIdentitySettings, onShowToast, refreshSocialState, socialClient]
   );
 
+  const openJoinArrayPass = useCallback((initialUri?: string) => {
+    setArrayPassInitialUri(initialUri ?? "");
+    setArrayPassModalOpen(true);
+  }, []);
+
   return {
     socialClient,
+    arrayClient,
     socialSupported,
     socialIdentity,
     setSocialIdentity,
@@ -229,6 +257,11 @@ export function useSocialController({
     setAddFriendModalOpen,
     addFriendInitialUri,
     setAddFriendInitialUri,
+    arrayPassModalOpen,
+    setArrayPassModalOpen,
+    arrayPassInitialUri,
+    setArrayPassInitialUri,
+    openJoinArrayPass,
     unifiedScannerOpen,
     setUnifiedScannerOpen,
     openFriendCard,

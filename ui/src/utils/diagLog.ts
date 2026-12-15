@@ -19,17 +19,17 @@ let globalHooksInstalled = false;
 export function redactSensitiveText(raw: string): string {
   if (!raw) return "";
   let s = String(raw);
-  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1|a1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
+  s = s.replace(/catlink:\/\/(?:p2|p3|pair|f1|friend|d1|a1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
   s = s.replace(/\b[0-9A-HJKMNP-TV-Z]{4}(?:[\s_-][0-9A-HJKMNP-TV-Z]{4}){13}\b/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/(?<![A-Za-z0-9])[0-9A-HJKMNP-TV-Z]{56}(?![A-Za-z0-9])/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");
   s = s.replace(/([?&](?:token|auth_token|secret|cluster_secret|device_enroll_token)=)[^&\s"']+/gi, "$1[REDACTED]");
   s = s.replace(
-    /(\b(?:auth_token|cluster_secret|token_proof|token_proof_v2|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|socialReadToken)\s*[=:]\s*)[^\s,"';&}]+/gi,
+    /(\b(?:auth_token|cluster_secret|token_proof|token_proof_v2|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|socialReadToken|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|array_access_pass_b64|access_pass_a1|access_pass_uri|tenant_grant_cert|operator_cert|delegation_cert|operator_delegation_cert|hook_token)\s*[=:]\s*)[^\s,"';&}]+/gi,
     "$1[REDACTED]"
   );
   s = s.replace(
-    /("(?:auth_token|cluster_secret|token_proof|token_proof_v2|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|socialReadToken)"\s*:\s*")[^"]+"/gi,
+    /("(?:auth_token|cluster_secret|token_proof|token_proof_v2|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|socialReadToken|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|array_access_pass_b64|access_pass_a1|access_pass_uri|tenant_grant_cert|operator_cert|delegation_cert|operator_delegation_cert|hook_token)"\s*:\s*")[^"]+"/gi,
     '$1[REDACTED]"'
   );
   if (s.length > MAX_LINE_LEN) {

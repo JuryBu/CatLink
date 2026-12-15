@@ -106,4 +106,32 @@ class RelayConfigTest {
         assertTrue(defaults.showPreview)
         assertEquals("notify", defaults.entityNotifyModeFor("L_any"))
     }
+
+    @Test
+    fun detectsV3SecretlessTransportConfigChanges() {
+        val base = ConnectionConfig(
+            endpoints = listOf(
+                RelayEndpoint(
+                    url = "tls://198.51.100.10:443",
+                    sni = "catrelay-v1.internal",
+                    certSha256 = "a".repeat(64),
+                    mode = "cloud_rpc",
+                    nodeId = "node-sh-1",
+                )
+            ),
+            authToken = "tok-v3",
+            clusterSecret = "",
+            protocolVersion = 3,
+            domainId = "dom_10ba682c8ad13513",
+            tenantUid = "u_d387d82e37c076211137",
+            bridgePeerId = "P_alice_catlink_bridge",
+        )
+        assertFalse(base.hasTransportConfigChanged(base.copy()))
+        assertTrue(base.hasTransportConfigChanged(base.copy(protocolVersion = 2)))
+        assertTrue(base.hasTransportConfigChanged(base.copy(domainId = "dom_0000000000000001")))
+        assertTrue(base.hasTransportConfigChanged(base.copy(tenantUid = "u_00000000000000000001")))
+        assertTrue(base.hasTransportConfigChanged(base.copy(bridgePeerId = "P_bob_catlink_bridge")))
+        // Non-transport fields must not trigger unnecessary reconnect
+        assertFalse(base.hasTransportConfigChanged(base.copy(notificationsEnabled = false, mutedEntities = setOf("L_quiet"))))
+    }
 }

@@ -943,6 +943,9 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun getLocalBridgeUrl(): String = getLocalBridgeBaseUrl()
+
+        @JavascriptInterface
         fun getConnectionConfig(): String = store.loadConnectionConfig().toJsonString()
 
         @JavascriptInterface
@@ -1033,20 +1036,8 @@ class MainActivity : ComponentActivity() {
             CatLinkDiagLogger.log(level.orEmpty(), tag.orEmpty(), message.orEmpty())
         }
 
-        private fun hasTransportConfigChanged(prev: ConnectionConfig, next: ConnectionConfig): Boolean {
-            if (prev.authToken != next.authToken) return true
-            if (prev.clusterSecret != next.clusterSecret) return true
-            if (prev.ownerPeerId != next.ownerPeerId) return true
-            if (prev.endpoints.size != next.endpoints.size) return true
-            for (i in prev.endpoints.indices) {
-                val a = prev.endpoints[i]
-                val b = next.endpoints[i]
-                if (a.url != b.url || a.sni != b.sni || a.certSha256 != b.certSha256 || a.mode != b.mode || a.nodeId != b.nodeId) {
-                    return true
-                }
-            }
-            return false
-        }
+        private fun hasTransportConfigChanged(prev: ConnectionConfig, next: ConnectionConfig): Boolean =
+            prev.hasTransportConfigChanged(next)
 
         @JavascriptInterface
         fun loadUiPrefs(): String = store.loadUiPrefs()
@@ -1115,6 +1106,7 @@ class MainActivity : ComponentActivity() {
             obj.put("supports_phone_diag_probe", true)
             obj.put("supports_incoming_share", true)
             obj.put("supports_social_v2", true)
+            obj.put("supports_logical_array_v3", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()

@@ -415,6 +415,11 @@ export interface ConnectionProfile {
   owner_peer_id: string;
   muted_entities: string[];
   notifications_enabled: boolean;
+  /** Optional v3 zero-cluster-secret tenant pairing metadata */
+  protocol_version?: number;
+  domain_id?: string;
+  tenant_uid?: string;
+  bridge_peer_id?: string;
 }
 
 export type ThemeMode = "auto" | "light" | "warm_dark" | "midnight_blue";

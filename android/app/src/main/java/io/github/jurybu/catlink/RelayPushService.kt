@@ -952,7 +952,8 @@ class RelayPushService : Service() {
     private fun ensureCloud5gStarted(cfg: ConnectionConfig): Boolean {
         if (isDestroyedFlag) return false
         val cloudNodes = cfg.cloudRpcEndpoints()
-        val hasCloud5gConfigured = cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank()
+        val hasCloud5gConfigured = cloudNodes.isNotEmpty() &&
+            (cfg.clusterSecret.isNotBlank() || io.github.jurybu.catlink.social.LogicalArrayManager.hasTenantV35gCredentials(this, cfg))
         if (!hasCloud5gConfigured) return false
         if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
             return false
@@ -986,7 +987,11 @@ class RelayPushService : Service() {
                             dispatchEventToUi(buildNativeStatusEventJson())
                         }
                     }
-                }
+                },
+                initialGatewayPeerId = cfg.bridgePeerId,
+                tenantAuthProvider = {
+                    io.github.jurybu.catlink.social.LogicalArrayManager.buildTenantV3TransportAuth(applicationContext, store.loadConnectionConfig())
+                },
             )
             transport.backgroundPowerSave = !isAppForeground
             createdRef = transport
@@ -1062,7 +1067,8 @@ class RelayPushService : Service() {
 
         // Start 5G cloud-array TCP 443 encrypted transport unless LAN WS is already stably online on Wi-Fi
         val cloudNodes = cfg.cloudRpcEndpoints()
-        val hasCloud5gConfigured = cloudNodes.isNotEmpty() && cfg.clusterSecret.isNotBlank()
+        val hasCloud5gConfigured = cloudNodes.isNotEmpty() &&
+            (cfg.clusterSecret.isNotBlank() || io.github.jurybu.catlink.social.LogicalArrayManager.hasTenantV35gCredentials(this, cfg))
         if (hasCloud5gConfigured && !CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
             ensureCloud5gStarted(cfg)
         }
@@ -1176,7 +1182,8 @@ class RelayPushService : Service() {
             }
         }
         val cfg = store.loadConnectionConfig()
-        val hasCloud5gConfigured = cfg.cloudRpcEndpoints().isNotEmpty() && cfg.clusterSecret.isNotBlank()
+        val hasCloud5gConfigured = cfg.cloudRpcEndpoints().isNotEmpty() &&
+            (cfg.clusterSecret.isNotBlank() || io.github.jurybu.catlink.social.LogicalArrayManager.hasTenantV35gCredentials(this, cfg))
         // Immediately revive paused 5G tunnel when LAN WS drops so messaging never stalls
         if (hasCloud5gConfigured && cloud5gTransport == null) {
             CatLinkDiagLogger.log("INFO", "PushSvc", "LAN WS offline; reviving 5G cloud-array transport immediately")

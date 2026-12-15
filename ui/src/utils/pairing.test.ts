@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCompactPairingUri, parseCatLinkPairingInput } from "./pairing.ts";
+import { buildCompactPairingUri, mergePairingIntoConnection, parseCatLinkPairingInput } from "./pairing.ts";
 
 // Construct private/virtual subnet IPs dynamically so public repository sanitization stays spotless
 const ip = (...octets: [number, number, number, number]): string => octets.join(".");
@@ -166,6 +166,67 @@ test("buildCompactPairingUri keeps virtual subnet LAN when no other real LAN IP 
   const decoded = parseCatLinkPairingInput(uri);
   assert.equal(decoded.endpoints.length, 1);
   assert.equal(decoded.endpoints[0].url, `https://${wslOnlyIp}:19843`);
+});
+
+test("parseCatLinkPairingInput decodes compact v3 zero-cluster-secret tenant catlink://p2# payload", () => {
+  const lanSha = "f".repeat(64);
+  const cloudSha = "9".repeat(64);
+  const compactV3 = {
+    v: 3,
+    d: "dom_0123456789abcdef",
+    u: "u_abcdef0123456789abcd",
+    t: "tok_tenant_v3",
+    o: "P_owner",
+    n: "catrelay-v1.internal",
+    l: [["192.0.2.33", 19843, lanSha]],
+    c: [["cloud-a", "198.51.100.55", 443, cloudSha]],
+    b: "P_tenant_bridge",
+  };
+  const b64 = Buffer.from(JSON.stringify(compactV3), "utf8").toString("base64url");
+  const parsed = parseCatLinkPairingInput(`catlink://p2#${b64}`);
+  assert.equal(parsed.protocol_version, 3);
+  assert.equal(parsed.domain_id, "dom_0123456789abcdef");
+  assert.equal(parsed.tenant_uid, "u_abcdef0123456789abcd");
+  assert.equal(parsed.bridge_peer_id, "P_tenant_bridge");
+  assert.equal(parsed.auth_token, "tok_tenant_v3");
+  assert.equal(parsed.cluster_secret, undefined);
+  assert.equal(parsed.endpoints.length, 2);
+
+  // Golden vector from catlink-v3-golden-vectors.json#pairing_qr_v3
+  const goldenUri =
+    "catlink://p2#eyJiIjoiUF9hbGljZV9jYXRsaW5rX2JyaWRnZSIsImMiOltbIm5vZGUtc2gtMSIsIjE5OC41MS4xMDAuMTAiLDQ0MywiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSJdXSwiZCI6ImRvbV8xMGJhNjgyYzhhZDEzNTEzIiwibCI6W1siMTkyLjE2OC4xMC4yMCIsMTk4NDMsImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiXV0sIm4iOiJjYXRyZWxheS12MS5pbnRlcm5hbCIsIm8iOiJQX293bmVyIiwidCI6ImVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZiIsInUiOiJ1X2QzODdkODJlMzdjMDc2MjExMTM3IiwidiI6M30";
+  const golden = parseCatLinkPairingInput(goldenUri);
+  assert.equal(golden.protocol_version, 3);
+  assert.equal(golden.domain_id, "dom_10ba682c8ad13513");
+  assert.equal(golden.tenant_uid, "u_d387d82e37c076211137");
+  assert.equal(golden.bridge_peer_id, "P_alice_catlink_bridge");
+  assert.equal(golden.owner_peer_id, "P_owner");
+  assert.equal(golden.auth_token, "ef".repeat(24));
+  assert.equal(golden.cluster_secret, undefined);
+  assert.equal(golden.endpoints.length, 2);
+  assert.equal(golden.endpoints[0]?.url, `https://${ip(192, 168, 10, 20)}:19843`);
+  assert.equal(golden.endpoints[0]?.cert_sha256, "d".repeat(64));
+  assert.equal(golden.endpoints[1]?.url, "https://198.51.100.10:443");
+  assert.equal(golden.endpoints[1]?.node_id, "node-sh-1");
+  assert.equal(golden.endpoints[1]?.sni, "catrelay-v1.internal");
+
+  // R1 regression guard: switching from an older cluster_secret pairing to v3 MUST wipe stale cluster_secret and preserve all 4 v3 fields
+  const merged = mergePairingIntoConnection(
+    {
+      endpoints: [{ url: "https://198.51.100.99:443", mode: "cloud_rpc" }],
+      auth_token: "old_tok",
+      cluster_secret: "stale_owner_cluster_secret_must_be_cleared",
+      owner_peer_id: "P_owner",
+      muted_entities: [],
+      notifications_enabled: true,
+    },
+    golden
+  );
+  assert.equal(merged.cluster_secret, undefined);
+  assert.equal(merged.protocol_version, 3);
+  assert.equal(merged.domain_id, "dom_10ba682c8ad13513");
+  assert.equal(merged.tenant_uid, "u_d387d82e37c076211137");
+  assert.equal(merged.bridge_peer_id, "P_alice_catlink_bridge");
 });
 
 test("parseCatLinkPairingInput and buildCompactPairingUri reject invalid payloads", () => {

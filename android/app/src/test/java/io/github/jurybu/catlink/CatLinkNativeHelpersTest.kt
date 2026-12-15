@@ -903,4 +903,48 @@ class CatLinkNativeHelpersTest {
         assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://appassets.androidplatform.net/social-media/abc"))
         assertNull(CatLinkNativeHelpers.extractSocialMediaBundleId("https://appassets.androidplatform.net/social-media/a/b"))
     }
+
+    @Test
+    fun redactsAllV3LogicalArraySecretsJsonObjectsAndHookTokens() {
+        val v3SensitiveKeys = listOf(
+            "domain_root_seed",
+            "domain_root_sk",
+            "wrapped_domain_root_seed",
+            "tenant_root_key",
+            "lan_auth_key",
+            "operator_ed25519_sk",
+            "operator_ed25519_seed",
+            "operator_cert",
+            "delegation_cert",
+            "operator_delegation_cert",
+            "tenant_grant_cert",
+            "access_pass_a1",
+            "access_pass_uri",
+            "array_access_pass_b64",
+            "hook_token",
+            "file_key_hex",
+            "file_key_b64",
+        )
+        for (k in v3SensitiveKeys) {
+            val secretVal = "v3sec_${k}_aabbccdd"
+            val sample = """{"$k":"$secretVal"} $k=$secretVal ?$k=$secretVal"""
+            val out = CatLinkNativeHelpers.redactSensitiveText(sample, preserveNewlines = true)
+            assertFalse("v3 secret leaked for key $k: $out", out.contains(secretVal))
+            assertTrue("JSON field not redacted for $k: $out", out.contains("\"$k\":\"[REDACTED]\""))
+            assertTrue("KV/Query field not redacted for $k: $out", out.contains("$k=[REDACTED]"))
+        }
+
+        val objAndTokenSample = buildString {
+            append("""{"operator_delegation_cert":{"delegation_id":"dlg_123","root_sig_hex":"deadbeef99"},"tenant_grant_cert":{"grant_id":"tg_999","issuer_sig_hex":"cafebabe88"}} """)
+            append("pass=catlink://a1#SUPER_SECRET_ACCESS_PASS_PAYLOAD ")
+            append("webhook=thk_0123456789abcdef0123456789abcdef")
+        }
+        val redacted = CatLinkNativeHelpers.redactSensitiveText(objAndTokenSample, preserveNewlines = true)
+        assertFalse(redacted.contains("deadbeef99"))
+        assertFalse(redacted.contains("cafebabe88"))
+        assertFalse(redacted.contains("SUPER_SECRET_ACCESS_PASS_PAYLOAD"))
+        assertFalse(redacted.contains("thk_0123456789abcdef0123456789abcdef"))
+        assertTrue(redacted.contains("catlink://[REDACTED]"))
+        assertTrue(redacted.contains("[REDACTED_HOOK_TOKEN]"))
+    }
 }

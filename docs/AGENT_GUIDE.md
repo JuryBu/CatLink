@@ -136,6 +136,21 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 | `remote_control` | 生态扩展 | 启用高刷原画远控设备卡片与会话编排 |
 | `remote_terminal` | 生态扩展 | 启用零显存 ConPTY 远程终端 |
 | `wireless_adb` | 生态扩展 | 启用手机前台弹窗授权的穿云无线 ADB 调试隧道 |
+| `p2p_friends` | 社交 P2P | 启用类 QQ 扫码直加好友（`catlink://f1#`）与端到端加密 1v1 真人私聊（`dm:*`） |
+| `device_migration` | 社交 P2P | 启用 `catlink://d1#` 新设备防穷举扫码迁移与 56 位 Crockford 应急恢复码 |
+| `social_mentions` | 社交 P2P | 启用在 AI 对话中 `@` 真人好友只读上下文围栏 |
+| `social_rooms` | 社交 P2P | 预留多人 + 各自 Agent 混合群（`room:*`）扩展槽位 |
+| `logical_array_v3` | 逻辑阵列 | 启用逻辑阵列一等抽象与原生单进程多租户端到端零知识隔离 |
+| `array_pass_a1` | 逻辑阵列 | 启用 `catlink://a1#` 可撤销、限配额亲友分享通行证（`full_tenant` / `chat_only`）与离线安全码核验 |
+| `tenant_isolation_v3` | 逻辑阵列 | 启用不同账户间零共享电脑/AI 的严格隔离，支持免 `cluster_secret` 的 `catlink://p2#` (`v: 3`) 亲友电脑配对 |
+| `domain_admin_control` | 逻辑阵列 | 启用主力电脑管理总钥匙控制台（签发/吊销通行证、成员配额、5G 远控开关与移出阵列） |
+| `domain_operator_delegation` | 逻辑阵列 | 启用主力电脑向手机一键静默下发日常运维证与丢失 1 秒全云挂失能力 |
+
+> **逻辑阵列本地门面与事件（当 `logical_array_v3 = true` 时生效）**：
+> - 成员与接入接口：`/api/v1/array/status`、`POST /api/v1/array/pass/inspect`、`POST /api/v1/array/join`、`POST /api/v1/array/leave`（自主退出仅清云端暂存，100% 保留本地永久历史）。
+> - 管理员控制接口（高危冷根操作强制 `127.0.0.1` loopback）：`/api/v1/admin/domain/{init,overview,topology/sync,passes,passes/:id/revoke,tenants,tenants/:uid,tenants/:uid/kick,delegations,delegations/:id/revoke}`。
+> - 无 `cluster_secret` 亲友电脑配对格式：`catlink://p2#` 载荷带 `"v": 3`、`"d": "<domain_id>"`、`"u": "<tenant_uid>"`、`"b": "<bridge_peer_id>"` 与 `"t": "<auth_token>"`（严禁包含 `"s"`/`cluster_secret`）。
+> - 逻辑阵列实时 WS 事件：`array_status_updated`、`domain_topology_updated`、`tenant_kicked`、`delegation_revoked`。
 
 ### 3.4 标准 WebSocket 实时事件帧
 

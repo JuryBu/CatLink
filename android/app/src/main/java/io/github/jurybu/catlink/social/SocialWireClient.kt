@@ -43,7 +43,7 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 data class SocialAuthCredentials(
-    val authMode: String, // "user_ed25519_v2" | "owner_dual_v2"
+    val authMode: String, // "user_ed25519_v2" | "owner_dual_v2" | "tenant_ed25519_v3"
     val clusterSecret: String = "",
     val ownerPeerId: String = "",
     val uid: String,
@@ -56,6 +56,10 @@ data class SocialAuthCredentials(
     val deviceEnrollToken: String? = null,
     val recoveryEnroll: Boolean = false,
     val pinnedTopologyEd25519PkHex: String = "",
+    val domainId: String = "",
+    val accessPassUri: String? = null,
+    val tenantGrantCertJson: JSONObject? = null,
+    val domainOperatorCertJson: JSONObject? = null,
 )
 
 data class UploadedSocialBundle(
@@ -78,6 +82,8 @@ interface SocialWireListener {
     fun onStateTrackReceived(nodeId: String, stateUpdate: JSONObject)
     fun onPeerPresenceReceived(nodeId: String, presence: JSONObject)
     fun onSocialEventReceived(nodeId: String, event: String, data: JSONObject)
+    fun onDomainTopologyUpdated(nodeId: String, topology: JSONObject) {}
+    fun onDomainEventReceived(nodeId: String, event: String, data: JSONObject) {}
     fun buildRangeSyncSummary(entities: List<String>, retentionMs: Long): SocialRangeSyncSummary
     fun listSocialSyncEntities(): List<String>
 }
@@ -156,6 +162,7 @@ class SocialWireClient(
         @Volatile var socket: SSLSocket? = null
         @Volatile var outStream: OutputStream? = null
         @Volatile var serverNodeId: String = endpoint.nodeId
+        @Volatile var serverDomainId: String = ""
         @Volatile var topologyEd25519PkHex: String = ""
         @Volatile var lastAcceptedTopologyEpoch: Long = 0L
         @Volatile var socialRetentionMs: Long = 14L * 86_400_000L
@@ -164,6 +171,7 @@ class SocialWireClient(
         val lastPingSentAtMs = AtomicLong(0L)
         val lastRttMs = AtomicLong(100L)
         val pendingControls = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
+        val pendingDomainControls = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
         val pendingAcks = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
         val pendingSubAcks = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
         val pendingRangeSync = ConcurrentHashMap<String, CompletableFuture<JSONObject>>()
@@ -218,6 +226,8 @@ class SocialWireClient(
         fun failAllInflight(err: Throwable) {
             pendingControls.values.forEach { it.completeExceptionally(err) }
             pendingControls.clear()
+            pendingDomainControls.values.forEach { it.completeExceptionally(err) }
+            pendingDomainControls.clear()
             pendingAcks.values.forEach { it.completeExceptionally(err) }
             pendingAcks.clear()
             pendingSubAcks.values.forEach { it.completeExceptionally(err) }
@@ -429,8 +439,8 @@ class SocialWireClient(
             if (helloType == FRAME_ERROR_FRAME) {
                 val err = JSONObject(String(helloBytes, Charsets.UTF_8))
                 throw FatalSocialAuthException(
-                    err.optString("code", "HANDSHAKE_ERROR"),
-                    err.optString("message", "Server rejected handshake"),
+                    LogicalArrayCodec.optCleanString(err, "code").ifBlank { "HANDSHAKE_ERROR" },
+                    LogicalArrayCodec.optCleanString(err, "message").ifBlank { "Server rejected handshake" },
                 )
             }
             if (helloType != FRAME_SERVER_HELLO) {
@@ -438,9 +448,11 @@ class SocialWireClient(
             }
             val hello = JSONObject(String(helloBytes, Charsets.UTF_8))
             val challenge = hello.getString("challenge")
-            val helloNodeId = hello.optString("node_id", "").trim()
+            val helloNodeId = LogicalArrayCodec.optCleanString(hello, "node_id")
             if (helloNodeId.isNotEmpty()) serverNodeId = helloNodeId
-            val helloTopoPk = hello.optString("topology_ed25519_pk", "").trim().lowercase(Locale.ROOT)
+            val helloDomainId = LogicalArrayCodec.optCleanString(hello, "domain_id")
+            if (helloDomainId.isNotEmpty()) serverDomainId = helloDomainId
+            val helloTopoPk = LogicalArrayCodec.optCleanString(hello, "topology_ed25519_pk").lowercase(Locale.ROOT)
             val authorityTopoPk = if (creds.clusterSecret.isNotBlank()) {
                 SocialCrypto.deriveClusterAuthorityKeys(creds.clusterSecret).topologyEdPkHex
             } else {
@@ -472,15 +484,47 @@ class SocialWireClient(
                 socialRetentionMs = it
             }
 
-            // 3. Build and send 0x02 CLIENT_AUTH (v2)
+            // 3. Build and send 0x02 CLIENT_AUTH (v2 / v3)
             val tsMs = System.currentTimeMillis()
-            val deviceSigHex = SocialCrypto.signAuthV2User(
-                deviceEd25519Seed = creds.deviceEd25519Seed,
-                challenge = challenge,
-                uid = creds.uid,
-                deviceId = creds.deviceId,
-                timestampMs = tsMs,
-            )
+            val effectiveDomainId = creds.domainId.trim().ifBlank { serverDomainId }
+            val useAuthV3 = creds.authMode == "tenant_ed25519_v3" && effectiveDomainId.isNotEmpty()
+            val passOrGrantId = when {
+                !creds.accessPassUri.isNullOrBlank() -> try {
+                    LogicalArrayCodec.decodeArrayAccessPassA1(creds.accessPassUri).passId
+                } catch (_: Throwable) {
+                    ""
+                }
+                creds.tenantGrantCertJson != null -> LogicalArrayCodec.optCleanString(creds.tenantGrantCertJson, "grant_id")
+                else -> ""
+            }
+            val enrollTokenSha256 = creds.deviceEnrollToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                CatLinkRelayCrypto.sha256Hex(it.toByteArray(Charsets.UTF_8))
+            }.orEmpty()
+            val deviceSigHex = if (useAuthV3) {
+                LogicalArrayCodec.signAuthV3(
+                    deviceEd25519Seed32 = creds.deviceEd25519Seed,
+                    params = AuthV3SignParams(
+                        challenge = challenge,
+                        nodeId = serverNodeId,
+                        certSha256 = ConnectionConfig.normalizeSha256(endpoint.certSha256),
+                        domainId = effectiveDomainId,
+                        uid = creds.uid,
+                        deviceId = creds.deviceId,
+                        authMode = creds.authMode,
+                        passOrGrantId = passOrGrantId,
+                        enrollTokenSha256 = enrollTokenSha256,
+                        timestampMs = tsMs,
+                    ),
+                )
+            } else {
+                SocialCrypto.signAuthV2User(
+                    deviceEd25519Seed = creds.deviceEd25519Seed,
+                    challenge = challenge,
+                    uid = creds.uid,
+                    deviceId = creds.deviceId,
+                    timestampMs = tsMs,
+                )
+            }
             val authObj = JSONObject()
                 .put("protocol", SocialCrypto.PROTOCOL_VERSION_V2)
                 .put("auth_mode", creds.authMode)
@@ -489,6 +533,15 @@ class SocialWireClient(
                 .put("device_sig_hex", deviceSigHex)
                 .put("auto_subscribe_authorized", true)
                 .put("known_epoch", 0)
+            if (useAuthV3) {
+                authObj.put("auth_sig_version", 3)
+                authObj.put("domain_id", effectiveDomainId)
+            } else if (effectiveDomainId.isNotEmpty()) {
+                authObj.put("domain_id", effectiveDomainId)
+            }
+            if (creds.domainOperatorCertJson != null) {
+                authObj.put("operator_delegation_cert", creds.domainOperatorCertJson)
+            }
 
             if (creds.authMode == "owner_dual_v2" && creds.clusterSecret.isNotBlank()) {
                 val peerId = creds.ownerPeerId.ifBlank { "P_owner_android_s_${creds.deviceId.takeLast(6)}" }
@@ -509,12 +562,18 @@ class SocialWireClient(
             } else {
                 authObj.put("peer_id", "${creds.uid}:${creds.deviceId}")
                 authObj.put("machine_id", "android")
-                authObj.put("role", "user_device")
+                authObj.put("role", if (creds.authMode == "tenant_ed25519_v3") "tenant_device" else "user_device")
                 if (creds.accountCertJson != null) {
                     authObj.put("account_cert", creds.accountCertJson)
                 }
                 if (!creds.admissionCardB64.isNullOrBlank()) {
                     authObj.put("admission_card_b64", creds.admissionCardB64)
+                }
+                if (!creds.accessPassUri.isNullOrBlank()) {
+                    authObj.put("access_pass_a1", creds.accessPassUri)
+                }
+                if (creds.tenantGrantCertJson != null) {
+                    authObj.put("tenant_grant_cert", creds.tenantGrantCertJson)
                 }
                 if (!creds.deviceEnrollToken.isNullOrBlank()) {
                     authObj.put("device_enroll_token", creds.deviceEnrollToken)
@@ -545,18 +604,23 @@ class SocialWireClient(
             if (okType == FRAME_ERROR_FRAME) {
                 val err = JSONObject(String(okBytes, Charsets.UTF_8))
                 throw FatalSocialAuthException(
-                    err.optString("code", "AUTH_REJECTED"),
-                    err.optString("message", "Authentication rejected"),
+                    LogicalArrayCodec.optCleanString(err, "code").ifBlank { "AUTH_REJECTED" },
+                    LogicalArrayCodec.optCleanString(err, "message").ifBlank { "Authentication rejected" },
                 )
             }
             if (okType != FRAME_AUTH_OK) {
                 throw SecurityException("Expected AUTH_OK (0x03), got 0x${okType.toString(16)}")
             }
-            val authOk = JSONObject(String(okBytes, Charsets.UTF_8))
+            val rawAuthOk = String(okBytes, Charsets.UTF_8)
+            val authOk = if (rawAuthOk.contains("\"domain_context\"")) {
+                LogicalArrayCodec.parseStrictJsonObject(rawAuthOk, LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 3)
+            } else {
+                JSONObject(rawAuthOk)
+            }
             if (!authOk.optBoolean("ok", true)) {
                 throw FatalSocialAuthException("AUTH_REJECTED", "AUTH_OK ok=false")
             }
-            val confirmedNodeId = authOk.optString("node_id", "").trim()
+            val confirmedNodeId = LogicalArrayCodec.optCleanString(authOk, "node_id")
             if (confirmedNodeId.isNotEmpty()) serverNodeId = confirmedNodeId
             return authOk
         }
@@ -777,12 +841,62 @@ class SocialWireClient(
                 FRAME_SOCIAL_EVENT -> {
                     try {
                         val evObj = JSONObject(String(payload, Charsets.UTF_8))
-                        val eventName = evObj.optString("event", "").trim()
+                        val eventName = LogicalArrayCodec.optCleanString(evObj, "event")
                         val data = evObj.optJSONObject("data") ?: JSONObject()
                         if (eventName.isNotEmpty()) {
                             listener.onSocialEventReceived(serverNodeId, eventName, data)
                         }
                     } catch (_: Throwable) {
+                    }
+                }
+
+                FRAME_DOMAIN_RESULT -> {
+                    try {
+                        val res = LogicalArrayCodec.parseStrictJsonObject(
+                            String(payload, Charsets.UTF_8),
+                            LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 3,
+                        )
+                        val reqId = LogicalArrayCodec.optCleanString(res, "req_id")
+                        if (reqId.isNotEmpty()) {
+                            pendingDomainControls.remove(reqId)?.complete(res)
+                        }
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialWire", "Rejected malformed 0x61 domain result: ${t.message}")
+                    }
+                }
+
+                FRAME_DOMAIN_TOPOLOGY_UPDATE -> {
+                    try {
+                        val raw = LogicalArrayCodec.parseStrictJsonObject(
+                            String(payload, Charsets.UTF_8),
+                            LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 1,
+                        )
+                        val topo = raw.optJSONObject("domain_topology") ?: raw
+                        listener.onDomainTopologyUpdated(serverNodeId, topo)
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialWire", "Rejected malformed 0x62 domain topology: ${t.message}")
+                    }
+                }
+
+                FRAME_DOMAIN_EVENT -> {
+                    try {
+                        val evObj = LogicalArrayCodec.parseStrictJsonObject(
+                            String(payload, Charsets.UTF_8),
+                            LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 2,
+                        )
+                        val eventName = LogicalArrayCodec.optCleanString(evObj, "event")
+                        val rawData = evObj.optJSONObject("payload") ?: evObj.optJSONObject("data") ?: JSONObject()
+                        val outerDomainId = LogicalArrayCodec.optCleanString(evObj, "domain_id")
+                        val data = if (outerDomainId.isNotEmpty() && LogicalArrayCodec.optCleanString(rawData, "domain_id").isEmpty()) {
+                            JSONObject(rawData.toString()).put("domain_id", outerDomainId)
+                        } else {
+                            rawData
+                        }
+                        if (eventName.isNotEmpty()) {
+                            listener.onDomainEventReceived(serverNodeId, eventName, data)
+                        }
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialWire", "Rejected malformed 0x63 domain event: ${t.message}")
                     }
                 }
 
@@ -826,6 +940,7 @@ class SocialWireClient(
                         val ex = IllegalStateException("[$code] $message")
                         if (reqId.isNotEmpty()) {
                             pendingControls.remove(reqId)?.completeExceptionally(ex)
+                            pendingDomainControls.remove(reqId)?.completeExceptionally(ex)
                             pendingAcks.remove(reqId)?.completeExceptionally(ex)
                             pendingSubAcks.remove(reqId)?.completeExceptionally(ex)
                             pendingRangeSync.remove(reqId)?.completeExceptionally(ex)
@@ -866,6 +981,41 @@ class SocialWireClient(
 
     fun connectedNodeIds(): List<String> =
         sessions.values.filter { it.connected.get() }.map { it.serverNodeId }.sorted()
+
+    fun connectedNodeSnapshots(): List<Triple<String, Boolean, Long>> =
+        sessions.values.map { Triple(it.serverNodeId, it.connected.get(), it.lastRttMs.get()) }
+
+    fun pickConnectedNodeId(preferredNodeId: String? = null): String? =
+        pickBestSession(preferredNodeId)?.serverNodeId
+
+    fun sendDomainControl(
+        action: String,
+        params: JSONObject = JSONObject(),
+        preferredNodeId: String? = null,
+        timeoutMs: Long = 15_000L,
+    ): Pair<String, JSONObject> {
+        val sess = pickBestSession(preferredNodeId)
+            ?: throw IllegalStateException("[CLOUD_NOT_CONNECTED] 逻辑阵列云通道尚未连接，请稍后重试")
+        val reqId = "dc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val req = JSONObject()
+            .put("req_id", reqId)
+            .put("action", action)
+            .put("params", params)
+        val fut = CompletableFuture<JSONObject>()
+        sess.pendingDomainControls[reqId] = fut
+        try {
+            sess.sendFrame(FRAME_DOMAIN_CONTROL, req.toString().toByteArray(Charsets.UTF_8))
+            val res = awaitFuture(fut, timeoutMs, "0x60 $action")
+            if (!res.optBoolean("ok", false)) {
+                val code = LogicalArrayCodec.optCleanString(res, "error_code").ifBlank { "DOMAIN_CONTROL_FAILED" }
+                val msg = LogicalArrayCodec.optCleanString(res, "error_message").ifBlank { "操作 $action 失败" }
+                throw IllegalStateException("[$code] $msg")
+            }
+            return sess.serverNodeId to (res.optJSONObject("data") ?: JSONObject())
+        } finally {
+            sess.pendingDomainControls.remove(reqId, fut)
+        }
+    }
 
     fun start(relays: List<SocialRelayEndpoint>) {
         if (relays.isEmpty()) return
@@ -995,8 +1145,8 @@ class SocialWireClient(
             sess.sendFrame(FRAME_SOCIAL_CONTROL, req.toString().toByteArray(Charsets.UTF_8))
             val res = awaitFuture(fut, timeoutMs, "0x50 $action")
             if (!res.optBoolean("ok", false)) {
-                val code = res.optString("error_code", "SOCIAL_CONTROL_FAILED")
-                val msg = res.optString("error_message", "操作 $action 失败")
+                val code = LogicalArrayCodec.optCleanString(res, "error_code").ifBlank { "SOCIAL_CONTROL_FAILED" }
+                val msg = LogicalArrayCodec.optCleanString(res, "error_message").ifBlank { "操作 $action 失败" }
                 throw IllegalStateException("[$code] $msg")
             }
             return res.optJSONObject("data") ?: JSONObject()
@@ -1668,6 +1818,10 @@ class SocialWireClient(
         private const val FRAME_SUBSCRIPTIONS_ACK = 0x53
         private const val FRAME_PUBLIC_TOPOLOGY_UPDATE = 0x54
         private const val FRAME_SOCIAL_EVENT = 0x55
+        private const val FRAME_DOMAIN_CONTROL = 0x60
+        private const val FRAME_DOMAIN_RESULT = 0x61
+        private const val FRAME_DOMAIN_TOPOLOGY_UPDATE = 0x62
+        private const val FRAME_DOMAIN_EVENT = 0x63
         private const val FRAME_ERROR_FRAME = 0x7f
 
         fun isSocialEntity(entity: String): Boolean =

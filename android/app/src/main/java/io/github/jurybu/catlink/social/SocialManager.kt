@@ -9,6 +9,7 @@ import io.github.jurybu.catlink.CatLinkRelayCrypto
 import io.github.jurybu.catlink.ConnectionConfig
 import io.github.jurybu.catlink.RelayConfigStore
 import io.github.jurybu.catlink.RelayPushService
+import io.github.jurybu.catlink.RpcHttpResponse
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -210,6 +211,7 @@ object SocialManager {
         cachedUid = acct.uid
         if (relays.isEmpty()) {
             cachedHasConfiguredAccount = false
+            wire.stop()
             return
         }
         cachedHasConfiguredAccount = true
@@ -502,7 +504,8 @@ object SocialManager {
                 "search_messages" -> handleSearchMessages(db, params)
                 "update_friend_pref" -> handleUpdateFriendPref(appCtx, db, params)
                 "recall_message" -> handleRecallMessage(db, params)
-                else -> throw IllegalArgumentException("未知的社交接口方法: $method")
+                else -> LogicalArrayManager.invokeAction(appCtx, db, wireRef, method.trim(), params)
+                    ?: throw IllegalArgumentException("未知的社交接口方法: $method")
             }
             JSONObject()
                 .put("ok", true)
@@ -1546,6 +1549,7 @@ object SocialManager {
     private fun createWireListener(appCtx: Context, db: SocialDatabase): SocialWireListener =
         object : SocialWireListener {
             override fun onAuthSucceeded(nodeId: String, authOk: JSONObject) {
+                LogicalArrayManager.onAuthSucceeded(appCtx, db, wireRef, authOk)
                 val socialCtx = authOk.optJSONObject("social_context") ?: return
                 val role = socialCtx.optString("role", "").trim()
                 val acctCert = socialCtx.optJSONObject("account_cert")?.toString()
@@ -1681,6 +1685,26 @@ object SocialManager {
                         handleCloudSocialEvent(appCtx, db, event, data)
                     } catch (t: Throwable) {
                         CatLinkDiagLogger.log("WARN", "SocialMgr", "handleCloudSocialEvent($event) error: ${t.message}")
+                    }
+                }
+            }
+
+            override fun onDomainTopologyUpdated(nodeId: String, topology: JSONObject) {
+                bgExecutor.execute {
+                    try {
+                        LogicalArrayManager.onDomainTopologyUpdated(appCtx, db, wireRef, topology)
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialMgr", "onDomainTopologyUpdated error: ${t.message}")
+                    }
+                }
+            }
+
+            override fun onDomainEventReceived(nodeId: String, event: String, data: JSONObject) {
+                bgExecutor.execute {
+                    try {
+                        LogicalArrayManager.onDomainEventReceived(appCtx, db, wireRef, event, data)
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialMgr", "onDomainEventReceived($event) error: ${t.message}")
                     }
                 }
             }
@@ -1974,6 +1998,12 @@ object SocialManager {
                         emitSocialEventToUi("social_friend_updated", fresh.toApiJson())
                     }
                 }
+            }
+            "sync_domain_operator_cert" -> {
+                LogicalArrayManager.handleAccountSyncOperatorCert(appCtx, db, acct, plain)
+            }
+            "revoke_domain_operator_cert" -> {
+                LogicalArrayManager.handleAccountSyncOperatorRevoke(db, acct, plain)
             }
         }
     }
@@ -2345,7 +2375,7 @@ object SocialManager {
                 null
             }
         }
-        return SocialAuthCredentials(
+        val baseCreds = SocialAuthCredentials(
             authMode = if (isOwnerDual) "owner_dual_v2" else "user_ed25519_v2",
             clusterSecret = if (isOwnerDual) connCfg.clusterSecret else "",
             ownerPeerId = if (isOwnerDual) "P_owner_android_s_${acct.deviceId.takeLast(6)}" else "",
@@ -2360,6 +2390,7 @@ object SocialManager {
             recoveryEnroll = acct.pendingRecoveryEnroll,
             pinnedTopologyEd25519PkHex = db.getPinnedTopologyPkHex().orEmpty(),
         )
+        return LogicalArrayManager.enrichAuthCredentials(db, acct, connCfg, baseCreds)
     }
 
     private fun resolveEffectiveRelays(db: SocialDatabase, connCfg: ConnectionConfig): List<SocialRelayEndpoint> {
@@ -3081,6 +3112,61 @@ object SocialManager {
     private fun defaultDeviceLabel(): String {
         val model = Build.MODEL?.trim().orEmpty()
         return model.ifBlank { "Android 设备" }.take(40)
+    }
+
+    internal fun onLogicalArrayLeft(appCtx: Context, domainId: String) {
+        val ctx = appCtx.applicationContext
+        try {
+            val db = ensureInitialized(ctx)
+            val connCfg = RelayConfigStore(ctx).loadConnectionConfig()
+            val wire = wireRef
+            if (wire != null) {
+                val remainingRelays = resolveEffectiveRelays(db, connCfg)
+                if (connCfg.clusterSecret.isBlank() || remainingRelays.isEmpty()) {
+                    wire.stop()
+                } else {
+                    wire.updateRelays(remainingRelays)
+                    wire.forceReconnect("array_left_${domainId.take(12)}")
+                }
+            }
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "SocialMgr", "onLogicalArrayLeft wire cleanup failed: ${t.javaClass.simpleName}")
+        }
+        try {
+            val intent = android.content.Intent(ctx, RelayPushService::class.java).apply {
+                action = RelayPushService.ACTION_RELOAD_CONFIG
+            }
+            ctx.startService(intent)
+        } catch (_: Throwable) {
+            // Foreground service may not be running in headless/unit-test context
+        }
+    }
+
+    internal fun getOrCreateAccountForArrayJoin(
+        appCtx: Context,
+        db: SocialDatabase,
+        preferredDisplayName: String,
+    ): SocialAccountRow {
+        db.loadAccount()?.let { return it }
+        val connCfg = RelayConfigStore(appCtx).loadConnectionConfig()
+        val isOwner = connCfg.clusterSecret.isNotBlank()
+        val name = preferredDisplayName.trim()
+            .ifBlank { Build.MODEL?.trim().orEmpty().ifBlank { "CatLink 成员" } }
+            .take(32)
+        return createAndPersistAccount(
+            db = db,
+            masterSeed32 = SocialCrypto.randomBytes(32),
+            displayName = name,
+            deviceLabel = defaultDeviceLabel(),
+            role = if (isOwner) "owner" else "friend",
+            pendingAdmissionCardB64 = null,
+            pendingEnrollToken = null,
+            pendingRecoveryEnroll = false,
+        )
+    }
+
+    internal fun emitLogicalArrayEventToUi(type: String, data: JSONObject) {
+        emitSocialEventToUi(type, data)
     }
 
     private fun emitSocialEventToUi(type: String, data: JSONObject) {

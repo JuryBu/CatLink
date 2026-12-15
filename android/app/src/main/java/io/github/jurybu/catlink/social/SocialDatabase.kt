@@ -937,17 +937,25 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
         }
 
     fun isDeviceRevoked(uid: String, deviceId: String): Boolean = synchronized(dbLock) {
+        getDeviceRevokedAtMs(uid, deviceId) != null
+    }
+
+    /**
+     * Returns `null` if the device is not revoked; returns `revoked_at_ms` (> 0) if recorded
+     * in `social_revoked_devices`, or `0L` if marked revoked without a precise timestamp.
+     */
+    fun getDeviceRevokedAtMs(uid: String, deviceId: String): Long? = synchronized(dbLock) {
         readableDatabase.rawQuery(
-            "SELECT 1 FROM social_revoked_devices WHERE uid = ? AND device_id = ? LIMIT 1",
+            "SELECT revoked_at_ms FROM social_revoked_devices WHERE uid = ? AND device_id = ? LIMIT 1",
             arrayOf(uid, deviceId),
         ).use { c ->
-            if (c.moveToFirst()) return true
+            if (c.moveToFirst()) return c.getLong(0).coerceAtLeast(0L)
         }
         readableDatabase.rawQuery(
             "SELECT revoked FROM social_devices WHERE uid = ? AND device_id = ? LIMIT 1",
             arrayOf(uid, deviceId),
         ).use { c ->
-            c.moveToFirst() && c.getInt(0) != 0
+            if (c.moveToFirst() && c.getInt(0) != 0) 0L else null
         }
     }
 
@@ -1336,6 +1344,25 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
         out
     }
 
+    fun deleteRelays(nodeIds: Collection<String>? = null) = synchronized(dbLock) {
+        val db = writableDatabase
+        if (nodeIds == null) {
+            db.delete("social_relays", null, null)
+            return@synchronized
+        }
+        val cleaned = nodeIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleaned.isEmpty()) return@synchronized
+        db.beginTransaction()
+        try {
+            for (nid in cleaned) {
+                db.delete("social_relays", "node_id = ?", arrayOf(nid))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     // ---- Local Decrypted Social Media Cache ----
 
     fun saveMediaCache(row: SocialMediaCacheRow) = synchronized(dbLock) {
@@ -1432,6 +1459,40 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
             cv,
             SQLiteDatabase.CONFLICT_IGNORE,
         ) != -1L
+    }
+
+    fun getMetaValue(key: String): String? = synchronized(dbLock) {
+        if (key.isBlank()) return null
+        try {
+            readableDatabase.rawQuery(
+                "SELECT v FROM social_meta WHERE k = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun putMetaValue(key: String, value: String) = synchronized(dbLock) {
+        if (key.isBlank()) return
+        val cv = ContentValues().apply {
+            put("k", key)
+            put("v", value)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict(
+            "social_meta",
+            null,
+            cv,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun deleteMetaValue(key: String) = synchronized(dbLock) {
+        if (key.isBlank()) return
+        writableDatabase.delete("social_meta", "k = ?", arrayOf(key))
     }
 
     companion object {

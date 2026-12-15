@@ -79,6 +79,8 @@ class CloudRelay5gTransport(
     private val machineId: String = "android",
     private val onRealtimeEvent: (String) -> Unit,
     private val onConnectionState: (Boolean, String) -> Unit,
+    private val initialGatewayPeerId: String = DEFAULT_GATEWAY_PEER_ID,
+    private val tenantAuthProvider: (() -> io.github.jurybu.catlink.social.TenantV3TransportAuth?)? = null,
 ) {
     private sealed class DownloadChunkEvent {
         class Chunk(val header: JSONObject, val data: ByteArray) : DownloadChunkEvent()
@@ -176,7 +178,10 @@ class CloudRelay5gTransport(
     private var currentEndpointUrl: String = ""
 
     @Volatile
-    private var gatewayPeerId: String = DEFAULT_GATEWAY_PEER_ID
+    private var gatewayPeerId: String = initialGatewayPeerId.trim().ifBlank { DEFAULT_GATEWAY_PEER_ID }
+
+    @Volatile
+    private var negotiatedDomainId: String = ""
 
     fun isConnected(): Boolean = connected.get()
 
@@ -444,23 +449,61 @@ class CloudRelay5gTransport(
             val msgId = "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
             val createdAt = System.currentTimeMillis()
             val rawPlain = plainPayload.toByteArray(Charsets.UTF_8)
-            val nonce = ByteArray(12).also { random.nextBytes(it) }
-            val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, rpcEntity)
-            val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, peerId, rpcEntity, "system_control", createdAt)
-            val encrypted = CatLinkRelayCrypto.chacha20Poly1305Encrypt(key, nonce, rawPlain, aad)
+            val env = if (clusterSecret.isNotBlank()) {
+                val nonce = ByteArray(12).also { random.nextBytes(it) }
+                val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, rpcEntity)
+                val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, peerId, rpcEntity, "system_control", createdAt)
+                val encrypted = CatLinkRelayCrypto.chacha20Poly1305Encrypt(key, nonce, rawPlain, aad)
 
-            val env = JSONObject()
-                .put("msg_id", msgId)
-                .put("dedupe_key", "catlink-rpc-req:$reqId")
-                .put("from_peer", peerId)
-                .put("from_machine", machineId)
-                .put("target_entity", rpcEntity)
-                .put("origin_kind", "system_control")
-                .put("created_at_ms", createdAt)
-                .put("compression", "none")
-                .put("nonce_hex", CatLinkRelayCrypto.toHex(nonce))
-                .put("ciphertext_b64", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                .put("plain_sha256", CatLinkRelayCrypto.sha256Hex(rawPlain))
+                JSONObject()
+                    .put("msg_id", msgId)
+                    .put("dedupe_key", "catlink-rpc-req:$reqId")
+                    .put("from_peer", peerId)
+                    .put("from_machine", machineId)
+                    .put("target_entity", rpcEntity)
+                    .put("origin_kind", "system_control")
+                    .put("created_at_ms", createdAt)
+                    .put("compression", "none")
+                    .put("nonce_hex", CatLinkRelayCrypto.toHex(nonce))
+                    .put("ciphertext_b64", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .put("plain_sha256", CatLinkRelayCrypto.sha256Hex(rawPlain))
+            } else {
+                val tenantAuth = tenantAuthProvider?.invoke()
+                    ?: throw IllegalStateException("无 cluster_secret 模式下缺少租户 v3 加密凭据")
+                val effectiveDomainId = negotiatedDomainId.ifBlank { tenantAuth.domainId }
+                val tenantPeer = "${tenantAuth.uid}:${tenantAuth.deviceId}"
+                val encV3 = io.github.jurybu.catlink.social.LogicalArrayCodec.encryptTenantEnvelopeV3(
+                    accountMasterSeed32 = tenantAuth.accountMasterSeed32,
+                    deviceEd25519Seed32 = tenantAuth.deviceEd25519Seed32,
+                    domainId = effectiveDomainId,
+                    tenantUid = tenantAuth.uid,
+                    targetEntity = rpcEntity,
+                    msgId = msgId,
+                    fromPeer = tenantPeer,
+                    originKind = "system_control",
+                    compression = "none",
+                    createdAtMs = createdAt,
+                    plaintextBytes = rawPlain,
+                )
+                JSONObject()
+                    .put("msg_id", msgId)
+                    .put("dedupe_key", "catlink-rpc-req:$reqId")
+                    .put("domain_id", effectiveDomainId)
+                    .put("from_uid", tenantAuth.uid)
+                    .put("from_peer", tenantPeer)
+                    .put("from_machine", machineId)
+                    .put("target_entity", rpcEntity)
+                    .put("origin_kind", "system_control")
+                    .put("enc_scheme", encV3.encScheme)
+                    .put("msg_salt_hex", encV3.msgSaltHex)
+                    .put("nonce_hex", encV3.nonceHex)
+                    .put("ciphertext_b64", encV3.ciphertextB64)
+                    .put("plain_sha256", encV3.plainSha256)
+                    .put("sender_sig_hex", encV3.senderSigHex)
+                    .put("sender_device_cert", tenantAuth.deviceCert.toJson())
+                    .put("created_at_ms", createdAt)
+                    .put("compression", "none")
+            }
 
             sendFrame(FRAME_RELAY_ENVELOPE, env.toString().toByteArray(Charsets.UTF_8))
             val resp = awaitFuture(future, timeoutMs, "5G RPC $upperMethod $path")
@@ -500,8 +543,15 @@ class CloudRelay5gTransport(
         if (contentLength <= 0L) {
             throw IllegalArgumentException("上传文件不能为空")
         }
-        if (contentLength > CatLinkRelayCrypto.CBIN_MAX_PLAIN_TOTAL_BYTES) {
-            throw IllegalArgumentException("5G 单文件大小不能超过 64 MiB")
+        val isTenantV3 = clusterSecret.isBlank()
+        val maxPlainBytes = if (isTenantV3) {
+            io.github.jurybu.catlink.social.SocialCrypto.CBIN_V2_MAX_PLAIN_BYTES
+        } else {
+            CatLinkRelayCrypto.CBIN_MAX_PLAIN_TOTAL_BYTES
+        }
+        if (contentLength > maxPlainBytes) {
+            val limitMiB = maxPlainBytes / (1024L * 1024L)
+            throw IllegalArgumentException("5G 单文件大小不能超过 $limitMiB MiB")
         }
 
         val acquired = try {
@@ -522,18 +572,44 @@ class CloudRelay5gTransport(
         val dynamicTimeoutMs = computeBundleTimeoutMs(contentLength)
 
         try {
-            // 1. Stream-encrypt plaintext into temporary CBIN-V1 file while computing plain_sha256 & bundle_sha256
-            val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+            // 1. Stream-encrypt plaintext into temporary CBIN-V1 (owner) or CBIN-V2 (secretless v3 tenant)
             val baseNonce = ByteArray(12).also { random.nextBytes(it) }
-            val stats = BufferedOutputStream(FileOutputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
-                CatLinkRelayCrypto.encryptCbinStream(
-                    input = input,
-                    output = fos,
-                    key = aeadKey,
-                    bundleId = bundleId,
-                    plainTotalBytes = contentLength,
-                    chunkPlainSize = CatLinkRelayCrypto.CBIN_DEFAULT_CHUNK_PLAIN_SIZE,
-                    baseNonce = baseNonce,
+            var tenantFileKeyHex: String? = null
+            val stats = if (!isTenantV3) {
+                val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+                BufferedOutputStream(FileOutputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                    CatLinkRelayCrypto.encryptCbinStream(
+                        input = input,
+                        output = fos,
+                        key = aeadKey,
+                        bundleId = bundleId,
+                        plainTotalBytes = contentLength,
+                        chunkPlainSize = CatLinkRelayCrypto.CBIN_DEFAULT_CHUNK_PLAIN_SIZE,
+                        baseNonce = baseNonce,
+                    )
+                }
+            } else {
+                tenantAuthProvider?.invoke()
+                    ?: throw IllegalStateException("无主密钥模式下缺少租户 v3 加密凭据")
+                val fileKey = io.github.jurybu.catlink.social.SocialCrypto.randomBytes(32)
+                tenantFileKeyHex = io.github.jurybu.catlink.social.SocialCrypto.toHex(fileKey).lowercase(Locale.ROOT)
+                val v2Stats = BufferedOutputStream(FileOutputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                    io.github.jurybu.catlink.social.SocialCrypto.encryptCbinV2Stream(
+                        input = input,
+                        output = fos,
+                        fileKey32 = fileKey,
+                        bundleId = bundleId,
+                        plainTotalBytes = contentLength,
+                        chunkPlainSize = io.github.jurybu.catlink.social.SocialCrypto.CBIN_V2_DEFAULT_CHUNK_PLAIN_SIZE,
+                        baseNonce12 = baseNonce,
+                    )
+                }
+                CbinEncryptStats(
+                    totalEncryptedBytes = v2Stats.totalEncryptedBytes,
+                    plainSha256 = v2Stats.plainSha256,
+                    bundleSha256 = v2Stats.bundleSha256,
+                    plainTotalBytes = v2Stats.plainTotalBytes,
+                    chunkCount = v2Stats.chunkCount,
                 )
             }
 
@@ -552,6 +628,9 @@ class CloudRelay5gTransport(
                 .put("target_entity", ownerEntity)
                 .put("expected_receivers", JSONArray().put(gatewayPeerId))
                 .put("ttl_sec", DEFAULT_BUNDLE_TTL_SEC)
+            if (isTenantV3) {
+                initObj.put("namespace", "tenant")
+            }
 
             val initRes = sendBundleOpAndAwait(
                 frameType = FRAME_BUNDLE_UPLOAD_INIT,
@@ -561,7 +640,7 @@ class CloudRelay5gTransport(
                 timeoutMs = 30_000L,
                 label = "0x20 BUNDLE_UPLOAD_INIT",
             )
-            val initStatus = initRes.optString("status", "")
+            val initStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "status")
             when (initStatus) {
                 "ALREADY_EXISTS" -> {
                     // Identical encrypted bundle is already stored on this cloud node.
@@ -587,6 +666,9 @@ class CloudRelay5gTransport(
                                 val hdr = JSONObject()
                                     .put("bundle_id", bundleId)
                                     .put("offset", offset)
+                                if (isTenantV3) {
+                                    hdr.put("namespace", "tenant")
+                                }
                                 val hybridPayload = CatLinkRelayCrypto.encodeHybridFramePayload(hdr, chunkBuf, 0, n)
                                 sendFrame(FRAME_BUNDLE_CHUNK, hybridPayload)
                                 offset += n.toLong()
@@ -603,6 +685,9 @@ class CloudRelay5gTransport(
                         .put("req_id", finReqId)
                         .put("bundle_id", bundleId)
                         .put("finish", true)
+                    if (isTenantV3) {
+                        finObj.put("namespace", "tenant")
+                    }
                     val finRes = sendBundleOpAndAwait(
                         frameType = FRAME_BUNDLE_COMPLETE,
                         reqId = finReqId,
@@ -611,16 +696,20 @@ class CloudRelay5gTransport(
                         timeoutMs = maxOf(60_000L, dynamicTimeoutMs / 2L),
                         label = "0x22 BUNDLE_COMPLETE",
                     )
-                    val finStatus = finRes.optString("status", "")
+                    val finStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(finRes, "status")
                     if (finStatus != "STORED" && finStatus != "ALREADY_EXISTS") {
-                        val code = finRes.optString("error_code", "BUNDLE_FINALIZE_FAILED")
-                        val msg = finRes.optString("error_message", "云节点校验加密分片包失败 ($finStatus)")
+                        val code = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(finRes, "error_code")
+                            .ifBlank { "BUNDLE_FINALIZE_FAILED" }
+                        val msg = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(finRes, "error_message")
+                            .ifBlank { "云节点校验加密分片包失败 ($finStatus)" }
                         throw IllegalStateException("[$code] $msg")
                     }
                 }
                 else -> {
-                    val code = initRes.optString("error_code", "BUNDLE_INIT_REJECTED")
-                    val msg = initRes.optString("error_message", "云节点拒绝分片包上传 ($initStatus)")
+                    val code = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "error_code")
+                        .ifBlank { "BUNDLE_INIT_REJECTED" }
+                    val msg = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "error_message")
+                        .ifBlank { "云节点拒绝分片包上传 ($initStatus)" }
                     throw IllegalStateException("[$code] $msg")
                 }
             }
@@ -643,6 +732,11 @@ class CloudRelay5gTransport(
                 .put("bundle_sha256", stats.bundleSha256)
                 .put("sha256", stats.bundleSha256)
                 .put("plain_sha256", stats.plainSha256)
+            if (isTenantV3) {
+                importBody.put("cbin_version", 2)
+                importBody.put("file_key_hex", tenantFileKeyHex!!)
+                importBody.put("namespace", "tenant")
+            }
 
             return dispatchRpc(
                 method = "POST",
@@ -684,9 +778,15 @@ class CloudRelay5gTransport(
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
         val targetNodeId = currentNodeId
+        val isTenantV3 = clusterSecret.isBlank()
+        val effectiveReceiverPeer = if (isTenantV3) {
+            tenantAuthProvider?.invoke()?.let { "${it.uid}:${it.deviceId}" } ?: peerId
+        } else {
+            peerId
+        }
         val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
             nodeId = targetNodeId,
-            receiverPeer = peerId,
+            receiverPeer = effectiveReceiverPeer,
             query = query,
             inlineMaxBytes = INLINE_MAX_BYTES,
         )
@@ -723,22 +823,23 @@ class CloudRelay5gTransport(
         }
 
         val data = root.optJSONObject("data") ?: root
-        val mode = data.optString("mode", "").trim().lowercase(Locale.ROOT)
-        val fileName = data.optString("name", "")
-            .ifBlank { data.optString("filename", "download.bin") }
-        val contentType = data.optString("mime_type", "")
-            .ifBlank { data.optString("mime", "application/octet-stream") }
-        val responseVariant = data.optString("variant", "").trim()
-            .ifBlank { root.optString("variant", "").trim() }
-        val expectedPlainSha256 = data.optString("plain_sha256", "")
-            .ifBlank { data.optString("sha256", "") }
-            .trim()
+        val mode = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mode").lowercase(Locale.ROOT)
+        val fileName = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "name")
+            .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "filename").ifBlank { "download.bin" } }
+        val contentType = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mime_type")
+            .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mime").ifBlank { "application/octet-stream" } }
+        val responseVariant = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "variant")
+            .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(root, "variant") }
+        val expectedPlainSha256 = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "plain_sha256")
+            .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "sha256") }
             .lowercase(Locale.ROOT)
 
         if (mode == "inline") {
-            val dataB64 = data.optString("data_b64", "")
+            val dataB64 = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "data_b64")
             val decoded = if (dataB64.isNotEmpty()) Base64.decode(dataB64, Base64.DEFAULT) else ByteArray(0)
-            val encoding = data.optString("encoding", "raw").trim().lowercase(Locale.ROOT)
+            val encoding = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "encoding")
+                .ifBlank { "raw" }
+                .lowercase(Locale.ROOT)
             val plainBytes = when (encoding) {
                 "", "raw", "none", "identity", "base64" -> decoded
                 "gzip" -> CatLinkRelayCrypto.gunzipBounded(decoded, maxOutputBytes = MAX_INLINE_DECODED_BYTES)
@@ -765,15 +866,44 @@ class CloudRelay5gTransport(
             throw IllegalStateException("Unsupported export-bundle mode: $mode")
         }
 
-        val bundleId = data.optString("bundle_id", "").trim()
+        val bundleId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "bundle_id")
         if (bundleId.isEmpty()) {
             throw IllegalStateException("export-bundle 响应缺少 bundle_id")
         }
-        val bundleNodeId = data.optString("node_id", "").trim()
-        val expectedBundleSha256 = data.optString("bundle_sha256", "").trim().lowercase(Locale.ROOT)
+        val bundleNodeId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "node_id")
+        val expectedBundleSha256 = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "bundle_sha256")
+            .lowercase(Locale.ROOT)
+        val rawCbinVersion = if (data.has("cbin_version") && !data.isNull("cbin_version")) {
+            data.optInt("cbin_version", 0)
+        } else {
+            val fmt = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "format").lowercase(Locale.ROOT)
+            if (fmt == "cbin-v2") 2 else if (isTenantV3) 2 else 1
+        }
+        val fileKeyHex = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "file_key_hex")
+            .lowercase(Locale.ROOT)
+        val bundleNamespace = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "namespace")
+            .lowercase(Locale.ROOT)
+        val useCbinV2 = isTenantV3 || rawCbinVersion == 2
+        val cbinV2FileKey32: ByteArray? = if (useCbinV2) {
+            if (rawCbinVersion != 2) {
+                throw SecurityException("CBIN_V2_VERSION_MISMATCH: tenant download requires cbin_version=2 (got $rawCbinVersion)")
+            }
+            if (!io.github.jurybu.catlink.social.SocialCrypto.isHexExact(fileKeyHex, 32)) {
+                throw SecurityException("CBIN_V2_KEY_MISSING: export-bundle response missing valid 64-hex file_key_hex")
+            }
+            io.github.jurybu.catlink.social.SocialCrypto.fromHexExact(fileKeyHex, 32, "file_key_hex")
+        } else {
+            null
+        }
+        val effectiveNamespace = if (isTenantV3 || bundleNamespace == "tenant") "tenant" else null
+        val maxAllowedBundleBytes = if (useCbinV2) {
+            io.github.jurybu.catlink.social.SocialCrypto.CBIN_V2_MAX_WIRE_BYTES
+        } else {
+            MAX_CBIN_BUNDLE_BYTES
+        }
         val declaredTotalBytes = data.optLong("total_bytes", -1L)
-        if (declaredTotalBytes > MAX_CBIN_BUNDLE_BYTES) {
-            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${MAX_CBIN_BUNDLE_BYTES}B cap")
+        if (declaredTotalBytes > maxAllowedBundleBytes) {
+            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${maxAllowedBundleBytes}B cap")
         }
 
         val acquired = try {
@@ -795,18 +925,39 @@ class CloudRelay5gTransport(
         var handedOffPlainFile = false
 
         try {
-            val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
             val decryptToPlain: () -> CbinDecryptStats = {
-                BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { encIn ->
-                    BufferedOutputStream(FileOutputStream(tempPlainFile), BUNDLE_WIRE_CHUNK_BYTES).use { plainOut ->
-                        CatLinkRelayCrypto.decryptCbinStream(
-                            input = encIn,
-                            output = plainOut,
-                            key = aeadKey,
-                            bundleId = bundleId,
-                            expectedPlainSha256 = expectedPlainSha256.ifBlank { null },
-                        )
+                if (!useCbinV2) {
+                    val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+                    BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { encIn ->
+                        BufferedOutputStream(FileOutputStream(tempPlainFile), BUNDLE_WIRE_CHUNK_BYTES).use { plainOut ->
+                            CatLinkRelayCrypto.decryptCbinStream(
+                                input = encIn,
+                                output = plainOut,
+                                key = aeadKey,
+                                bundleId = bundleId,
+                                expectedPlainSha256 = expectedPlainSha256.ifBlank { null },
+                            )
+                        }
                     }
+                } else {
+                    val v2Dec = BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { encIn ->
+                        BufferedOutputStream(FileOutputStream(tempPlainFile), BUNDLE_WIRE_CHUNK_BYTES).use { plainOut ->
+                            io.github.jurybu.catlink.social.SocialCrypto.decryptCbinV2Stream(
+                                input = encIn,
+                                output = plainOut,
+                                fileKey32 = cbinV2FileKey32!!,
+                                bundleId = bundleId,
+                                expectedBundleSha256 = expectedBundleSha256.ifBlank { null },
+                                expectedPlainSha256 = expectedPlainSha256.ifBlank { null },
+                            )
+                        }
+                    }
+                    CbinDecryptStats(
+                        plainTotalBytes = v2Dec.plainTotalBytes,
+                        plainSha256 = v2Dec.plainSha256,
+                        totalEncryptedBytes = v2Dec.totalEncryptedBytes,
+                        chunkCount = v2Dec.chunkCount,
+                    )
                 }
             }
 
@@ -819,6 +970,9 @@ class CloudRelay5gTransport(
                     expectedBundleSha256 = expectedBundleSha256.ifBlank { null },
                     declaredTotalBytes = declaredTotalBytes,
                     idleTimeoutMs = 45_000L,
+                    namespace = effectiveNamespace,
+                    receiverPeer = effectiveReceiverPeer,
+                    maxBundleBytes = maxAllowedBundleBytes,
                     decryptBlock = decryptToPlain,
                 )
             } else {
@@ -829,11 +983,17 @@ class CloudRelay5gTransport(
                     expectedBundleSha256 = expectedBundleSha256.ifBlank { null },
                     declaredTotalBytes = declaredTotalBytes,
                     idleTimeoutMs = 45_000L,
+                    namespace = effectiveNamespace,
+                    maxBundleBytes = maxAllowedBundleBytes,
                 )
-                // 2. Stream-decrypt CBIN-V1 to tempPlainFile and verify plain_sha256
+                // 2. Stream-decrypt CBIN-V1/V2 to tempPlainFile and verify plain_sha256
                 val stats = decryptToPlain()
                 // 3. Immediately acknowledge release (0x25) so cloud relay physically deletes encrypted bundle
-                sendBundleReleaseAckBestEffort(bundleId)
+                sendBundleReleaseAckBestEffort(
+                    bundleId = bundleId,
+                    namespace = effectiveNamespace,
+                    receiverPeer = effectiveReceiverPeer,
+                )
                 stats
             }
 
@@ -933,10 +1093,13 @@ class CloudRelay5gTransport(
         expectedBundleSha256: String?,
         declaredTotalBytes: Long,
         idleTimeoutMs: Long,
+        namespace: String? = null,
+        receiverPeer: String = peerId,
+        maxBundleBytes: Long = MAX_CBIN_BUNDLE_BYTES,
         decryptBlock: () -> CbinDecryptStats,
     ): CbinDecryptStats {
-        if (declaredTotalBytes > MAX_CBIN_BUNDLE_BYTES) {
-            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${MAX_CBIN_BUNDLE_BYTES}B cap")
+        if (declaredTotalBytes > maxBundleBytes) {
+            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${maxBundleBytes}B cap")
         }
         val candidates = resolveCandidateEndpointsForNode(targetNodeId)
         if (candidates.isEmpty()) {
@@ -976,6 +1139,9 @@ class CloudRelay5gTransport(
                     .put("req_id", reqId)
                     .put("bundle_id", bundleId)
                     .put("offset", 0L)
+                if (!namespace.isNullOrBlank()) {
+                    reqObj.put("namespace", namespace)
+                }
                 writeFrameDirect(output, FRAME_BUNDLE_DOWNLOAD_REQ, reqObj.toString().toByteArray(Charsets.UTF_8))
 
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -1004,15 +1170,17 @@ class CloudRelay5gTransport(
                             }
                             FRAME_ERROR_FRAME -> {
                                 val errObj = JSONObject(String(fPayload, Charsets.UTF_8))
-                                val code = errObj.optString("code", "REMOTE_ERROR").ifBlank { "REMOTE_ERROR" }
-                                val message = errObj.optString("message", "Cloud relay error").ifBlank { "Cloud relay error" }
+                                val code = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(errObj, "code")
+                                    .ifBlank { "REMOTE_ERROR" }
+                                val message = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(errObj, "message")
+                                    .ifBlank { "Cloud relay error" }
                                 throw IllegalStateException("[$code] $message")
                             }
                             FRAME_BUNDLE_DOWNLOAD_RES -> {
                                 val decoded = CatLinkRelayCrypto.decodeHybridFramePayload(fPayload)
                                 val hdr = decoded.header
-                                val respReqId = hdr.optString("req_id", "").trim()
-                                val respBundleId = hdr.optString("bundle_id", "").trim()
+                                val respReqId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(hdr, "req_id")
+                                val respBundleId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(hdr, "bundle_id")
                                 if (respReqId.isNotEmpty() && respReqId != reqId) continue
                                 if (respBundleId.isNotEmpty() && respBundleId != bundleId) continue
 
@@ -1023,15 +1191,15 @@ class CloudRelay5gTransport(
                                     )
                                 }
                                 val frameTotal = hdr.optLong("total_bytes", -1L)
-                                if (frameTotal > MAX_CBIN_BUNDLE_BYTES) {
-                                    throw SecurityException("跨节点分片包大小 ($frameTotal) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限")
+                                if (frameTotal > maxBundleBytes) {
+                                    throw SecurityException("跨节点分片包大小 ($frameTotal) 超过 ${maxBundleBytes}B 上限")
                                 }
                                 if (frameTotal >= 0L) {
                                     knownTotalBytes = frameTotal
                                 }
                                 val nextOffset = expectedOffset + decoded.data.size.toLong()
-                                if (nextOffset > MAX_CBIN_BUNDLE_BYTES) {
-                                    throw SecurityException("跨节点分片流累计长度 ($nextOffset) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限")
+                                if (nextOffset > maxBundleBytes) {
+                                    throw SecurityException("跨节点分片流累计长度 ($nextOffset) 超过 ${maxBundleBytes}B 上限")
                                 }
                                 if (decoded.data.isNotEmpty()) {
                                     fos.write(decoded.data)
@@ -1067,7 +1235,10 @@ class CloudRelay5gTransport(
                 try {
                     val ackObj = JSONObject()
                         .put("bundle_id", bundleId)
-                        .put("receiver_peer", peerId)
+                        .put("receiver_peer", receiverPeer)
+                    if (!namespace.isNullOrBlank()) {
+                        ackObj.put("namespace", namespace)
+                    }
                     writeFrameDirect(output, FRAME_BUNDLE_RELEASE_ACK, ackObj.toString().toByteArray(Charsets.UTF_8))
                 } catch (_: Exception) {
                 }
@@ -1099,9 +1270,11 @@ class CloudRelay5gTransport(
         expectedBundleSha256: String?,
         declaredTotalBytes: Long,
         idleTimeoutMs: Long,
+        namespace: String? = null,
+        maxBundleBytes: Long = MAX_CBIN_BUNDLE_BYTES,
     ) {
-        if (declaredTotalBytes > MAX_CBIN_BUNDLE_BYTES) {
-            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${MAX_CBIN_BUNDLE_BYTES}B cap")
+        if (declaredTotalBytes > maxBundleBytes) {
+            throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${maxBundleBytes}B cap")
         }
         val reqId = "bdl_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val session = BundleDownloadSession(reqId = reqId, bundleId = bundleId)
@@ -1112,6 +1285,9 @@ class CloudRelay5gTransport(
                 .put("req_id", reqId)
                 .put("bundle_id", bundleId)
                 .put("offset", 0L)
+            if (!namespace.isNullOrBlank()) {
+                reqObj.put("namespace", namespace)
+            }
             sendFrame(FRAME_BUNDLE_DOWNLOAD_REQ, reqObj.toString().toByteArray(Charsets.UTF_8))
 
             val digest = MessageDigest.getInstance("SHA-256")
@@ -1133,18 +1309,18 @@ class CloudRelay5gTransport(
                                 )
                             }
                             val frameTotal = hdr.optLong("total_bytes", -1L)
-                            if (frameTotal > MAX_CBIN_BUNDLE_BYTES) {
+                            if (frameTotal > maxBundleBytes) {
                                 throw SecurityException(
-                                    "下载分片包大小 ($frameTotal) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限"
+                                    "下载分片包大小 ($frameTotal) 超过 ${maxBundleBytes}B 上限"
                                 )
                             }
                             if (frameTotal >= 0L) {
                                 knownTotalBytes = frameTotal
                             }
                             val nextOffset = expectedOffset + event.data.size.toLong()
-                            if (nextOffset > MAX_CBIN_BUNDLE_BYTES) {
+                            if (nextOffset > maxBundleBytes) {
                                 throw SecurityException(
-                                    "下载分片流累计长度 ($nextOffset) 超过 ${MAX_CBIN_BUNDLE_BYTES}B 上限"
+                                    "下载分片流累计长度 ($nextOffset) 超过 ${maxBundleBytes}B 上限"
                                 )
                             }
                             if (event.data.isNotEmpty()) {
@@ -1181,12 +1357,19 @@ class CloudRelay5gTransport(
         }
     }
 
-    private fun sendBundleReleaseAckBestEffort(bundleId: String) {
+    private fun sendBundleReleaseAckBestEffort(
+        bundleId: String,
+        namespace: String? = null,
+        receiverPeer: String = peerId,
+    ) {
         try {
             if (!connected.get()) return
             val ackObj = JSONObject()
                 .put("bundle_id", bundleId)
-                .put("receiver_peer", peerId)
+                .put("receiver_peer", receiverPeer)
+            if (!namespace.isNullOrBlank()) {
+                ackObj.put("namespace", namespace)
+            }
             sendFrame(FRAME_BUNDLE_RELEASE_ACK, ackObj.toString().toByteArray(Charsets.UTF_8))
         } catch (_: Exception) {
         }
@@ -1248,6 +1431,17 @@ class CloudRelay5gTransport(
         subscribedEntities: List<String>,
         useWriteLock: Boolean = false,
     ): String {
+        if (clusterSecret.isBlank()) {
+            return performTenantV3AuthHandshake(
+                input = input,
+                output = output,
+                ep = ep,
+                host = host,
+                port = port,
+                subscribedEntities = subscribedEntities,
+                useWriteLock = useWriteLock,
+            )
+        }
         // 1. Send CRLY\x01 preface
         if (useWriteLock) {
             synchronized(writeLock) {
@@ -1309,6 +1503,119 @@ class CloudRelay5gTransport(
             throw SecurityException("Auth rejected: $authOk")
         }
         val authNodeId = authOk.optString("node_id", "").trim()
+        return authNodeId
+            .ifBlank { helloNodeId }
+            .ifBlank { ep.label.trim() }
+            .ifBlank { "$host:$port" }
+    }
+
+    private fun performTenantV3AuthHandshake(
+        input: DataInputStream,
+        output: OutputStream,
+        ep: RelayEndpoint,
+        host: String,
+        port: Int,
+        subscribedEntities: List<String>,
+        useWriteLock: Boolean,
+    ): String {
+        val tenantAuth = tenantAuthProvider?.invoke()
+            ?: throw SecurityException("Missing cluster_secret and secretless tenant v3 credentials")
+        if (useWriteLock) {
+            synchronized(writeLock) {
+                output.write(io.github.jurybu.catlink.social.SocialCrypto.WIRE_PREFACE_V2)
+                output.flush()
+            }
+        } else {
+            output.write(io.github.jurybu.catlink.social.SocialCrypto.WIRE_PREFACE_V2)
+            output.flush()
+        }
+
+        val (helloType, helloBytes) = readFrame(input)
+        if (helloType != FRAME_SERVER_HELLO) {
+            throw IllegalStateException("Expected SERVER_HELLO (v2/v3), got $helloType")
+        }
+        val hello = JSONObject(String(helloBytes, Charsets.UTF_8))
+        val challenge = hello.getString("challenge")
+        val helloNodeId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(hello, "node_id")
+            .ifBlank { ep.nodeId.trim() }
+        val effectiveDomainId = tenantAuth.domainId.trim()
+            .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(hello, "domain_id") }
+        if (effectiveDomainId.isEmpty()) {
+            throw SecurityException("Cloud node did not advertise domain_id for tenant_ed25519_v3 handshake")
+        }
+        val passOrGrantId = when {
+            !tenantAuth.accessPassUri.isNullOrBlank() -> try {
+                io.github.jurybu.catlink.social.LogicalArrayCodec.decodeArrayAccessPassA1(tenantAuth.accessPassUri).passId
+            } catch (_: Throwable) {
+                ""
+            }
+            tenantAuth.tenantGrantCertJson != null ->
+                io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(tenantAuth.tenantGrantCertJson, "grant_id")
+            else -> ""
+        }
+        val enrollSha = tenantAuth.deviceEnrollToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            CatLinkRelayCrypto.sha256Hex(it.toByteArray(Charsets.UTF_8))
+        }.orEmpty()
+        val ts = System.currentTimeMillis()
+        val deviceSigHex = io.github.jurybu.catlink.social.LogicalArrayCodec.signAuthV3(
+            deviceEd25519Seed32 = tenantAuth.deviceEd25519Seed32,
+            params = io.github.jurybu.catlink.social.AuthV3SignParams(
+                challenge = challenge,
+                nodeId = helloNodeId,
+                certSha256 = ConnectionConfig.normalizeSha256(ep.certSha256),
+                domainId = effectiveDomainId,
+                uid = tenantAuth.uid,
+                deviceId = tenantAuth.deviceId,
+                authMode = "tenant_ed25519_v3",
+                passOrGrantId = passOrGrantId,
+                enrollTokenSha256 = enrollSha,
+                timestampMs = ts,
+            ),
+        )
+        val subArr = JSONArray().apply { subscribedEntities.forEach { put(it) } }
+        val authObj = JSONObject()
+            .put("protocol", io.github.jurybu.catlink.social.SocialCrypto.PROTOCOL_VERSION_V2)
+            .put("auth_mode", "tenant_ed25519_v3")
+            .put("auth_sig_version", 3)
+            .put("domain_id", effectiveDomainId)
+            .put("peer_id", "${tenantAuth.uid}:${tenantAuth.deviceId}")
+            .put("machine_id", machineId)
+            .put("role", "tenant_device")
+            .put("timestamp_ms", ts)
+            .put("device_cert", tenantAuth.deviceCert.toJson())
+            .put("device_sig_hex", deviceSigHex)
+            .put("subscribed_entities", subArr)
+            .put("auto_subscribe_authorized", true)
+            .put("known_epoch", 0)
+        if (tenantAuth.tenantGrantCertJson != null) {
+            authObj.put("tenant_grant_cert", tenantAuth.tenantGrantCertJson)
+        }
+        if (!tenantAuth.accessPassUri.isNullOrBlank()) {
+            authObj.put("access_pass_a1", tenantAuth.accessPassUri)
+        }
+        if (tenantAuth.operatorDelegationCertJson != null) {
+            authObj.put("operator_delegation_cert", tenantAuth.operatorDelegationCertJson)
+        }
+        if (!tenantAuth.deviceEnrollToken.isNullOrBlank()) {
+            authObj.put("device_enroll_token", tenantAuth.deviceEnrollToken)
+        }
+        val authPayload = authObj.toString().toByteArray(Charsets.UTF_8)
+        if (useWriteLock) {
+            sendFrame(FRAME_CLIENT_AUTH, authPayload)
+        } else {
+            writeFrameDirect(output, FRAME_CLIENT_AUTH, authPayload)
+        }
+
+        val (okType, okBytes) = readFrame(input)
+        if (okType != FRAME_AUTH_OK) {
+            throw SecurityException("Tenant v3 auth rejected (frame=$okType): ${String(okBytes, Charsets.UTF_8)}")
+        }
+        val authOk = JSONObject(String(okBytes, Charsets.UTF_8))
+        if (!authOk.optBoolean("ok", true)) {
+            throw SecurityException("Tenant v3 auth rejected: $authOk")
+        }
+        negotiatedDomainId = effectiveDomainId
+        val authNodeId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(authOk, "node_id")
         return authNodeId
             .ifBlank { helloNodeId }
             .ifBlank { ep.label.trim() }
@@ -1567,34 +1874,179 @@ class CloudRelay5gTransport(
             FRAME_RELAY_ENVELOPE -> {
                 try {
                     val env = JSONObject(String(payloadBytes, Charsets.UTF_8))
-                    val msgId = env.optString("msg_id", "")
-                    val fromPeer = env.optString("from_peer", "")
-                    val targetEntity = env.optString("target_entity", ownerEntity)
-                    val originKind = env.optString("origin_kind", "agent_peer")
+                    val msgId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "msg_id")
+                    val fromPeer = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_peer")
+                    val targetEntity = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "target_entity")
+                        .ifBlank { ownerEntity }
+                    val originKind = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "origin_kind")
+                        .ifBlank { "agent_peer" }
                     val createdAt = env.optLong("created_at_ms", System.currentTimeMillis())
-                    val nonceHex = env.optString("nonce_hex", "")
-                    val ctB64 = env.optString("ciphertext_b64", "")
+                    val nonceHex = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "nonce_hex")
+                    val ctB64 = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "ciphertext_b64")
                     if (nonceHex.length != 24 || ctB64.isEmpty()) return
 
-                    val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, targetEntity)
-                    val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, fromPeer, targetEntity, originKind, createdAt)
-                    val combined = Base64.decode(ctB64, Base64.DEFAULT)
-                    val compression = env.optString("compression", "none")
-                    val plainSha256 = env.optString("plain_sha256", "")
-                    val decrypted = CatLinkRelayCrypto.chacha20Poly1305Decrypt(
-                        key,
-                        CatLinkRelayCrypto.fromHex(nonceHex),
-                        combined,
-                        aad
-                    )
-                    val plainBytes = CatLinkRelayCrypto.decompressEnvelopePayload(
-                        decrypted = decrypted,
-                        compression = compression,
-                        expectedPlainSha256 = plainSha256,
-                        maxOutputBytes = 4 * 1024 * 1024,
-                    )
+                    val encScheme = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "enc_scheme")
+                    val compression = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "compression")
+                        .ifBlank { "none" }
+                    val plainSha256 = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "plain_sha256")
+
+                    if (encScheme == io.github.jurybu.catlink.social.LogicalArrayCodec.SCHEME_V3_WEBHOOK_SEALED) {
+                        val tenantAuth = tenantAuthProvider?.invoke() ?: return
+                        val domainId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "domain_id")
+                            .ifBlank { negotiatedDomainId.ifBlank { tenantAuth.domainId } }
+                        val ephPk = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "eph_x25519_pk")
+                        val msgSaltHex = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "msg_salt_hex")
+                        val decrypted = io.github.jurybu.catlink.social.LogicalArrayCodec.unsealWebhookEnvelopeV3(
+                            recipientAccountX25519SkRaw32 = tenantAuth.accountX25519Sk32,
+                            domainId = domainId,
+                            tenantUid = tenantAuth.uid,
+                            targetEntity = targetEntity,
+                            msgId = msgId,
+                            ephX25519PkHex = ephPk,
+                            createdAtMs = createdAt,
+                            msgSaltHex = msgSaltHex,
+                            nonceHex = nonceHex,
+                            ciphertextB64 = ctB64,
+                            plainSha256 = plainSha256.ifBlank { null },
+                        )
+                        val plainBytes = CatLinkRelayCrypto.decompressEnvelopePayload(
+                            decrypted = decrypted,
+                            compression = compression,
+                            expectedPlainSha256 = "",
+                            maxOutputBytes = 4 * 1024 * 1024,
+                        )
+                        val rawWebhookText = String(plainBytes, Charsets.UTF_8)
+                        // Hard read-only lock: v3_webhook_sealed must never trigger internal control ops or AI execution
+                        val cleanWebhook = JSONObject()
+                            .put("msg_id", msgId)
+                            .put("dedupe_key", io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "dedupe_key").ifBlank { msgId })
+                            .put("target_entity", targetEntity)
+                            .put("from_peer", fromPeer.ifBlank { "webhook" })
+                            .put("from_machine", "webhook")
+                            .put("origin_kind", "external_webhook")
+                            .put("created_at_ms", createdAt)
+                            .put("op", "webhook_event")
+                            .put("body", rawWebhookText)
+                            .put("meta", JSONObject().put("untrusted_external_webhook", true))
+                            .put("bundle_ref", JSONObject.NULL)
+                            .put("sender_display", JSONObject().put("title", "External Webhook"))
+                            .put("states", JSONArray())
+                        onRealtimeEvent(JSONObject().put("type", "message").put("data", cleanWebhook).toString())
+                        return
+                    }
+
+                    var isHistoricalRevokedDevice = false
+                    var revokedSenderAtMs: Long? = null
+                    val plainBytes = if (encScheme == io.github.jurybu.catlink.social.LogicalArrayCodec.SCHEME_V3_TENANT_AEAD) {
+                        val tenantAuth = tenantAuthProvider?.invoke() ?: return
+                        val domainId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "domain_id")
+                            .ifBlank { negotiatedDomainId.ifBlank { tenantAuth.domainId } }
+                        val colonIdx = fromPeer.indexOf(':')
+                        if (colonIdx <= 0) return
+                        val fromPeerUid = fromPeer.substring(0, colonIdx).trim()
+                        val senderDevId = fromPeer.substring(colonIdx + 1).trim()
+                        if (fromPeerUid != tenantAuth.uid || senderDevId.isEmpty()) return
+                        val explicitFromUid = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_uid")
+                        if (explicitFromUid.isNotEmpty() && explicitFromUid != tenantAuth.uid) return
+
+                        revokedSenderAtMs = tenantAuth.getDeviceRevokedAtMs(tenantAuth.uid, senderDevId)
+                            ?: if (tenantAuth.isDeviceRevoked(tenantAuth.uid, senderDevId)) 0L else null
+                        val preDecision = evaluateRevokedDeviceEnvelope(revokedSenderAtMs, createdAt, originKind)
+                        if (preDecision == RevokedEnvelopeDecision.DROP) return
+                        isHistoricalRevokedDevice = (preDecision == RevokedEnvelopeDecision.ALLOW_READONLY_HISTORY)
+
+                        var senderDevPk: String? = null
+                        val embeddedCertObj = env.optJSONObject("sender_device_cert")
+                        if (embeddedCertObj != null) {
+                            val cert = io.github.jurybu.catlink.social.DeviceCert.fromJson(embeddedCertObj)
+                            if (cert != null &&
+                                cert.uid == tenantAuth.uid &&
+                                cert.deviceId == senderDevId &&
+                                cert.accountEd25519Pk.equals(tenantAuth.deviceCert.accountEd25519Pk, ignoreCase = true) &&
+                                io.github.jurybu.catlink.social.SocialCrypto.verifyDeviceCertJson(embeddedCertObj)
+                            ) {
+                                senderDevPk = cert.deviceEd25519Pk
+                            }
+                        }
+                        if (senderDevPk == null) {
+                            senderDevPk = tenantAuth.resolveKnownDeviceEdPk(tenantAuth.uid, senderDevId)
+                        }
+                        if (senderDevPk.isNullOrBlank()) return
+                        val decrypted = io.github.jurybu.catlink.social.LogicalArrayCodec.decryptTenantEnvelopeV3(
+                            accountMasterSeed32 = tenantAuth.accountMasterSeed32,
+                            senderDeviceEd25519PkHex = senderDevPk,
+                            domainId = domainId,
+                            tenantUid = tenantAuth.uid,
+                            targetEntity = targetEntity,
+                            msgId = msgId,
+                            fromPeer = fromPeer,
+                            originKind = originKind,
+                            compression = compression,
+                            createdAtMs = createdAt,
+                            msgSaltHex = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "msg_salt_hex"),
+                            nonceHex = nonceHex,
+                            ciphertextB64 = ctB64,
+                            plainSha256 = plainSha256.ifBlank { null },
+                            senderSigHex = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "sender_sig_hex"),
+                        )
+                        CatLinkRelayCrypto.decompressEnvelopePayload(
+                            decrypted = decrypted,
+                            compression = compression,
+                            expectedPlainSha256 = "",
+                            maxOutputBytes = 4 * 1024 * 1024,
+                        )
+                    } else {
+                        if (clusterSecret.isBlank()) return
+                        val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, targetEntity)
+                        val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, fromPeer, targetEntity, originKind, createdAt)
+                        val combined = Base64.decode(ctB64, Base64.DEFAULT)
+                        val decrypted = CatLinkRelayCrypto.chacha20Poly1305Decrypt(
+                            key,
+                            CatLinkRelayCrypto.fromHex(nonceHex),
+                            combined,
+                            aad
+                        )
+                        CatLinkRelayCrypto.decompressEnvelopePayload(
+                            decrypted = decrypted,
+                            compression = compression,
+                            expectedPlainSha256 = plainSha256,
+                            maxOutputBytes = 4 * 1024 * 1024,
+                        )
+                    }
                     val payloadObj = JSONObject(String(plainBytes, Charsets.UTF_8))
-                    val op = payloadObj.optString("op", "message")
+                    val op = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(payloadObj, "op")
+                        .ifBlank { "message" }
+
+                    if (isHistoricalRevokedDevice) {
+                        // Plan_v11 §2.7: messages strictly predating (revoked_at_ms - 60s) from a revoked device
+                        // are read-only history display only and MUST NEVER trigger any control op.
+                        if (evaluateRevokedDeviceEnvelope(revokedSenderAtMs, createdAt, originKind, op) !=
+                            RevokedEnvelopeDecision.ALLOW_READONLY_HISTORY
+                        ) {
+                            return
+                        }
+                        val logicalTarget = payloadObj.optJSONObject("meta")
+                            ?.let { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(it, "conversation_entity") }
+                            ?.ifBlank { targetEntity } ?: targetEntity
+                        val histMeta = payloadObj.optJSONObject("meta")?.let { JSONObject(it.toString()) } ?: JSONObject()
+                        histMeta.put("historical_revoked_sender", true)
+                        val cleanHist = JSONObject()
+                            .put("msg_id", msgId)
+                            .put("dedupe_key", io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "dedupe_key").ifBlank { msgId })
+                            .put("target_entity", logicalTarget)
+                            .put("from_peer", fromPeer)
+                            .put("from_machine", io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_machine"))
+                            .put("origin_kind", originKind)
+                            .put("created_at_ms", createdAt)
+                            .put("op", op)
+                            .put("body", payloadObj.optString("body", ""))
+                            .put("meta", histMeta)
+                            .put("bundle_ref", payloadObj.opt("bundle_ref") ?: JSONObject.NULL)
+                            .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
+                            .put("states", JSONArray())
+                        onRealtimeEvent(JSONObject().put("type", "message").put("data", cleanHist).toString())
+                        return
+                    }
 
                     if (op == "catlink_rpc_reply") {
                         if (fromPeer.isNotBlank() && fromPeer != peerId) {
@@ -2302,7 +2754,30 @@ class CloudRelay5gTransport(
         return String(inflated, Charsets.UTF_8)
     }
 
+    enum class RevokedEnvelopeDecision {
+        ALLOW_FULL,
+        ALLOW_READONLY_HISTORY,
+        DROP,
+    }
+
     companion object {
+        internal fun evaluateRevokedDeviceEnvelope(
+            revokedAtMs: Long?,
+            createdAtMs: Long,
+            originKind: String,
+            op: String? = null,
+        ): RevokedEnvelopeDecision {
+            if (revokedAtMs == null) return RevokedEnvelopeDecision.ALLOW_FULL
+            if (revokedAtMs <= 0L) return RevokedEnvelopeDecision.DROP
+            val cutoffMs = revokedAtMs - io.github.jurybu.catlink.social.LogicalArrayCodec.REVOKED_DEVICE_HISTORY_SKEW_MS
+            if (createdAtMs <= 0L || createdAtMs >= cutoffMs) {
+                return RevokedEnvelopeDecision.DROP
+            }
+            if (originKind == "system_control") return RevokedEnvelopeDecision.DROP
+            if (!op.isNullOrBlank() && op.startsWith("catlink_")) return RevokedEnvelopeDecision.DROP
+            return RevokedEnvelopeDecision.ALLOW_READONLY_HISTORY
+        }
+
         private const val PROTOCOL_VERSION = "CAT-RELAY-V1"
         private const val DEFAULT_GATEWAY_PEER_ID = "P_dev_catlink_bridge"
         private const val DEFAULT_BUNDLE_TTL_SEC = 21_600

@@ -19,6 +19,10 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::AbortHandle;
 use tokio_rustls::TlsConnector;
 
+use super::array_pass::{
+    decode_array_access_pass_a1, parse_jcs_lite_json, sign_auth_v3, AuthV3SignParams,
+    MAX_DOMAIN_TOPOLOGY_BYTES,
+};
 use super::crypto::{
     ct_eq, hex_to_array, random_hex, sign_auth_v2_user, sign_recovery_enroll, CardRelayEndpoint,
     DeviceCert, SocialEnvelopeV2, DEFAULT_RELAY_SNI, WIRE_PREFACE_V2,
@@ -56,6 +60,10 @@ pub const FRAME_SUBSCRIPTIONS_UPDATE: u8 = 0x52;
 pub const FRAME_SUBSCRIPTIONS_ACK: u8 = 0x53;
 pub const FRAME_PUBLIC_TOPOLOGY_UPDATE: u8 = 0x54;
 pub const FRAME_SOCIAL_EVENT: u8 = 0x55;
+pub const FRAME_DOMAIN_CONTROL: u8 = 0x60;
+pub const FRAME_DOMAIN_RESULT: u8 = 0x61;
+pub const FRAME_DOMAIN_TOPOLOGY_UPDATE: u8 = 0x62;
+pub const FRAME_DOMAIN_EVENT: u8 = 0x63;
 pub const FRAME_ERROR_FRAME: u8 = 0x7f;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,6 +159,14 @@ pub struct ServerHelloV2 {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub limits: Option<ServerLimitsV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_ed25519_pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_root_pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +211,16 @@ pub struct ClientAuthV2 {
     pub subscribed_entities: Vec<String>,
     #[serde(default)]
     pub known_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_sig_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_pass_a1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_grant_cert: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_delegation_cert: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -274,6 +300,8 @@ pub struct AuthOkV2 {
     pub social_context: SocialContextSummary,
     #[serde(default)]
     pub limits: Option<ServerLimitsV2>,
+    #[serde(default)]
+    pub domain_context: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -647,6 +675,38 @@ pub struct SocialEventFrame {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainControlWireReq {
+    pub req_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainControlWireRes {
+    pub req_id: String,
+    pub action: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainEventWireFrame {
+    pub event: String,
+    #[serde(default)]
+    pub domain_id: String,
+    #[serde(default, alias = "data")]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ErrorFrame {
     #[serde(default)]
     pub req_id: Option<String>,
@@ -879,6 +939,200 @@ pub struct SocialAuthParams {
     pub device_enroll_token: Option<String>,
     pub recovery_enroll: bool,
     pub subscribed_entities: Vec<String>,
+    pub array_domain_id: Option<String>,
+    pub array_access_pass_a1: Option<String>,
+    pub array_tenant_grant_cert: Option<serde_json::Value>,
+    pub array_operator_delegation_cert: Option<serde_json::Value>,
+}
+
+fn infer_local_array_domain_id(auth: &SocialAuthParams) -> Option<String> {
+    if let Some(ref did) = auth.array_domain_id {
+        let t = did.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(did) = auth
+        .array_tenant_grant_cert
+        .as_ref()
+        .and_then(|v| v.get("domain_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(did.to_string());
+    }
+    if let Some(did) = auth
+        .array_operator_delegation_cert
+        .as_ref()
+        .and_then(|v| v.get("domain_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(did.to_string());
+    }
+    if let Some(ref a1) = auth.array_access_pass_a1 {
+        if let Ok(decoded) = decode_array_access_pass_a1(a1) {
+            return Some(decoded.domain_id);
+        }
+    }
+    None
+}
+
+pub(crate) fn build_client_auth_v2_or_v3(
+    auth_snapshot: &SocialAuthParams,
+    hello: &ServerHelloV2,
+    fallback_cert_sha256: &str,
+    ts: i64,
+) -> Result<ClientAuthV2, String> {
+    let recovery_sig_hex = if auth_snapshot.recovery_enroll {
+        Some(sign_recovery_enroll(
+            &auth_snapshot.account_ed25519_seed,
+            &hello.challenge,
+            &auth_snapshot.uid,
+            &auth_snapshot.device_id,
+            ts,
+        )?)
+    } else {
+        None
+    };
+
+    let access_pass_a1 = auth_snapshot
+        .array_access_pass_a1
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let has_v3_cred = access_pass_a1.is_some()
+        || auth_snapshot.array_tenant_grant_cert.is_some()
+        || auth_snapshot.array_operator_delegation_cert.is_some();
+    let local_domain_id = infer_local_array_domain_id(auth_snapshot);
+    let server_domain_id = hello
+        .domain_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let use_tenant_v3 = has_v3_cred
+        && server_domain_id.is_some_and(|srv_did| {
+            local_domain_id
+                .as_deref()
+                .is_none_or(|local_did| local_did == srv_did)
+        });
+
+    if use_tenant_v3 {
+        let target_domain_id = server_domain_id.unwrap();
+        let pass_or_grant_id = if let Some(ref a1_uri) = access_pass_a1 {
+            decode_array_access_pass_a1(a1_uri)
+                .map(|d| d.pass_id)
+                .map_err(|e| format!("INVALID_LOCAL_A1_PASS: {e}"))?
+        } else if let Some(gid) = auth_snapshot
+            .array_tenant_grant_cert
+            .as_ref()
+            .and_then(|v| v.get("grant_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            gid.to_string()
+        } else {
+            String::new()
+        };
+
+        let enroll_token_sha256 = auth_snapshot
+            .device_enroll_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|tok| hex::encode(Sha256::digest(tok.as_bytes())))
+            .unwrap_or_default();
+
+        let raw_cert = if !hello.cert_sha256.trim().is_empty() {
+            hello.cert_sha256.as_str()
+        } else {
+            fallback_cert_sha256
+        };
+        let cert_norm: String = raw_cert
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+
+        let device_sig_hex = sign_auth_v3(
+            &auth_snapshot.device_ed25519_seed,
+            &AuthV3SignParams {
+                challenge: &hello.challenge,
+                node_id: &hello.node_id,
+                cert_sha256: &cert_norm,
+                domain_id: target_domain_id,
+                uid: &auth_snapshot.uid,
+                device_id: &auth_snapshot.device_id,
+                auth_mode: "tenant_ed25519_v3",
+                pass_or_grant_id: &pass_or_grant_id,
+                enroll_token_sha256: &enroll_token_sha256,
+                timestamp_ms: ts,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        return Ok(ClientAuthV2 {
+            protocol: PROTOCOL_VERSION_V2.to_string(),
+            auth_mode: "tenant_ed25519_v3".to_string(),
+            peer_id: format!("{}:{}", auth_snapshot.uid, auth_snapshot.device_id),
+            machine_id: auth_snapshot.device_cert.platform.clone(),
+            role: "user_device".to_string(),
+            timestamp_ms: ts,
+            cluster_hmac: None,
+            device_cert: auth_snapshot.device_cert.clone(),
+            device_sig_hex,
+            admission_card_b64: None,
+            account_cert: auth_snapshot.account_cert.clone(),
+            device_enroll_token: auth_snapshot.device_enroll_token.clone(),
+            recovery_enroll: auth_snapshot.recovery_enroll,
+            recovery_sig_hex,
+            auto_subscribe_authorized: true,
+            subscribed_entities: auth_snapshot.subscribed_entities.clone(),
+            known_epoch: 0,
+            auth_sig_version: Some(3),
+            domain_id: Some(target_domain_id.to_string()),
+            access_pass_a1,
+            tenant_grant_cert: auth_snapshot.array_tenant_grant_cert.clone(),
+            operator_delegation_cert: auth_snapshot.array_operator_delegation_cert.clone(),
+        });
+    }
+
+    let device_sig_hex = sign_auth_v2_user(
+        &auth_snapshot.device_ed25519_seed,
+        &hello.challenge,
+        &auth_snapshot.uid,
+        &auth_snapshot.device_id,
+        ts,
+    )?;
+    Ok(ClientAuthV2 {
+        protocol: PROTOCOL_VERSION_V2.to_string(),
+        auth_mode: "user_ed25519_v2".to_string(),
+        peer_id: format!("{}:{}", auth_snapshot.uid, auth_snapshot.device_id),
+        machine_id: auth_snapshot.device_cert.platform.clone(),
+        role: "user_device".to_string(),
+        timestamp_ms: ts,
+        cluster_hmac: None,
+        device_cert: auth_snapshot.device_cert.clone(),
+        device_sig_hex,
+        admission_card_b64: auth_snapshot.admission_card_b64.clone(),
+        account_cert: auth_snapshot.account_cert.clone(),
+        device_enroll_token: auth_snapshot.device_enroll_token.clone(),
+        recovery_enroll: auth_snapshot.recovery_enroll,
+        recovery_sig_hex,
+        auto_subscribe_authorized: true,
+        subscribed_entities: auth_snapshot.subscribed_entities.clone(),
+        known_epoch: 0,
+        auth_sig_version: None,
+        domain_id: None,
+        access_pass_a1: None,
+        tenant_grant_cert: None,
+        operator_delegation_cert: None,
+    })
 }
 
 #[allow(dead_code)]
@@ -922,6 +1176,17 @@ pub enum WireEvent {
         node_id: String,
         event: SocialEventFrame,
     },
+    DomainTopologyUpdated {
+        node_id: String,
+        raw_json: String,
+    },
+    DomainEvent {
+        node_id: String,
+        event: String,
+        domain_id: String,
+        payload: serde_json::Value,
+        created_at_ms: i64,
+    },
     SelfDeviceRevoked {
         node_id: String,
         uid: String,
@@ -933,6 +1198,7 @@ pub enum WireEvent {
 
 enum PendingReply {
     SocialControl(oneshot::Sender<Result<SocialControlRes, String>>),
+    DomainControl(oneshot::Sender<Result<DomainControlWireRes, String>>),
     EnvelopeAck(oneshot::Sender<Result<EnvelopeAck, String>>),
     RangeSync(oneshot::Sender<Result<RangeSyncRes, String>>),
     SubAck(oneshot::Sender<Result<SubscriptionsUpdateAck, String>>),
@@ -1091,6 +1357,27 @@ impl SocialWirePool {
         }
     }
 
+    pub fn remove_relays(&self, node_ids: &[String]) {
+        if node_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut workers) = self.workers.lock() {
+            for nid in node_ids {
+                if let Some(old) = workers.remove(nid) {
+                    let _ = old.stop_tx.send(true);
+                    old.abort_handle.abort();
+                }
+            }
+        }
+        if let Ok(mut conns) = self.conns.lock() {
+            for nid in node_ids {
+                if let Some(slot) = conns.remove(nid) {
+                    fail_all_pending(&slot.pending, "RELAY_REMOVED");
+                }
+            }
+        }
+    }
+
     pub fn connected_node_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .conns
@@ -1201,6 +1488,78 @@ impl SocialWirePool {
             let (tx, rx) = oneshot::channel();
             if let Ok(mut p) = slot.pending.lock() {
                 p.insert(req_id.clone(), PendingReply::SocialControl(tx));
+            }
+            if slot.tx.send(frame).await.is_err() {
+                if let Ok(mut p) = slot.pending.lock() {
+                    p.remove(&req_id);
+                }
+                last_err = format!("node {} write channel closed", slot.node_id);
+                continue;
+            }
+            match tokio::time::timeout(timeout_dur.unwrap_or(DEFAULT_RPC_TIMEOUT), rx).await {
+                Ok(Ok(Ok(res))) => return Ok(res),
+                Ok(Ok(Err(e))) => {
+                    last_err = e;
+                    continue;
+                }
+                Ok(Err(_)) => {
+                    last_err = format!("node {} disconnected during {action}", slot.node_id);
+                    continue;
+                }
+                Err(_) => {
+                    if let Ok(mut p) = slot.pending.lock() {
+                        p.remove(&req_id);
+                    }
+                    last_err = format!("TIMEOUT: {action} on {}", slot.node_id);
+                    continue;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    #[allow(dead_code)]
+    pub async fn send_domain_control(
+        &self,
+        action: &str,
+        params: serde_json::Value,
+        timeout_dur: Option<Duration>,
+    ) -> Result<DomainControlWireRes, String> {
+        self.send_domain_control_signed(action, |_| Ok(params.clone()), timeout_dur)
+            .await
+    }
+
+    pub async fn send_domain_control_signed(
+        &self,
+        action: &str,
+        build_params: impl Fn(&str) -> Result<serde_json::Value, String>,
+        timeout_dur: Option<Duration>,
+    ) -> Result<DomainControlWireRes, String> {
+        let slots = self.all_slots();
+        if slots.is_empty() {
+            return Err("NOT_CONNECTED: 尚未连上任何云中继节点".to_string());
+        }
+        let mut last_err = "DOMAIN_CONTROL_FAILED".to_string();
+        for slot in slots {
+            let params = match build_params(&slot.node_id) {
+                Ok(p) => p,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let req_id = format!("dc_{}", random_hex(8));
+            let frame = encode_json_frame(
+                FRAME_DOMAIN_CONTROL,
+                &DomainControlWireReq {
+                    req_id: req_id.clone(),
+                    action: action.to_string(),
+                    params,
+                },
+            )?;
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut p) = slot.pending.lock() {
+                p.insert(req_id.clone(), PendingReply::DomainControl(tx));
             }
             if slot.tx.send(frame).await.is_err() {
                 if let Ok(mut p) = slot.pending.lock() {
@@ -1707,7 +2066,15 @@ impl SocialWirePool {
                     || err_msg.contains("ADMISSION_REQUIRED")
                     || err_msg.contains("DEVICE_ENROLL_REQUIRED")
                     || err_msg.contains("ENROLL_TOKEN_INVALID")
-                    || err_msg.contains("CERT_PIN_MISMATCH");
+                    || err_msg.contains("CERT_PIN_MISMATCH")
+                    || err_msg.contains("TENANT_KICKED")
+                    || err_msg.contains("TENANT_PASS_PREDATES_KICK")
+                    || err_msg.contains("PASS_EXPIRED")
+                    || err_msg.contains("PASS_REVOKED")
+                    || err_msg.contains("PASS_EXHAUSTED")
+                    || err_msg.contains("PASS_BOUND_UID_MISMATCH")
+                    || err_msg.contains("GRANT_EXPIRED")
+                    || err_msg.contains("DELEGATION_REVOKED");
                 if is_fatal_auth {
                     if let Ok(mut e) = self.last_auth_error.lock() {
                         *e = Some(err_msg.clone());
@@ -1806,50 +2173,14 @@ impl SocialWirePool {
             return Err(format!("UNEXPECTED_PROTOCOL: {}", hello.protocol));
         }
 
-        // Build & sign 0x02 CLIENT_AUTH (user_ed25519_v2)
+        // Build & sign 0x02 CLIENT_AUTH (auto-upgrade to tenant_ed25519_v3 / CAT-AUTH-V3 when targeting array)
         let auth_snapshot = self
             .auth
             .lock()
             .map_err(|_| "auth lock poisoned".to_string())?
             .clone();
         let ts = now_ms();
-        let device_sig_hex = sign_auth_v2_user(
-            &auth_snapshot.device_ed25519_seed,
-            &hello.challenge,
-            &auth_snapshot.uid,
-            &auth_snapshot.device_id,
-            ts,
-        )?;
-        let recovery_sig_hex = if auth_snapshot.recovery_enroll {
-            Some(sign_recovery_enroll(
-                &auth_snapshot.account_ed25519_seed,
-                &hello.challenge,
-                &auth_snapshot.uid,
-                &auth_snapshot.device_id,
-                ts,
-            )?)
-        } else {
-            None
-        };
-        let auth_req = ClientAuthV2 {
-            protocol: PROTOCOL_VERSION_V2.to_string(),
-            auth_mode: "user_ed25519_v2".to_string(),
-            peer_id: format!("{}:{}", auth_snapshot.uid, auth_snapshot.device_id),
-            machine_id: auth_snapshot.device_cert.platform.clone(),
-            role: "user_device".to_string(),
-            timestamp_ms: ts,
-            cluster_hmac: None,
-            device_cert: auth_snapshot.device_cert.clone(),
-            device_sig_hex,
-            admission_card_b64: auth_snapshot.admission_card_b64.clone(),
-            account_cert: auth_snapshot.account_cert.clone(),
-            device_enroll_token: auth_snapshot.device_enroll_token.clone(),
-            recovery_enroll: auth_snapshot.recovery_enroll,
-            recovery_sig_hex,
-            auto_subscribe_authorized: true,
-            subscribed_entities: auth_snapshot.subscribed_entities.clone(),
-            known_epoch: 0,
-        };
+        let auth_req = build_client_auth_v2_or_v3(&auth_snapshot, &hello, &relay.cert_sha256, ts)?;
         let auth_frame = encode_json_frame(FRAME_CLIENT_AUTH, &auth_req)?;
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             tls.write_all(&auth_frame).await?;
@@ -1867,7 +2198,15 @@ impl SocialWirePool {
         .await
         {
             Ok(Ok(Some((FRAME_AUTH_OK, payload)))) => {
-                serde_json::from_slice(&payload).map_err(|e| format!("BAD_AUTH_OK: {e}"))?
+                let parsed: AuthOkV2 = serde_json::from_slice(&payload)
+                    .map_err(|e| format!("BAD_AUTH_OK: {e}"))?;
+                if parsed.domain_context.is_some() {
+                    let raw_str = std::str::from_utf8(&payload)
+                        .map_err(|_| "BAD_AUTH_OK: invalid UTF-8".to_string())?;
+                    parse_jcs_lite_json(raw_str)
+                        .map_err(|e| format!("BAD_AUTH_OK_JCS: {e}"))?;
+                }
+                parsed
             }
             Ok(Ok(Some((FRAME_ERROR_FRAME, payload)))) => {
                 let err = serde_json::from_slice::<ErrorFrame>(&payload).unwrap_or(ErrorFrame {
@@ -2140,6 +2479,45 @@ impl SocialWirePool {
                         .await;
                 }
             }
+            FRAME_DOMAIN_RESULT => {
+                if let Ok(res) = serde_json::from_slice::<DomainControlWireRes>(&payload) {
+                    let waiter = pending.lock().ok().and_then(|mut m| m.remove(&res.req_id));
+                    if let Some(PendingReply::DomainControl(tx)) = waiter {
+                        let _ = tx.send(Ok(res));
+                    }
+                }
+            }
+            FRAME_DOMAIN_TOPOLOGY_UPDATE => {
+                if payload.len() <= MAX_DOMAIN_TOPOLOGY_BYTES {
+                    if let Ok(raw_json) = String::from_utf8(payload) {
+                        let _ = self
+                            .event_tx
+                            .send(WireEvent::DomainTopologyUpdated {
+                                node_id: node_id.to_string(),
+                                raw_json,
+                            })
+                            .await;
+                    }
+                }
+            }
+            FRAME_DOMAIN_EVENT => {
+                if let Ok(raw_str) = std::str::from_utf8(&payload) {
+                    if let Ok(strict_val) = parse_jcs_lite_json(raw_str) {
+                        if let Ok(ev) = serde_json::from_value::<DomainEventWireFrame>(strict_val) {
+                            let _ = self
+                                .event_tx
+                                .send(WireEvent::DomainEvent {
+                                    node_id: node_id.to_string(),
+                                    event: ev.event,
+                                    domain_id: ev.domain_id,
+                                    payload: ev.payload,
+                                    created_at_ms: ev.created_at_ms,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
             FRAME_PEER_PRESENCE => {
                 if let Ok(presence) = serde_json::from_slice::<PeerPresence>(&payload) {
                     let _ = self
@@ -2169,6 +2547,9 @@ impl SocialWirePool {
                         let waiter = pending.lock().ok().and_then(|mut m| m.remove(rid));
                         match waiter {
                             Some(PendingReply::SocialControl(tx)) => {
+                                let _ = tx.send(Err(msg));
+                            }
+                            Some(PendingReply::DomainControl(tx)) => {
                                 let _ = tx.send(Err(msg));
                             }
                             Some(PendingReply::EnvelopeAck(tx)) => {
@@ -2259,6 +2640,9 @@ fn fail_all_pending(pending: &Arc<StdMutex<HashMap<String, PendingReply>>>, reas
             let err = reason.to_string();
             match waiter {
                 PendingReply::SocialControl(tx) => {
+                    let _ = tx.send(Err(err));
+                }
+                PendingReply::DomainControl(tx) => {
                     let _ = tx.send(Err(err));
                 }
                 PendingReply::EnvelopeAck(tx) => {
@@ -2382,6 +2766,10 @@ mod tests {
             device_enroll_token: None,
             recovery_enroll: false,
             subscribed_entities: vec![format!("u:{}", id.uid)],
+            array_domain_id: None,
+            array_access_pass_a1: None,
+            array_tenant_grant_cert: None,
+            array_operator_delegation_cert: None,
         };
 
         let (ev_tx, mut ev_rx) = mpsc::channel(32);
@@ -2510,5 +2898,240 @@ mod tests {
             assert_eq!(w["r1"].endpoint.port, 443);
         }
         pool2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn wire_v3_auth_frame_fields_and_0x60_to_0x63_routing() {
+        use crate::social::array_pass::{
+            derive_domain_id, encode_array_access_pass_a1, sign_delegation_cert, verify_auth_v3,
+            ArrayAccessPassInput,
+        };
+        use crate::social::crypto::{
+            derive_account_identity, ed25519_pk_from_seed, random_bytes, sign_device_cert,
+        };
+
+        let seed = random_bytes::<32>();
+        let id = derive_account_identity(&seed);
+        let dev_seed = random_bytes::<32>();
+        let dev_pk = ed25519_pk_from_seed(&dev_seed);
+        let dev_cert =
+            sign_device_cert(&id, "d_v3_wire", &dev_pk, "PC", "windows", now_ms()).unwrap();
+
+        let root_seed = [0x11u8; 32];
+        let root_pk = ed25519_pk_from_seed(&root_seed);
+        let domain_id = derive_domain_id(&root_pk);
+        let now_sec = 1_797_336_500u32;
+        let ts = (now_sec as i64) * 1000;
+        let relay = CardRelayEndpoint {
+            node_id: "node-sh-1".to_string(),
+            host: "198.51.100.10".to_string(),
+            port: 443,
+            cert_sha256: "aa".repeat(32),
+            sni: DEFAULT_RELAY_SNI.to_string(),
+        };
+        let encoded_a1 = encode_array_access_pass_a1(&ArrayAccessPassInput {
+            domain_root_pk: Some(root_pk),
+            signer_seed: root_seed,
+            operator_cert: None,
+            pass_id_raw16: Some([0x77u8; 16]),
+            issued_at_sec: now_sec - 30,
+            exp_sec: now_sec + 3600,
+            max_uses: 1,
+            quota_mb: 256,
+            allow_full_tenant: true,
+            allow_remote_relay: false,
+            bound_uid: Some(&id.uid),
+            label: "WireTest",
+            domain_name: "WireArray",
+            bootstrap_nodes: &[relay.clone()],
+        })
+        .unwrap();
+        let op_cert = sign_delegation_cert(
+            &root_seed,
+            Some("dlg_0011223344556677"),
+            &hex::encode(dev_pk),
+            "domain_operator",
+            "OpPC",
+            &["*".to_string()],
+            &["issue_pass", "kick_tenant"],
+            now_sec - 60,
+            now_sec + 86_400,
+        )
+        .unwrap();
+
+        let hello_v3 = ServerHelloV2 {
+            protocol: PROTOCOL_VERSION_V2.to_string(),
+            node_id: "node-sh-1".to_string(),
+            node_state: "ACTIVE".to_string(),
+            cert_sha256: "aa".repeat(32),
+            topology_ed25519_pk: "bb".repeat(32),
+            epoch: 2,
+            server_time_ms: ts,
+            challenge: "chg_v3_test_123456".to_string(),
+            capabilities: vec!["logical_array_v3".to_string()],
+            limits: None,
+            node_ed25519_pk: Some("cc".repeat(32)),
+            domain_id: Some(domain_id.clone()),
+            domain_root_pk: Some(hex::encode(root_pk)),
+            domain_epoch: Some(2),
+        };
+
+        // 1. With logical array credentials targeting same domain -> upgrades to tenant_ed25519_v3
+        let auth_v3 = SocialAuthParams {
+            uid: id.uid.clone(),
+            device_id: "d_v3_wire".to_string(),
+            device_ed25519_seed: dev_seed,
+            account_ed25519_seed: id.ed25519_seed,
+            device_cert: dev_cert.clone(),
+            account_cert: None,
+            admission_card_b64: None,
+            device_enroll_token: Some("enr_tok_123".to_string()),
+            recovery_enroll: false,
+            subscribed_entities: vec![format!("u:{}", id.uid)],
+            array_domain_id: Some(domain_id.clone()),
+            array_access_pass_a1: Some(encoded_a1.uri.clone()),
+            array_tenant_grant_cert: None,
+            array_operator_delegation_cert: Some(serde_json::to_value(&op_cert).unwrap()),
+        };
+        let built_v3 =
+            build_client_auth_v2_or_v3(&auth_v3, &hello_v3, &relay.cert_sha256, ts).unwrap();
+        let v3_json = serde_json::to_value(&built_v3).unwrap();
+        assert_eq!(v3_json["auth_mode"], "tenant_ed25519_v3");
+        assert_eq!(v3_json["auth_sig_version"], 3);
+        assert_eq!(v3_json["domain_id"], domain_id);
+        assert_eq!(v3_json["access_pass_a1"], encoded_a1.uri);
+        assert!(v3_json["operator_delegation_cert"].is_object());
+        assert!(v3_json.get("access_pass_uri").is_none());
+        assert!(v3_json.get("delegation_cert").is_none());
+
+        let enroll_sha = hex::encode(Sha256::digest(b"enr_tok_123"));
+        assert!(verify_auth_v3(
+            &dev_pk,
+            &AuthV3SignParams {
+                challenge: &hello_v3.challenge,
+                node_id: &hello_v3.node_id,
+                cert_sha256: &hello_v3.cert_sha256,
+                domain_id: &domain_id,
+                uid: &id.uid,
+                device_id: "d_v3_wire",
+                auth_mode: "tenant_ed25519_v3",
+                pass_or_grant_id: &encoded_a1.pass_id,
+                enroll_token_sha256: &enroll_sha,
+                timestamp_ms: ts,
+            },
+            &built_v3.device_sig_hex,
+        ));
+
+        // 2. Without array credentials (or non-matching server domain_id) -> stays user_ed25519_v2
+        let auth_v2_only = SocialAuthParams {
+            array_domain_id: None,
+            array_access_pass_a1: None,
+            array_tenant_grant_cert: None,
+            array_operator_delegation_cert: None,
+            ..auth_v3.clone()
+        };
+        let built_v2 =
+            build_client_auth_v2_or_v3(&auth_v2_only, &hello_v3, &relay.cert_sha256, ts).unwrap();
+        let v2_json = serde_json::to_value(&built_v2).unwrap();
+        assert_eq!(v2_json["auth_mode"], "user_ed25519_v2");
+        assert!(v2_json.get("auth_sig_version").is_none());
+        assert!(v2_json.get("access_pass_a1").is_none());
+        assert!(v2_json.get("operator_delegation_cert").is_none());
+
+        let mut other_hello = hello_v3.clone();
+        other_hello.domain_id = Some("dom_ffffffffffffffff".to_string());
+        let built_mismatch =
+            build_client_auth_v2_or_v3(&auth_v3, &other_hello, &relay.cert_sha256, ts).unwrap();
+        assert_eq!(built_mismatch.auth_mode, "user_ed25519_v2");
+
+        // 3. 0x60/0x61 RPC correlation + 0x62 raw DomainTopology + 0x63 payload/data & JCS rejection
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let (pool, mut out_rx) = SocialWirePool::start_mock_for_test(auth_v3, "node-sh-1", ev_tx);
+
+        let rpc_pool = Arc::clone(&pool);
+        let rpc_task = tokio::spawn(async move {
+            rpc_pool
+                .send_domain_control(
+                    "get_array_status",
+                    serde_json::json!({}),
+                    Some(Duration::from_secs(3)),
+                )
+                .await
+        });
+        let raw_req = out_rx.recv().await.expect("expected 0x60 frame");
+        let mut cur = std::io::Cursor::new(raw_req);
+        let (ft, pl) = read_frame_with_limit(&mut cur, 4096).await.unwrap().unwrap();
+        assert_eq!(ft, FRAME_DOMAIN_CONTROL);
+        let req_parsed: DomainControlWireReq = serde_json::from_slice(&pl).unwrap();
+        assert_eq!(req_parsed.action, "get_array_status");
+
+        let res_payload = serde_json::to_vec(&DomainControlWireRes {
+            req_id: req_parsed.req_id,
+            action: "get_array_status".to_string(),
+            ok: true,
+            data: Some(serde_json::json!({ "epoch": 2 })),
+            error_code: None,
+            error_message: None,
+        })
+        .unwrap();
+        pool.inject_mock_inbound_frame("node-sh-1", FRAME_DOMAIN_RESULT, res_payload)
+            .await;
+        let rpc_res = rpc_task.await.unwrap().expect("0x61 reply correlated");
+        assert!(rpc_res.ok);
+        assert_eq!(rpc_res.data.unwrap()["epoch"], 2);
+
+        // 0x62 raw DomainTopology JSON (no wrapper object)
+        let raw_topo = format!(r#"{{"v":1,"domain_id":"{domain_id}","epoch":5}}"#);
+        pool.inject_mock_inbound_frame(
+            "node-sh-1",
+            FRAME_DOMAIN_TOPOLOGY_UPDATE,
+            raw_topo.as_bytes().to_vec(),
+        )
+        .await;
+        match ev_rx.recv().await.expect("expected 0x62 event") {
+            WireEvent::DomainTopologyUpdated { node_id, raw_json } => {
+                assert_eq!(node_id, "node-sh-1");
+                assert_eq!(raw_json, raw_topo);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 0x63 with canonical `"payload"` field
+        let ev_payload_raw = serde_json::json!({
+            "event": "delegation_revoked",
+            "domain_id": domain_id,
+            "payload": { "delegation_id": "dlg_0011223344556677" },
+            "created_at_ms": ts
+        })
+        .to_string();
+        pool.inject_mock_inbound_frame(
+            "node-sh-1",
+            FRAME_DOMAIN_EVENT,
+            ev_payload_raw.into_bytes(),
+        )
+        .await;
+        match ev_rx.recv().await.expect("expected 0x63 payload event") {
+            WireEvent::DomainEvent {
+                event,
+                payload,
+                created_at_ms,
+                ..
+            } => {
+                assert_eq!(event, "delegation_revoked");
+                assert_eq!(payload["delegation_id"], "dlg_0011223344556677");
+                assert_eq!(created_at_ms, ts);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 0x63 with duplicate key MUST be dropped by parse_jcs_lite_json
+        let dup_raw = format!(
+            r#"{{"event":"tenant_kicked","domain_id":"{domain_id}","payload":{{"uid":"u_11111111111111111111","uid":"u_22222222222222222222"}},"created_at_ms":{ts}}}"#
+        );
+        pool.inject_mock_inbound_frame("node-sh-1", FRAME_DOMAIN_EVENT, dup_raw.into_bytes())
+            .await;
+        assert!(ev_rx.try_recv().is_err(), "duplicate-key 0x63 frame must be rejected");
+
+        pool.shutdown();
     }
 }

@@ -85,7 +85,7 @@ const SAFE_LOOPBACK_IPV4 = new Set(["127.0.0.1", "0.0.0.0"]);
  * - Redacts pairing URIs, bearer tokens, secrets, and CSRF tokens while keeping timestamps (`HH:MM:SS`) and SemVer intact.
  */
 const SENSITIVE_KEY_ALT =
-  "auth_token|access_token|refresh_token|cluster_secret|token_proof_v2|token_proof|x-codeium-csrf-token|csrf_token|x-api-key|api_key|set-cookie|cookie|secret|token|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|identity_priv|private_key|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|social_read_token|socialReadToken";
+  "auth_token|access_token|refresh_token|cluster_secret|token_proof_v2|token_proof|x-codeium-csrf-token|csrf_token|x-api-key|api_key|set-cookie|cookie|secret|token|hmac|password|account_master_seed|master_seed|wrapped_master_seed|device_ed25519_seed|wrapped_device_seed|recovery_code|file_key_b64|file_key_hex|identity_priv|private_key|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|transfer_key|d1_key|social_read_token|socialReadToken|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|array_access_pass_b64|access_pass_a1|access_pass_uri|tenant_grant_cert|operator_cert|delegation_cert|operator_delegation_cert|hook_token";
 
 const JSON_SENSITIVE_DOUBLE_RE = new RegExp(
   `("(?:${SENSITIVE_KEY_ALT})"\\s*:\\s*")([^"\\\\]|\\\\.)*"`,
@@ -119,7 +119,7 @@ export function sanitizeFeedbackText(raw: string): string {
   let s = raw;
 
   // 1. Pairing/social/array-pass URIs, 56-char recovery codes & explicit credentials (quoted, unquoted, JSON, HTTP Cookie headers)
-  s = s.replace(/catlink:\/\/(?:p2|pair|f1|friend|d1|a1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
+  s = s.replace(/catlink:\/\/(?:p2|p3|pair|f1|friend|d1|a1)[^\s"'<>]+/gi, "catlink://[REDACTED]");
   s = s.replace(/\b[0-9A-HJKMNP-TV-Z]{4}(?:[\s_-][0-9A-HJKMNP-TV-Z]{4}){13}\b/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/(?<![A-Za-z0-9])[0-9A-HJKMNP-TV-Z]{56}(?![A-Za-z0-9])/gi, "[REDACTED_RECOVERY_CODE]");
   s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");
@@ -640,7 +640,7 @@ export function buildAgentBootstrapPrompt(
     integrate_agent:
       "目标：帮我安全接入本地桌面 Agent（如 Codex app-server / Antigravity LS / WSF / Claude Code）或推荐部署开源交流核心生态，不要 fork 或重编 CatLink 客户端。",
     cloud_array_join:
-      "目标：先结合我的需求帮我评估上手路径（① 免服务器扫码加入现有逻辑阵列体验；② 自租 1～2 台国内轻量云搭建专属逻辑云阵列，后续按需热增删/替换节点），再按选定方案完成电脑网桥配置与手机扫码配对。",
+      "目标：先结合我的需求帮我评估上手路径（① 免服务器凭好友名片码 catlink://f1# 或受限逻辑阵列通行证 catlink://a1# 接入现有逻辑阵列——支持端到端零知识加密个人多机/AI 空间且免共享 cluster_secret，电脑端配对走 catlink://p2# v:3；② 自租 1～2 台国内轻量云搭建专属逻辑云阵列，后续按需热增删/替换节点），再按选定方案完成电脑网桥配置与手机扫码配对。",
     setup_relay_cloud:
       "目标：帮我按 CatLink 规范配置局域网加密直连或自建 443 逻辑云阵列中继（含证书 SHA-256 钉扎、动态拓扑与 catlink://p2 配对），并完成端到端收发验收。",
     troubleshoot_readonly:

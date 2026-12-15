@@ -95,6 +95,9 @@ export function AddFriendModal({
   const wrongKindHint = useMemo(() => {
     if (!trimmedUri || preview?.valid) return null;
     const classified = classifyCatLinkUri(trimmedUri);
+    if (classified.kind === "array_pass") {
+      return "这是「逻辑阵列分享通行证」，请前往「设置 → 逻辑阵列」扫码或粘贴接入。";
+    }
     if (classified.kind === "device_migration") {
       return "这是用于换机的「设备迁移码」，请前往设置中的「换机与多设备漫游」使用。";
     }

@@ -114,14 +114,19 @@ describe("agentProtocol — open desktop agent compatibility layer", () => {
     assert.equal(list[0].command, "/my-skill");
   });
 
-  it("exposes all 17 protocol capabilities including social v2 & structured_blocks and guards terminal deltas against replay/resurrection", () => {
-    assert.equal(CAPABILITY_CATALOG.length, 17);
+  it("exposes all 22 protocol capabilities including logical array v3, social v2 & structured_blocks and guards terminal deltas against replay/resurrection", () => {
+    assert.equal(CAPABILITY_CATALOG.length, 22);
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "boards"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "structured_blocks"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "p2p_friends"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "direct_relay_v2"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "mixed_rooms_reserved"));
     assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "friend_context_refs"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "logical_array_v3"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "tenant_isolation_v3"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "domain_admin_console"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "array_access_pass_v3"));
+    assert.ok(CAPABILITY_CATALOG.some((c) => c.key === "remote_relay_tenant_tickets"));
 
     const dFinal = normalizeMessageDeltaEvent({
       message_id: "stream_term",

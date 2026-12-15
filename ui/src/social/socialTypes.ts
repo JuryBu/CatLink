@@ -12,6 +12,7 @@ export interface SocialDeviceInfo {
   device_id: string;
   label: string;
   platform: "android" | "windows" | "macos" | "linux" | "bridge" | string;
+  device_ed25519_pk?: string;
   issued_at_ms: number;
   last_seen_ms?: number;
   online?: boolean;
@@ -142,6 +143,7 @@ export interface ParsedMigrationPreview {
 export type CatLinkUriClassification =
   | { kind: "friend_card"; raw: string; preview?: ParsedFriendCardPreview }
   | { kind: "device_migration"; raw: string; preview?: ParsedMigrationPreview }
+  | { kind: "array_pass"; raw: string }
   | { kind: "gateway_pairing"; raw: string }
   | { kind: "recovery_code"; raw: string; normalized: string }
   | { kind: "unknown"; raw: string };

@@ -38,10 +38,33 @@ data class ConnectionConfig(
     val ownerPeerId: String = "P_owner",
     val mutedEntities: Set<String> = emptySet(),
     val notificationsEnabled: Boolean = true,
+    val protocolVersion: Int = 0,
+    val domainId: String = "",
+    val tenantUid: String = "",
+    val bridgePeerId: String = "",
 ) {
     fun primaryEndpoint(): RelayEndpoint? = endpoints.firstOrNull { it.url.isNotBlank() }
     fun httpEndpoints(): List<RelayEndpoint> = endpoints.filter { it.url.isNotBlank() && it.mode != "cloud_rpc" }
     fun cloudRpcEndpoints(): List<RelayEndpoint> = endpoints.filter { it.url.isNotBlank() && it.mode == "cloud_rpc" }
+
+    fun hasTransportConfigChanged(other: ConnectionConfig): Boolean {
+        if (authToken != other.authToken) return true
+        if (clusterSecret != other.clusterSecret) return true
+        if (ownerPeerId != other.ownerPeerId) return true
+        if (protocolVersion != other.protocolVersion) return true
+        if (domainId != other.domainId) return true
+        if (tenantUid != other.tenantUid) return true
+        if (bridgePeerId != other.bridgePeerId) return true
+        if (endpoints.size != other.endpoints.size) return true
+        for (i in endpoints.indices) {
+            val a = endpoints[i]
+            val b = other.endpoints[i]
+            if (a.url != b.url || a.sni != b.sni || a.certSha256 != b.certSha256 || a.mode != b.mode || a.nodeId != b.nodeId) {
+                return true
+            }
+        }
+        return false
+    }
 
     fun toJsonString(): String {
         val obj = JSONObject()
@@ -64,6 +87,10 @@ data class ConnectionConfig(
         mutedEntities.forEach { mutedArr.put(it) }
         obj.put("muted_entities", mutedArr)
         obj.put("notifications_enabled", notificationsEnabled)
+        if (protocolVersion > 0) obj.put("protocol_version", protocolVersion)
+        if (domainId.isNotBlank()) obj.put("domain_id", domainId)
+        if (tenantUid.isNotBlank()) obj.put("tenant_uid", tenantUid)
+        if (bridgePeerId.isNotBlank()) obj.put("bridge_peer_id", bridgePeerId)
         return obj.toString()
     }
 
@@ -139,6 +166,10 @@ data class ConnectionConfig(
                     ownerPeerId = obj.optString("owner_peer_id", "P_owner").ifBlank { "P_owner" },
                     mutedEntities = muted,
                     notificationsEnabled = obj.optBoolean("notifications_enabled", true),
+                    protocolVersion = obj.optInt("protocol_version", 0),
+                    domainId = obj.optString("domain_id", "").trim(),
+                    tenantUid = obj.optString("tenant_uid", "").trim(),
+                    bridgePeerId = obj.optString("bridge_peer_id", "").trim(),
                 )
             } catch (_: Exception) {
                 ConnectionConfig()

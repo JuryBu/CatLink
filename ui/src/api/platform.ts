@@ -192,6 +192,14 @@ function hydrateConnection(raw: Partial<ConnectionProfile> | null | undefined): 
       : [],
     notifications_enabled:
       typeof raw.notifications_enabled === "boolean" ? raw.notifications_enabled : true,
+    protocol_version:
+      typeof raw.protocol_version === "number" && Number.isFinite(raw.protocol_version)
+        ? raw.protocol_version
+        : undefined,
+    domain_id: typeof raw.domain_id === "string" && raw.domain_id.trim() ? raw.domain_id.trim() : undefined,
+    tenant_uid: typeof raw.tenant_uid === "string" && raw.tenant_uid.trim() ? raw.tenant_uid.trim() : undefined,
+    bridge_peer_id:
+      typeof raw.bridge_peer_id === "string" && raw.bridge_peer_id.trim() ? raw.bridge_peer_id.trim() : undefined,
   };
 }
 
