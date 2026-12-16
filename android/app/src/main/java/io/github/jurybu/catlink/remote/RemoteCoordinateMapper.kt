@@ -349,6 +349,12 @@ object RemoteCoordinateMapper {
      * Computes adaptive virtual mouse overlay placement for ANY desired cursor tip across the entire
      * viewport (0..viewWidth, 0..viewHeight), automatically flipping the pointer corner near the
      * right/bottom edges so Windows Taskbar, Start button, and top-right Close (X) have 0px dead zone.
+     *
+     * When [lockCorner] is true and [currentCorner] is provided (i.e. while the user's finger is
+     * actively dragging the mouse body), the pointer corner stays locked so the overlay never leaps
+     * out from underneath the user's finger mid-drag. Re-calling with [lockCorner] = false and a
+     * non-zero [hysteresisPx] on finger release smoothly rebalances the corner without edge chatter
+     * while keeping the arrow tip anchored at the exact same screen pixel.
      */
     fun computeAdaptiveVirtualMousePlacement(
         desiredTipX: Float,
@@ -359,17 +365,63 @@ object RemoteCoordinateMapper {
         widgetHeight: Float,
         tipInsetPx: Float,
         safeBounds: RemoteAntiMisclickLayout.SafeBounds,
+        currentCorner: PointerCorner? = null,
+        lockCorner: Boolean = false,
+        hysteresisPx: Float = 0f,
     ): AdaptiveMousePlacement {
         val tipX = desiredTipX.coerceIn(0f, max(0f, viewWidth))
         val tipY = desiredTipY.coerceIn(0f, max(0f, viewHeight))
-        val flipRight = tipX + (widgetWidth - tipInsetPx) > safeBounds.maxX + widgetWidth
-        val flipBottom = tipY + (widgetHeight - tipInsetPx) > safeBounds.maxY + widgetHeight
-        val corner = when {
-            !flipRight && !flipBottom -> PointerCorner.TOP_LEFT
-            flipRight && !flipBottom -> PointerCorner.TOP_RIGHT
-            !flipRight && flipBottom -> PointerCorner.BOTTOM_LEFT
-            else -> PointerCorner.BOTTOM_RIGHT
+        val spanX = max(0f, widgetWidth - tipInsetPx)
+        val spanY = max(0f, widgetHeight - tipInsetPx)
+        val rightSafeEdge = safeBounds.maxX + widgetWidth
+        val bottomSafeEdge = safeBounds.maxY + widgetHeight
+        val safeHyst = max(0f, hysteresisPx)
+
+        val corner = if (lockCorner && currentCorner != null) {
+            currentCorner
+        } else {
+            val flipRight = when (currentCorner) {
+                PointerCorner.TOP_RIGHT, PointerCorner.BOTTOM_RIGHT -> {
+                    val hitsLeftEdge = tipX - spanX < safeBounds.minX
+                    val wellClearOfRight = tipX + spanX < rightSafeEdge - safeHyst
+                    if (hitsLeftEdge && !wellClearOfRight) {
+                        tipX > viewWidth * 0.5f
+                    } else {
+                        !wellClearOfRight && !hitsLeftEdge
+                    }
+                }
+                PointerCorner.TOP_LEFT, PointerCorner.BOTTOM_LEFT -> {
+                    tipX + spanX > rightSafeEdge
+                }
+                null -> tipX + spanX > rightSafeEdge
+            }
+
+            val flipBottom = when (currentCorner) {
+                PointerCorner.BOTTOM_LEFT, PointerCorner.BOTTOM_RIGHT -> {
+                    val hitsTopEdge = tipY - spanY < safeBounds.minY
+                    val wellClearOfBottom = tipY + spanY < bottomSafeEdge - safeHyst
+                    if (hitsTopEdge && !wellClearOfBottom) {
+                        tipY > viewHeight * 0.5f
+                    } else {
+                        !wellClearOfBottom && !hitsTopEdge
+                    }
+                }
+                PointerCorner.TOP_LEFT, PointerCorner.TOP_RIGHT -> {
+                    tipY + spanY > bottomSafeEdge
+                }
+                null -> tipY + spanY > bottomSafeEdge
+            }
+
+            when {
+                !flipRight && !flipBottom -> PointerCorner.TOP_LEFT
+                flipRight && !flipBottom -> PointerCorner.TOP_RIGHT
+                !flipRight && flipBottom -> PointerCorner.BOTTOM_LEFT
+                else -> PointerCorner.BOTTOM_RIGHT
+            }
         }
+
+        val flipRight = corner == PointerCorner.TOP_RIGHT || corner == PointerCorner.BOTTOM_RIGHT
+        val flipBottom = corner == PointerCorner.BOTTOM_LEFT || corner == PointerCorner.BOTTOM_RIGHT
         val tipOffX = if (flipRight) widgetWidth - tipInsetPx else tipInsetPx
         val tipOffY = if (flipBottom) widgetHeight - tipInsetPx else tipInsetPx
         val rawLeft = tipX - tipOffX

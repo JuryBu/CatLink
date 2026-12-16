@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -52,6 +53,8 @@ class RemoteVirtualMouseView(
     private val expandedHInt = dpInt(116f)
     private val pointerMarginInt = dpInt(2f)
     private val tipInsetPx: Float = pointerMarginInt.toFloat() + 2f * density
+    private val cornerHysteresisPx: Float = dp(28f)
+    private val flipInterpolator = DecelerateInterpolator()
 
     private var expanded: Boolean = false
     private var dragLockActive: Boolean = false
@@ -148,6 +151,7 @@ class RemoteVirtualMouseView(
             setTextColor(Color.WHITE)
             background = makeButtonBg(Color.parseColor("#5564748B"), 14f)
             setOnClickListener {
+                finishBodyFlipAnimationImmediately()
                 val tip = currentTipViewPoint()
                 listener.onRightClick(tip.x, tip.y)
             }
@@ -216,7 +220,15 @@ class RemoteVirtualMouseView(
         expandedContainer.visibility = if (open) View.VISIBLE else View.GONE
         post {
             if (open) {
-                moveExpandedTipTo(x + dp(23f), y + dp(23f), notifyMove = true)
+                finishBodyFlipAnimationImmediately()
+                moveExpandedTipTo(
+                    desiredTipX = x + dp(23f),
+                    desiredTipY = y + dp(23f),
+                    notifyMove = true,
+                    lockCorner = false,
+                    preserveCornerWithHysteresis = false,
+                    animateCornerFlip = false,
+                )
             } else {
                 clampCollapsedBean()
             }
@@ -227,6 +239,7 @@ class RemoteVirtualMouseView(
      * Deterministically releases any held left mouse button / drag lock before hiding or closing.
      */
     fun resetInteractionState() {
+        finishBodyFlipAnimationImmediately()
         val hadPressed = dragLockActive || leftButtonPressed
         dragLockActive = false
         leftButtonPressed = false
@@ -255,10 +268,47 @@ class RemoteVirtualMouseView(
 
     fun clampIntoSafeBounds() {
         if (expanded) {
-            moveExpandedTipTo(currentTipX, currentTipY, notifyMove = false)
+            finishBodyFlipAnimationImmediately()
+            moveExpandedTipTo(
+                desiredTipX = currentTipX,
+                desiredTipY = currentTipY,
+                notifyMove = false,
+                lockCorner = false,
+                preserveCornerWithHysteresis = true,
+                animateCornerFlip = false,
+            )
         } else {
             clampCollapsedBean()
         }
+    }
+
+    private fun finishBodyFlipAnimationImmediately() {
+        mouseBody.animate().cancel()
+        mouseBody.translationX = 0f
+        mouseBody.translationY = 0f
+    }
+
+    private fun bodyMarginsForCorner(corner: RemoteCoordinateMapper.PointerCorner): Pair<Int, Int> {
+        val bodyShift = dpInt(16f)
+        val edgePad = dpInt(4f)
+        return when (corner) {
+            RemoteCoordinateMapper.PointerCorner.TOP_LEFT -> bodyShift to bodyShift
+            RemoteCoordinateMapper.PointerCorner.TOP_RIGHT -> edgePad to bodyShift
+            RemoteCoordinateMapper.PointerCorner.BOTTOM_LEFT -> bodyShift to edgePad
+            RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT -> edgePad to edgePad
+        }
+    }
+
+    private fun rebalanceCornerAfterDrag(animated: Boolean = true) {
+        if (!expanded) return
+        moveExpandedTipTo(
+            desiredTipX = currentTipX,
+            desiredTipY = currentTipY,
+            notifyMove = false,
+            lockCorner = false,
+            preserveCornerWithHysteresis = true,
+            animateCornerFlip = animated,
+        )
     }
 
     private fun clampCollapsedBean() {
@@ -267,9 +317,23 @@ class RemoteVirtualMouseView(
         y = y.coerceIn(b.minY, b.maxY)
     }
 
-    private fun moveExpandedTipTo(desiredTipX: Float, desiredTipY: Float, notifyMove: Boolean) {
+    private fun moveExpandedTipTo(
+        desiredTipX: Float,
+        desiredTipY: Float,
+        notifyMove: Boolean,
+        lockCorner: Boolean = false,
+        preserveCornerWithHysteresis: Boolean = true,
+        animateCornerFlip: Boolean = false,
+    ) {
         val (viewW, viewH) = listener.onRequestViewportSize()
         val safe = listener.onRequestSafeBounds(expandedWInt.toFloat(), expandedHInt.toFloat())
+        val prevCorner = activeCorner
+        val prevWidgetX = x
+        val prevWidgetY = y
+        val (oldBodyMarginX, oldBodyMarginY) = bodyMarginsForCorner(prevCorner)
+        val oldBodyScreenX = prevWidgetX + oldBodyMarginX + mouseBody.translationX
+        val oldBodyScreenY = prevWidgetY + oldBodyMarginY + mouseBody.translationY
+
         val placement = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
             desiredTipX = desiredTipX,
             desiredTipY = desiredTipY,
@@ -279,8 +343,12 @@ class RemoteVirtualMouseView(
             widgetHeight = expandedHInt.toFloat(),
             tipInsetPx = tipInsetPx,
             safeBounds = safe,
+            currentCorner = if (lockCorner || preserveCornerWithHysteresis) prevCorner else null,
+            lockCorner = lockCorner,
+            hysteresisPx = if (preserveCornerWithHysteresis) cornerHysteresisPx else 0f,
         )
-        if (placement.corner != activeCorner) {
+        val cornerChanged = placement.corner != prevCorner
+        if (cornerChanged) {
             applyCornerLayout(placement.corner)
         }
         currentTipOffX = placement.tipOffsetXPx
@@ -289,6 +357,24 @@ class RemoteVirtualMouseView(
         y = placement.widgetTopPx
         currentTipX = x + currentTipOffX
         currentTipY = y + currentTipOffY
+
+        if (cornerChanged && animateCornerFlip) {
+            val (newBodyMarginX, newBodyMarginY) = bodyMarginsForCorner(placement.corner)
+            val newBodyScreenX = x + newBodyMarginX
+            val newBodyScreenY = y + newBodyMarginY
+            mouseBody.animate().cancel()
+            mouseBody.translationX = oldBodyScreenX - newBodyScreenX
+            mouseBody.translationY = oldBodyScreenY - newBodyScreenY
+            mouseBody.animate()
+                .translationX(0f)
+                .translationY(0f)
+                .setDuration(150L)
+                .setInterpolator(flipInterpolator)
+                .start()
+        } else if (cornerChanged) {
+            finishBodyFlipAnimationImmediately()
+        }
+
         if (notifyMove) {
             listener.onTipMoved(currentTipX, currentTipY)
         }
@@ -301,35 +387,29 @@ class RemoteVirtualMouseView(
 
         val ptrLp = pointerView.layoutParams as LayoutParams
         val bodyLp = mouseBody.layoutParams as LayoutParams
-        val bodyShift = dpInt(16f)
         val ptrSize = dpInt(24f)
+        val (bodyLeft, bodyTop) = bodyMarginsForCorner(corner)
 
         when (corner) {
             RemoteCoordinateMapper.PointerCorner.TOP_LEFT -> {
                 ptrLp.leftMargin = pointerMarginInt
                 ptrLp.topMargin = pointerMarginInt
-                bodyLp.leftMargin = bodyShift
-                bodyLp.topMargin = bodyShift
             }
             RemoteCoordinateMapper.PointerCorner.TOP_RIGHT -> {
                 ptrLp.leftMargin = expandedWInt - ptrSize - pointerMarginInt
                 ptrLp.topMargin = pointerMarginInt
-                bodyLp.leftMargin = dpInt(4f)
-                bodyLp.topMargin = bodyShift
             }
             RemoteCoordinateMapper.PointerCorner.BOTTOM_LEFT -> {
                 ptrLp.leftMargin = pointerMarginInt
                 ptrLp.topMargin = expandedHInt - ptrSize - pointerMarginInt
-                bodyLp.leftMargin = bodyShift
-                bodyLp.topMargin = dpInt(4f)
             }
             RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT -> {
                 ptrLp.leftMargin = expandedWInt - ptrSize - pointerMarginInt
                 ptrLp.topMargin = expandedHInt - ptrSize - pointerMarginInt
-                bodyLp.leftMargin = dpInt(4f)
-                bodyLp.topMargin = dpInt(4f)
             }
         }
+        bodyLp.leftMargin = bodyLeft
+        bodyLp.topMargin = bodyTop
         pointerView.layoutParams = ptrLp
         mouseBody.layoutParams = bodyLp
     }
@@ -401,6 +481,7 @@ class RemoteVirtualMouseView(
     private fun createBodyDragTouchListener(): OnTouchListener = OnTouchListener { _, ev ->
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                finishBodyFlipAnimationImmediately()
                 moveDownRawX = ev.rawX
                 moveDownRawY = ev.rawY
                 startTipX = currentTipX
@@ -413,7 +494,19 @@ class RemoteVirtualMouseView(
                 if (dragLockActive && (abs(dx) > dp(4f) || abs(dy) > dp(4f))) {
                     leftDragMoved = true
                 }
-                moveExpandedTipTo(startTipX + dx, startTipY + dy, notifyMove = true)
+                // Lock active pointer corner during drag so the body never jumps away under the finger
+                moveExpandedTipTo(
+                    desiredTipX = startTipX + dx,
+                    desiredTipY = startTipY + dy,
+                    notifyMove = true,
+                    lockCorner = true,
+                    preserveCornerWithHysteresis = true,
+                    animateCornerFlip = false,
+                )
+                true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                rebalanceCornerAfterDrag(animated = true)
                 true
             }
             else -> true
@@ -424,6 +517,7 @@ class RemoteVirtualMouseView(
     private fun createLeftButtonTouchListener(): OnTouchListener = OnTouchListener { _, ev ->
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                finishBodyFlipAnimationImmediately()
                 if (dragLockActive) {
                     releaseDragLock(triggerBubble = leftDragMoved)
                     return@OnTouchListener true
@@ -445,7 +539,14 @@ class RemoteVirtualMouseView(
                     val dy = ev.rawY - moveDownRawY
                     if (abs(dx) > dp(5f) || abs(dy) > dp(5f)) {
                         leftDragMoved = true
-                        moveExpandedTipTo(startTipX + dx, startTipY + dy, notifyMove = true)
+                        moveExpandedTipTo(
+                            desiredTipX = startTipX + dx,
+                            desiredTipY = startTipY + dy,
+                            notifyMove = true,
+                            lockCorner = true,
+                            preserveCornerWithHysteresis = true,
+                            animateCornerFlip = false,
+                        )
                     }
                 }
                 true
@@ -458,6 +559,9 @@ class RemoteVirtualMouseView(
                     listener.onLeftButton(down = false, tipViewX = tip.x, tipViewY = tip.y)
                     if (leftDragMoved && ev.actionMasked == MotionEvent.ACTION_UP) {
                         listener.onDragSelectionReleased(tip.x, tip.y)
+                    }
+                    if (leftDragMoved) {
+                        rebalanceCornerAfterDrag(animated = true)
                     }
                     leftDragMoved = false
                 }
@@ -473,6 +577,7 @@ class RemoteVirtualMouseView(
         return OnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    finishBodyFlipAnimationImmediately()
                     lastY = ev.rawY
                     true
                 }

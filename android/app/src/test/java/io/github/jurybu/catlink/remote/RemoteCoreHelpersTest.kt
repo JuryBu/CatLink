@@ -302,6 +302,109 @@ class RemoteCoreHelpersTest {
     }
 
     @Test
+    fun virtualMouseLocksCornerDuringDragAndRebalancesSmoothlyOnReleaseWithHysteresis() {
+        val viewW = 2480f
+        val viewH = 1116f
+        val widgetW = 468f
+        val widgetH = 348f
+        val tipInset = 12f
+        val hysteresisPx = 84f
+        val safe = RemoteAntiMisclickLayout.computeSafeFloatingBounds(
+            viewWidthPx = viewW,
+            viewHeightPx = viewH,
+            widgetWidthPx = widgetW,
+            widgetHeightPx = widgetH,
+            navSide = RemoteAntiMisclickLayout.SystemNavSide.RIGHT,
+            deadZonePx = 144f,
+            edgeMarginPx = 24f,
+        )
+
+        // 1. Dragging from center toward the right/bottom edge with lockCorner=true must NEVER flip mid-drag
+        var prevLeft = 0f
+        var prevTop = 0f
+        var lastTipX = 1200f
+        var lastTipY = 500f
+        val dragSteps = listOf(1200f to 500f, 1600f to 620f, 1950f to 820f, 2040f to 860f)
+        for ((idx, pt) in dragSteps.withIndex()) {
+            val placed = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+                desiredTipX = pt.first,
+                desiredTipY = pt.second,
+                viewWidth = viewW,
+                viewHeight = viewH,
+                widgetWidth = widgetW,
+                widgetHeight = widgetH,
+                tipInsetPx = tipInset,
+                safeBounds = safe,
+                currentCorner = RemoteCoordinateMapper.PointerCorner.TOP_LEFT,
+                lockCorner = true,
+                hysteresisPx = hysteresisPx,
+            )
+            assertEquals("Corner must stay locked during drag step $idx", RemoteCoordinateMapper.PointerCorner.TOP_LEFT, placed.corner)
+            if (idx > 0) {
+                // Body must move monotonically forward and never leap backward out from under the finger
+                assertTrue("Widget leaped left during rightward drag: $prevLeft -> ${placed.widgetLeftPx}", placed.widgetLeftPx >= prevLeft - 0.01f)
+                assertTrue("Widget leaped up during downward drag: $prevTop -> ${placed.widgetTopPx}", placed.widgetTopPx >= prevTop - 0.01f)
+            }
+            prevLeft = placed.widgetLeftPx
+            prevTop = placed.widgetTopPx
+            lastTipX = placed.widgetLeftPx + placed.tipOffsetXPx
+            lastTipY = placed.widgetTopPx + placed.tipOffsetYPx
+        }
+
+        // 2. Releasing finger near right/bottom edge flips cleanly to BOTTOM_RIGHT while keeping arrow tip anchored at 0px drift
+        val released = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            desiredTipX = lastTipX,
+            desiredTipY = lastTipY,
+            viewWidth = viewW,
+            viewHeight = viewH,
+            widgetWidth = widgetW,
+            widgetHeight = widgetH,
+            tipInsetPx = tipInset,
+            safeBounds = safe,
+            currentCorner = RemoteCoordinateMapper.PointerCorner.TOP_LEFT,
+            lockCorner = false,
+            hysteresisPx = hysteresisPx,
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT, released.corner)
+        assertEquals(lastTipX, released.widgetLeftPx + released.tipOffsetXPx, 0.05f)
+        assertEquals(lastTipY, released.widgetTopPx + released.tipOffsetYPx, 0.05f)
+
+        // 3. Hysteresis prevents flip-flopping when nudging slightly back across the original edge threshold
+        val slightPullBack = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            desiredTipX = 1840f,
+            desiredTipY = 740f,
+            viewWidth = viewW,
+            viewHeight = viewH,
+            widgetWidth = widgetW,
+            widgetHeight = widgetH,
+            tipInsetPx = tipInset,
+            safeBounds = safe,
+            currentCorner = RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT,
+            lockCorner = false,
+            hysteresisPx = hysteresisPx,
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT, slightPullBack.corner)
+
+        // 4. Moving clearly back into the interior past hysteresis flips cleanly back to TOP_LEFT
+        val backInterior = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            desiredTipX = 1400f,
+            desiredTipY = 400f,
+            viewWidth = viewW,
+            viewHeight = viewH,
+            widgetWidth = widgetW,
+            widgetHeight = widgetH,
+            tipInsetPx = tipInset,
+            safeBounds = safe,
+            currentCorner = RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT,
+            lockCorner = false,
+            hysteresisPx = hysteresisPx,
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.TOP_LEFT, backInterior.corner)
+        assertEquals(1400f, backInterior.widgetLeftPx + backInterior.tipOffsetXPx, 0.05f)
+        assertEquals(400f, backInterior.widgetTopPx + backInterior.tipOffsetYPx, 0.05f)
+    }
+
+    @Test
     fun keyboardLayoutCoversCompactBacktickAndLeftModifierVks() {
         val compactKeys = RemoteKeyboardLayout.buildKeyboardRows(RemoteKeyboardLayout.KeyboardMode.COMPACT_68).flatten()
         assertTrue("Compact 68-key layout must include backtick/tilde", compactKeys.any { it.vkCode == RemoteKeyboardLayout.VK_OEM_3 })
