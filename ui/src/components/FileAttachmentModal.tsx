@@ -12,6 +12,7 @@ import {
   Eye,
   FileCode2,
   FileText,
+  Film,
   FolderOpen,
   Forward,
   Loader2,
@@ -69,6 +70,7 @@ type PreviewState =
   | { status: "markdown"; text: string; truncated: boolean }
   | { status: "code"; text: string; truncated: boolean }
   | { status: "audio"; audioUrl: string }
+  | { status: "video"; videoUrl: string }
   | { status: "pdf"; blobUrl: string; loadedBytes: number }
   | { status: "android_pdf_fallback" }
   | { status: "unsupported" }
@@ -186,6 +188,8 @@ function renderLargeIcon(cls: FileAttachmentClassification): JSX.Element {
       return <Box className="w-8 h-8" />;
     case "audio":
       return <Music className="w-8 h-8" />;
+    case "video":
+      return <Film className="w-8 h-8" />;
     default:
       return <FileText className="w-8 h-8" />;
   }
@@ -212,6 +216,7 @@ export function FileAttachmentModal({
   const [svgZoomOpen, setSvgZoomOpen] = useState(false);
   const [allowExternalHtml, setAllowExternalHtml] = useState(false);
   const [confirmedUntrustedHtmlKey, setConfirmedUntrustedHtmlKey] = useState<string | null>(null);
+  const [videoLoadFailed, setVideoLoadFailed] = useState(false);
 
   const activeBlobUrlRef = useRef<string | null>(null);
   const activeDesktopPreviewIdRef = useRef<string | null>(null);
@@ -273,6 +278,7 @@ export function FileAttachmentModal({
     setAllowExternalHtml(false);
     setConfirmedUntrustedHtmlKey(null);
     setSvgZoomOpen(false);
+    setVideoLoadFailed(false);
   }, [file?.key]);
 
   // Fetch and prepare preview content for html / svg / markdown / pdf / code
@@ -299,6 +305,12 @@ export function FileAttachmentModal({
 
     if (cls.kind === "audio") {
       setPreview({ status: "audio", audioUrl: targetUrl });
+      return;
+    }
+
+    if (cls.kind === "video") {
+      setVideoLoadFailed(false);
+      setPreview({ status: "video", videoUrl: targetUrl });
       return;
     }
 
@@ -1502,6 +1514,165 @@ export function FileAttachmentModal({
                   <span>复制文件名</span>
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {preview.status === "video" && (
+          <div className="flex-1 overflow-y-auto flex flex-col items-center justify-center p-3 sm:p-5 gap-3.5">
+            <div className="w-full max-w-[960px] flex flex-col items-center gap-3">
+              {videoLoadFailed ? (
+                <div className="glass-panel rounded-[26px] p-6 sm:p-8 max-w-[460px] w-full text-center space-y-4 shadow-2xl">
+                  <div
+                    className="w-16 h-16 mx-auto rounded-3xl flex items-center justify-center shadow-sm"
+                    style={{
+                      background: cls.bg,
+                      color: cls.color,
+                      border: `1px solid ${cls.border}`,
+                    }}
+                  >
+                    {renderLargeIcon(cls)}
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 className="text-[15.5px] font-bold leading-snug break-all">{file.name}</h2>
+                    <p
+                      className="text-[12.5px] leading-relaxed m-0"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      当前内置播放器未能直接解码该视频（可能为特殊编码、链接失效或需要外部播放器），可一键用系统默认播放器打开或保存到本地。
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoLoadFailed(false);
+                        setReloadNonce((n) => n + 1);
+                      }}
+                      className="spring-btn w-full sm:w-auto px-4 py-2 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                      style={{
+                        background: "rgba(var(--surface-muted-rgb), 0.85)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>重试播放</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => onOpenExternal(file)}
+                      className="spring-btn w-full sm:w-auto px-4 py-2 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>{platform === "tauri" ? "用默认播放器打开" : "用其他应用播放"}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className="w-full rounded-[22px] overflow-hidden shadow-2xl flex items-center justify-center bg-black"
+                  style={{ border: "1px solid rgba(255, 255, 255, 0.14)" }}
+                >
+                  <video
+                    key={`${preview.videoUrl}#${reloadNonce}`}
+                    src={preview.videoUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={() => setVideoLoadFailed(false)}
+                    onError={() => setVideoLoadFailed(true)}
+                    className="w-full max-h-[68vh] object-contain bg-black"
+                  />
+                </div>
+              )}
+
+              {!videoLoadFailed && (
+                <div
+                  className="glass-panel rounded-2xl px-3.5 py-2.5 w-full flex items-center justify-between gap-2.5 flex-wrap"
+                  style={{ border: "1px solid var(--border-subtle)" }}
+                >
+                  <div className="flex items-center gap-2 min-w-[140px] flex-1">
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+                      style={{ background: cls.bg, color: cls.color }}
+                    >
+                      {cls.shortBadge}
+                    </span>
+                    <span className="text-[12.5px] font-semibold truncate">{file.name}</span>
+                    {file.bytes > 0 && (
+                      <span className="text-[11.5px] opacity-70 tabular-nums shrink-0">
+                        {formatBytes(file.bytes)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                    {onForwardInApp && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => onForwardInApp(file)}
+                        className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        style={{
+                          background: "rgba(18, 184, 134, 0.16)",
+                          border: "1px solid rgba(18, 184, 134, 0.34)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        <Forward className="w-3.5 h-3.5 shrink-0" />
+                        <span>转发</span>
+                      </button>
+                    )}
+                    {onShareOrReveal && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => onShareOrReveal(file)}
+                        className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        style={{
+                          background: "rgba(var(--surface-muted-rgb), 0.85)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {platform === "tauri" ? (
+                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <Share2 className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span>{platform === "tauri" ? "定位文件" : "分享"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => onOpenExternal(file)}
+                      className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      style={{
+                        background: "rgba(var(--surface-muted-rgb), 0.85)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      <span>{platform === "tauri" ? "默认播放器" : "外部播放"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => onSaveToDevice(file)}
+                      className="spring-btn px-3 py-1.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" />
+                      <span>保存</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

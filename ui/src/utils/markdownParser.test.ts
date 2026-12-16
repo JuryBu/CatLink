@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  classifyLinkMediaKind,
   parseInlineNodes,
+  parseLocalFileRef,
   parseMarkdown,
+  safeDecodeUriLoose,
   sanitizeSafeHref,
   sanitizeSafeImageSrc,
+  sanitizeSafeMarkdownLinkHref,
 } from "./markdownParser.ts";
 
 test("sanitizeSafeHref allows only http/https and blocks dangerous protocols", () => {
@@ -346,4 +350,94 @@ test("parseMarkdown protects tables with pipe/norm formulas, emphasis wrapping m
     assert.equal(codeBlock.lang, "bash");
     assert.equal(codeBlock.content, "echo $$");
   }
+});
+
+test("sanitizeSafeMarkdownLinkHref and classifyLinkMediaKind handle gateway files, images, videos and block traversal", () => {
+  assert.equal(
+    sanitizeSafeMarkdownLinkHref("/api/v1/files/f_demo123"),
+    "/api/v1/files/f_demo123"
+  );
+  assert.equal(
+    sanitizeSafeMarkdownLinkHref("/api/v1/bundles/b_01/entries/demo.mp4 \"视频\""),
+    "/api/v1/bundles/b_01/entries/demo.mp4"
+  );
+  assert.equal(
+    sanitizeSafeMarkdownLinkHref("https://cdn.example.com/media/clip.mp4?v=2"),
+    "https://cdn.example.com/media/clip.mp4?v=2"
+  );
+  // Strict security invariants: traversal, double-encoding, and non-allowlisted protocols stay blocked
+  assert.equal(sanitizeSafeMarkdownLinkHref("/api/v1/files/../secret"), null);
+  assert.equal(sanitizeSafeMarkdownLinkHref("/api/v1/files/%2e%2e/secret"), null);
+  assert.equal(sanitizeSafeMarkdownLinkHref("/api/v1/files/%252e%252e/secret"), null);
+  assert.equal(sanitizeSafeMarkdownLinkHref("file:///D:/demo.png"), null);
+  assert.equal(sanitizeSafeMarkdownLinkHref("javascript:alert(1)"), null);
+  assert.equal(sanitizeSafeMarkdownLinkHref("data:text/html,hi"), null);
+  assert.equal(sanitizeSafeMarkdownLinkHref("//evil.example.com/a.mp4"), null);
+
+  // Classify both by URL extension and by link label extension (critical for extensionless /api/v1/files/<id>)
+  assert.equal(classifyLinkMediaKind("/api/v1/files/f_img1", "渲染结果.png"), "image");
+  assert.equal(classifyLinkMediaKind("/api/v1/files/f_vid1", "实机演示.mp4"), "video");
+  assert.equal(classifyLinkMediaKind("/api/v1/files/f_vid2", "capture.webm"), "video");
+  assert.equal(classifyLinkMediaKind("/api/v1/files/f_aud1", "voice-1797095600000.webm"), "audio");
+  assert.equal(classifyLinkMediaKind("/api/v1/files/f_svg1", "架构图.svg"), "svg");
+  assert.equal(classifyLinkMediaKind("/api/v1/files/f_pdf1", "报告.pdf"), "gateway_file");
+  assert.equal(classifyLinkMediaKind("https://cdn.example.com/a/b.JPG?w=1080", "点击看图"), "image");
+  assert.equal(classifyLinkMediaKind("https://cdn.example.com/v/demo.mov#t=3", "查看视频"), "video");
+  assert.equal(classifyLinkMediaKind("https://github.com/JuryBu/CatLink", "CatLink 仓库"), "web");
+
+  const nodes = parseInlineNodes(
+    "看 [高清原图.png](/api/v1/files/f_img1) 和 [演示录像.mp4](/api/v1/files/f_vid1) 与 [普通网页](https://example.com/guide)"
+  );
+  const links = nodes.filter((n) => n.type === "link");
+  assert.equal(links.length, 3);
+  assert.deepEqual(links[0], { type: "link", label: "高清原图.png", href: "/api/v1/files/f_img1" });
+  assert.deepEqual(links[1], { type: "link", label: "演示录像.mp4", href: "/api/v1/files/f_vid1" });
+  assert.deepEqual(links[2], { type: "link", label: "普通网页", href: "https://example.com/guide" });
+});
+
+test("parseLocalFileRef and parseInlineNodes safely decode Chinese file:/// paths into inert local_file_ref chips", () => {
+  // Partial / malformed percent-encoding degrades safely without throwing or losing text
+  assert.equal(safeDecodeUriLoose("%E6%B5%8B%E8%AF%95_%E6%ZZ"), "测试_%E6%ZZ");
+
+  const encodedPng =
+    "file:///D:/%E6%9D%86/%E8%AF%95%E6%B8%B2%E5%AE%A1%E5%9B%BE/V10_F548_%E5%8D%8A%E6%96%9C.png";
+  const parsed = parseLocalFileRef(encodedPng, "V10_F548_%E5%8D%8A%E6%96%9C.png");
+  assert.ok(parsed);
+  assert.equal(parsed.decodedPath, "D:/杆/试渲审图/V10_F548_半斜.png");
+  assert.equal(parsed.basename, "V10_F548_半斜.png");
+  assert.equal(parsed.label, "V10_F548_半斜.png");
+  assert.equal(parsed.mediaKind, "image");
+
+  // Must NEVER generate a link node with file: protocol
+  const mdNodes = parseInlineNodes(
+    `参考 [试渲图](${encodedPng})、![渲染截图](file:///C:/Users/demo/%E6%BC%94%E7%A4%BA.webp) 以及裸路径 file:///D:/%E8%A7%86%E9%A2%91/demo.mp4。`
+  );
+  assert.equal(
+    mdNodes.filter((n) => n.type === "link").length,
+    0,
+    "file:// links must never become clickable link nodes"
+  );
+  const localRefs = mdNodes.filter((n) => n.type === "local_file_ref");
+  assert.equal(localRefs.length, 3);
+  if (localRefs[0].type === "local_file_ref") {
+    assert.equal(localRefs[0].label, "试渲图");
+    assert.equal(localRefs[0].mediaKind, "image");
+    assert.equal(localRefs[0].decodedPath, "D:/杆/试渲审图/V10_F548_半斜.png");
+  }
+  if (localRefs[1].type === "local_file_ref") {
+    assert.equal(localRefs[1].label, "渲染截图");
+    assert.equal(localRefs[1].mediaKind, "image");
+    assert.equal(localRefs[1].basename, "演示.webp");
+  }
+  if (localRefs[2].type === "local_file_ref") {
+    assert.equal(localRefs[2].label, "demo.mp4");
+    assert.equal(localRefs[2].mediaKind, "video");
+    assert.equal(localRefs[2].decodedPath, "D:/视频/demo.mp4");
+  }
+  // Trailing Chinese punctuation stays outside the local_file_ref chip
+  const tailText = mdNodes
+    .filter((n) => n.type === "text")
+    .map((n) => n.text)
+    .join("");
+  assert.ok(tailText.endsWith("。"));
 });

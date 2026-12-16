@@ -3,21 +3,36 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileText,
+  Film,
   Flame,
+  FolderOpen,
   Image as ImageIcon,
   Info,
   Lightbulb,
+  Loader2,
+  Music,
+  Play,
   Sparkles,
   WrapText,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { detectPlatform, openExternalUrl } from "../api/platform";
 import {
+  classifyLinkMediaKind,
   parseMarkdown,
+  safeDecodeUriLoose,
   type InlineNode,
+  type LinkMediaKind,
+  type LocalFileMediaKind,
   type MarkdownBlock,
   type TableAlign,
 } from "../utils/markdownParser";
+import {
+  extractFileExtension,
+  inferMimeTypeFromName,
+  type FileAttachmentDescriptor,
+} from "../utils/fileAttachment";
 import { parseChartJsonSpec, type AgentCalloutTone } from "../utils/agentBlocks";
 import { HorizontalScrollShell } from "./HorizontalScrollShell";
 import type { LightboxImageItem } from "./ImageLightboxModal";
@@ -214,6 +229,344 @@ function InlineMarkdownImage({
   );
 }
 
+function deriveDisplayNameForLink(
+  href: string,
+  label: string,
+  mediaKind: LinkMediaKind
+): string {
+  const cleanLabel = (label || "").trim();
+  const labelIsRawUrl = /^https?:\/\//i.test(cleanLabel) || /^\/api\/v1\//i.test(cleanLabel);
+
+  let pathname = href;
+  if (/^https?:\/\//i.test(href)) {
+    try {
+      pathname = new URL(href).pathname;
+    } catch {
+      pathname = href;
+    }
+  }
+  const cleanPath = safeDecodeUriLoose(pathname.split(/[?#]/)[0] || "");
+  const pathBase = (cleanPath.split(/[/\\]/).pop() || "").trim();
+  const pathExt = extractFileExtension(pathBase);
+
+  if (cleanLabel && !labelIsRawUrl) {
+    const labelExt = extractFileExtension(cleanLabel);
+    if (!labelExt && pathExt) {
+      return `${cleanLabel}.${pathExt}`;
+    }
+    return cleanLabel;
+  }
+  if (pathBase && !/^f_[a-z0-9_]+$/i.test(pathBase)) {
+    return pathBase;
+  }
+  if (mediaKind === "image") return pathExt ? `图片.${pathExt}` : "图片.png";
+  if (mediaKind === "svg") return "矢量图.svg";
+  if (mediaKind === "video") return pathExt ? `视频.${pathExt}` : "视频.mp4";
+  if (mediaKind === "audio") return pathExt ? `音频.${pathExt}` : "音频.mp3";
+  return pathBase || "文件附件";
+}
+
+function buildLinkFileDescriptor(
+  href: string,
+  resolvedUrl: string,
+  label: string,
+  mediaKind: LinkMediaKind
+): FileAttachmentDescriptor {
+  const displayName = deriveDisplayNameForLink(href, label, mediaKind);
+  const fileMatch = /^\/api\/v1\/files\/([^/?#]+)/i.exec(href.trim());
+  const fileId = fileMatch ? safeDecodeUriLoose(fileMatch[1]) : undefined;
+  const fallbackMime =
+    mediaKind === "video"
+      ? "video/mp4"
+      : mediaKind === "audio"
+        ? "audio/mpeg"
+        : mediaKind === "svg"
+          ? "image/svg+xml"
+          : undefined;
+  const mime = inferMimeTypeFromName(displayName, fallbackMime);
+  return {
+    key: `mdlink_${fileId || href}`,
+    fileId,
+    name: displayName,
+    bytes: 0,
+    mime,
+    url: resolvedUrl,
+    rawUrl: resolvedUrl,
+  };
+}
+
+function InlineMarkdownLink({
+  label,
+  href,
+  resolveImageSrc,
+  loadCachedImageUrl,
+  onOpenLightbox,
+  onOpenFile,
+}: {
+  label: string;
+  href: string;
+  resolveImageSrc?: (rawSrc: string) => string | null;
+  loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
+  onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
+}): JSX.Element {
+  const mediaKind = useMemo(() => classifyLinkMediaKind(href, label), [href, label]);
+  const isGatewayPath = href.startsWith("/api/v1/");
+  const [opening, setOpening] = useState(false);
+
+  const resolvedUrl = useMemo(() => {
+    if (!isGatewayPath) return href;
+    const out = resolveImageSrc ? resolveImageSrc(href) : href;
+    if (!out || !out.trim()) return null;
+    if (out.startsWith("/api/v1/") && detectPlatform() !== "web") {
+      return null;
+    }
+    return out.trim();
+  }, [href, isGatewayPath, resolveImageSrc]);
+
+  const displayName = useMemo(
+    () => deriveDisplayNameForLink(href, label, mediaKind),
+    [href, label, mediaKind]
+  );
+
+  if (mediaKind === "web") {
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(e) => {
+          if (detectPlatform() === "tauri") {
+            e.preventDefault();
+            void openExternalUrl(href);
+          }
+        }}
+        className="underline decoration-dotted break-all hover:opacity-85"
+        style={{ color: "var(--accent-strong)" }}
+      >
+        {label}
+      </a>
+    );
+  }
+
+  const badgeStyle =
+    mediaKind === "video"
+      ? {
+          color: "#6366f1",
+          bg: "rgba(99, 102, 241, 0.14)",
+          border: "rgba(99, 102, 241, 0.34)",
+          actionHint: "播放视频",
+        }
+      : mediaKind === "image"
+        ? {
+            color: "var(--accent-strong)",
+            bg: "var(--accent-soft)",
+            border: "var(--border-subtle)",
+            actionHint: "查看大图",
+          }
+        : mediaKind === "svg"
+          ? {
+              color: "#0d9488",
+              bg: "rgba(20, 184, 166, 0.14)",
+              border: "rgba(20, 184, 166, 0.34)",
+              actionHint: "缩放矢量图",
+            }
+          : mediaKind === "audio"
+            ? {
+                color: "#0284c7",
+                bg: "rgba(14, 165, 233, 0.14)",
+                border: "rgba(14, 165, 233, 0.34)",
+                actionHint: "播放音频",
+              }
+            : {
+                color: "var(--accent-strong)",
+                bg: "rgba(var(--surface-rgb), 0.52)",
+                border: "var(--border-subtle)",
+                actionHint: "预览文件",
+              };
+
+  const renderIcon = () => {
+    if (opening) return <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />;
+    if (mediaKind === "video") return <Film className="w-3.5 h-3.5 shrink-0" />;
+    if (mediaKind === "image" || mediaKind === "svg") {
+      return <ImageIcon className="w-3.5 h-3.5 shrink-0" />;
+    }
+    if (mediaKind === "audio") return <Music className="w-3.5 h-3.5 shrink-0" />;
+    return <FileText className="w-3.5 h-3.5 shrink-0" />;
+  };
+
+  if (!resolvedUrl) {
+    return (
+      <span
+        data-md-media-link={mediaKind}
+        className="inline-flex items-center gap-1.5 px-2 py-0.5 my-0.5 rounded-lg text-[0.9em] align-middle max-w-full opacity-75"
+        style={{
+          background: "rgba(var(--surface-rgb), 0.45)",
+          border: "1px solid var(--border-subtle)",
+          color: "var(--text-secondary)",
+        }}
+        title="需要连接到对应电脑网关后才可查看此附件"
+      >
+        {renderIcon()}
+        <span className="truncate max-w-[220px]">{displayName}</span>
+        <span className="text-[0.82em] opacity-75 shrink-0">（网关未连接）</span>
+      </span>
+    );
+  }
+
+  const handleOpen = async () => {
+    if (opening) return;
+    if (mediaKind === "image" && onOpenLightbox) {
+      let previewUrl = resolvedUrl;
+      if (isGatewayPath && loadCachedImageUrl) {
+        setOpening(true);
+        try {
+          const cached = await loadCachedImageUrl(resolvedUrl);
+          if (cached) previewUrl = cached;
+        } catch {
+          // Fallback to direct resolved URL
+        } finally {
+          setOpening(false);
+        }
+      }
+      onOpenLightbox([{ url: previewUrl, rawUrl: resolvedUrl, name: displayName }], 0);
+      return;
+    }
+
+    if (onOpenFile && (mediaKind === "video" || mediaKind === "audio" || mediaKind === "svg" || mediaKind === "gateway_file")) {
+      onOpenFile(buildLinkFileDescriptor(href, resolvedUrl, label, mediaKind));
+      return;
+    }
+
+    if (mediaKind === "svg" && onOpenLightbox) {
+      onOpenLightbox([{ url: resolvedUrl, rawUrl: resolvedUrl, name: displayName }], 0);
+      return;
+    }
+
+    if (/^https?:\/\//i.test(resolvedUrl)) {
+      if (detectPlatform() === "tauri") {
+        void openExternalUrl(resolvedUrl);
+      } else {
+        window.open(resolvedUrl, "_blank", "noopener,noreferrer");
+      }
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      data-md-media-link={mediaKind}
+      onClick={() => void handleOpen()}
+      title={`点击${badgeStyle.actionHint}：${displayName}`}
+      className="spring-btn inline-flex items-center gap-1.5 px-2.5 py-0.5 my-0.5 rounded-xl text-[0.92em] font-medium align-middle max-w-full cursor-pointer transition-opacity hover:opacity-90"
+      style={{
+        background: badgeStyle.bg,
+        border: `1px solid ${badgeStyle.border}`,
+        color: badgeStyle.color,
+      }}
+    >
+      {renderIcon()}
+      <span className="truncate max-w-[210px] sm:max-w-[280px]">{displayName}</span>
+      {mediaKind === "video" ? (
+        <span
+          className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[0.78em] font-semibold shrink-0"
+          style={{ background: "rgba(99, 102, 241, 0.18)" }}
+        >
+          <Play className="w-2.5 h-2.5 fill-current" />
+          <span>播放</span>
+        </span>
+      ) : (
+        <span className="text-[0.8em] opacity-80 shrink-0">
+          {mediaKind === "image" ? "看图" : mediaKind === "svg" ? "查看" : mediaKind === "audio" ? "播放" : "打开"}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function InlineLocalFileRefChip({
+  label,
+  decodedPath,
+  basename,
+  mediaKind,
+}: {
+  label: string;
+  decodedPath: string;
+  basename: string;
+  mediaKind: LocalFileMediaKind;
+}): JSX.Element {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const icon =
+    mediaKind === "image" ? (
+      <ImageIcon className="w-3.5 h-3.5 shrink-0 opacity-80" />
+    ) : mediaKind === "video" ? (
+      <Film className="w-3.5 h-3.5 shrink-0 opacity-80" />
+    ) : mediaKind === "audio" ? (
+      <Music className="w-3.5 h-3.5 shrink-0 opacity-80" />
+    ) : (
+      <FolderOpen className="w-3.5 h-3.5 shrink-0 opacity-80" />
+    );
+
+  const visibleTitle = label || basename;
+
+  return (
+    <button
+      type="button"
+      data-local-file-ref="1"
+      data-local-media-kind={mediaKind}
+      onClick={() => {
+        void copyTextSafe(decodedPath).then((ok) => {
+          if (!ok) return;
+          setCopied(true);
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+          }
+          timerRef.current = window.setTimeout(() => {
+            setCopied(false);
+            timerRef.current = null;
+          }, 1800);
+        });
+      }}
+      title={`电脑本地路径（需由桥接转为附件或 /api/v1/files 才可在手机直接打开，点击复制路径）：\n${decodedPath}`}
+      className="spring-btn inline-flex items-center gap-1.5 px-2 py-0.5 my-0.5 rounded-lg text-[0.9em] align-middle max-w-full cursor-pointer transition-opacity hover:opacity-95"
+      style={{
+        background: "rgba(var(--surface-rgb), 0.56)",
+        border: "1px dashed var(--border-subtle)",
+        color: "var(--text-primary)",
+      }}
+    >
+      {icon}
+      <span className="truncate max-w-[190px] sm:max-w-[260px] font-medium">{visibleTitle}</span>
+      <span
+        className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-full text-[0.76em] shrink-0"
+        style={{
+          background: copied ? "rgba(18, 184, 134, 0.16)" : "rgba(128, 148, 178, 0.18)",
+          color: copied ? "var(--ok)" : "var(--text-secondary)",
+        }}
+      >
+        {copied ? (
+          <>
+            <Check className="w-2.5 h-2.5 shrink-0" />
+            <span>已复制路径</span>
+          </>
+        ) : (
+          <span>本机路径</span>
+        )}
+      </span>
+    </button>
+  );
+}
+
 export interface MarkdownMessageProps {
   content: string;
   className?: string;
@@ -221,6 +574,7 @@ export interface MarkdownMessageProps {
   disableRichCodeBlocks?: boolean;
   onCopyCode?: (code: string, blockIndex: number) => void;
   onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
   resolveImageSrc?: (rawSrc: string) => string | null;
   loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
 }
@@ -254,6 +608,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
 
 interface InlineRenderCallbacks {
   onOpenLightbox?: (images: LightboxImageItem[], initialIndex: number) => void;
+  onOpenFile?: (file: FileAttachmentDescriptor) => void;
   resolveImageSrc?: (rawSrc: string) => string | null;
   loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
 }
@@ -334,22 +689,25 @@ function renderInlineNodes(
         );
       case "link":
         return (
-          <a
+          <InlineMarkdownLink
             key={key}
+            label={node.label}
             href={node.href}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => {
-              if (detectPlatform() === "tauri") {
-                e.preventDefault();
-                void openExternalUrl(node.href);
-              }
-            }}
-            className="underline decoration-dotted break-all hover:opacity-85"
-            style={{ color: "var(--accent-strong)" }}
-          >
-            {node.label}
-          </a>
+            resolveImageSrc={callbacks.resolveImageSrc}
+            loadCachedImageUrl={callbacks.loadCachedImageUrl}
+            onOpenLightbox={callbacks.onOpenLightbox}
+            onOpenFile={callbacks.onOpenFile}
+          />
+        );
+      case "local_file_ref":
+        return (
+          <InlineLocalFileRefChip
+            key={key}
+            label={node.label}
+            decodedPath={node.decodedPath}
+            basename={node.basename}
+            mediaKind={node.mediaKind}
+          />
         );
     }
   });
@@ -374,12 +732,13 @@ export function MarkdownMessage({
   disableRichCodeBlocks = false,
   onCopyCode,
   onOpenLightbox,
+  onOpenFile,
   resolveImageSrc,
   loadCachedImageUrl,
 }: MarkdownMessageProps): JSX.Element {
   const inlineCallbacks = useMemo<InlineRenderCallbacks>(
-    () => ({ onOpenLightbox, resolveImageSrc, loadCachedImageUrl }),
-    [loadCachedImageUrl, onOpenLightbox, resolveImageSrc]
+    () => ({ onOpenLightbox, onOpenFile, resolveImageSrc, loadCachedImageUrl }),
+    [loadCachedImageUrl, onOpenFile, onOpenLightbox, resolveImageSrc]
   );
   const blocks = useMemo(() => parseMarkdown(content), [content]);
   const hasMath = useMemo(() => blocksHaveMath(blocks), [blocks]);

@@ -12,6 +12,7 @@ import {
   Download,
   FileCode2,
   FileText,
+  Film,
   FolderSync,
   Forward,
   Image as ImageIcon,
@@ -595,7 +596,7 @@ export function MessageBubble({
       }
       return null;
     },
-    [buildEntryUrl, buildFileUrl]
+    [buildEntryUrl, buildFileUrl, isFriendMessage]
   );
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const [imageMenu, setImageMenu] = useState<ImageContextMenuState | null>(null);
@@ -1994,6 +1995,7 @@ export function MessageBubble({
                 className="catlink-scaled-msg"
                 onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
                 onOpenLightbox={onOpenLightbox}
+                onOpenFile={onOpenFile}
                 resolveImageSrc={resolveMarkdownImageSrc}
                 loadCachedImageUrl={loadCachedImageUrl}
               />
@@ -3653,6 +3655,15 @@ function renderFileTypeEmblem(cls: FileAttachmentClassification): JSX.Element {
           </span>
         </div>
       );
+    case "video":
+      return (
+        <div className="flex flex-col items-center justify-center leading-none gap-0.5">
+          <Film className="w-4 h-4" />
+          <span className="font-mono font-bold text-[8.5px] tracking-tight max-w-[38px] truncate">
+            {cls.shortBadge}
+          </span>
+        </div>
+      );
     default:
       return (
         <div className="flex flex-col items-center justify-center leading-none gap-0.5">
@@ -3689,6 +3700,8 @@ function getFileIconBackground(cls: FileAttachmentClassification): string {
       return "linear-gradient(135deg, #0e7490 0%, #06b6d4 100%)";
     case "audio":
       return "linear-gradient(135deg, #0284c7 0%, #38bdf8 100%)";
+    case "video":
+      return "linear-gradient(135deg, #4f46e5 0%, #8b5cf6 100%)";
     default:
       return "linear-gradient(135deg, #475569 0%, #64748b 100%)";
   }

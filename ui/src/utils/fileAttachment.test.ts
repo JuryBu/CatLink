@@ -304,3 +304,32 @@ test("v0.5.16 voice/audio attachments expose full external share, reveal, save, 
   const chatViewTsx = fs.readFileSync(path.join(srcDir, "components", "ChatView.tsx"), "utf8");
   assert.match(chatViewTsx, /onShareOrReveal=\{\(file\) => void handleShareOrRevealFile\(file\)\}/);
 });
+
+test("classifyFileAttachment maps video files accurately while preserving voice .webm as audio", () => {
+  const videoCases: Array<[string, string | undefined, string, string]> = [
+    ["demo.mp4", undefined, "video/mp4", "MP4"],
+    ["实机演示_120fps.MOV", undefined, "video/quicktime", "MOV"],
+    ["screen_capture.webm", undefined, "video/webm", "WEBM"],
+    ["clip.webm", "video/webm;codecs=vp9", "video/webm", "WEBM"],
+    ["render.mkv", undefined, "video/x-matroska", "MKV"],
+    ["preview.m4v", undefined, "video/x-m4v", "M4V"],
+    ["stream_without_ext", "video/mp4", "video/mp4", "MP4"],
+  ];
+  for (const [name, mimeHint, expectedMime, expectedBadge] of videoCases) {
+    const cls = classifyFileAttachment(name, mimeHint);
+    assert.equal(cls.kind, "video", `failed kind for ${name}`);
+    assert.equal(cls.label, "视频", `failed label for ${name}`);
+    assert.equal(cls.icon, "video", `failed icon for ${name}`);
+    assert.equal(cls.mime, expectedMime, `failed mime for ${name}`);
+    assert.equal(cls.shortBadge, expectedBadge, `failed badge for ${name}`);
+    assert.equal(cls.canPreviewInWebModal, true, `failed previewable for ${name}`);
+  }
+  assert.equal(canPreviewInWebModal("video"), true);
+  assert.equal(inferMimeTypeFromName("capture.webm"), "video/webm");
+  assert.equal(inferMimeTypeFromName("voice-1797095600000.webm"), "audio/webm");
+  assert.equal(inferMimeTypeFromName("clip.webm", "audio/webm"), "audio/webm");
+
+  const voiceWebm = classifyFileAttachment("voice-1797095600000.webm");
+  assert.equal(voiceWebm.kind, "audio");
+  assert.equal(voiceWebm.mime, "audio/webm");
+});

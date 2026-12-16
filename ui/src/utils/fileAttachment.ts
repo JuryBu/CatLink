@@ -7,6 +7,7 @@ export type FileAttachmentKind =
   | "excel"
   | "ppt"
   | "audio"
+  | "video"
   | "code"
   | "archive"
   | "model3d"
@@ -20,6 +21,7 @@ export type FileAttachmentIconId =
   | "excel"
   | "ppt"
   | "audio"
+  | "video"
   | "text"
   | "archive"
   | "model3d"
@@ -141,6 +143,14 @@ const KIND_THEMES: Record<FileAttachmentKind, KindThemeSpec> = {
     bg: "rgba(14, 165, 233, 0.16)",
     border: "rgba(14, 165, 233, 0.34)",
   },
+  video: {
+    label: "视频",
+    icon: "video",
+    defaultBadge: "MP4",
+    color: "#6366f1",
+    bg: "rgba(99, 102, 241, 0.16)",
+    border: "rgba(99, 102, 241, 0.35)",
+  },
   code: {
     label: "文本/代码",
     icon: "text",
@@ -258,6 +268,17 @@ const EXTENSION_MAP: Record<string, ExtensionEntry> = {
   flac: { kind: "audio", mime: "audio/flac", badge: "FLAC" },
   amr: { kind: "audio", mime: "audio/amr", badge: "AMR" },
   wma: { kind: "audio", mime: "audio/x-ms-wma", badge: "WMA" },
+
+  // Video (note: .webm is disambiguated dynamically between voice audio and video)
+  mp4: { kind: "video", mime: "video/mp4", badge: "MP4" },
+  mov: { kind: "video", mime: "video/quicktime", badge: "MOV" },
+  m4v: { kind: "video", mime: "video/x-m4v", badge: "M4V" },
+  mkv: { kind: "video", mime: "video/x-matroska", badge: "MKV" },
+  ogv: { kind: "video", mime: "video/ogg", badge: "OGV" },
+  avi: { kind: "video", mime: "video/x-msvideo", badge: "AVI" },
+  "3gp": { kind: "video", mime: "video/3gpp", badge: "3GP" },
+  flv: { kind: "video", mime: "video/x-flv", badge: "FLV" },
+  wmv: { kind: "video", mime: "video/x-ms-wmv", badge: "WMV" },
 };
 
 const VALID_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+_-]*$/i;
@@ -318,6 +339,9 @@ function classifyByMime(cleanMime: string): FileAttachmentKind | null {
   if (cleanMime.startsWith("audio/")) {
     return "audio";
   }
+  if (cleanMime.startsWith("video/")) {
+    return "video";
+  }
   if (cleanMime.startsWith("model/")) {
     return "model3d";
   }
@@ -340,7 +364,8 @@ export function canPreviewInWebModal(kind: FileAttachmentKind): boolean {
     kind === "markdown" ||
     kind === "pdf" ||
     kind === "code" ||
-    kind === "audio"
+    kind === "audio" ||
+    kind === "video"
   );
 }
 
@@ -359,10 +384,16 @@ export function inferMimeTypeFromName(
   fallbackMime?: string | null
 ): string {
   const ext = extractFileExtension(name);
+  const cleanFallback = normalizeMime(fallbackMime);
+  if (ext === "webm") {
+    if (cleanFallback.startsWith("audio/") || isGeneratedVoiceRecordingName(name)) {
+      return cleanFallback || "audio/webm";
+    }
+    return "video/webm";
+  }
   if (ext && EXTENSION_MAP[ext]) {
     return EXTENSION_MAP[ext].mime;
   }
-  const cleanFallback = normalizeMime(fallbackMime);
   if (cleanFallback) {
     return cleanFallback;
   }
@@ -378,32 +409,47 @@ export function classifyFileAttachment(
   const cleanMime = normalizeMime(mime);
 
   let kind: FileAttachmentKind;
-  if (extEntry) {
+  if (ext === "webm") {
+    kind =
+      cleanMime.startsWith("audio/") || isGeneratedVoiceRecordingName(name)
+        ? "audio"
+        : "video";
+  } else if (extEntry) {
     kind = extEntry.kind;
   } else {
     kind = classifyByMime(cleanMime) ?? "other";
   }
 
   const theme = KIND_THEMES[kind];
-  const resolvedMime = extEntry
-    ? extEntry.mime
-    : cleanMime || (kind === "html"
-        ? "text/html"
-        : kind === "svg"
-          ? "image/svg+xml"
-          : kind === "markdown"
-          ? "text/markdown"
-          : kind === "pdf"
-            ? "application/pdf"
-            : kind === "audio"
-              ? "audio/mpeg"
-              : kind === "code"
-                ? "text/plain"
-                : "application/octet-stream");
+  const resolvedMime =
+    ext === "webm"
+      ? kind === "audio"
+        ? cleanMime || "audio/webm"
+        : cleanMime || "video/webm"
+      : extEntry
+        ? extEntry.mime
+        : cleanMime ||
+          (kind === "html"
+            ? "text/html"
+            : kind === "svg"
+              ? "image/svg+xml"
+              : kind === "markdown"
+                ? "text/markdown"
+                : kind === "pdf"
+                  ? "application/pdf"
+                  : kind === "audio"
+                    ? "audio/mpeg"
+                    : kind === "video"
+                      ? "video/mp4"
+                      : kind === "code"
+                        ? "text/plain"
+                        : "application/octet-stream");
 
   const shortBadge =
     extEntry?.badge ||
-    ((kind === "other" || kind === "audio") && ext && /^[a-z0-9]{1,4}$/i.test(ext)
+    ((kind === "other" || kind === "audio" || kind === "video") &&
+    ext &&
+    /^[a-z0-9]{1,4}$/i.test(ext)
       ? ext.toUpperCase()
       : theme.defaultBadge);
 

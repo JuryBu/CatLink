@@ -7,6 +7,10 @@
 
 export type TableAlign = "left" | "center" | "right" | null;
 
+export type LocalFileMediaKind = "image" | "video" | "audio" | "file";
+
+export type LinkMediaKind = "image" | "svg" | "video" | "audio" | "gateway_file" | "web";
+
 export type InlineNode =
   | { type: "text"; text: string }
   | { type: "code"; text: string }
@@ -16,6 +20,14 @@ export type InlineNode =
   | { type: "strike"; children: InlineNode[] }
   | { type: "link"; label: string; href: string }
   | { type: "image"; alt: string; src: string }
+  | {
+      type: "local_file_ref";
+      label: string;
+      decodedPath: string;
+      basename: string;
+      mediaKind: LocalFileMediaKind;
+      rawHref: string;
+    }
   | { type: "br" };
 
 export type MarkdownBlock =
@@ -55,6 +67,48 @@ export function sanitizeSafeHref(rawHref: string): string | null {
   }
 }
 
+function stripOptionalMarkdownTitle(rawTarget: string): string {
+  let trimmed = rawTarget.trim();
+  const titleSplit = /^(\S+)\s+["'][^"']*["']$/.exec(trimmed);
+  if (titleSplit) {
+    trimmed = titleSplit[1];
+  }
+  return trimmed;
+}
+
+/**
+ * Validates same-origin CatLink gateway file/bundle API paths while strictly blocking
+ * traversal (`..`, `%2e%2e`, double-encoded `%252e%252e`), backslashes, and control characters.
+ */
+function sanitizeSafeGatewayPath(trimmed: string): string | null {
+  if (!trimmed || /\s/.test(trimmed) || trimmed.startsWith("//")) return null;
+  if (!/^\/api\/v1\/(?:files|bundles)\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/.test(trimmed)) {
+    return null;
+  }
+  let decoded = trimmed;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    return null;
+  }
+  let decodedTwice = decoded;
+  try {
+    decodedTwice = decodeURIComponent(decoded);
+  } catch {
+    // Keep single-decoded value if second pass isn't valid percent-encoding
+  }
+  if (
+    /[\u0000-\u001f\u007f\\]/.test(decoded) ||
+    /[\u0000-\u001f\u007f\\]/.test(decodedTwice) ||
+    trimmed.includes("..") ||
+    decoded.includes("..") ||
+    decodedTwice.includes("..")
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
 /**
  * Validates Markdown inline image sources: allows strict http(s) URLs or
  * same-origin CatLink gateway file/bundle API paths while blocking javascript:, data:, file:, and traversal.
@@ -62,36 +116,190 @@ export function sanitizeSafeHref(rawHref: string): string | null {
 export function sanitizeSafeImageSrc(rawSrc: string): string | null {
   if (!rawSrc || typeof rawSrc !== "string") return null;
   if (/[\u0000-\u001f\u007f]/.test(rawSrc)) return null;
-  // Strip optional Markdown image title: `url "title"` or `url 'title'`
-  let trimmed = rawSrc.trim();
-  const titleSplit = /^(\S+)\s+["'][^"']*["']$/.exec(trimmed);
-  if (titleSplit) {
-    trimmed = titleSplit[1];
-  }
+  const trimmed = stripOptionalMarkdownTitle(rawSrc);
   if (!trimmed || /\s/.test(trimmed)) return null;
   const httpSafe = sanitizeSafeHref(trimmed);
   if (httpSafe) return httpSafe;
-  if (
-    /^\/api\/v1\/(?:files|bundles)\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/.test(trimmed) &&
-    !trimmed.startsWith("//")
-  ) {
-    // Decode percent-encoding to block traversal attempts such as `/api/v1/files/%2e%2e/secret`
-    let decoded = trimmed;
-    try {
-      decoded = decodeURIComponent(trimmed);
-    } catch {
-      return null;
-    }
-    if (
-      /[\u0000-\u001f\u007f\\]/.test(decoded) ||
-      decoded.includes("..") ||
-      trimmed.includes("..")
-    ) {
-      return null;
-    }
-    return trimmed;
+  return sanitizeSafeGatewayPath(trimmed);
+}
+
+/**
+ * Validates Markdown link targets `[label](href)`: allows strict http(s) URLs or
+ * same-origin CatLink gateway file/bundle paths while strictly blocking javascript:, data:, vbscript:, file:, and traversal.
+ */
+export function sanitizeSafeMarkdownLinkHref(rawHref: string): string | null {
+  if (!rawHref || typeof rawHref !== "string") return null;
+  if (/[\u0000-\u001f\u007f]/.test(rawHref)) return null;
+  const trimmed = stripOptionalMarkdownTitle(rawHref);
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const httpSafe = sanitizeSafeHref(trimmed);
+  if (httpSafe) return httpSafe;
+  return sanitizeSafeGatewayPath(trimmed);
+}
+
+const IMAGE_LINK_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "avif",
+  "ico",
+  "tif",
+  "tiff",
+]);
+const VIDEO_LINK_EXTS = new Set([
+  "mp4",
+  "mov",
+  "m4v",
+  "mkv",
+  "ogv",
+  "avi",
+  "3gp",
+  "flv",
+  "wmv",
+]);
+const AUDIO_LINK_EXTS = new Set([
+  "wav",
+  "mp3",
+  "m4a",
+  "ogg",
+  "opus",
+  "aac",
+  "flac",
+  "amr",
+  "wma",
+]);
+const GENERATED_VOICE_RE = /^(?:voice-\d+|语音消息)(?:\.[a-z0-9]{1,6})?$/i;
+
+function extractExtLoose(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== "string") return "";
+  const cleaned = raw.trim().split(/[?#]/)[0] ?? "";
+  const lastSeg = cleaned.split(/[/\\]/).pop() ?? "";
+  const dot = lastSeg.lastIndexOf(".");
+  if (dot <= 0 || dot >= lastSeg.length - 1) return "";
+  const ext = lastSeg.slice(dot + 1).trim().toLowerCase();
+  return /^[a-z0-9]{1,8}$/.test(ext) ? ext : "";
+}
+
+/**
+ * Decodes valid UTF-8 percent-encoded sequences while leaving malformed/truncated `%` tokens untouched.
+ */
+export function safeDecodeUriLoose(input: string): string {
+  if (!input || !input.includes("%")) return input;
+  try {
+    return decodeURIComponent(input);
+  } catch {
+    return input.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
   }
-  return null;
+}
+
+export interface ParsedLocalFileRef {
+  label: string;
+  decodedPath: string;
+  basename: string;
+  mediaKind: LocalFileMediaKind;
+  rawHref: string;
+}
+
+/**
+ * Parses a desktop `file://` URL into a safe, read-only display chip metadata object.
+ * Never produces an executable `file:` href.
+ */
+export function parseLocalFileRef(
+  rawHref: string,
+  rawLabel?: string
+): ParsedLocalFileRef | null {
+  if (!rawHref || typeof rawHref !== "string") return null;
+  if (/[\u0000-\u001f\u007f]/.test(rawHref)) return null;
+  const trimmed = stripOptionalMarkdownTitle(rawHref);
+  if (!/^file:\/\//i.test(trimmed)) return null;
+
+  let rest = trimmed.slice(7);
+  if (/^localhost\//i.test(rest)) {
+    rest = rest.slice(9);
+  }
+  if (!rest || rest === "/") return null;
+
+  const decodedRaw = safeDecodeUriLoose(rest);
+  // Normalize Windows drive paths: `/D:/foo/bar.png` -> `D:/foo/bar.png`
+  const normalizedPath = /^\/[A-Za-z]:[\\/]/.test(decodedRaw)
+    ? decodedRaw.slice(1)
+    : decodedRaw;
+  const decodedPath = normalizedPath.trim();
+  if (!decodedPath || decodedPath === "/") return null;
+
+  const withoutAnchor = decodedPath.split(/[?#]/)[0] ?? decodedPath;
+  const cleanTrimmed = withoutAnchor.replace(/[/\\]+$/, "");
+  const basename = (cleanTrimmed.split(/[/\\]/).pop() || decodedPath).trim();
+  if (!basename) return null;
+
+  const cleanedLabelInput = typeof rawLabel === "string" ? rawLabel.trim() : "";
+  const decodedLabel =
+    cleanedLabelInput && !/^file:\/\//i.test(cleanedLabelInput)
+      ? safeDecodeUriLoose(cleanedLabelInput)
+      : "";
+  const ext = extractExtLoose(basename) || extractExtLoose(decodedLabel);
+
+  let mediaKind: LocalFileMediaKind = "file";
+  if (ext === "svg" || IMAGE_LINK_EXTS.has(ext)) {
+    mediaKind = "image";
+  } else if (VIDEO_LINK_EXTS.has(ext)) {
+    mediaKind = "video";
+  } else if (ext === "webm") {
+    mediaKind = GENERATED_VOICE_RE.test(basename) ? "audio" : "video";
+  } else if (AUDIO_LINK_EXTS.has(ext)) {
+    mediaKind = "audio";
+  }
+
+  return {
+    label: decodedLabel || basename,
+    decodedPath,
+    basename,
+    mediaKind,
+    rawHref: trimmed,
+  };
+}
+
+/**
+ * Classifies a safe Markdown link target (either http(s) URL or `/api/v1/(files|bundles)/...`)
+ * by checking URL pathname extension first, then falling back to the visible link label extension.
+ */
+export function classifyLinkMediaKind(href: string, label?: string): LinkMediaKind {
+  const trimmedHref = (href || "").trim();
+  const isGateway = /^\/api\/v1\/(?:files|bundles)\//i.test(trimmedHref);
+  let hrefPath = trimmedHref;
+  if (/^https?:\/\//i.test(trimmedHref)) {
+    try {
+      hrefPath = new URL(trimmedHref).pathname;
+    } catch {
+      hrefPath = trimmedHref;
+    }
+  }
+  const hrefDecodedPath = safeDecodeUriLoose(hrefPath);
+  const hrefExt = extractExtLoose(hrefDecodedPath);
+  const labelClean = (label || "").trim();
+  const labelIsUrl = /^https?:\/\//i.test(labelClean) || /^\/api\/v1\//i.test(labelClean);
+  const labelExt = labelIsUrl ? "" : extractExtLoose(labelClean);
+  const ext = hrefExt || labelExt;
+  const nameHint = (hrefExt ? hrefDecodedPath.split(/[/\\]/).pop() : labelClean) || "";
+
+  if (ext === "svg") return "svg";
+  if (IMAGE_LINK_EXTS.has(ext)) return "image";
+  if (VIDEO_LINK_EXTS.has(ext)) return "video";
+  if (ext === "webm") {
+    return GENERATED_VOICE_RE.test(nameHint) ? "audio" : "video";
+  }
+  if (AUDIO_LINK_EXTS.has(ext)) return "audio";
+  if (isGateway) return "gateway_file";
+  return "web";
 }
 
 const LATEX_TEXT_CMD_RE = /\\(?:text|mathrm|mbox|operatorname)\b/;
@@ -334,6 +542,40 @@ function isUrlBoundaryStopChar(ch: string): boolean {
   return false;
 }
 
+const LOCAL_FILE_CJK_PUNCT_STOP = new Set([
+  "，",
+  "。",
+  "；",
+  "：",
+  "！",
+  "？",
+  "、",
+  "《",
+  "》",
+  "【",
+  "】",
+  "「",
+  "」",
+  "『",
+  "』",
+  "’",
+  "”",
+  "‘",
+  "“",
+  "（",
+  "）",
+]);
+
+function isLocalFileUrlStopChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code <= 0x20 || code === 0x7f) return true;
+  if (ch === "<" || ch === ">" || ch === '"' || ch === "'" || ch === "`" || ch === "|") {
+    return true;
+  }
+  if (LOCAL_FILE_CJK_PUNCT_STOP.has(ch)) return true;
+  return false;
+}
+
 export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
   const nodes: InlineNode[] = [];
   const len = input.length;
@@ -540,7 +782,16 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
           if (safeSrc) {
             nodes.push({ type: "image", alt, src: safeSrc });
           } else {
-            pushText(nodes, alt || "[图片]");
+            const localRef = parseLocalFileRef(rawSrc, alt);
+            if (localRef) {
+              nodes.push({
+                type: "local_file_ref",
+                ...localRef,
+                mediaKind: localRef.mediaKind === "file" ? "image" : localRef.mediaKind,
+              });
+            } else {
+              pushText(nodes, alt || "[图片]");
+            }
           }
           i = closeParen + 1;
           continue;
@@ -559,12 +810,17 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
         if (closeParen > closeBracket + 2) {
           const label = input.slice(i + 1, closeBracket);
           const rawHref = input.slice(closeBracket + 2, closeParen).trim();
-          const safeHref = sanitizeSafeHref(rawHref);
+          const safeHref = sanitizeSafeMarkdownLinkHref(rawHref);
           if (safeHref) {
             nodes.push({ type: "link", label, href: safeHref });
           } else {
-            // Unsafe protocol (javascript:, data:, vbscript:, etc.) downgraded to inert text
-            pushText(nodes, label);
+            const localRef = parseLocalFileRef(rawHref, label);
+            if (localRef) {
+              nodes.push({ type: "local_file_ref", ...localRef });
+            } else {
+              // Unsafe protocol (javascript:, data:, vbscript:, etc.) downgraded to inert text
+              pushText(nodes, label);
+            }
           }
           i = closeParen + 1;
           continue;
@@ -590,6 +846,26 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
       const safeHref = sanitizeSafeHref(trimmedCandidate);
       if (safeHref) {
         nodes.push({ type: "link", label: safeHref, href: safeHref });
+        i += trimmedCandidate.length;
+        continue;
+      }
+    }
+
+    // 7.5 Bare desktop file:// URL -> safe read-only decoded local path chip (never executable href)
+    if (
+      (ch === "f" || ch === "F") &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(input[i - 1])) &&
+      input.slice(i, i + 7).toLowerCase() === "file://"
+    ) {
+      let end = i;
+      while (end < len && !isLocalFileUrlStopChar(input[end])) {
+        end += 1;
+      }
+      const rawCandidate = input.slice(i, end);
+      const trimmedCandidate = trimBareUrlCandidate(rawCandidate);
+      const localRef = parseLocalFileRef(trimmedCandidate);
+      if (localRef) {
+        nodes.push({ type: "local_file_ref", ...localRef });
         i += trimmedCandidate.length;
         continue;
       }
