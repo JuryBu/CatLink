@@ -756,6 +756,7 @@ class RemoteSessionActivity : ComponentActivity() {
             visibility = if (spec.virtualMouseEnabled && !spec.viewOnly) View.VISIBLE else View.GONE
             x = dp(90f)
             y = dp(120f)
+            applySizeScale(spec.virtualMouseSize)
         }
         rootLayout.addView(
             virtualMouseView,
@@ -2117,6 +2118,13 @@ class RemoteSessionActivity : ComponentActivity() {
                     }
                     spec = spec.copy(virtualMouseEnabled = enabled)
                     virtualMouseView.visibility = if (enabled && !spec.viewOnly) View.VISIBLE else View.GONE
+                }
+
+                override fun onVirtualMouseSizeChanged(size: RemoteSessionConfig.VirtualMouseSize) {
+                    markUserActivity()
+                    spec = spec.copy(virtualMouseSize = size)
+                    virtualMouseView.applySizeScale(size)
+                    gesturePrefs.saveFromSpec(spec)
                 }
 
                 override fun onAudioToggled(enabled: Boolean) {

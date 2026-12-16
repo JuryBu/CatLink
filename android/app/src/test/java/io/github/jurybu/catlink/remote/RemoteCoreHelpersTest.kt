@@ -402,6 +402,36 @@ class RemoteCoreHelpersTest {
         assertEquals(RemoteCoordinateMapper.PointerCorner.TOP_LEFT, backInterior.corner)
         assertEquals(1400f, backInterior.widgetLeftPx + backInterior.tipOffsetXPx, 0.05f)
         assertEquals(400f, backInterior.widgetTopPx + backInterior.tipOffsetYPx, 0.05f)
+
+        // 5. VirtualMouseSize presets parse/round-trip cleanly and stay 0-dead-zone even at XLARGE (1.5x)
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.STANDARD, RemoteSessionConfig.VirtualMouseSize.fromWire(null))
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.LARGE, RemoteSessionConfig.VirtualMouseSize.fromWire("large"))
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.XLARGE, RemoteSessionConfig.VirtualMouseSize.fromWire("XLARGE"))
+        val xlScale = RemoteSessionConfig.VirtualMouseSize.XLARGE.scale
+        val xlW = widgetW * xlScale
+        val xlH = widgetH * xlScale
+        val xlSafe = RemoteAntiMisclickLayout.computeSafeFloatingBounds(
+            viewWidthPx = viewW,
+            viewHeightPx = viewH,
+            widgetWidthPx = xlW,
+            widgetHeightPx = xlH,
+            navSide = RemoteAntiMisclickLayout.SystemNavSide.RIGHT,
+            deadZonePx = 144f,
+            edgeMarginPx = 24f,
+        )
+        val xlBottomRight = RemoteCoordinateMapper.computeAdaptiveVirtualMousePlacement(
+            desiredTipX = viewW,
+            desiredTipY = viewH,
+            viewWidth = viewW,
+            viewHeight = viewH,
+            widgetWidth = xlW,
+            widgetHeight = xlH,
+            tipInsetPx = tipInset,
+            safeBounds = xlSafe,
+        )
+        assertEquals(RemoteCoordinateMapper.PointerCorner.BOTTOM_RIGHT, xlBottomRight.corner)
+        assertEquals(viewW, xlBottomRight.widgetLeftPx + xlBottomRight.tipOffsetXPx, 0.05f)
+        assertEquals(viewH, xlBottomRight.widgetTopPx + xlBottomRight.tipOffsetYPx, 0.05f)
     }
 
     @Test

@@ -111,4 +111,37 @@ class RemoteSessionConfigTest {
         val applied = RemoteGesturePrefs.applyToSpec(rawSpec, updated)
         assertEquals(10, applied.idleAutoDisconnectMin)
     }
+
+    @Test
+    fun gesturePrefsPersistVirtualMouseSizeAndProtectFromStaleSpec() {
+        val base = RemoteGesturePrefs.GestureSettings(updatedAtMs = 1_000L)
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.STANDARD, base.virtualMouseSize)
+
+        val largePatch = RemoteGesturePrefs.parseGesturePrefsPatch(
+            rawJson = """{"virtual_mouse_size":"large"}""",
+            base = base,
+            nowMs = 2_000L,
+        )
+        assertNotNull(largePatch)
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.LARGE, largePatch!!.virtualMouseSize)
+        assertEquals("large", largePatch.toJson().getString("virtual_mouse_size"))
+
+        val staleSpec = """{"host_address":"198.51.100.10","virtual_mouse_size":"standard"}"""
+        val kept = RemoteGesturePrefs.resolveLaunchGestureSettings(staleSpec, largePatch)
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.LARGE, kept.virtualMouseSize)
+
+        val newerSpec = """{"host_address":"198.51.100.10","virtual_mouse_size":"xlarge","updated_at_ms":5000}"""
+        val updated = RemoteGesturePrefs.resolveLaunchGestureSettings(newerSpec, largePatch)
+        assertEquals(RemoteSessionConfig.VirtualMouseSize.XLARGE, updated.virtualMouseSize)
+
+        val spec = RemoteSessionConfig.SessionLaunchSpec(
+            deviceId = "dev_main",
+            deviceName = "开发主机",
+            hostAddress = "198.51.100.10",
+        )
+        assertEquals(
+            RemoteSessionConfig.VirtualMouseSize.XLARGE,
+            RemoteGesturePrefs.applyToSpec(spec, updated).virtualMouseSize,
+        )
+    }
 }

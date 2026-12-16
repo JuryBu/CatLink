@@ -34,6 +34,7 @@ class RemoteQualityDrawer(
         fun onAutoKeyboardOnInputToggled(enabled: Boolean)
         fun onLongPressDragToggled(enabled: Boolean)
         fun onVirtualMouseToggled(enabled: Boolean)
+        fun onVirtualMouseSizeChanged(size: RemoteSessionConfig.VirtualMouseSize)
         fun onAudioToggled(enabled: Boolean)
         fun onViewOnlyToggled(viewOnly: Boolean)
         fun onClipboardSyncToggled(enabled: Boolean)
@@ -68,6 +69,7 @@ class RemoteQualityDrawer(
     private val fpsButtons = mutableMapOf<Int, TextView>()
     private val displayButtons = mutableMapOf<RemoteSessionConfig.DisplayMode, TextView>()
     private val singleDragButtons = mutableMapOf<RemoteSessionConfig.SingleFingerDragMode, TextView>()
+    private val virtualMouseSizeButtons = mutableMapOf<RemoteSessionConfig.VirtualMouseSize, TextView>()
     private val zoomPresetButtons = mutableMapOf<Float, TextView>()
     private val dockButtons = mutableMapOf<RemoteAntiMisclickLayout.RailDockPreference, TextView>()
     private val idleTimeoutButtons = mutableMapOf<Int, TextView>()
@@ -367,7 +369,36 @@ class RemoteQualityDrawer(
                 }
             )
         }
-        contentRoot.addView(toggleRow, lpBottom(10f))
+        contentRoot.addView(toggleRow, lpBottom(6f))
+
+        // Virtual mouse size selector (3 compact presets, applied live & persisted)
+        contentRoot.addView(sectionLabel("悬浮鼠标尺寸"))
+        val vMouseSizeRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            RemoteSessionConfig.VirtualMouseSize.STANDARD to "标准",
+            RemoteSessionConfig.VirtualMouseSize.LARGE to "偏大",
+            RemoteSessionConfig.VirtualMouseSize.XLARGE to "超大",
+        ).forEachIndexed { idx, (sizeOption, label) ->
+            val btn = TextView(context).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dpInt(6f), dpInt(7f), dpInt(6f), dpInt(7f))
+                setOnClickListener {
+                    workingSpec = workingSpec.copy(virtualMouseSize = sizeOption)
+                    refreshUi()
+                    listener.onVirtualMouseSizeChanged(sizeOption)
+                }
+            }
+            virtualMouseSizeButtons[sizeOption] = btn
+            vMouseSizeRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 2) marginEnd = dpInt(5f)
+                }
+            )
+        }
+        contentRoot.addView(vMouseSizeRow, lpBottom(10f))
 
         // Quick zoom presets (1.0x / 1.5x / 2.0x) for effortless single-finger panning on small screens
         contentRoot.addView(sectionLabel("画面快捷缩放（放大后单指随时自由平移看细节）"))
@@ -543,6 +574,9 @@ class RemoteQualityDrawer(
 
         vMouseToggleBtn.text = if (workingSpec.virtualMouseEnabled) "虚拟鼠 开" else "虚拟鼠 关"
         styleSelectable(vMouseToggleBtn, workingSpec.virtualMouseEnabled)
+        for ((sizeOption, btn) in virtualMouseSizeButtons) {
+            styleSelectable(btn, workingSpec.virtualMouseSize == sizeOption)
+        }
         audioToggleBtn.text = if (workingSpec.audioEnabled) "声音 开" else "声音 关"
         styleSelectable(audioToggleBtn, workingSpec.audioEnabled)
         viewOnlyToggleBtn.text = if (workingSpec.viewOnly) "仅观看 开" else "仅观看 关"

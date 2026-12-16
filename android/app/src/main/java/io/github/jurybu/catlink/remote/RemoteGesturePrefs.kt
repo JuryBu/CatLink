@@ -20,6 +20,8 @@ class RemoteGesturePrefs(context: Context) {
             RemoteSessionConfig.DoubleTapDragMode.LEFT_HOLD_DRAG,
         val autoKeyboardOnInput: Boolean = true,
         val longPressDragEnabled: Boolean = true,
+        val virtualMouseSize: RemoteSessionConfig.VirtualMouseSize =
+            RemoteSessionConfig.VirtualMouseSize.STANDARD,
         val idleAutoDisconnectMin: Int = RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN,
         val updatedAtMs: Long = 0L,
     ) {
@@ -29,6 +31,7 @@ class RemoteGesturePrefs(context: Context) {
             .put(KEY_DOUBLE_TAP_DRAG_MODE, doubleTapDragMode.wireValue)
             .put(KEY_AUTO_KEYBOARD_ON_INPUT, autoKeyboardOnInput)
             .put(KEY_LONG_PRESS_DRAG_ENABLED, longPressDragEnabled)
+            .put(KEY_VIRTUAL_MOUSE_SIZE, virtualMouseSize.wireValue)
             .put(KEY_IDLE_AUTO_DISCONNECT_MIN, RemoteIdleGuard.normalizeIdleTimeoutMin(idleAutoDisconnectMin))
             .put(KEY_UPDATED_AT_MS, updatedAtMs)
     }
@@ -54,6 +57,12 @@ class RemoteGesturePrefs(context: Context) {
             ),
             autoKeyboardOnInput = prefs.getBoolean(KEY_AUTO_KEYBOARD_ON_INPUT, true),
             longPressDragEnabled = prefs.getBoolean(KEY_LONG_PRESS_DRAG_ENABLED, true),
+            virtualMouseSize = RemoteSessionConfig.VirtualMouseSize.fromWire(
+                prefs.getString(
+                    KEY_VIRTUAL_MOUSE_SIZE,
+                    RemoteSessionConfig.VirtualMouseSize.STANDARD.wireValue,
+                )
+            ),
             idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(
                 prefs.getInt(KEY_IDLE_AUTO_DISCONNECT_MIN, RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN)
             ),
@@ -73,6 +82,7 @@ class RemoteGesturePrefs(context: Context) {
             .putString(KEY_DOUBLE_TAP_DRAG_MODE, settings.doubleTapDragMode.wireValue)
             .putBoolean(KEY_AUTO_KEYBOARD_ON_INPUT, settings.autoKeyboardOnInput)
             .putBoolean(KEY_LONG_PRESS_DRAG_ENABLED, settings.longPressDragEnabled)
+            .putString(KEY_VIRTUAL_MOUSE_SIZE, settings.virtualMouseSize.wireValue)
             .putInt(KEY_IDLE_AUTO_DISCONNECT_MIN, normalizedIdleMin)
             .putLong(KEY_UPDATED_AT_MS, effectiveTs)
             .apply()
@@ -93,6 +103,7 @@ class RemoteGesturePrefs(context: Context) {
                 doubleTapDragMode = spec.doubleTapDragMode,
                 autoKeyboardOnInput = spec.autoKeyboardOnInput,
                 longPressDragEnabled = spec.longPressDragEnabled,
+                virtualMouseSize = spec.virtualMouseSize,
                 idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(spec.idleAutoDisconnectMin),
                 updatedAtMs = updatedAtMs,
             ),
@@ -129,6 +140,7 @@ class RemoteGesturePrefs(context: Context) {
         private const val KEY_DOUBLE_TAP_DRAG_MODE = "double_tap_drag_mode"
         private const val KEY_AUTO_KEYBOARD_ON_INPUT = "auto_keyboard_on_input"
         private const val KEY_LONG_PRESS_DRAG_ENABLED = "long_press_drag_enabled"
+        private const val KEY_VIRTUAL_MOUSE_SIZE = "virtual_mouse_size"
         private const val KEY_IDLE_AUTO_DISCONNECT_MIN = "idle_auto_disconnect_min"
         private const val KEY_UPDATED_AT_MS = "updated_at_ms"
         private const val KEY_SPEC_GESTURE_UPDATED_AT_MS = "gesture_prefs_updated_at_ms"
@@ -210,6 +222,19 @@ class RemoteGesturePrefs(context: Context) {
                     base.longPressDragEnabled
                 }
 
+            val virtualMouseSize =
+                if (obj.has(KEY_VIRTUAL_MOUSE_SIZE) && !obj.isNull(KEY_VIRTUAL_MOUSE_SIZE)) {
+                    val raw = obj.optString(KEY_VIRTUAL_MOUSE_SIZE, "").trim()
+                    if (raw.isNotEmpty()) {
+                        hasAnyField = true
+                        RemoteSessionConfig.VirtualMouseSize.fromWire(raw)
+                    } else {
+                        base.virtualMouseSize
+                    }
+                } else {
+                    base.virtualMouseSize
+                }
+
             val parsedIdleMin = extractOptionalInt(obj, KEY_IDLE_AUTO_DISCONNECT_MIN)
             val idleAutoDisconnectMin = if (parsedIdleMin != null) {
                 hasAnyField = true
@@ -229,6 +254,7 @@ class RemoteGesturePrefs(context: Context) {
                 doubleTapDragMode = doubleTapDragMode,
                 autoKeyboardOnInput = autoKeyboardOnInput,
                 longPressDragEnabled = longPressDragEnabled,
+                virtualMouseSize = virtualMouseSize,
                 idleAutoDisconnectMin = idleAutoDisconnectMin,
                 updatedAtMs = effectiveTs,
             )
@@ -303,6 +329,18 @@ class RemoteGesturePrefs(context: Context) {
                     stored.longPressDragEnabled
                 }
 
+            val virtualMouseSize =
+                if (obj.has(KEY_VIRTUAL_MOUSE_SIZE) && !obj.isNull(KEY_VIRTUAL_MOUSE_SIZE)) {
+                    val raw = obj.optString(KEY_VIRTUAL_MOUSE_SIZE, "").trim()
+                    if (raw.isNotEmpty()) {
+                        RemoteSessionConfig.VirtualMouseSize.fromWire(raw)
+                    } else {
+                        stored.virtualMouseSize
+                    }
+                } else {
+                    stored.virtualMouseSize
+                }
+
             val parsedIdleMin = extractOptionalInt(obj, KEY_IDLE_AUTO_DISCONNECT_MIN)
             val idleAutoDisconnectMin = if (parsedIdleMin != null) {
                 RemoteIdleGuard.normalizeIdleTimeoutMin(parsedIdleMin)
@@ -316,6 +354,7 @@ class RemoteGesturePrefs(context: Context) {
                 doubleTapDragMode = doubleTapDragMode,
                 autoKeyboardOnInput = autoKeyboardOnInput,
                 longPressDragEnabled = longPressDragEnabled,
+                virtualMouseSize = virtualMouseSize,
                 idleAutoDisconnectMin = idleAutoDisconnectMin,
                 updatedAtMs = if (incomingTs > 0L) incomingTs else stored.updatedAtMs,
             )
@@ -354,6 +393,7 @@ class RemoteGesturePrefs(context: Context) {
             doubleTapDragMode = settings.doubleTapDragMode,
             autoKeyboardOnInput = settings.autoKeyboardOnInput,
             longPressDragEnabled = settings.longPressDragEnabled,
+            virtualMouseSize = settings.virtualMouseSize,
             idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(settings.idleAutoDisconnectMin),
         )
     }

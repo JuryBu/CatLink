@@ -79,6 +79,18 @@ object RemoteSessionConfig {
         }
     }
 
+    enum class VirtualMouseSize(val wireValue: String, val label: String, val scale: Float) {
+        STANDARD("standard", "标准", 1.0f),
+        LARGE("large", "偏大", 1.25f),
+        XLARGE("xlarge", "超大", 1.5f);
+
+        companion object {
+            fun fromWire(raw: String?): VirtualMouseSize =
+                values().firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) }
+                    ?: STANDARD
+        }
+    }
+
     enum class QualityPreset(val wireValue: String, val label: String, val defaultKbps: Int) {
         AUTO("auto", "自动", 14_000),
         HD_8M("hd_8m", "高清 8M", 8_000),
@@ -132,6 +144,7 @@ object RemoteSessionConfig {
         val autoKeyboardOnInput: Boolean = true,
         val longPressDragEnabled: Boolean = true,
         val virtualMouseEnabled: Boolean = true,
+        val virtualMouseSize: VirtualMouseSize = VirtualMouseSize.STANDARD,
         val clipboardAutoSync: Boolean = true,
         val idleAutoDisconnectMin: Int = RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN,
         val bgAutoDisconnectSec: Int = RemoteIdleGuard.DEFAULT_BG_GRACE_SEC,
@@ -174,6 +187,7 @@ object RemoteSessionConfig {
             .put("auto_keyboard_on_input", autoKeyboardOnInput)
             .put("long_press_drag_enabled", longPressDragEnabled)
             .put("virtual_mouse_enabled", virtualMouseEnabled)
+            .put("virtual_mouse_size", virtualMouseSize.wireValue)
             .put("clipboard_auto_sync", clipboardAutoSync)
             .put("idle_auto_disconnect_min", RemoteIdleGuard.normalizeIdleTimeoutMin(idleAutoDisconnectMin))
             .put("bg_auto_disconnect_sec", RemoteIdleGuard.normalizeBgGraceSec(bgAutoDisconnectSec))
@@ -249,6 +263,7 @@ object RemoteSessionConfig {
                 autoKeyboardOnInput = obj.optBoolean("auto_keyboard_on_input", true),
                 longPressDragEnabled = obj.optBoolean("long_press_drag_enabled", true),
                 virtualMouseEnabled = obj.optBoolean("virtual_mouse_enabled", true),
+                virtualMouseSize = VirtualMouseSize.fromWire(obj.optString("virtual_mouse_size", "standard")),
                 clipboardAutoSync = obj.optBoolean("clipboard_auto_sync", true),
                 idleAutoDisconnectMin = RemoteIdleGuard.normalizeIdleTimeoutMin(
                     obj.optInt("idle_auto_disconnect_min", RemoteIdleGuard.DEFAULT_IDLE_TIMEOUT_MIN)

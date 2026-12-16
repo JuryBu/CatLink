@@ -49,8 +49,13 @@ class RemoteVirtualMouseView(
     private fun dp(v: Float): Float = v * density
     private fun dpInt(v: Float): Int = (v * density).roundToInt()
 
-    private val expandedWInt = dpInt(156f)
-    private val expandedHInt = dpInt(116f)
+    private var sizeScale: Float = RemoteSessionConfig.VirtualMouseSize.STANDARD.scale
+    private fun sdp(v: Float): Float = dp(v * sizeScale)
+    private fun sdpInt(v: Float): Int = dpInt(v * sizeScale)
+
+    private var beanSizePx: Int = dpInt(46f)
+    private var expandedWInt: Int = dpInt(156f)
+    private var expandedHInt: Int = dpInt(116f)
     private val pointerMarginInt = dpInt(2f)
     private val tipInsetPx: Float = pointerMarginInt.toFloat() + 2f * density
     private val cornerHysteresisPx: Float = dp(28f)
@@ -71,8 +76,14 @@ class RemoteVirtualMouseView(
     private val expandedContainer: FrameLayout
     private val pointerView: CursorTipView
     private val mouseBody: LinearLayout
+    private val topRow: LinearLayout
+    private val bottomRow: LinearLayout
     private val dragLockBtn: TextView
     private val leftBtn: TextView
+    private val wheelStrip: TextView
+    private val rightBtn: TextView
+    private val palmGrip: TextView
+    private val closeBtn: TextView
 
     private var moveDownRawX = 0f
     private var moveDownRawY = 0f
@@ -121,7 +132,7 @@ class RemoteVirtualMouseView(
             setPadding(dpInt(6f), dpInt(6f), dpInt(6f), dpInt(6f))
         }
 
-        val topRow = LinearLayout(context).apply {
+        topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
@@ -135,7 +146,7 @@ class RemoteVirtualMouseView(
             setOnTouchListener(createLeftButtonTouchListener())
         }
 
-        val wheelStrip = TextView(context).apply {
+        wheelStrip = TextView(context).apply {
             text = "▲\n▼"
             textSize = 9.5f
             gravity = Gravity.CENTER
@@ -144,7 +155,7 @@ class RemoteVirtualMouseView(
             setOnTouchListener(createWheelTouchListener())
         }
 
-        val rightBtn = TextView(context).apply {
+        rightBtn = TextView(context).apply {
             text = "右"
             textSize = 11.5f
             gravity = Gravity.CENTER
@@ -162,7 +173,7 @@ class RemoteVirtualMouseView(
         topRow.addView(rightBtn, LinearLayout.LayoutParams(0, dpInt(46f), 1f))
         mouseBody.addView(topRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        val bottomRow = LinearLayout(context).apply {
+        bottomRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dpInt(5f), 0, 0)
@@ -177,7 +188,7 @@ class RemoteVirtualMouseView(
             setOnClickListener { toggleDragLock() }
         }
 
-        val palmGrip = TextView(context).apply {
+        palmGrip = TextView(context).apply {
             text = "拖动瞄准"
             textSize = 10.5f
             gravity = Gravity.CENTER
@@ -186,7 +197,7 @@ class RemoteVirtualMouseView(
             setOnTouchListener(createBodyDragTouchListener())
         }
 
-        val closeBtn = TextView(context).apply {
+        closeBtn = TextView(context).apply {
             text = "✕"
             textSize = 11.5f
             gravity = Gravity.CENTER
@@ -210,6 +221,79 @@ class RemoteVirtualMouseView(
 
     fun isExpanded(): Boolean = expanded
 
+    /**
+     * Dynamically scales the floating virtual mouse pad and collapsed bean (1.0x / 1.25x / 1.5x)
+     * while keeping the active arrow tip anchored at its current screen pixel.
+     */
+    fun applySizeScale(size: RemoteSessionConfig.VirtualMouseSize) {
+        val nextScale = size.scale.coerceIn(0.85f, 1.6f)
+        if (abs(nextScale - sizeScale) < 0.005f) return
+        sizeScale = nextScale
+        finishBodyFlipAnimationImmediately()
+
+        beanSizePx = dpInt(46f + (sizeScale - 1f) * 20f)
+        expandedWInt = sdpInt(156f)
+        expandedHInt = sdpInt(116f)
+
+        val bodyW = sdpInt(136f)
+        val bodyH = sdpInt(96f)
+        val bodyPad = sdpInt(6f)
+        val topBtnH = sdpInt(46f)
+        val wheelW = sdpInt(26f)
+        val gap = sdpInt(4f)
+        val botBtnH = sdpInt(32f)
+        val dragLockW = sdpInt(36f)
+        val closeW = sdpInt(28f)
+        val fontScale = 1f + (sizeScale - 1f) * 0.55f
+
+        collapsedBean.textSize = 18f * fontScale
+        collapsedBean.layoutParams = LayoutParams(beanSizePx, beanSizePx)
+        expandedContainer.layoutParams = LayoutParams(expandedWInt, expandedHInt)
+
+        mouseBody.setPadding(bodyPad, bodyPad, bodyPad, bodyPad)
+        mouseBody.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = sdp(24f)
+            setColor(Color.parseColor("#CC1E293B"))
+            setStroke(dpInt(1.5f), Color.parseColor("#99CBD5E1"))
+        }
+        mouseBody.layoutParams = (mouseBody.layoutParams as LayoutParams).apply {
+            width = bodyW
+            height = bodyH
+        }
+
+        leftBtn.textSize = 11f * fontScale
+        leftBtn.layoutParams = LinearLayout.LayoutParams(0, topBtnH, 1f).apply { marginEnd = gap }
+        wheelStrip.textSize = 9.5f * fontScale
+        wheelStrip.layoutParams = LinearLayout.LayoutParams(wheelW, topBtnH).apply { marginEnd = gap }
+        rightBtn.textSize = 11.5f * fontScale
+        rightBtn.layoutParams = LinearLayout.LayoutParams(0, topBtnH, 1f)
+
+        bottomRow.setPadding(0, sdpInt(5f), 0, 0)
+        dragLockBtn.textSize = 10.5f * fontScale
+        dragLockBtn.layoutParams = LinearLayout.LayoutParams(dragLockW, botBtnH).apply { marginEnd = gap }
+        palmGrip.textSize = 10.5f * fontScale
+        palmGrip.layoutParams = LinearLayout.LayoutParams(0, botBtnH, 1f).apply { marginEnd = gap }
+        closeBtn.textSize = 11.5f * fontScale
+        closeBtn.layoutParams = LinearLayout.LayoutParams(closeW, botBtnH)
+
+        applyCornerLayout(activeCorner)
+        post {
+            if (expanded) {
+                moveExpandedTipTo(
+                    desiredTipX = currentTipX,
+                    desiredTipY = currentTipY,
+                    notifyMove = false,
+                    lockCorner = false,
+                    preserveCornerWithHysteresis = true,
+                    animateCornerFlip = false,
+                )
+            } else {
+                clampCollapsedBean()
+            }
+        }
+    }
+
     fun setExpanded(open: Boolean) {
         if (expanded == open) return
         if (!open) {
@@ -221,9 +305,10 @@ class RemoteVirtualMouseView(
         post {
             if (open) {
                 finishBodyFlipAnimationImmediately()
+                val halfBean = beanSizePx * 0.5f
                 moveExpandedTipTo(
-                    desiredTipX = x + dp(23f),
-                    desiredTipY = y + dp(23f),
+                    desiredTipX = x + halfBean,
+                    desiredTipY = y + halfBean,
                     notifyMove = true,
                     lockCorner = false,
                     preserveCornerWithHysteresis = false,
@@ -262,7 +347,8 @@ class RemoteVirtualMouseView(
                 tipOffsetYPx = currentTipOffY,
             )
         } else {
-            RemoteCoordinateMapper.ViewPoint(x + dp(23f), y + dp(23f))
+            val halfBean = beanSizePx * 0.5f
+            RemoteCoordinateMapper.ViewPoint(x + halfBean, y + halfBean)
         }
     }
 
@@ -289,8 +375,8 @@ class RemoteVirtualMouseView(
     }
 
     private fun bodyMarginsForCorner(corner: RemoteCoordinateMapper.PointerCorner): Pair<Int, Int> {
-        val bodyShift = dpInt(16f)
-        val edgePad = dpInt(4f)
+        val bodyShift = sdpInt(16f)
+        val edgePad = sdpInt(4f)
         return when (corner) {
             RemoteCoordinateMapper.PointerCorner.TOP_LEFT -> bodyShift to bodyShift
             RemoteCoordinateMapper.PointerCorner.TOP_RIGHT -> edgePad to bodyShift
@@ -312,7 +398,8 @@ class RemoteVirtualMouseView(
     }
 
     private fun clampCollapsedBean() {
-        val b = listener.onRequestSafeBounds(dp(46f), dp(46f))
+        val sz = beanSizePx.toFloat()
+        val b = listener.onRequestSafeBounds(sz, sz)
         x = x.coerceIn(b.minX, b.maxX)
         y = y.coerceIn(b.minY, b.maxY)
     }
