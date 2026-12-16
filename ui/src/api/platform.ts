@@ -272,6 +272,12 @@ function hydratePersonalization(raw: Partial<UiPersonalization> | null | undefin
               .map(([k, v]) => [k, (v as string).trim().slice(0, 80)])
           )
         : {},
+    archived_entities: Array.isArray(raw.archived_entities)
+      ? raw.archived_entities.filter((v): v is string => typeof v === "string")
+      : [],
+    unarchived_entities: Array.isArray(raw.unarchived_entities)
+      ? raw.unarchived_entities.filter((v): v is string => typeof v === "string")
+      : [],
     custom_slash_commands: Array.isArray(raw.custom_slash_commands)
       ? raw.custom_slash_commands.filter(
           (item): item is { command: string; description: string } =>

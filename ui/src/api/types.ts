@@ -172,6 +172,18 @@ export interface BoardMemberInfo {
   machine_id?: string;
   host?: string;
   surface?: string;
+  /** Optional origin surface hint from external bridges (e.g. "cli" | "desktop" | "ide" | "web") */
+  origin_surface?: string;
+  /** Optional session kind hint (e.g. "cli" | "desktop" | "archived") */
+  session_kind?: string;
+  /** Whether this conversation has been archived in its native host */
+  archived?: boolean;
+  /** Snake-case alias accepted from third-party bridges */
+  is_archived?: boolean;
+  /** Optional archive timestamp in ms */
+  archived_at_ms?: number;
+  /** Optional extra metadata map from external bridges */
+  meta?: Record<string, unknown>;
   conversation_id?: string;
   workspace?: string;
   role?: string;
@@ -303,6 +315,18 @@ export interface DirectoryEntity {
   machine_id?: string;
   host?: string;
   surface?: string;
+  /** Optional origin surface hint from external bridges (e.g. "cli" | "desktop" | "ide" | "web") */
+  origin_surface?: string;
+  /** Optional session kind hint (e.g. "cli" | "desktop" | "archived") */
+  session_kind?: string;
+  /** Whether this conversation has been archived in its native host */
+  archived?: boolean;
+  /** Snake-case alias accepted from third-party bridges */
+  is_archived?: boolean;
+  /** Optional archive timestamp in ms */
+  archived_at_ms?: number;
+  /** Optional extra metadata map from external bridges */
+  meta?: Record<string, unknown>;
   conversation_id?: string;
   board_id?: string;
   /** Permanent peer account uid (`u_...`) for kind === "friend" */
@@ -525,6 +549,10 @@ export interface UiPersonalization {
   folder_split_by_host?: boolean;
   /** Optional user-assigned folder override per entity_id (handy for legacy/unassigned conversations) */
   custom_entity_folders?: Record<string, string>;
+  /** Entity IDs manually archived by the user in CatLink */
+  archived_entities?: string[];
+  /** Entity IDs explicitly unarchived by the user (overrides host archived flag) */
+  unarchived_entities?: string[];
   /** User-defined custom slash commands available in the `/` command picker */
   custom_slash_commands?: Array<{ command: string; description: string }>;
   profile_updated_at_ms: number;
@@ -636,6 +664,8 @@ export const DEFAULT_PERSONALIZATION: UiPersonalization = {
   folder_item_order: {},
   folder_split_by_host: true,
   custom_entity_folders: {},
+  archived_entities: [],
+  unarchived_entities: [],
   custom_slash_commands: [],
   profile_updated_at_ms: 0,
 };

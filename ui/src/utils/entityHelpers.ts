@@ -395,13 +395,139 @@ export function formatMachineName(machineId?: string, displayName?: string): str
 
 export function formatHostName(host?: string): string {
   if (!host) return "";
-  const lower = host.toLowerCase();
+  const lower = host.trim().toLowerCase();
   if (lower === "antigravity" || lower === "ag") return "AG";
   if (lower === "codex") return "Codex";
   if (lower === "windsurf" || lower === "wsf" || lower === "devin") return "WSF";
   if (lower === "claude-code" || lower === "cc") return "CC";
   if (lower === "deepseek-harness" || lower === "dsh") return "DSH";
   return host;
+}
+
+const CLI_SURFACE_RE =
+  /^(?:cli|terminal|tui|shell|console|headless|exec|codex[_-]?cli(?:[_-]?rs)?|codex[_-]?exec|claude[_-]?cli)$/i;
+const CLI_SUFFIX_RE = /(?:^|[\s_-])(?:cli|tui|terminal|headless)$/i;
+
+/**
+ * Detects whether a conversation entity originates from a CLI/terminal agent session
+ * rather than a desktop GUI / IDE host (supports `surface`, `origin_surface`, `session_kind`,
+ * `-cli` host suffixes, and native `meta.originator` / `meta.is_cli` hints).
+ */
+export function isEntityCliSession(
+  entity?: Pick<
+    DirectoryEntity,
+    "entity_id" | "kind" | "host" | "surface" | "origin_surface" | "session_kind" | "meta"
+  > | null
+): boolean {
+  if (!entity) return false;
+  if (
+    entity.entity_id === TRANSFER_ENTITY_ID ||
+    entity.entity_id === INBOX_ENTITY_ID ||
+    entity.kind === "friend" ||
+    entity.kind === "room" ||
+    entity.kind === "board" ||
+    entity.kind === "transfer" ||
+    entity.kind === "inbox" ||
+    isSocialEntityId(entity.entity_id)
+  ) {
+    return false;
+  }
+
+  const meta = entity.meta && typeof entity.meta === "object" ? entity.meta : undefined;
+  if (meta?.is_cli === true || meta?.cli === true) return true;
+
+  const candidates = [
+    entity.surface,
+    entity.origin_surface,
+    entity.session_kind,
+    typeof meta?.surface === "string" ? meta.surface : undefined,
+    typeof meta?.origin_surface === "string" ? meta.origin_surface : undefined,
+    typeof meta?.session_kind === "string" ? meta.session_kind : undefined,
+    typeof meta?.originator === "string" ? meta.originator : undefined,
+  ];
+  for (const raw of candidates) {
+    const clean = typeof raw === "string" ? raw.trim() : "";
+    if (!clean) continue;
+    if (CLI_SURFACE_RE.test(clean) || CLI_SUFFIX_RE.test(clean)) {
+      return true;
+    }
+  }
+
+  const rawHost = typeof entity.host === "string" ? entity.host.trim() : "";
+  if (rawHost && (rawHost.toLowerCase() === "cli" || CLI_SUFFIX_RE.test(rawHost))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats a host bucket label that separates CLI sessions from desktop/IDE sessions
+ * (e.g. `Codex` vs `Codex CLI`, `AG` vs `AG CLI`) while leaving non-CLI hosts 100% unchanged.
+ */
+export function formatEntityHostBucket(
+  entity?: Pick<
+    DirectoryEntity,
+    "entity_id" | "kind" | "host" | "machine_id" | "conversation_id" | "surface" | "origin_surface" | "session_kind" | "meta"
+  > | null
+): string {
+  if (!entity) return "";
+  const rawHost = (entity.host || parseEntityCoordinates(entity).host || "").trim();
+  const isCli = isEntityCliSession(entity);
+  if (!isCli) {
+    return formatHostName(rawHost).trim();
+  }
+  const stripped = rawHost.replace(/[\s_-]+(?:cli|tui|terminal|headless)$/i, "").trim();
+  if (!stripped || stripped.toLowerCase() === "cli") {
+    return "CLI";
+  }
+  const baseLabel = formatHostName(stripped).trim();
+  return baseLabel ? `${baseLabel} CLI` : "CLI";
+}
+
+/**
+ * Returns whether an entity is archived either by host metadata (`archived`, `is_archived`,
+ * `archived_at_ms`, `status === "archived"`, `meta.archived`) or by manual user archiving in CatLink.
+ * Built-in utilities (File Transfer Assistant, Owner Inbox) are never archived.
+ */
+export function isEntityArchived(
+  entity?: Pick<
+    DirectoryEntity,
+    "entity_id" | "kind" | "archived" | "is_archived" | "archived_at_ms" | "status" | "session_kind" | "meta"
+  > | null,
+  personalization?: Partial<Pick<UiPersonalization, "archived_entities" | "unarchived_entities">>
+): boolean {
+  if (!entity) return false;
+  if (
+    entity.entity_id === TRANSFER_ENTITY_ID ||
+    entity.entity_id === INBOX_ENTITY_ID ||
+    entity.kind === "transfer" ||
+    entity.kind === "inbox"
+  ) {
+    return false;
+  }
+  if (personalization?.archived_entities?.includes(entity.entity_id)) {
+    return true;
+  }
+  if (personalization?.unarchived_entities?.includes(entity.entity_id)) {
+    return false;
+  }
+  if (entity.archived === true || entity.is_archived === true) {
+    return true;
+  }
+  if (typeof entity.archived_at_ms === "number" && Number.isFinite(entity.archived_at_ms) && entity.archived_at_ms > 0) {
+    return true;
+  }
+  if (typeof entity.status === "string" && entity.status.trim().toLowerCase() === "archived") {
+    return true;
+  }
+  if (typeof entity.session_kind === "string" && entity.session_kind.trim().toLowerCase() === "archived") {
+    return true;
+  }
+  const meta = entity.meta && typeof entity.meta === "object" ? entity.meta : undefined;
+  if (meta?.archived === true || meta?.is_archived === true) {
+    return true;
+  }
+  return false;
 }
 
 export function formatRelativeTimeShort(ts?: number, nowMs?: number): string {

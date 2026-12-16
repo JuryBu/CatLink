@@ -4,12 +4,19 @@ import type { DirectoryEntity } from "../api/types.ts";
 import {
   buildDynamicHostTabs,
   buildScopedWorkspaceOptions,
+  detectSurfaceVariety,
   groupConversationsIntoFolders,
   makeWorkspaceScopeKey,
   matchesWorkspaceScopeFilter,
+  moveOrderedKeyToIndex,
   normalizeWorkspaceLabel,
   reorderOrderedKeys,
 } from "./conversationFolders.ts";
+import {
+  formatEntityHostBucket,
+  isEntityArchived,
+  isEntityCliSession,
+} from "./entityHelpers.ts";
 
 function makeEntity(partial: Partial<DirectoryEntity> & { entity_id: string; title: string }): DirectoryEntity {
   return {
@@ -254,5 +261,130 @@ describe("conversationFolders — host-scoped workspaces & folder modes", () => 
     assert.equal(mergedGtOpt!.count, 3);
     assert.equal(matchesWorkspaceScopeFilter(sampleEntities[1], mergedGtOpt!.key), true);
     assert.equal(matchesWorkspaceScopeFilter(sampleEntities[3], mergedGtOpt!.key), true);
+  });
+
+  it("moves dragged keys before/after arbitrary target keys while preserving hidden keys", () => {
+    assert.deepEqual(
+      moveOrderedKeyToIndex(["a", "b", "c", "d"], undefined, "a", "c", "after"),
+      ["b", "c", "a", "d"]
+    );
+    assert.deepEqual(
+      moveOrderedKeyToIndex(["a", "b", "c", "d"], undefined, "d", "a", "before"),
+      ["d", "a", "b", "c"]
+    );
+    assert.deepEqual(
+      moveOrderedKeyToIndex(["a", "b", "c"], undefined, "a", "a", "after"),
+      ["a", "b", "c"]
+    );
+    // Preserve hidden filtered key "x" inside persistedOrder while dragging visible "d" after "a"
+    assert.deepEqual(
+      moveOrderedKeyToIndex(["a", "c", "d"], ["a", "x", "c", "d"], "d", "a", "after"),
+      ["a", "d", "x", "c"]
+    );
+    // Dragging first visible key after last visible key keeps hidden keys intact
+    assert.deepEqual(
+      moveOrderedKeyToIndex(["a", "c"], ["a", "h1", "c", "h2"], "a", "c", "after"),
+      ["h1", "c", "a", "h2"]
+    );
+  });
+
+  it("separates CLI sessions from desktop hosts in tabs, workspaces, and folder groups", () => {
+    const cliEntities: DirectoryEntity[] = [
+      makeEntity({
+        entity_id: "conv:dev:codex:gui1",
+        title: "Codex Desktop 会话",
+        host: "codex",
+        surface: "desktop",
+        workspace: "GregTech Spectrum",
+      }),
+      makeEntity({
+        entity_id: "conv:dev:codex:cli1",
+        title: "Codex CLI 跑测",
+        host: "codex",
+        surface: "cli",
+        workspace: "GregTech Spectrum",
+      }),
+      makeEntity({
+        entity_id: "conv:dev:codex:cli2",
+        title: "Codex 原生 CLI",
+        host: "codex",
+        meta: { originator: "codex_cli_rs" },
+        workspace: "CatLink",
+      }),
+      makeEntity({
+        entity_id: "conv:dev:ag:cli1",
+        title: "AG 命令行",
+        host: "antigravity-cli",
+        workspace: "CatLink",
+      }),
+    ];
+
+    assert.equal(isEntityCliSession(cliEntities[0]), false);
+    assert.equal(isEntityCliSession(cliEntities[1]), true);
+    assert.equal(isEntityCliSession(cliEntities[2]), true);
+    assert.equal(isEntityCliSession(cliEntities[3]), true);
+
+    assert.equal(formatEntityHostBucket(cliEntities[0]), "Codex");
+    assert.equal(formatEntityHostBucket(cliEntities[1]), "Codex CLI");
+    assert.equal(formatEntityHostBucket(cliEntities[2]), "Codex CLI");
+    assert.equal(formatEntityHostBucket(cliEntities[3]), "AG CLI");
+
+    const variety = detectSurfaceVariety(cliEntities);
+    assert.equal(variety.hasDesktop, true);
+    assert.equal(variety.hasCli, true);
+    assert.equal(variety.desktopCount, 1);
+    assert.equal(variety.cliCount, 3);
+
+    // Dynamic host tabs place CLI cleanly beside its host
+    const tabs = buildDynamicHostTabs(cliEntities);
+    assert.deepEqual(
+      tabs.map((t) => t.id),
+      ["all", "AG CLI", "Codex", "Codex CLI"]
+    );
+
+    // Folders split Codex Desktop vs Codex CLI for the exact same workspace
+    const grouped = groupConversationsIntoFolders(
+      cliEntities,
+      "folder_recent",
+      {
+        pinned_entities: [],
+        entity_aliases: {},
+        resolved_titles: {},
+      },
+      "all"
+    );
+    const gtFolders = grouped.folders.filter((f) => f.workspace === "GregTech Spectrum");
+    assert.equal(gtFolders.length, 2);
+    assert.deepEqual(
+      gtFolders.map((f) => f.hostTag),
+      ["Codex", "Codex CLI"]
+    );
+    assert.equal(
+      matchesWorkspaceScopeFilter(cliEntities[1], makeWorkspaceScopeKey("Codex CLI", "GregTech Spectrum")),
+      true
+    );
+    assert.equal(
+      matchesWorkspaceScopeFilter(cliEntities[0], makeWorkspaceScopeKey("Codex CLI", "GregTech Spectrum")),
+      false
+    );
+  });
+
+  it("detects archived sessions from host metadata & manual overrides while protecting utilities", () => {
+    const transfer = makeEntity({ entity_id: "owner:transfer", title: "文件传输助手", kind: "transfer", archived: true });
+    const serverArchived = makeEntity({ entity_id: "conv:dev:codex:arch1", title: "老任务", archived: true });
+    const statusArchived = makeEntity({ entity_id: "conv:dev:codex:arch2", title: "状态归档", status: "archived" });
+    const tsArchived = makeEntity({ entity_id: "conv:dev:codex:arch3", title: "时间戳归档", archived_at_ms: 1767225600000 });
+    const active = makeEntity({ entity_id: "conv:dev:codex:live1", title: "活跃任务" });
+
+    assert.equal(isEntityArchived(transfer), false);
+    assert.equal(isEntityArchived(transfer, { archived_entities: ["owner:transfer"] }), false);
+    assert.equal(isEntityArchived(serverArchived), true);
+    assert.equal(isEntityArchived(statusArchived), true);
+    assert.equal(isEntityArchived(tsArchived), true);
+    assert.equal(isEntityArchived(active), false);
+
+    // Manual client archive & unarchive override host flag cleanly
+    assert.equal(isEntityArchived(active, { archived_entities: ["conv:dev:codex:live1"] }), true);
+    assert.equal(isEntityArchived(serverArchived, { unarchived_entities: ["conv:dev:codex:arch1"] }), false);
   });
 });

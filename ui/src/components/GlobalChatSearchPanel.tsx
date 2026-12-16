@@ -1,4 +1,5 @@
 import {
+  Archive,
   ArrowLeft,
   ArrowLeftRight,
   ChevronDown,
@@ -13,6 +14,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Terminal,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -28,9 +30,12 @@ import type {
 import {
   INBOX_ENTITY_ID,
   TRANSFER_ENTITY_ID,
+  formatEntityHostBucket,
   formatHostName,
   formatMachineName,
   getFriendlyDisplayTitle,
+  isEntityArchived,
+  isEntityCliSession,
   isFriendEntity,
   isFriendEntityId,
   isGenericOrRawTitle,
@@ -188,6 +193,9 @@ function entityMatchesTokens(
           entity.machine_id ? formatMachineName(entity.machine_id) : "",
           entity.host || "",
           formatHostName(entity.host),
+          formatEntityHostBucket(entity),
+          isEntityCliSession(entity) ? "cli 命令行 终端 terminal" : "",
+          isEntityArchived(entity, personalization) ? "归档 已归档 archived" : "",
         ]),
     entity.entity_id,
     transferKeywords,
@@ -835,11 +843,13 @@ export function GlobalChatSearchPanel({
       host: entity?.host,
     });
     const mTag = coords.machine_id ? formatMachineName(coords.machine_id) : "";
-    const hTag = formatHostName(coords.host);
+    const cliSession = entity ? isEntityCliSession(entity) : false;
+    const archivedSession = entity ? isEntityArchived(entity, personalization) : false;
+    const hTag = entity ? formatEntityHostBucket(entity) : formatHostName(coords.host);
     const board = resolvedId ? isBoardEntityId(resolvedId, entity?.kind) : false;
     const transfer = resolvedId ? isTransferEntityId(resolvedId, entity?.kind) : false;
 
-    if (!mTag && !hTag && !board && !transfer) return null;
+    if (!mTag && !hTag && !board && !transfer && !archivedSession) return null;
 
     return (
       <div className="flex items-center gap-1 min-w-0 flex-wrap">
@@ -873,10 +883,30 @@ export function GlobalChatSearchPanel({
         )}
         {hTag && (
           <span
-            className="px-1.5 py-[1px] rounded-md text-[9.5px] font-medium opacity-80 shrink-0 max-w-[60px] truncate"
-            style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
+            className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0 max-w-[82px] truncate"
+            style={
+              cliSession
+                ? {
+                    background: "rgba(245, 158, 11, 0.16)",
+                    color: "var(--warn)",
+                  }
+                : { background: "rgba(var(--surface-rgb), 0.48)", opacity: 0.85 }
+            }
           >
-            {hTag}
+            {cliSession && <Terminal className="w-2.5 h-2.5 shrink-0" />}
+            <span className="truncate">{hTag}</span>
+          </span>
+        )}
+        {archivedSession && (
+          <span
+            className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[9.5px] font-medium shrink-0"
+            style={{
+              background: "rgba(148, 163, 184, 0.22)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Archive className="w-2.5 h-2.5 shrink-0" />
+            <span>已归档</span>
           </span>
         )}
       </div>

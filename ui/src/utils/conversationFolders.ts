@@ -3,14 +3,14 @@ import {
   INBOX_ENTITY_ID,
   TRANSFER_ENTITY_ID,
   compareConversationListByRecency,
-  formatHostName,
+  formatEntityHostBucket,
   getDisplayTitle,
   getEffectiveNotifyMode,
+  isEntityCliSession,
   isFriendEntity,
   isRoomEntity,
   isSocialEntityId,
   normalizeMachineIdKey,
-  parseEntityCoordinates,
 } from "./entityHelpers.ts";
 
 export type ConversationListViewMode = "timeline" | "folder_recent" | "folder_fixed";
@@ -67,7 +67,19 @@ export interface FolderPartitionResult {
   folders: ConversationFolderGroup[];
 }
 
-const HOST_CANONICAL_ORDER = ["AG", "Codex", "WSF", "CC", "DSH"];
+const HOST_CANONICAL_ORDER = [
+  "AG",
+  "AG CLI",
+  "Codex",
+  "Codex CLI",
+  "WSF",
+  "WSF CLI",
+  "CC",
+  "CC CLI",
+  "DSH",
+  "DSH CLI",
+  "CLI",
+];
 const UNASSIGNED_WORKSPACE_TOKEN = "__unassigned__";
 const BOARDS_FOLDER_KEY = "__boards__";
 export const SOCIAL_FRIENDS_FOLDER_KEY = "social::friends";
@@ -114,15 +126,71 @@ export function normalizeWorkspaceLabel(
 }
 
 function resolveEntityHostTag(
-  entity: Pick<DirectoryEntity, "entity_id" | "host" | "machine_id" | "conversation_id">
+  entity: Pick<
+    DirectoryEntity,
+    | "entity_id"
+    | "kind"
+    | "host"
+    | "machine_id"
+    | "conversation_id"
+    | "surface"
+    | "origin_surface"
+    | "session_kind"
+    | "meta"
+  >
 ): string {
-  const rawHost = entity.host || parseEntityCoordinates(entity).host;
-  return formatHostName(rawHost).trim();
+  return formatEntityHostBucket(entity).trim();
 }
 
 export function normalizeHostBucket(host?: string): string {
-  const formatted = formatHostName(host).trim();
+  if (!host || !host.trim()) return "通用";
+  const formatted = formatEntityHostBucket({
+    entity_id: "",
+    kind: "conversation",
+    host,
+  }).trim();
   return formatted || "通用";
+}
+
+export interface SurfaceVarietySummary {
+  hasCli: boolean;
+  hasDesktop: boolean;
+  cliCount: number;
+  desktopCount: number;
+}
+
+/**
+ * Inspects conversation entities to see whether both desktop/IDE and CLI sessions coexist,
+ * allowing UI controls to surface CLI/desktop quick filters only when relevant.
+ */
+export function detectSurfaceVariety(entities: DirectoryEntity[]): SurfaceVarietySummary {
+  let cliCount = 0;
+  let desktopCount = 0;
+  for (const e of entities) {
+    if (
+      e.entity_id === TRANSFER_ENTITY_ID ||
+      e.entity_id === INBOX_ENTITY_ID ||
+      e.kind === "transfer" ||
+      e.kind === "inbox" ||
+      e.kind === "friend" ||
+      e.kind === "room" ||
+      e.kind === "board" ||
+      isSocialEntityId(e.entity_id)
+    ) {
+      continue;
+    }
+    if (isEntityCliSession(e)) {
+      cliCount += 1;
+    } else {
+      desktopCount += 1;
+    }
+  }
+  return {
+    hasCli: cliCount > 0,
+    hasDesktop: desktopCount > 0,
+    cliCount,
+    desktopCount,
+  };
 }
 
 export function makeWorkspaceScopeKey(host?: string, workspace?: string): string {
@@ -300,8 +368,38 @@ export function matchesWorkspaceScopeFilter(
   }
   if (ws !== parsed.workspace) return false;
   if (!parsed.hostTag) return true;
-  const entityHost = normalizeHostBucket(entity.host || parseEntityCoordinates(entity).host);
+  const entityHost = resolveEntityHostTag(entity) || "通用";
   return entityHost === parsed.hostTag;
+}
+
+/**
+ * Moves `sourceKey` immediately before or after `targetKey` while preserving the relative
+ * positions of all hidden/filtered keys already persisted in `persistedOrder`.
+ */
+export function moveOrderedKeyToIndex(
+  currentDisplayedKeys: string[],
+  persistedOrder: string[] | undefined,
+  sourceKey: string,
+  targetKey: string,
+  position: "before" | "after"
+): string[] {
+  const fullOrder = Array.from(
+    new Set([
+      ...(Array.isArray(persistedOrder) ? persistedOrder : []),
+      ...currentDisplayedKeys,
+    ])
+  );
+  if (!sourceKey || !targetKey || sourceKey === targetKey) return fullOrder;
+  const sourceIdx = fullOrder.indexOf(sourceKey);
+  if (sourceIdx < 0 || !fullOrder.includes(targetKey)) return fullOrder;
+
+  const withoutSource = fullOrder.filter((k) => k !== sourceKey);
+  const targetIdx = withoutSource.indexOf(targetKey);
+  if (targetIdx < 0) return fullOrder;
+
+  const insertAt = position === "after" ? targetIdx + 1 : targetIdx;
+  withoutSource.splice(insertAt, 0, sourceKey);
+  return withoutSource;
 }
 
 /**
@@ -444,7 +542,7 @@ export function groupConversationsIntoFolders(
       continue;
     }
 
-    const hostTag = normalizeHostBucket(e.host || parseEntityCoordinates(e).host);
+    const hostTag = resolveEntityHostTag(e) || "通用";
     const ws = normalizeWorkspaceLabel(e, customFolders);
     const isUnassigned = !ws;
     const key = splitByHost

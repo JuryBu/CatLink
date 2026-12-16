@@ -151,6 +151,8 @@ interface RawDirectoryResponse {
     boards?: Array<Record<string, unknown>>;
     conversations?: Array<Record<string, unknown>>;
     recent?: Array<Record<string, unknown>>;
+    archived?: Array<Record<string, unknown>>;
+    cli?: Array<Record<string, unknown>>;
     devices?: Array<Record<string, unknown>>;
   };
   ring_summaries?: Array<Record<string, unknown>>;
@@ -235,6 +237,24 @@ function normalizeDirectoryItem(
     machine_id: parsedCoords.machine_id,
     host: parsedCoords.host,
     surface: raw.surface ? String(raw.surface) : undefined,
+    origin_surface: raw.origin_surface
+      ? String(raw.origin_surface)
+      : raw.originator
+        ? String(raw.originator)
+        : undefined,
+    session_kind: raw.session_kind ? String(raw.session_kind) : undefined,
+    archived: typeof raw.archived === "boolean" ? raw.archived : undefined,
+    is_archived: typeof raw.is_archived === "boolean" ? raw.is_archived : undefined,
+    archived_at_ms:
+      typeof raw.archived_at_ms === "number" && Number.isFinite(raw.archived_at_ms) && raw.archived_at_ms > 0
+        ? raw.archived_at_ms
+        : typeof raw.archived_at === "number" && Number.isFinite(raw.archived_at) && raw.archived_at > 0
+          ? raw.archived_at
+          : undefined,
+    meta:
+      raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta)
+        ? (raw.meta as Record<string, unknown>)
+        : undefined,
     conversation_id: convId,
     board_id: parsedCoords.board_id,
     workspace: raw.workspace
@@ -854,6 +874,16 @@ export class CatLinkGatewayClient {
               group: item.group || prev.group,
               alias: item.alias || prev.alias,
               note: item.note || prev.note,
+              surface: item.surface || prev.surface,
+              origin_surface: item.origin_surface || prev.origin_surface,
+              session_kind: item.session_kind || prev.session_kind,
+              archived: item.archived !== undefined ? item.archived : prev.archived,
+              is_archived: item.is_archived !== undefined ? item.is_archived : prev.is_archived,
+              archived_at_ms: item.archived_at_ms ?? prev.archived_at_ms,
+              meta:
+                prev.meta || item.meta
+                  ? { ...(prev.meta || {}), ...(item.meta || {}) }
+                  : undefined,
               source_kind:
                 prev.source_kind === "shared_contact"
                   ? "shared_contact"
@@ -967,6 +997,22 @@ export class CatLinkGatewayClient {
         }
         for (const item of dir.sections?.recent || []) {
           upsert(normalizeDirectoryItem({ ...item, source_kind: "recent_live" }, "conversation"));
+        }
+        for (const item of dir.sections?.cli || []) {
+          upsert(
+            normalizeDirectoryItem(
+              { ...item, surface: item.surface || "cli" },
+              "conversation"
+            )
+          );
+        }
+        for (const item of dir.sections?.archived || []) {
+          upsert(
+            normalizeDirectoryItem(
+              { ...item, archived: true },
+              "conversation"
+            )
+          );
         }
         for (const sum of dir.ring_summaries || []) {
           const rawEid = String(sum.entity_id ?? "");

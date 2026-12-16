@@ -1,10 +1,10 @@
 import {
   Archive,
-  ArrowDown,
+  ArchiveRestore,
   ArrowLeft,
   ArrowLeftRight,
-  ArrowUp,
   ArrowUpDown,
+  ArrowUpToLine,
   Bell,
   BellOff,
   BookUser,
@@ -18,6 +18,7 @@ import {
   Folder,
   FolderInput,
   FolderOpen,
+  GripVertical,
   Hash,
   Inbox,
   Layers,
@@ -31,6 +32,7 @@ import {
   Radio,
   Search,
   Sparkles,
+  Terminal,
   UserCheck,
   UserPlus,
   Users,
@@ -55,6 +57,7 @@ import {
   NOTIFY_MODE_META,
   TRANSFER_ENTITY_ID,
   compareConversationListByRecency,
+  formatEntityHostBucket,
   formatHostName,
   formatMachineName,
   formatRelativeTimeShort,
@@ -62,6 +65,8 @@ import {
   getDisplayTitle,
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
+  isEntityArchived,
+  isEntityCliSession,
   isFriendEntity,
   isGenericOrRawTitle,
   isRoomEntity,
@@ -77,13 +82,49 @@ import {
   LIST_VIEW_MODE_META,
   buildDynamicHostTabs,
   buildScopedWorkspaceOptions,
+  detectSurfaceVariety,
   groupConversationsIntoFolders,
   matchesWorkspaceScopeFilter,
+  moveOrderedKeyToIndex,
   normalizeListViewMode,
   normalizeWorkspaceLabel,
   reorderOrderedKeys,
   type ConversationListViewMode,
 } from "../utils/conversationFolders";
+
+type ListSurfaceFilter = "all" | "desktop" | "cli";
+
+type FolderDragState =
+  | {
+      kind: "folder";
+      sourceKey: string;
+      overKey: string | null;
+      position: "before" | "after";
+      pointerId: number;
+      startX: number;
+      startY: number;
+      currentX: number;
+      currentY: number;
+      moved: boolean;
+      label: string;
+      count: number;
+    }
+  | {
+      kind: "item";
+      folderKey: string;
+      groupIds: string[];
+      isPinnedGroup: boolean;
+      sourceKey: string;
+      overKey: string | null;
+      position: "before" | "after";
+      pointerId: number;
+      startX: number;
+      startY: number;
+      currentX: number;
+      currentY: number;
+      moved: boolean;
+      label: string;
+    };
 
 export type ListFilterKind = "all" | "friends" | "board" | "inbox" | "direct";
 
@@ -281,9 +322,15 @@ export function ConversationList({
   const [machineFilter, setMachineFilter] = useState<string>("all");
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+  const [surfaceFilter, setSurfaceFilter] = useState<ListSurfaceFilter>("all");
   const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [localInAssistantView, setLocalInAssistantView] = useState(false);
+  const [inArchivedView, setInArchivedView] = useState(false);
   const [folderReorderMode, setFolderReorderMode] = useState(false);
+  const [dragState, setDragState] = useState<FolderDragState | null>(null);
+  const dragStateRef = useRef<FolderDragState | null>(null);
+  const justDraggedUntilRef = useRef<number>(0);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
   const [localListViewMode, setLocalListViewMode] = useState<ConversationListViewMode>(() =>
     normalizeListViewMode(personalization.list_view_mode)
   );
@@ -349,12 +396,27 @@ export function ConversationList({
 
   const setInAssistantView = useCallback(
     (open: boolean) => {
+      if (open) {
+        setInArchivedView(false);
+        setFolderReorderMode(false);
+      }
       if (!isAssistantControlled) {
         setLocalInAssistantView(open);
       }
       onChangeAssistantView?.(open);
     },
     [isAssistantControlled, onChangeAssistantView]
+  );
+
+  const openArchivedView = useCallback(
+    (open: boolean) => {
+      if (open) {
+        setInAssistantView(false);
+        setFolderReorderMode(false);
+      }
+      setInArchivedView(open);
+    },
+    [setInAssistantView]
   );
 
   const [menuState, setMenuState] = useState<{
@@ -502,7 +564,13 @@ export function ConversationList({
     if (query.trim().length > 0) return entities;
     const isBoardTab = defaultFilter === "board";
     const isBoardOnlyMode = isBoardTab || filter === "board";
+    const hiddenSet = new Set(personalization.hidden_from_messages || []);
     return entities.filter((e) => {
+      const archived = isEntityArchived(e, personalization);
+      if (inArchivedView) {
+        return archived && !hiddenSet.has(e.entity_id) && (!isBoardTab || e.kind === "board");
+      }
+      if (archived) return false;
       const rawNotifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
       const notifyMode: NotifyMode =
         isTransferEntity(e) && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
@@ -517,9 +585,7 @@ export function ConversationList({
         chattedEntityIds,
         mutedSet
       );
-      const isActiveSelected =
-        e.entity_id === selectedEntityId &&
-        !(personalization.hidden_from_messages || []).includes(e.entity_id);
+      const isActiveSelected = e.entity_id === selectedEntityId && !hiddenSet.has(e.entity_id);
       if (!inMainByRule && !isActiveSelected) return false;
       if (filter === "inbox" && ((!isInboxEntity(e) && e.kind !== "event") || isTransferEntity(e))) {
         return false;
@@ -542,11 +608,26 @@ export function ConversationList({
     defaultFilter,
     filter,
     inAssistantView,
+    inArchivedView,
     personalization,
     mutedSet,
     chattedEntityIds,
     selectedEntityId,
   ]);
+
+  const surfaceVariety = useMemo(
+    () => detectSurfaceVariety(hostTabScopeEntities),
+    [hostTabScopeEntities]
+  );
+
+  const effectiveSurfaceFilter: ListSurfaceFilter =
+    surfaceVariety.hasCli && surfaceVariety.hasDesktop ? surfaceFilter : "all";
+
+  useEffect(() => {
+    if (surfaceFilter !== "all" && !(surfaceVariety.hasCli && surfaceVariety.hasDesktop)) {
+      setSurfaceFilter("all");
+    }
+  }, [surfaceFilter, surfaceVariety.hasCli, surfaceVariety.hasDesktop]);
 
   const dynamicHostTabs = useMemo(
     () => buildDynamicHostTabs(hostTabScopeEntities, effectiveMachineFilter),
@@ -623,7 +704,8 @@ export function ConversationList({
   const activeDimFilterCount =
     (effectiveMachineFilter !== "all" ? 1 : 0) +
     (effectiveHostFilter !== "all" ? 1 : 0) +
-    (effectiveWorkspaceFilter !== "all" ? 1 : 0);
+    (effectiveWorkspaceFilter !== "all" ? 1 : 0) +
+    (effectiveSurfaceFilter !== "all" ? 1 : 0);
 
   const matchesSearchAndDims = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -631,6 +713,8 @@ export function ConversationList({
     return (e: DirectoryEntity) => {
       const friend = isFriendEntity(e);
       const room = isRoomEntity(e);
+      const cliSession = isEntityCliSession(e);
+      const hostBucket = formatEntityHostBucket(e);
       if (applyAiDimFilters) {
         if (
           effectiveMachineFilter !== "all" &&
@@ -638,7 +722,13 @@ export function ConversationList({
         ) {
           return false;
         }
-        if (effectiveHostFilter !== "all" && formatHostName(e.host) !== effectiveHostFilter) {
+        if (effectiveHostFilter !== "all" && hostBucket !== effectiveHostFilter) {
+          return false;
+        }
+        if (effectiveSurfaceFilter === "cli" && !cliSession) {
+          return false;
+        }
+        if (effectiveSurfaceFilter === "desktop" && cliSession) {
           return false;
         }
         if (
@@ -668,6 +758,12 @@ export function ConversationList({
           return true;
         }
       }
+      if (cliSession && "cli 命令行 终端 terminal".includes(q)) {
+        return true;
+      }
+      if (isEntityArchived(e, personalization) && "归档 已归档 archived".includes(q)) {
+        return true;
+      }
       return (
         readable.includes(q) ||
         e.title.toLowerCase().includes(q) ||
@@ -677,6 +773,7 @@ export function ConversationList({
         (!friend && !room && (e.machine_id || "").toLowerCase().includes(q)) ||
         (!friend && !room && Boolean(e.machine_id) && formatMachineName(e.machine_id).toLowerCase().includes(q)) ||
         (!friend && !room && formatHostName(e.host).toLowerCase().includes(q)) ||
+        (!friend && !room && hostBucket.toLowerCase().includes(q)) ||
         (e.last_preview || "").toLowerCase().includes(q) ||
         formatDraftPreview(draftByEntity?.[e.entity_id]).toLowerCase().includes(q) ||
         ((pendingUploadsByEntity?.[e.entity_id]?.length || 0) > 0 &&
@@ -707,6 +804,7 @@ export function ConversationList({
     effectiveMachineFilter,
     effectiveHostFilter,
     effectiveWorkspaceFilter,
+    effectiveSurfaceFilter,
     personalization,
     draftByEntity,
     pendingUploadsByEntity,
@@ -745,23 +843,66 @@ export function ConversationList({
     return sortEntities(matched);
   }, [entities, matchesSearchAndDims, query, sortEntities]);
 
-  const { mainList, assistantList, assistantUnreadTotal, hiddenCatalogCount } = useMemo(() => {
+  const { mainList, assistantList, assistantUnreadTotal, archivedList, archivedUnreadTotal, hiddenCatalogCount } = useMemo(() => {
     const isBoardTab = defaultFilter === "board";
     const isBoardOnlyMode = isBoardTab || filter === "board";
     const assistantItems: DirectoryEntity[] = [];
+    const archivedItems: DirectoryEntity[] = [];
     const mainItems: DirectoryEntity[] = [];
+    const hiddenSet = new Set(personalization.hidden_from_messages || []);
     let hiddenCount = 0;
 
     for (const e of entities) {
+      const archived = isEntityArchived(e, personalization);
+      const isHiddenFromMessages = hiddenSet.has(e.entity_id);
       const rawNotifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
       // Built-in File Transfer Assistant is protected from being folded into Message Assistant
       const notifyMode: NotifyMode =
         isTransferEntity(e) && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
 
+      // Inside Archived Conversations view, show all non-hidden archived items cleanly without stacking main filters
+      if (inArchivedView) {
+        if (archived && !isHiddenFromMessages && (!isBoardTab || e.kind === "board")) {
+          archivedItems.push(e);
+        }
+        continue;
+      }
+
       // Inside Message Assistant folder, never silently stack hidden main-list search/dimension filters
       if (inAssistantView) {
-        if (notifyMode === "assistant" && (!isBoardTab || e.kind === "board")) {
+        if (!archived && notifyMode === "assistant" && (!isBoardTab || e.kind === "board")) {
           assistantItems.push(e);
+        }
+        continue;
+      }
+
+      // Archived sessions stay cleanly separated from active main folders/list into their dedicated archive shelf
+      if (archived) {
+        if (!isHiddenFromMessages) {
+          if (isBoardOnlyMode) {
+            if (e.kind === "board") {
+              archivedItems.push(e);
+            }
+          } else if (filter === "friends") {
+            if (isFriendEntity(e)) {
+              archivedItems.push(e);
+            }
+          } else if (filter === "inbox") {
+            if ((isInboxEntity(e) || e.kind === "event") && !isTransferEntity(e)) {
+              archivedItems.push(e);
+            }
+          } else if (filter === "direct") {
+            if (
+              e.kind === "conversation" ||
+              e.kind === "peer" ||
+              isTransferEntity(e) ||
+              isFriendEntity(e)
+            ) {
+              archivedItems.push(e);
+            }
+          } else {
+            archivedItems.push(e);
+          }
         }
         continue;
       }
@@ -793,9 +934,7 @@ export function ConversationList({
         chattedEntityIds,
         mutedSet
       );
-      const isActiveSelected =
-        e.entity_id === selectedEntityId &&
-        !(personalization.hidden_from_messages || []).includes(e.entity_id);
+      const isActiveSelected = e.entity_id === selectedEntityId && !isHiddenFromMessages;
 
       if (!inMainByRule && !isActiveSelected) {
         if (e.kind === "conversation" || e.kind === "peer") {
@@ -827,11 +966,15 @@ export function ConversationList({
 
     const sortedAssistant = sortEntities(assistantItems);
     const unreadSum = sortedAssistant.reduce((acc, item) => acc + (item.unread_count ?? 0), 0);
+    const sortedArchived = sortEntities(archivedItems);
+    const archivedUnread = sortedArchived.reduce((acc, item) => acc + (item.unread_count ?? 0), 0);
 
     return {
       mainList: sortEntities(mainItems),
       assistantList: sortedAssistant,
       assistantUnreadTotal: unreadSum,
+      archivedList: sortedArchived,
+      archivedUnreadTotal: archivedUnread,
       hiddenCatalogCount: hiddenCount,
     };
   }, [
@@ -839,6 +982,7 @@ export function ConversationList({
     defaultFilter,
     filter,
     inAssistantView,
+    inArchivedView,
     personalization,
     mutedSet,
     chattedEntityIds,
@@ -854,14 +998,21 @@ export function ConversationList({
     }
   }, [inAssistantView, entities.length, assistantList.length, setInAssistantView]);
 
+  // If all archived conversations are restored while viewing Archive, smoothly return to main list
+  useEffect(() => {
+    if (inArchivedView && entities.length > 0 && archivedList.length === 0) {
+      setInArchivedView(false);
+    }
+  }, [inArchivedView, entities.length, archivedList.length]);
+
   const activeMenuEntity = useMemo(
     () => (menuState ? entities.find((e) => e.entity_id === menuState.entityId) || null : null),
     [menuState, entities]
   );
 
   const openMenuAt = (entityId: string, clientX: number, clientY: number) => {
-    const menuWidth = 208;
-    const menuHeight = 372;
+    const menuWidth = 212;
+    const menuHeight = 416;
     const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
     const vh = typeof window !== "undefined" ? window.innerHeight : 800;
     const x = Math.max(10, Math.min(clientX, vw - menuWidth - 10));
@@ -909,7 +1060,39 @@ export function ConversationList({
     setMachineFilter("all");
     setHostFilter("all");
     setWorkspaceFilter("all");
+    setSurfaceFilter("all");
   };
+
+  const handleToggleArchiveEntity = useCallback(
+    (entity: DirectoryEntity) => {
+      if (!onUpdatePersonalization) return;
+      const currentlyArchived = isEntityArchived(entity, personalization);
+      const serverArchived = isEntityArchived(entity);
+      const prevArchived = Array.isArray(personalization.archived_entities)
+        ? personalization.archived_entities
+        : [];
+      const prevUnarchived = Array.isArray(personalization.unarchived_entities)
+        ? personalization.unarchived_entities
+        : [];
+      let nextArchived = prevArchived.filter((id) => id !== entity.entity_id);
+      let nextUnarchived = prevUnarchived.filter((id) => id !== entity.entity_id);
+      if (currentlyArchived) {
+        if (serverArchived) {
+          nextUnarchived = [...nextUnarchived, entity.entity_id];
+        }
+      } else if (!serverArchived) {
+        nextArchived = [...nextArchived, entity.entity_id];
+      }
+      onUpdatePersonalization(
+        {
+          archived_entities: nextArchived,
+          unarchived_entities: nextUnarchived,
+        },
+        { skipCloudSync: true }
+      );
+    },
+    [onUpdatePersonalization, personalization]
+  );
 
   const listWallpaperDataUrl = sanitizeRasterImageDataUrl(
     personalization.page_wallpapers?.messages || personalization.list_wallpaper_data_url
@@ -921,11 +1104,15 @@ export function ConversationList({
   );
 
   const isBoardOnlyTab = defaultFilter === "board";
-  const visibleItems = inAssistantView ? assistantList : mainList;
+  const visibleItems = inAssistantView ? assistantList : inArchivedView ? archivedList : mainList;
   const showAiHostFilterStrip =
     !pureSocialMode &&
     filter !== "friends" &&
-    (dynamicHostTabs.length > 1 || machineOptions.length > 1 || scopedWorkspaceOptions.length > 0 || activeDimFilterCount > 0);
+    (dynamicHostTabs.length > 1 ||
+      machineOptions.length > 1 ||
+      scopedWorkspaceOptions.length > 0 ||
+      (surfaceVariety.hasCli && surfaceVariety.hasDesktop) ||
+      activeDimFilterCount > 0);
   const isFolderModeActive =
     !pureSocialMode && !inAssistantView && !isBoardOnlyTab && listViewMode !== "timeline";
   const folderPartition = useMemo(() => {
@@ -975,7 +1162,12 @@ export function ConversationList({
   );
 
   const handleReorderFolderItem = useCallback(
-    (folderKey: string, itemIds: string[], targetEntityId: string, direction: "up" | "down") => {
+    (
+      folderKey: string,
+      itemIds: string[],
+      targetEntityId: string,
+      direction: "up" | "down" | "top"
+    ) => {
       if (!onUpdatePersonalization) return;
       const curMap = personalization.folder_item_order || {};
       const nextIds = reorderOrderedKeys(itemIds, curMap[folderKey], targetEntityId, direction);
@@ -992,14 +1184,300 @@ export function ConversationList({
     [onUpdatePersonalization, personalization.folder_item_order]
   );
 
+  const handleDragMoveFolder = useCallback(
+    (sourceKey: string, targetKey: string, position: "before" | "after") => {
+      if (!folderPartition || !onUpdatePersonalization) return;
+      const displayedKeys = folderPartition.folders.map((f) => f.key);
+      const nextOrder = moveOrderedKeyToIndex(
+        displayedKeys,
+        personalization.folder_order,
+        sourceKey,
+        targetKey,
+        position
+      );
+      onUpdatePersonalization({ folder_order: nextOrder }, { skipCloudSync: true });
+    },
+    [folderPartition, onUpdatePersonalization, personalization.folder_order]
+  );
+
+  const handleDragMoveFolderItem = useCallback(
+    (
+      folderKey: string,
+      groupIds: string[],
+      sourceId: string,
+      targetId: string,
+      position: "before" | "after"
+    ) => {
+      if (!onUpdatePersonalization) return;
+      const curMap = personalization.folder_item_order || {};
+      const nextIds = moveOrderedKeyToIndex(
+        groupIds,
+        curMap[folderKey],
+        sourceId,
+        targetId,
+        position
+      );
+      onUpdatePersonalization(
+        {
+          folder_item_order: {
+            ...curMap,
+            [folderKey]: nextIds,
+          },
+        },
+        { skipCloudSync: true }
+      );
+    },
+    [onUpdatePersonalization, personalization.folder_item_order]
+  );
+
+  const computeDragDropTarget = useCallback(
+    (
+      cur: FolderDragState,
+      clientY: number
+    ): { overKey: string | null; position: "before" | "after" } => {
+      const container = listScrollRef.current;
+      if (!container) return { overKey: cur.overKey, position: cur.position };
+
+      let candidates: Array<{ key: string; rect: DOMRect }> = [];
+      if (cur.kind === "folder") {
+        const els = container.querySelectorAll<HTMLElement>("[data-drag-folder-key]");
+        els.forEach((el) => {
+          const key = el.dataset.dragFolderKey;
+          if (!key) return;
+          candidates.push({ key, rect: el.getBoundingClientRect() });
+        });
+      } else {
+        const els = container.querySelectorAll<HTMLElement>("[data-drag-item-id]");
+        const wantPinned = cur.isPinnedGroup ? "1" : "0";
+        els.forEach((el) => {
+          const key = el.dataset.dragItemId;
+          if (
+            !key ||
+            el.dataset.dragItemFolder !== cur.folderKey ||
+            el.dataset.dragItemPinned !== wantPinned
+          ) {
+            return;
+          }
+          candidates.push({ key, rect: el.getBoundingClientRect() });
+        });
+      }
+
+      if (candidates.length === 0) return { overKey: null, position: "after" };
+
+      // Check top/bottom boundaries first for effortless drag-to-first / drag-to-last
+      if (clientY <= candidates[0].rect.top) {
+        return { overKey: candidates[0].key, position: "before" };
+      }
+      const last = candidates[candidates.length - 1];
+      if (clientY >= last.rect.bottom) {
+        return { overKey: last.key, position: "after" };
+      }
+
+      let best = candidates[0];
+      let bestDist = Infinity;
+      for (const c of candidates) {
+        if (clientY >= c.rect.top && clientY <= c.rect.bottom) {
+          const mid = c.rect.top + c.rect.height / 2;
+          return { overKey: c.key, position: clientY < mid ? "before" : "after" };
+        }
+        const mid = c.rect.top + c.rect.height / 2;
+        const dist = Math.abs(clientY - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = c;
+        }
+      }
+      const bestMid = best.rect.top + best.rect.height / 2;
+      return { overKey: best.key, position: clientY < bestMid ? "before" : "after" };
+    },
+    []
+  );
+
+  // Cancel any in-flight drag cleanly if reorder mode closes or view switches
+  useEffect(() => {
+    if (!folderReorderMode || !isFolderModeActive) {
+      dragStateRef.current = null;
+      setDragState(null);
+    }
+  }, [folderReorderMode, isFolderModeActive]);
+
+  const isDraggingActive = dragState !== null;
+
+  useEffect(() => {
+    if (!isDraggingActive) return;
+
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
+
+    let rafId: number | null = null;
+    const stepAutoScroll = () => {
+      const cur = dragStateRef.current;
+      const container = listScrollRef.current;
+      if (!cur || !container) return;
+      const rect = container.getBoundingClientRect();
+      const topZone = 56;
+      const bottomZone = window.innerWidth < 768 ? 128 : 68;
+      let delta = 0;
+      if (cur.currentY < rect.top + topZone) {
+        const ratio = Math.min(1, Math.max(0, (rect.top + topZone - cur.currentY) / topZone));
+        delta = -Math.round(3 + ratio * 11);
+      } else if (cur.currentY > rect.bottom - bottomZone) {
+        const ratio = Math.min(1, Math.max(0, (cur.currentY - (rect.bottom - bottomZone)) / bottomZone));
+        delta = Math.round(3 + ratio * 11);
+      }
+      if (delta !== 0) {
+        const beforeTop = container.scrollTop;
+        container.scrollTop += delta;
+        if (container.scrollTop !== beforeTop) {
+          const hit = computeDragDropTarget(cur, cur.currentY);
+          if (hit.overKey !== cur.overKey || hit.position !== cur.position) {
+            const updated: FolderDragState = {
+              ...cur,
+              overKey: hit.overKey,
+              position: hit.position,
+            };
+            dragStateRef.current = updated;
+            setDragState(updated);
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(stepAutoScroll);
+    };
+    rafId = window.requestAnimationFrame(stepAutoScroll);
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      const cur = dragStateRef.current;
+      if (!cur || ev.pointerId !== cur.pointerId) return;
+      if (ev.cancelable) ev.preventDefault();
+      const moved =
+        cur.moved || Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= 4;
+      const hit = computeDragDropTarget(cur, ev.clientY);
+      const updated: FolderDragState = {
+        ...cur,
+        currentX: ev.clientX,
+        currentY: ev.clientY,
+        moved,
+        overKey: hit.overKey,
+        position: hit.position,
+      };
+      dragStateRef.current = updated;
+      setDragState(updated);
+    };
+
+    const finishDrag = (ev: PointerEvent, commit: boolean) => {
+      const cur = dragStateRef.current;
+      if (!cur || ev.pointerId !== cur.pointerId) return;
+      dragStateRef.current = null;
+      setDragState(null);
+      if (cur.moved) {
+        justDraggedUntilRef.current = Date.now() + 180;
+      }
+      if (commit && cur.overKey && cur.overKey !== cur.sourceKey) {
+        if (cur.kind === "folder") {
+          handleDragMoveFolder(cur.sourceKey, cur.overKey, cur.position);
+        } else {
+          handleDragMoveFolderItem(
+            cur.folderKey,
+            cur.groupIds,
+            cur.sourceKey,
+            cur.overKey,
+            cur.position
+          );
+        }
+      }
+    };
+
+    const handlePointerUp = (ev: PointerEvent) => finishDrag(ev, true);
+    const handlePointerCancel = (ev: PointerEvent) => finishDrag(ev, false);
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        dragStateRef.current = null;
+        setDragState(null);
+      }
+    };
+
+    window.addEventListener("pointermove", handlePointerMove, { passive: false });
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isDraggingActive, computeDragDropTarget, handleDragMoveFolder, handleDragMoveFolderItem]);
+
+  const handleStartFolderDrag = (
+    ev: React.PointerEvent<HTMLElement>,
+    folderKey: string,
+    label: string,
+    count: number
+  ) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const initial: FolderDragState = {
+      kind: "folder",
+      sourceKey: folderKey,
+      overKey: folderKey,
+      position: "before",
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      currentX: ev.clientX,
+      currentY: ev.clientY,
+      moved: false,
+      label,
+      count,
+    };
+    dragStateRef.current = initial;
+    setDragState(initial);
+  };
+
+  const handleStartItemDrag = (
+    ev: React.PointerEvent<HTMLElement>,
+    folderKey: string,
+    groupIds: string[],
+    isPinnedGroup: boolean,
+    entityId: string,
+    label: string
+  ) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const initial: FolderDragState = {
+      kind: "item",
+      folderKey,
+      groupIds,
+      isPinnedGroup,
+      sourceKey: entityId,
+      overKey: entityId,
+      position: "before",
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      currentX: ev.clientX,
+      currentY: ev.clientY,
+      moved: false,
+      label,
+    };
+    dragStateRef.current = initial;
+    setDragState(initial);
+  };
+
   const renderConversationRow = (
     item: DirectoryEntity,
     rowOpts?: {
       compactFolderRow?: boolean;
       showHostInRow?: boolean;
+      showCliBadgeInCompact?: boolean;
       folderKey?: string;
       folderItemIds?: string[];
       itemIndex?: number;
+      isPinnedGroup?: boolean;
     }
   ) => {
     const selected = item.entity_id === selectedEntityId;
@@ -1007,12 +1485,14 @@ export function ConversationList({
     const inbox = isInboxEntity(item);
     const friend = isFriendEntity(item);
     const room = isRoomEntity(item);
+    const cliSession = isEntityCliSession(item);
+    const archivedSession = isEntityArchived(item, personalization);
     const rawNotifyMode = getEffectiveNotifyMode(item.entity_id, personalization, mutedSet);
     const notifyMode: NotifyMode =
       transfer && rawNotifyMode === "assistant" ? "notify" : rawNotifyMode;
     const isPinned = pinnedSet.has(item.entity_id);
     const mTag = !friend && !room && item.machine_id ? formatMachineName(item.machine_id) : null;
-    const hTag = !friend && !room ? formatHostName(item.host) : "";
+    const hTag = !friend && !room ? formatEntityHostBucket(item) : "";
     const unread = item.unread_count ?? 0;
     const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[item.entity_id]);
     const resolvedAvatar = friend
@@ -1029,13 +1509,35 @@ export function ConversationList({
       Boolean(rowOpts?.folderKey) &&
       Array.isArray(rowOpts?.folderItemIds) &&
       (rowOpts?.folderItemIds?.length || 0) > 1;
+    const isItemDragSource =
+      dragState?.kind === "item" &&
+      dragState.folderKey === rowOpts?.folderKey &&
+      dragState.sourceKey === item.entity_id;
+    const isItemDropBefore =
+      dragState?.kind === "item" &&
+      dragState.folderKey === rowOpts?.folderKey &&
+      dragState.overKey === item.entity_id &&
+      dragState.sourceKey !== item.entity_id &&
+      dragState.position === "before";
+    const isItemDropAfter =
+      dragState?.kind === "item" &&
+      dragState.folderKey === rowOpts?.folderKey &&
+      dragState.overKey === item.entity_id &&
+      dragState.sourceKey !== item.entity_id &&
+      dragState.position === "after";
 
     return (
       <div
         key={item.entity_id}
+        data-drag-item-id={canReorderItem ? item.entity_id : undefined}
+        data-drag-item-folder={canReorderItem ? rowOpts?.folderKey : undefined}
+        data-drag-item-pinned={canReorderItem ? (rowOpts?.isPinnedGroup ? "1" : "0") : undefined}
         role="button"
         tabIndex={0}
-        onClick={() => onSelectEntity(item.entity_id)}
+        onClick={() => {
+          if (Date.now() < justDraggedUntilRef.current) return;
+          onSelectEntity(item.entity_id);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
@@ -1046,24 +1548,29 @@ export function ConversationList({
           e.preventDefault();
           openMenuAt(item.entity_id, e.clientX, e.clientY);
         }}
-        className={`group spring-btn relative w-full text-left flex items-start cursor-pointer outline-none ${
+        className={`group spring-btn relative w-full text-left flex items-start cursor-pointer outline-none transition-opacity ${
           compactRow ? "px-2 py-1.5 rounded-[13px] gap-2" : "px-2.5 py-2.5 rounded-[16px] gap-2.5"
         }`}
         style={{
-          background: selected
-            ? "rgba(var(--surface-rgb), calc(var(--bubble-alpha) * 0.92))"
-            : transfer
-              ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
-              : isPinned
-                ? "rgba(var(--surface-rgb), 0.24)"
-                : "transparent",
-          border: selected
-            ? transfer
-              ? "1px solid rgba(20, 184, 166, 0.52)"
-              : "1px solid var(--border-color)"
-            : transfer
-              ? "1px solid rgba(20, 184, 166, 0.24)"
-              : "1px solid transparent",
+          opacity: isItemDragSource ? 0.38 : 1,
+          background: isItemDragSource
+            ? "var(--accent-soft)"
+            : selected
+              ? "rgba(var(--surface-rgb), calc(var(--bubble-alpha) * 0.92))"
+              : transfer
+                ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
+                : isPinned
+                  ? "rgba(var(--surface-rgb), 0.24)"
+                  : "transparent",
+          border: isItemDragSource
+            ? "1.5px dashed var(--accent)"
+            : selected
+              ? transfer
+                ? "1px solid rgba(20, 184, 166, 0.52)"
+                : "1px solid var(--border-color)"
+              : transfer
+                ? "1px solid rgba(20, 184, 166, 0.24)"
+                : "1px solid transparent",
           boxShadow: selected
             ? transfer
               ? "0 4px 16px rgba(16, 185, 129, 0.14)"
@@ -1071,6 +1578,28 @@ export function ConversationList({
             : "none",
         }}
       >
+        {isItemDropBefore && (
+          <div
+            className="pointer-events-none absolute -top-[3px] left-2 right-2 h-[3px] rounded-full z-20 flex items-center"
+            style={{ background: "var(--accent)", boxShadow: "0 0 8px var(--accent)" }}
+          >
+            <span
+              className="w-2 h-2 rounded-full -ml-1"
+              style={{ background: "var(--accent)" }}
+            />
+          </div>
+        )}
+        {isItemDropAfter && (
+          <div
+            className="pointer-events-none absolute -bottom-[3px] left-2 right-2 h-[3px] rounded-full z-20 flex items-center"
+            style={{ background: "var(--accent)", boxShadow: "0 0 8px var(--accent)" }}
+          >
+            <span
+              className="w-2 h-2 rounded-full -ml-1"
+              style={{ background: "var(--accent)" }}
+            />
+          </div>
+        )}
         {/* Avatar circle */}
         <div
           className={`relative shrink-0 flex items-center justify-center font-semibold ${
@@ -1158,6 +1687,29 @@ export function ConversationList({
               >
                 {displayTitle}
               </span>
+              {compactRow && cliSession && rowOpts?.showCliBadgeInCompact && (
+                <span
+                  className="inline-flex items-center gap-0.5 px-1 py-[0.5px] rounded text-[9px] font-semibold shrink-0"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.16)",
+                    color: "var(--warn)",
+                  }}
+                >
+                  <Terminal className="w-2.5 h-2.5" />
+                  <span>CLI</span>
+                </span>
+              )}
+              {compactRow && archivedSession && !inArchivedView && (
+                <span
+                  className="px-1 py-[0.5px] rounded text-[9px] font-medium shrink-0"
+                  style={{
+                    background: "rgba(148, 163, 184, 0.22)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  已归档
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
@@ -1168,28 +1720,50 @@ export function ConversationList({
                     disabled={(rowOpts.itemIndex ?? 0) === 0}
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "up");
+                      handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "top");
                     }}
-                    title="上移此会话（同置顶分组内）"
-                    aria-label="上移此会话"
+                    title="移到组内最前"
+                    aria-label={`置顶会话 ${displayTitle}`}
                     className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
                     style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
                   >
-                    <ArrowUp className="w-3.5 h-3.5" />
+                    <ArrowUpToLine className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    disabled={(rowOpts.itemIndex ?? 0) >= rowOpts.folderItemIds.length - 1}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "down");
+                    data-drag-handle="item"
+                    data-item-id={item.entity_id}
+                    onPointerDown={(e) =>
+                      handleStartItemDrag(
+                        e,
+                        rowOpts.folderKey!,
+                        rowOpts.folderItemIds!,
+                        Boolean(rowOpts.isPinnedGroup),
+                        item.entity_id,
+                        displayTitle
+                      )
+                    }
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "up");
+                      } else if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleReorderFolderItem(rowOpts.folderKey!, rowOpts.folderItemIds!, item.entity_id, "down");
+                      }
                     }}
-                    title="下移此会话（同置顶分组内）"
-                    aria-label="下移此会话"
-                    className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
-                    style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                    title="按住上下拖动调整顺序（支持方向键微调）"
+                    aria-label={`按住拖动会话 ${displayTitle}`}
+                    className="w-8 h-7 rounded-lg flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing hover:bg-black/10"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent-strong)",
+                    }}
                   >
-                    <ArrowDown className="w-3.5 h-3.5" />
+                    <GripVertical className="w-4 h-4" />
                   </button>
                 </>
               ) : (
@@ -1315,10 +1889,31 @@ export function ConversationList({
               )}
               {hTag && (
                 <span
-                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium opacity-80"
-                  style={{ background: "rgba(var(--surface-rgb), 0.48)" }}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={
+                    cliSession
+                      ? {
+                          background: "rgba(245, 158, 11, 0.16)",
+                          color: "var(--warn)",
+                          border: "1px solid rgba(245, 158, 11, 0.24)",
+                        }
+                      : { background: "rgba(var(--surface-rgb), 0.48)", opacity: 0.85 }
+                  }
                 >
-                  {hTag}
+                  {cliSession && <Terminal className="w-2.5 h-2.5 shrink-0" />}
+                  <span>{hTag}</span>
+                </span>
+              )}
+              {archivedSession && (
+                <span
+                  className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                  style={{
+                    background: "rgba(148, 163, 184, 0.20)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <Archive className="w-2.5 h-2.5 shrink-0" />
+                  <span>已归档</span>
                 </span>
               )}
               {!friend && !room && item.workspace && (
@@ -1568,6 +2163,50 @@ export function ConversationList({
             </div>
             <p className="text-[11px] opacity-70 mt-0.5">
               统一批阅低打扰会话（已自动忽略主列表筛选），右键或点三点可随时移回主列表。
+            </p>
+          </div>
+        </div>
+      ) : inArchivedView ? (
+        <div className="px-3 pt-3 pb-2 shrink-0 space-y-2 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => openArchivedView(false)}
+              className="spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium cursor-pointer"
+              style={{ background: "rgba(var(--surface-rgb), 0.45)", color: "var(--text-primary)" }}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{isBoardOnlyTab ? "返回交流板" : "返回消息"}</span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isBoardOnlyTab && !pureSocialMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setListViewMode(listViewMode === "timeline" ? "folder_recent" : "timeline")
+                  }
+                  className="spring-btn px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.42)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {listViewMode === "timeline" ? "按文件夹看" : "切时间流"}
+                </button>
+              )}
+              <span className="text-[11px] font-medium opacity-75 tabular-nums">
+                {archivedList.length} 个归档
+              </span>
+            </div>
+          </div>
+          <div className="px-1">
+            <div className="text-[13px] font-semibold flex items-center gap-1.5">
+              <Archive className="w-3.5 h-3.5" style={{ color: "var(--accent-strong)" }} />
+              <span>已归档会话</span>
+            </div>
+            <p className="text-[11px] opacity-70 mt-0.5">
+              已与活跃列表隔离；点开即可回看或续聊，右键或点三点可随时移出归档。
             </p>
           </div>
         </div>
@@ -1836,18 +2475,20 @@ export function ConversationList({
               {dynamicHostTabs.length > 2 &&
                 dynamicHostTabs.map((h) => {
                   const active = effectiveHostFilter === h.id;
+                  const isCliTab = h.id === "CLI" || h.id.endsWith(" CLI");
                   return (
                     <button
                       key={`host_${h.id}`}
                       type="button"
                       onClick={() => setHostFilter(h.id)}
-                      className="spring-btn shrink-0 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                      className="spring-btn shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
                       style={{
                         background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.3)",
                         color: active ? "var(--accent-text)" : "var(--text-secondary)",
                       }}
                     >
-                      {h.label}
+                      {isCliTab && <Terminal className="w-2.5 h-2.5 shrink-0" />}
+                      <span>{h.label}</span>
                     </button>
                   );
                 })}
@@ -1894,6 +2535,20 @@ export function ConversationList({
                   style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
                 >
                   <span className="truncate">{activeWorkspaceOption.label}</span>
+                  <X className="w-2.5 h-2.5 shrink-0" />
+                </button>
+              )}
+
+              {effectiveSurfaceFilter !== "all" && !filtersExpanded && (
+                <button
+                  type="button"
+                  onClick={() => setSurfaceFilter("all")}
+                  title="取消运行形态筛选"
+                  className="spring-btn shrink-0 flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                >
+                  {effectiveSurfaceFilter === "cli" && <Terminal className="w-2.5 h-2.5 shrink-0" />}
+                  <span>{effectiveSurfaceFilter === "cli" ? "仅 CLI" : "仅桌面"}</span>
                   <X className="w-2.5 h-2.5 shrink-0" />
                 </button>
               )}
@@ -1991,6 +2646,40 @@ export function ConversationList({
                   </div>
                 </div>
 
+                {surfaceVariety.hasCli && surfaceVariety.hasDesktop && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium opacity-65 px-0.5">
+                      运行形态（桌面 / CLI 终端分离）
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {(
+                        [
+                          { id: "all" as const, label: "全部" },
+                          { id: "desktop" as const, label: `仅桌面 (${surfaceVariety.desktopCount})` },
+                          { id: "cli" as const, label: `仅 CLI (${surfaceVariety.cliCount})` },
+                        ]
+                      ).map((opt) => {
+                        const active = effectiveSurfaceFilter === opt.id;
+                        return (
+                          <button
+                            key={`surf_${opt.id}`}
+                            type="button"
+                            onClick={() => setSurfaceFilter(opt.id)}
+                            className="spring-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium cursor-pointer"
+                            style={{
+                              background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
+                              color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {opt.id === "cli" && <Terminal className="w-2.5 h-2.5 shrink-0" />}
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {scopedWorkspaceOptions.length > 0 && (
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-1 px-0.5">
@@ -2050,7 +2739,7 @@ export function ConversationList({
       )}
 
       {/* Scrollable conversation list or unified QQ-style global search results */}
-      {!scopedSearchEntityId && !inAssistantView && query.trim().length > 0 ? (
+      {!scopedSearchEntityId && !inAssistantView && !inArchivedView && query.trim().length > 0 ? (
         <div className="catlink-mobile-list-fade flex-1 min-h-0 overflow-hidden px-2 pb-24 md:pb-3 flex flex-col">
           <GlobalChatSearchPanel
             query={query}
@@ -2084,9 +2773,13 @@ export function ConversationList({
           />
         </div>
       ) : !scopedSearchEntityId ? (
-      <div className="catlink-mobile-list-fade flex-1 overflow-y-auto px-2 pb-28 md:pb-3 space-y-1">
+      <div
+        ref={listScrollRef}
+        className="catlink-mobile-list-fade flex-1 overflow-y-auto px-2 pb-28 md:pb-3 space-y-1"
+      >
         {/* Folded Message Assistant capsule card at top of main list (including Board tab) */}
         {!inAssistantView &&
+          !inArchivedView &&
           (isBoardOnlyTab || filter === "all" || filter === "direct" || filter === "board") &&
           assistantList.length > 0 && (
           <button
@@ -2145,32 +2838,39 @@ export function ConversationList({
             <div className="text-[13px] font-medium">
               {inAssistantView
                 ? "消息助手里暂无收纳会话"
-                : !connected && !socialConnected
-                  ? "尚未连接网关或好友网络"
-                  : query || activeDimFilterCount > 0
-                    ? "没有符合当前筛选条件的会话"
-                    : filter === "friends" || pureSocialMode
-                      ? "还没有真人好友"
-                      : isBoardOnlyTab
-                        ? "暂无协作交流板"
-                        : "主消息列表很清爽"}
+                : inArchivedView
+                  ? "暂无已归档会话"
+                  : !connected && !socialConnected
+                    ? "尚未连接网关或好友网络"
+                    : query || activeDimFilterCount > 0
+                      ? "没有符合当前筛选条件的会话"
+                      : filter === "friends" || pureSocialMode
+                        ? "还没有真人好友"
+                        : isBoardOnlyTab
+                          ? "暂无协作交流板"
+                          : "主消息列表很清爽"}
             </div>
             <p className="text-[11.5px] leading-relaxed opacity-75">
               {inAssistantView
                 ? "在主列表中将任意会话的提醒级别设为「收录到消息助手」即可在此统一批阅。"
-                : !connected && !socialConnected
-                  ? "可以扫码添加好友开启端到端加密聊天，或配对本地/云阵列网关接收全机消息。"
-                  : query || activeDimFilterCount > 0
-                    ? "试试放宽机器、宿主或工作区筛选，或去通讯录做全机检索。"
-                    : filter === "friends" || pureSocialMode
-                      ? "扫一扫朋友的名片即可立即开聊，或出示你的好友名片让朋友扫一下。"
-                      : "已自动过滤未聊过天的闲置绑定；有新消息或从通讯录发起聊天就会立刻出现。"}
+                : inArchivedView
+                  ? "在主列表中右键或点三点选择「归档会话」，或接入宿主已归档对话后将自动收纳于此。"
+                  : !connected && !socialConnected
+                    ? "可以扫码添加好友开启端到端加密聊天，或配对本地/云阵列网关接收全机消息。"
+                    : query || activeDimFilterCount > 0
+                      ? "试试放宽机器、宿主、形态或工作区筛选，或去通讯录做全机检索。"
+                      : filter === "friends" || pureSocialMode
+                        ? "扫一扫朋友的名片即可立即开聊，或出示你的好友名片让朋友扫一下。"
+                        : "已自动过滤未聊过天的闲置绑定；有新消息或从通讯录发起聊天就会立刻出现。"}
             </p>
             <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
-              {inAssistantView ? (
+              {inAssistantView || inArchivedView ? (
                 <button
                   type="button"
-                  onClick={() => setInAssistantView(false)}
+                  onClick={() => {
+                    if (inAssistantView) setInAssistantView(false);
+                    if (inArchivedView) openArchivedView(false);
+                  }}
                   className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
                   style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                 >
@@ -2287,8 +2987,8 @@ export function ConversationList({
               >
                 <span className="truncate font-medium">
                   {listViewMode === "folder_fixed"
-                    ? "调整文件夹与组内顺序"
-                    : "调整文件夹固定顺序"}
+                    ? "按住抓手拖动调序（文件夹与组内会话）"
+                    : "按住抓手上下拖动调整文件夹顺序"}
                 </span>
                 <div className="flex items-center gap-1 shrink-0">
                   <button
@@ -2335,20 +3035,72 @@ export function ConversationList({
                     folder.hostTag !== "通用" &&
                     !folder.label.startsWith(`${folder.hostTag} ·`)));
               const hostPillText = mergedHostLabel || folder.hostTag;
+              const isCliFolder =
+                folder.hostTag === "CLI" ||
+                folder.hostTag.endsWith(" CLI") ||
+                hostPillText.includes("CLI");
+              const canDragFolder =
+                folderReorderMode &&
+                Boolean(onUpdatePersonalization) &&
+                folderPartition.folders.length > 1;
+              const isFolderDragSource =
+                dragState?.kind === "folder" && dragState.sourceKey === folder.key;
+              const isFolderDropBefore =
+                dragState?.kind === "folder" &&
+                dragState.overKey === folder.key &&
+                dragState.sourceKey !== folder.key &&
+                dragState.position === "before";
+              const isFolderDropAfter =
+                dragState?.kind === "folder" &&
+                dragState.overKey === folder.key &&
+                dragState.sourceKey !== folder.key &&
+                dragState.position === "after";
 
               return (
                 <div
                   key={folder.key}
-                  className="rounded-[16px] overflow-hidden"
+                  data-drag-folder-key={canDragFolder ? folder.key : undefined}
+                  className="relative rounded-[16px] transition-opacity"
                   style={{
-                    background: "rgba(var(--surface-rgb), 0.26)",
-                    border: "1px solid var(--border-subtle)",
+                    opacity: isFolderDragSource ? 0.42 : 1,
+                    background: isFolderDragSource
+                      ? "var(--accent-soft)"
+                      : "rgba(var(--surface-rgb), 0.26)",
+                    border: isFolderDragSource
+                      ? "1.5px dashed var(--accent)"
+                      : "1px solid var(--border-subtle)",
                   }}
                 >
+                  {isFolderDropBefore && (
+                    <div
+                      className="pointer-events-none absolute -top-[4px] left-2.5 right-2.5 h-[3px] rounded-full z-20 flex items-center"
+                      style={{ background: "var(--accent)", boxShadow: "0 0 8px var(--accent)" }}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full -ml-1"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    </div>
+                  )}
+                  {isFolderDropAfter && (
+                    <div
+                      className="pointer-events-none absolute -bottom-[4px] left-2.5 right-2.5 h-[3px] rounded-full z-20 flex items-center"
+                      style={{ background: "var(--accent)", boxShadow: "0 0 8px var(--accent)" }}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full -ml-1"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 select-none">
                     <button
                       type="button"
-                      onClick={() => toggleFolderCollapsed(folder.key)}
+                      onClick={() => {
+                        if (Date.now() < justDraggedUntilRef.current) return;
+                        toggleFolderCollapsed(folder.key);
+                      }}
                       className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
                     >
                       {isCollapsed ? (
@@ -2362,6 +3114,8 @@ export function ConversationList({
                         <Users className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
                       ) : folder.kind === "board" ? (
                         <Hash className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
+                      ) : isCliFolder ? (
+                        <Terminal className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warn)" }} />
                       ) : isCollapsed ? (
                         <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
                       ) : (
@@ -2370,8 +3124,15 @@ export function ConversationList({
                       <span className="text-[12px] font-semibold truncate">{folder.label}</span>
                       {showHostPill && (
                         <span
-                          className="px-1.5 py-[0.5px] rounded-md text-[9.5px] font-medium shrink-0 opacity-75"
-                          style={{ background: "rgba(var(--surface-rgb), 0.5)" }}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-md text-[9.5px] font-medium shrink-0"
+                          style={
+                            isCliFolder
+                              ? {
+                                  background: "rgba(245, 158, 11, 0.16)",
+                                  color: "var(--warn)",
+                                }
+                              : { background: "rgba(var(--surface-rgb), 0.5)", opacity: 0.78 }
+                          }
                         >
                           {hostPillText}
                         </span>
@@ -2382,29 +3143,44 @@ export function ConversationList({
                     </button>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {folderReorderMode && onUpdatePersonalization && folderPartition.folders.length > 1 && (
+                      {canDragFolder && (
                         <>
                           <button
                             type="button"
                             disabled={folderIdx === 0}
-                            onClick={() => handleReorderFolder(folder.key, "up")}
-                            title="上移文件夹"
-                            aria-label={`上移文件夹 ${folder.label}`}
+                            onClick={() => handleReorderFolder(folder.key, "top")}
+                            title="一键移到最顶部"
+                            aria-label={`置顶文件夹 ${folder.label}`}
                             className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
                             style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
                           >
-                            <ArrowUp className="w-3.5 h-3.5" />
+                            <ArrowUpToLine className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
-                            disabled={folderIdx >= folderPartition.folders.length - 1}
-                            onClick={() => handleReorderFolder(folder.key, "down")}
-                            title="下移文件夹"
-                            aria-label={`下移文件夹 ${folder.label}`}
-                            className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/10 disabled:opacity-25 cursor-pointer"
-                            style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                            data-drag-handle="folder"
+                            data-folder-key={folder.key}
+                            onPointerDown={(e) =>
+                              handleStartFolderDrag(e, folder.key, folder.label, folder.items.length)
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "ArrowUp") {
+                                e.preventDefault();
+                                handleReorderFolder(folder.key, "up");
+                              } else if (e.key === "ArrowDown") {
+                                e.preventDefault();
+                                handleReorderFolder(folder.key, "down");
+                              }
+                            }}
+                            title="按住上下拖动调整文件夹顺序（支持方向键微调）"
+                            aria-label={`按住拖动文件夹 ${folder.label}`}
+                            className="w-8 h-7 rounded-lg flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing hover:bg-black/10"
+                            style={{
+                              background: "var(--accent-soft)",
+                              color: "var(--accent-strong)",
+                            }}
                           >
-                            <ArrowDown className="w-3.5 h-3.5" />
+                            <GripVertical className="w-4 h-4" />
                           </button>
                         </>
                       )}
@@ -2440,9 +3216,11 @@ export function ConversationList({
                         return renderConversationRow(item, {
                           compactFolderRow: true,
                           showHostInRow: !folderSplitByHost && folderHostTags.length > 1,
+                          showCliBadgeInCompact: !isCliFolder,
                           folderKey: folder.key,
                           folderItemIds: groupIds,
                           itemIndex: groupIdx,
+                          isPinnedGroup: isItemPinned,
                         });
                       })}
                     </div>
@@ -2455,8 +3233,66 @@ export function ConversationList({
           visibleItems.map((item) => renderConversationRow(item))
         )}
 
+        {/* Dedicated Archived Conversations shelf (only rendered when archived sessions exist) */}
+        {!inAssistantView && !inArchivedView && archivedList.length > 0 && (
+          <div className="pt-1.5 px-0.5">
+            <button
+              type="button"
+              data-testid="archived-shelf-btn"
+              onClick={() => openArchivedView(true)}
+              className="spring-btn w-full text-left px-3 py-2.5 rounded-[16px] flex items-center gap-2.5 cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.40)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div
+                className="w-9 h-9 rounded-[13px] shrink-0 flex items-center justify-center"
+                style={{
+                  background: "rgba(148, 163, 184, 0.22)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <Archive className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="font-semibold text-[12.5px] truncate">已归档会话</span>
+                  <span className="text-[10.5px] opacity-65 shrink-0 flex items-center gap-0.5 tabular-nums">
+                    <span>{archivedList.length} 个会话</span>
+                    <ChevronRight className="w-3 h-3" />
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 mt-0.5">
+                  <p
+                    className="text-[11px] truncate"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {archivedList[0]
+                      ? `${getReadableEntityTitle(archivedList[0], personalization).title}${
+                          archivedList.length > 1 ? ` 等 ${archivedList.length} 个归档会话` : ""
+                        }`
+                      : "已与活跃列表分离"}
+                  </p>
+                  {archivedUnreadTotal > 0 && (
+                    <span
+                      className="min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
+                      style={{
+                        background: "rgba(128, 148, 178, 0.32)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {archivedUnreadTotal > 99 ? "99+" : archivedUnreadTotal}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </button>
+          </div>
+        )}
+
         {/* Elegant discovery footer CTA to ContactsView */}
-        {!inAssistantView && !isBoardOnlyTab && visibleItems.length > 0 && (
+        {!inAssistantView && !inArchivedView && !isBoardOnlyTab && visibleItems.length > 0 && (
           <div className="pt-2 px-1">
             {pureSocialMode ? (
               <button
@@ -2515,7 +3351,7 @@ export function ConversationList({
             )}
           </div>
         )}
-        {!inAssistantView && isBoardOnlyTab && onCreateBoard && (
+        {!inAssistantView && !inArchivedView && isBoardOnlyTab && onCreateBoard && (
           <div className="pt-2 px-1">
             <button
               type="button"
@@ -2534,6 +3370,25 @@ export function ConversationList({
         )}
       </div>
       ) : null}
+
+      {/* Floating frosted ghost chip while dragging folder or conversation */}
+      {dragState && dragState.moved && (
+        <div
+          className="pointer-events-none fixed z-50 flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-panel shadow-xl max-w-[236px]"
+          style={{
+            left: `${Math.max(12, Math.min(dragState.currentX - 110, (typeof window !== "undefined" ? window.innerWidth : 800) - 248))}px`,
+            top: `${Math.max(12, dragState.currentY - 22)}px`,
+            border: "1.5px solid var(--accent)",
+            background: "rgba(var(--surface-elevated-rgb), 0.94)",
+          }}
+        >
+          <GripVertical className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+          <span className="text-[12px] font-semibold truncate">{dragState.label}</span>
+          {dragState.kind === "folder" && (
+            <span className="text-[10.5px] opacity-65 shrink-0 tabular-nums">{dragState.count}</span>
+          )}
+        </div>
+      )}
 
       {/* Context / three-dot floating glass action menu */}
       {menuState && activeMenuEntity && (
@@ -2653,6 +3508,28 @@ export function ConversationList({
           {!isInboxEntity(activeMenuEntity) && !isTransferEntity(activeMenuEntity) && (
             <>
               <div className="my-1 border-t border-[var(--border-subtle)]" />
+              {onUpdatePersonalization && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleToggleArchiveEntity(activeMenuEntity);
+                    setMenuState(null);
+                  }}
+                  className="spring-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-black/8 text-left cursor-pointer"
+                >
+                  {isEntityArchived(activeMenuEntity, personalization) ? (
+                    <>
+                      <ArchiveRestore className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                      <span>移出归档（恢复列表）</span>
+                    </>
+                  ) : (
+                    <>
+                      <Archive className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                      <span>归档会话</span>
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

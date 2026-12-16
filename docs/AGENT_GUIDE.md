@@ -117,7 +117,9 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 
 **降级与合并规则（与客户端 `resolveEffectiveCapabilities` 一致）**：
 1. 若网关未实现 `/api/v1/bootstrap`（局域网返回 `404` / `501` 或 5G RPC 白名单返回 `403`），客户端会静默缓存探测结果并降级检查 `GET /api/v1/health` 响应中的可选 `capabilities` 对象，不再重复打扰老网关；
-2. `GET /api/v1/directory` 中的每个实体均可附带单实体级 `capabilities` 与 `channel_mode`（`"communication_core" | "direct_agent" | "hybrid"`）；
+2. `GET /api/v1/directory` 中的每个实体均可附带单实体级 `capabilities`、`channel_mode`（`"communication_core" | "direct_agent" | "hybrid"`），以及以下开放分类元数据（供客户端自动将 **CLI 终端会话** 与 **已归档会话** 从活跃桌面列表中清晰隔离）：
+   - **CLI / 终端会话分离**：在实体上透传 `surface: "cli"`（或 `origin_surface: "cli"` / `session_kind: "cli"` / `meta.originator: "codex_cli_rs"` / `host: "codex-cli"`，或直接放入 `sections.cli`），客户端会自动将其与桌面端拆分（如 `Codex` vs `Codex CLI`、`AG` vs `AG CLI` 独立端页签与独立文件夹，行内展示 `CLI` 徽章，并在同时存在桌面与 CLI 时亮出运行形态快筛）；未携带上述字段的老网关行为 100% 保持不变。
+   - **归档会话独立收纳**：在实体上透传 `archived: true`（或 `is_archived: true` / `archived_at_ms > 0` / `status: "archived"` / `meta.archived: true`，或直接放入 `sections.archived`），客户端会自动将其从常规主列表与活跃项目文件夹隔离至独立的「已归档会话」收纳区（支持按文件夹浏览、全局搜索命中及用户一键恢复）；无归档会话时收纳区自动隐藏。
 3. 合并优先级为 **单实体 `capabilities` 覆盖网关全局 `capabilities`**，未知布尔键安全保留不报错。这使得同一个网关下可同时挂载“支持流式停止的 Codex 对话”与“仅基础收发的只读通知源”。
 
 ### 3.3 全部能力开关一览
