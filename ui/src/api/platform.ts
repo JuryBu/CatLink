@@ -108,6 +108,12 @@ interface AndroidBridge {
   startNativeVoiceRecording?(): string;
   stopNativeVoiceRecording?(): string;
   cancelNativeVoiceRecording?(): boolean;
+  getLocalBridgeSecret?(): string;
+  getOnlineMachinesJson?(): string;
+  adoptIncomingShareToOutboxVault?(batchId: string, keptFileIdsJson: string): string;
+  deleteOutboxVaultFile?(vaultId: string): boolean;
+  reconcileOutboxVault?(activeVaultIdsJson: string): number;
+  getOutboxVaultStatsJson?(): string;
 }
 
 declare global {
@@ -2498,22 +2504,54 @@ function decodeSafeDataImageToFile(dataUrl: string, name: string, fallbackMime: 
   return new File([bytes], name, { type: mime, lastModified: Date.now() });
 }
 
-export async function fetchSingleSharedFileAsBrowserFile(item: {
-  name: string;
-  mime_type: string;
-  url: string;
-}): Promise<File> {
+export async function fetchSingleSharedFileAsBrowserFile(
+  item: {
+    name: string;
+    mime_type: string;
+    url: string;
+  },
+  signal?: AbortSignal
+): Promise<File> {
   // Pure JS decode for inline raster data:image/ URLs (never calls fetch("data:...") so Tauri strict connect-src CSP stays intact)
   if (item.url.trim().toLowerCase().startsWith("data:image/")) {
     return decodeSafeDataImageToFile(item.url, item.name, item.mime_type);
   }
-  const res = await fetch(item.url, { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error(`读取分享文件「${item.name}」失败 (HTTP ${res.status})`);
+  const controller = new AbortController();
+  let externallyAborted = false;
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    controller.abort();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      const abortErr = new Error("操作已取消");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  const blob = await res.blob();
-  const mime = item.mime_type || blob.type || "application/octet-stream";
-  return new File([blob], item.name, { type: mime, lastModified: Date.now() });
+  const timer = window.setTimeout(() => controller.abort(), 30_000);
+  try {
+    const res = await fetch(item.url, { cache: "no-store", signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`读取分享文件「${item.name}」失败 (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const mime = item.mime_type || blob.type || "application/octet-stream";
+    return new File([blob], item.name, { type: mime, lastModified: Date.now() });
+  } catch (err) {
+    if (externallyAborted || signal?.aborted) {
+      const abortErr = new Error("操作已取消");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }
 
 export async function fetchSharedFilesAsBrowserFiles(
@@ -2685,4 +2723,277 @@ export function cancelAndroidNativeVoiceRecording(): void {
   } catch {
     // ignore cancel errors
   }
+}
+
+export interface AndroidOnlineMachinesSnapshot {
+  authoritative: boolean;
+  source: string;
+  online_machines: string[];
+  online_peers: Array<{
+    peer_id: string;
+    machine_id: string;
+    role?: string;
+    rpc_entities?: string[];
+    is_primary?: boolean;
+  }>;
+  observed_at_ms: number;
+}
+
+export function getAndroidLocalBridgeSecret(): string {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getLocalBridgeSecret !== "function") {
+    return "";
+  }
+  try {
+    return (window.CatLinkAndroid.getLocalBridgeSecret() || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function getAndroidOnlineMachinesSnapshot(): AndroidOnlineMachinesSnapshot | null {
+  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.getOnlineMachinesJson !== "function") {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getOnlineMachinesJson();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      authoritative: parsed.authoritative === true,
+      source: typeof parsed.source === "string" ? parsed.source : "cloud_5g",
+      online_machines: Array.isArray(parsed.online_machines)
+        ? parsed.online_machines.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        : [],
+      online_peers: Array.isArray(parsed.online_peers)
+        ? (parsed.online_peers as AndroidOnlineMachinesSnapshot["online_peers"])
+        : [],
+      observed_at_ms:
+        typeof parsed.observed_at_ms === "number" && Number.isFinite(parsed.observed_at_ms)
+          ? parsed.observed_at_ms
+          : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function supportsAndroidNativeOutboxVault(): boolean {
+  return (
+    detectPlatform() === "android" &&
+    typeof window.CatLinkAndroid?.getLocalBridgeSecret === "function" &&
+    typeof window.CatLinkAndroid?.deleteOutboxVaultFile === "function"
+  );
+}
+
+export interface NativeVaultStagedFile {
+  vault_id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export function buildAndroidOutboxVaultPreviewUrl(vaultId: string): string {
+  return `https://appassets.androidplatform.net/outbox-vault/${encodeURIComponent(vaultId)}`;
+}
+
+export function adoptAndroidShareToOutboxVault(
+  batchId: string,
+  keptFileIds: string[]
+): { ok: boolean; files: NativeVaultStagedFile[]; error?: string } {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.adoptIncomingShareToOutboxVault !== "function"
+  ) {
+    return { ok: false, files: [], error: "UNSUPPORTED" };
+  }
+  try {
+    const raw = window.CatLinkAndroid.adoptIncomingShareToOutboxVault(
+      batchId,
+      JSON.stringify(keptFileIds)
+    );
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    if (parsed.ok !== true) {
+      return {
+        ok: false,
+        files: [],
+        error: typeof parsed.error === "string" ? parsed.error : "ADOPT_FAILED",
+      };
+    }
+    const files = Array.isArray(parsed.files)
+      ? (parsed.files as NativeVaultStagedFile[]).filter(
+          (f) => f && typeof f.vault_id === "string" && f.vault_id.trim().length > 0
+        )
+      : [];
+    return { ok: true, files };
+  } catch (err) {
+    return {
+      ok: false,
+      files: [],
+      error: err instanceof Error ? err.message : "ADOPT_FAILED",
+    };
+  }
+}
+
+export function deleteAndroidOutboxVaultFile(vaultId: string): boolean {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.deleteOutboxVaultFile !== "function"
+  ) {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.deleteOutboxVaultFile(vaultId));
+  } catch {
+    return false;
+  }
+}
+
+export function reconcileAndroidOutboxVault(activeVaultIds: string[]): number {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.reconcileOutboxVault !== "function"
+  ) {
+    return 0;
+  }
+  try {
+    return Number(window.CatLinkAndroid.reconcileOutboxVault(JSON.stringify(activeVaultIds)) || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function getAndroidOutboxVaultStats(): { total_bytes: number; file_count: number } | null {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.getOutboxVaultStatsJson !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getOutboxVaultStatsJson();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      total_bytes: Number(parsed.total_bytes || 0),
+      file_count: Number(parsed.file_count || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function stageBlobToAndroidOutboxVault(
+  file: Blob | File,
+  fileName: string,
+  mimeType: string
+): Promise<NativeVaultStagedFile> {
+  const base = getAndroidLocalBridgeUrl();
+  const secret = getAndroidLocalBridgeSecret();
+  if (!base || !secret) {
+    throw new Error("本地离线保险箱通道尚未就绪");
+  }
+  const resp = await fetch(
+    `${base}/_local/outbox/files?filename=${encodeURIComponent(fileName)}`,
+    {
+      method: "POST",
+      headers: {
+        "X-CatLink-Local-Secret": secret,
+        "Content-Type": mimeType || file.type || "application/octet-stream",
+        "X-Filename": encodeURIComponent(fileName),
+      },
+      body: file,
+    }
+  );
+  const raw = await resp.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+  } catch {
+    json = null;
+  }
+  const data = json?.data as NativeVaultStagedFile | undefined;
+  if (!resp.ok || json?.ok !== true || !data?.vault_id) {
+    throw new Error(
+      (typeof json?.error_message === "string" && json.error_message) ||
+        (typeof json?.error_code === "string" && json.error_code) ||
+        `离线暂存附件失败 (HTTP ${resp.status})`
+    );
+  }
+  return data;
+}
+
+export async function uploadAndroidOutboxVaultFile(
+  vaultId: string,
+  options: {
+    authToken: string;
+    scope: "uploads" | "transfer";
+    targetMachine?: string;
+    includeThumb?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<{
+  file_id: string;
+  name: string;
+  mime_type?: string;
+  bytes: number;
+  preview_url?: string;
+  sha256?: string;
+  handled_by_machine?: string;
+  status?: number;
+}> {
+  const base = getAndroidLocalBridgeUrl();
+  const secret = getAndroidLocalBridgeSecret();
+  if (!base || !secret) {
+    throw new Error("本地离线保险箱通道尚未就绪");
+  }
+  const qs = new URLSearchParams();
+  qs.set("scope", options.scope);
+  if (options.includeThumb) qs.set("thumb", "1");
+  const resp = await fetch(
+    `${base}/_local/outbox/upload/${encodeURIComponent(vaultId)}?${qs.toString()}`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${options.authToken.trim()}`,
+        "X-CatLink-Local-Secret": secret,
+        ...(options.targetMachine ? { "X-CatLink-Target-Machine": options.targetMachine } : {}),
+      },
+      signal: options.signal,
+    }
+  );
+  const handledByHeader = (resp.headers.get("X-CatLink-Handled-Machine") || "").trim() || undefined;
+  const raw = await resp.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+  } catch {
+    json = null;
+  }
+  if (!resp.ok || json?.ok !== true || !json.data || typeof json.data !== "object") {
+    const err = new Error(
+      (typeof json?.error_message === "string" && json.error_message) ||
+        (typeof json?.error_code === "string" && json.error_code) ||
+        `离线附件补传失败 (HTTP ${resp.status})`
+    ) as Error & { status?: number; code?: string; data?: Record<string, unknown> };
+    err.status = resp.status;
+    err.code = typeof json?.error_code === "string" ? json.error_code : undefined;
+    if (json?.data && typeof json.data === "object" && !Array.isArray(json.data)) {
+      err.data = json.data as Record<string, unknown>;
+    }
+    throw err;
+  }
+  const d = json.data as {
+    file_id: string;
+    name: string;
+    mime_type?: string;
+    bytes: number;
+    preview_url?: string;
+    sha256?: string;
+    handled_by_machine?: string;
+  };
+  return {
+    ...d,
+    handled_by_machine: d.handled_by_machine || handledByHeader,
+  };
 }

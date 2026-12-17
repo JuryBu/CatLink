@@ -70,15 +70,25 @@ import type {
   RemoteWarmupResult,
 } from "./remoteTypes";
 
+const SAFE_TARGET_MACHINE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+export function sanitizeTargetMachineHeader(raw?: string | null): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return SAFE_TARGET_MACHINE_RE.test(trimmed) ? trimmed : undefined;
+}
+
 export class GatewayHttpError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly data?: Record<string, unknown>;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, data?: Record<string, unknown>) {
     super(message);
     this.name = "GatewayHttpError";
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -116,6 +126,7 @@ export interface GatewayRealtimeEvent {
     | "topology_updated"
     | "drain_notice"
     | "peer_presence"
+    | "machine_presence"
     | "range_sync_complete"
     | "read_sync"
     | "conversation_pref_updated"
@@ -651,6 +662,8 @@ export class CatLinkGatewayClient {
       skipAuth?: boolean;
       signal?: AbortSignal;
       silentStatusCodes?: number[];
+      extraHeaders?: Record<string, string>;
+      onResponseHeaders?: (headers: Headers) => void;
     } = {}
   ): Promise<T> {
     const base = this.getEffectiveBaseUrl();
@@ -681,6 +694,13 @@ export class CatLinkGatewayClient {
       if (!options.skipAuth && this.profile.auth_token.trim()) {
         headers["Authorization"] = `Bearer ${this.profile.auth_token.trim()}`;
       }
+      if (options.extraHeaders) {
+        for (const [k, v] of Object.entries(options.extraHeaders)) {
+          if (k && typeof v === "string" && v.trim()) {
+            headers[k] = v.trim();
+          }
+        }
+      }
       let body: string | undefined;
       if (options.body !== undefined) {
         headers["Content-Type"] = "application/json; charset=utf-8";
@@ -692,6 +712,7 @@ export class CatLinkGatewayClient {
         body,
         signal: controller.signal,
       });
+      options.onResponseHeaders?.(resp.headers);
       const rawText = await resp.text();
       let json: GatewayEnvelope<T> | null = null;
       try {
@@ -707,7 +728,11 @@ export class CatLinkGatewayClient {
         if (!options.silentStatusCodes?.includes(resp.status)) {
           appendDiagLog("WARN", "HTTP", `${options.method ?? "GET"} ${path.split("?")[0]} -> ${resp.status} ${msg}`);
         }
-        throw new GatewayHttpError(msg, resp.status, json?.error_code);
+        const errData =
+          json?.data && typeof json.data === "object" && !Array.isArray(json.data)
+            ? (json.data as Record<string, unknown>)
+            : undefined;
+        throw new GatewayHttpError(msg, resp.status, json?.error_code, errData);
       }
       return json.data !== undefined ? json.data : (json as unknown as T);
     } catch (err) {
@@ -1233,6 +1258,7 @@ export class CatLinkGatewayClient {
     oldest_cursor?: number | null;
     newest_cursor?: number;
     has_more?: boolean;
+    handled_by_machine?: string;
   }> {
     const qs = new URLSearchParams();
     if (params.target_entity) qs.set("target_entity", params.target_entity);
@@ -1241,7 +1267,24 @@ export class CatLinkGatewayClient {
     if (params.latest) qs.set("latest", "1");
     if (params.limit !== undefined) qs.set("limit", String(params.limit));
     if (params.order) qs.set("order", params.order);
-    return this.requestJson(`/api/v1/messages?${qs.toString()}`);
+    let handledByMachine: string | undefined;
+    const data = await this.requestJson<{
+      messages: CleanMessageView[];
+      next_cursor: number;
+      oldest_cursor?: number | null;
+      newest_cursor?: number;
+      has_more?: boolean;
+      handled_by_machine?: string;
+    }>(`/api/v1/messages?${qs.toString()}`, {
+      onResponseHeaders: (h) => {
+        const hdr = sanitizeTargetMachineHeader(h.get("X-CatLink-Handled-Machine"));
+        if (hdr) handledByMachine = hdr;
+      },
+    });
+    if (handledByMachine && !data.handled_by_machine) {
+      return { ...data, handled_by_machine: handledByMachine };
+    }
+    return data;
   }
 
   async fetchBoardPosts(
@@ -1321,11 +1364,18 @@ export class CatLinkGatewayClient {
       context_refs?: ContextReference[];
       client_post_id?: string;
       meta?: Record<string, unknown>;
-    }
+    },
+    options?: { targetMachine?: string; signal?: AbortSignal }
   ): Promise<unknown> {
+    const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
     return this.requestJson(
       `/api/v1/boards/${encodeURIComponent(machineId)}/${encodeURIComponent(boardId)}/posts`,
-      { method: "POST", body: payload }
+      {
+        method: "POST",
+        body: payload,
+        signal: options?.signal,
+        extraHeaders: cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : undefined,
+      }
     );
   }
 
@@ -1441,20 +1491,44 @@ export class CatLinkGatewayClient {
   async uploadFile(
     file: File | Blob,
     explicitName?: string,
-    options?: { scope?: "uploads" | "transfer" }
-  ): Promise<{ file_id: string; name: string; mime_type?: string; bytes: number; preview_url?: string; sha256?: string }> {
+    options?: { scope?: "uploads" | "transfer"; targetMachine?: string; signal?: AbortSignal }
+  ): Promise<{
+    file_id: string;
+    name: string;
+    mime_type?: string;
+    bytes: number;
+    preview_url?: string;
+    sha256?: string;
+    handled_by_machine?: string;
+  }> {
     const base = this.getEffectiveBaseUrl();
     if (!base) throw new Error("尚未配置猫猫连线网关地址");
     const token = this.profile.auth_token.trim();
     if (!token) throw new Error("尚未配置访问令牌，请先完成网关配对");
+    if (options?.signal?.aborted) {
+      throw createAbortError();
+    }
     const fileName = explicitName || (file instanceof File ? file.name : `upload-${Date.now()}.bin`);
     const scope = options?.scope === "transfer" ? "transfer" : "uploads";
+    const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
     const dynamicTimeoutMs = Math.min(
       300_000,
       90_000 + Math.ceil(Math.max(0, file.size) / (10 * 1024 * 1024)) * 30_000
     );
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), dynamicTimeoutMs);
+    let externallyAborted = false;
+    const onExternalAbort = () => {
+      externallyAborted = true;
+      controller.abort();
+    };
+    if (options?.signal) {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, dynamicTimeoutMs);
     try {
       const scopeQuery = scope === "transfer" ? "&scope=transfer" : "";
       const resp = await fetch(
@@ -1466,11 +1540,13 @@ export class CatLinkGatewayClient {
             "Content-Type": file.type || "application/octet-stream",
             "X-Filename": encodeURIComponent(fileName),
             ...(scope === "transfer" ? { "X-CatLink-Scope": "transfer" } : {}),
+            ...(cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : {}),
           },
           body: file,
           signal: controller.signal,
         }
       );
+      const handledByHeader = sanitizeTargetMachineHeader(resp.headers.get("X-CatLink-Handled-Machine"));
       const rawText = await resp.text();
       let json: GatewayEnvelope<{
         file_id: string;
@@ -1479,6 +1555,7 @@ export class CatLinkGatewayClient {
         bytes: number;
         preview_url?: string;
         sha256?: string;
+        handled_by_machine?: string;
       }> | null = null;
       try {
         json = rawText ? JSON.parse(rawText) : null;
@@ -1486,20 +1563,45 @@ export class CatLinkGatewayClient {
         json = null;
       }
       if (!resp.ok || !json || !json.ok || !json.data) {
-        throw new Error(json?.error_message || json?.error_code || `上传失败 (HTTP ${resp.status})`);
+        const msg = json?.error_message || json?.error_code || `上传失败 (HTTP ${resp.status})`;
+        const errData =
+          json?.data && typeof json.data === "object" && !Array.isArray(json.data)
+            ? (json.data as Record<string, unknown>)
+            : undefined;
+        throw new GatewayHttpError(msg, resp.status, json?.error_code, errData);
       }
-      return json.data;
+      const handledByMachine =
+        sanitizeTargetMachineHeader(json.data.handled_by_machine) || handledByHeader;
+      return handledByMachine
+        ? { ...json.data, handled_by_machine: handledByMachine }
+        : json.data;
+    } catch (err) {
+      if (externallyAborted || options?.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (timedOut || isAbortError(err)) {
+        throw new Error("上传超时，请检查网络连接");
+      }
+      throw err;
     } finally {
       window.clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
     }
   }
 
-  async uploadFileThumbnail(fileId: string, thumbBlob: Blob): Promise<boolean> {
+  async uploadFileThumbnail(
+    fileId: string,
+    thumbBlob: Blob,
+    options?: { targetMachine?: string }
+  ): Promise<boolean> {
     const base = this.getEffectiveBaseUrl();
     const token = this.profile.auth_token.trim();
     if (!base || !token || !fileId || thumbBlob.size <= 0 || thumbBlob.size > 128 * 1024) {
       return false;
     }
+    const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 15_000);
     try {
@@ -1510,6 +1612,7 @@ export class CatLinkGatewayClient {
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": thumbBlob.type || "image/webp",
+            ...(cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : {}),
           },
           body: thumbBlob,
           signal: controller.signal,
@@ -1550,25 +1653,44 @@ export class CatLinkGatewayClient {
     return `${base}${clean}?token=${tok}`;
   }
 
-  async sendMessage(payload: {
-    target_entity: string;
-    body: string;
-    recipients?: string[];
-    in_reply_to?: string | null;
-    dedupe_key?: string;
-    file_ids?: string[];
-    context_refs?: ContextReference[];
-    bundle_ref?: BundleRef | null;
-    delivery_mode?: "auto" | "interrupt" | "queue";
-    meta?: Record<string, unknown>;
-  }): Promise<{ message: CleanMessageView; node_id?: string }> {
-    return this.requestJson("/api/v1/messages", {
+  async sendMessage(
+    payload: {
+      target_entity: string;
+      body: string;
+      recipients?: string[];
+      in_reply_to?: string | null;
+      dedupe_key?: string;
+      file_ids?: string[];
+      context_refs?: ContextReference[];
+      bundle_ref?: BundleRef | null;
+      delivery_mode?: "auto" | "interrupt" | "queue";
+      meta?: Record<string, unknown>;
+    },
+    options?: { targetMachine?: string; signal?: AbortSignal }
+  ): Promise<{ message: CleanMessageView; node_id?: string; handled_by_machine?: string }> {
+    const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
+    let handledByMachine: string | undefined;
+    const data = await this.requestJson<{
+      message: CleanMessageView;
+      node_id?: string;
+      handled_by_machine?: string;
+    }>("/api/v1/messages", {
       method: "POST",
       body: {
         ...payload,
         origin_kind: "human_owner",
       },
+      signal: options?.signal,
+      extraHeaders: cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : undefined,
+      onResponseHeaders: (h) => {
+        const hdr = sanitizeTargetMachineHeader(h.get("X-CatLink-Handled-Machine"));
+        if (hdr) handledByMachine = hdr;
+      },
     });
+    if (handledByMachine && !data.handled_by_machine) {
+      return { ...data, handled_by_machine: handledByMachine };
+    }
+    return data;
   }
 
   /**
@@ -1689,11 +1811,37 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async markRead(entityId: string, readCursorSeq: number): Promise<void> {
+  async markRead(
+    entityId: string,
+    readCursorSeq: number,
+    anchor?: {
+      readUntilTsMs?: number;
+      readMsgId?: string;
+      sourceMachine?: string;
+      omitCursorSeq?: boolean;
+    }
+  ): Promise<void> {
     try {
+      const body: Record<string, unknown> = {};
+      if (!anchor?.omitCursorSeq && Number.isFinite(readCursorSeq) && readCursorSeq > 0) {
+        body.read_cursor_seq = readCursorSeq;
+      }
+      if (anchor?.readUntilTsMs && Number.isFinite(anchor.readUntilTsMs) && anchor.readUntilTsMs > 0) {
+        body.read_until_ts_ms = Math.floor(anchor.readUntilTsMs);
+      }
+      if (anchor?.readMsgId && anchor.readMsgId.trim()) {
+        body.read_msg_id = anchor.readMsgId.trim();
+      }
+      const cleanSourceMachine = sanitizeTargetMachineHeader(anchor?.sourceMachine);
+      if (cleanSourceMachine) {
+        body.source_machine = cleanSourceMachine;
+      }
+      if (Object.keys(body).length === 0) {
+        body.read_cursor_seq = Math.max(0, Math.floor(readCursorSeq || 0));
+      }
       await this.requestJson(`/api/v1/conversations/${encodeURIComponent(entityId)}/read`, {
         method: "POST",
-        body: { read_cursor_seq: readCursorSeq },
+        body,
         timeoutMs: 6000,
       });
     } catch {

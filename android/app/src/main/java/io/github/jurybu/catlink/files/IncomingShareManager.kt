@@ -880,6 +880,128 @@ object IncomingShareManager {
         return true
     }
 
+    /**
+     * Atomically adopts kept files from the active share/forward batch into the persistent
+     * [NativeOutboxFileVault] (`filesDir/outbox/`).
+     *
+     * Security invariant: `allowedMoveRoot` is strictly locked to `cacheDir/shared_inbox` so
+     * external system shares use fast same-filesystem move while in-app forwards referencing
+     * viewer download caches always stream-copy and never mutate or delete viewer cache files.
+     */
+    fun adoptBatchFilesToOutboxVault(
+        cacheDir: File,
+        batchId: String,
+        keptFileIds: Set<String>,
+        vault: NativeOutboxFileVault,
+    ): JSONObject {
+        val targetBatchId = batchId.trim()
+        if (targetBatchId.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "INVALID_BATCH_ID")
+        }
+        val allowedMoveRoot = File(cacheDir, INBOX_DIR_NAME)
+        val dirToDelete: File?
+        val filesArr = JSONArray()
+        val adoptedIds = ArrayList<String>()
+
+        synchronized(batchLock) {
+            val current = pendingBatchRef.get()
+            if (current == null || current.batchId != targetBatchId) {
+                return JSONObject().put("ok", false).put("error", "SHARE_BATCH_NOT_FOUND")
+            }
+
+            val selected = if (keptFileIds.isEmpty()) {
+                emptyList()
+            } else {
+                current.files.filter { keptFileIds.contains(it.id) }
+            }
+            if (keptFileIds.isNotEmpty() && selected.size != keptFileIds.size) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("error", "PARTIAL_FILES_MISSING")
+            }
+
+            // Pre-flight existence & quota check before touching shared_inbox.
+            var totalSelectedBytes = 0L
+            for (entry in selected) {
+                val diskFile = entry.diskFile
+                if (diskFile == null || !diskFile.isFile || !diskFile.canRead()) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("error", "附件「${entry.name}」本地缓存不可用，请重新选择或分享")
+                }
+                val fileSize = diskFile.length()
+                if (fileSize > NativeOutboxFileVault.MAX_SINGLE_FILE_BYTES) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("error", "附件「${entry.name}」超过 64 MiB 单文件上限")
+                }
+                totalSelectedBytes += fileSize
+            }
+            if (totalSelectedBytes > 0L &&
+                vault.totalBytes() + vault.reservedBytes() + totalSelectedBytes > NativeOutboxFileVault.MAX_TOTAL_VAULT_BYTES
+            ) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("error", "本地待发箱空间不足（上限 256 MiB），请先清理待发项")
+            }
+
+            // Use non-destructive copy when adopting multiple files so any mid-batch rollback preserves all source files intact.
+            val moveRootForBatch: File? = if (selected.size <= 1) allowedMoveRoot else null
+            try {
+                for (entry in selected) {
+                    val diskFile = entry.diskFile!!
+                    val meta = vault.adoptFile(
+                        sourceFile = diskFile,
+                        allowedMoveRoot = moveRootForBatch,
+                        fileName = entry.name,
+                        mimeType = entry.mimeType,
+                    )
+                    adoptedIds.add(meta.vaultId)
+                    filesArr.put(
+                        JSONObject()
+                            .put("source_file_id", entry.id)
+                            .put("vault_id", meta.vaultId)
+                            .put("name", meta.fileName)
+                            .put("mime_type", meta.mimeType)
+                            .put("size_bytes", meta.sizeBytes)
+                            .put("sha256", meta.sha256)
+                    )
+                }
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                for (vid in adoptedIds) {
+                    try {
+                        vault.delete(vid)
+                    } catch (_: Throwable) {
+                    }
+                }
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "ShareIn",
+                    "adoptBatchFilesToOutboxVault failed batch=$targetBatchId: ${t.javaClass.simpleName}: ${t.message}"
+                )
+                return JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message?.takeIf { it.isNotBlank() } ?: "ADOPT_FAILED")
+            }
+
+            pendingBatchRef.compareAndSet(current, null)
+            dirToDelete = current.batchDir
+        }
+
+        if (dirToDelete != null) {
+            stagingExecutor.execute { deleteDirQuietly(dirToDelete) }
+        }
+        CatLinkDiagLogger.log(
+            "INFO",
+            "ShareIn",
+            "Adopted ${adoptedIds.size} file(s) from batch=$targetBatchId into outbox vault"
+        )
+        return JSONObject()
+            .put("ok", true)
+            .put("files", filesArr)
+    }
+
     fun cleanupStaleInboxAsync(cacheDir: File) {
         stagingExecutor.execute {
             try {

@@ -947,4 +947,60 @@ class CatLinkNativeHelpersTest {
         assertTrue(redacted.contains("catlink://[REDACTED]"))
         assertTrue(redacted.contains("[REDACTED_HOOK_TOKEN]"))
     }
+
+    @Test
+    fun machinePresencePassesBackgroundJsFilterAndUnreachableSocketAllowsSafeFailover() {
+        // machine_presence must never be skipped in background so UI always gets authoritative presence updates
+        assertFalse(
+            CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(
+                isAppForeground = false,
+                rawJson = """{"type":"machine_presence"}""",
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(
+                isAppForeground = false,
+                rawJson = """{"type":"machine_presence","data":{"authoritative":true,"online_machines":["training"]}}""",
+            )
+        )
+
+        // Unreachable host/network socket errors before upstream write may safely failover to 5G
+        assertTrue(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = false,
+                error = java.net.SocketException("Host is unreachable"),
+            )
+        )
+        assertTrue(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = false,
+                error = java.net.SocketException("sendto failed: ENETUNREACH"),
+            )
+        )
+        assertTrue(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = false,
+                error = java.net.SocketException("connect failed: EHOSTUNREACH"),
+            )
+        )
+
+        // Fail-Closed: once upstream write started, mutations must never silently replay to 5G
+        assertFalse(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = true,
+                error = java.net.SocketException("Host is unreachable"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isSafeToFailoverAfterLanError(
+                method = "POST",
+                upstreamWriteStarted = true,
+                error = java.net.SocketException("ENETUNREACH"),
+            )
+        )
+    }
 }

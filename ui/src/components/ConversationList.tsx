@@ -77,6 +77,12 @@ import {
 } from "../utils/entityHelpers";
 import { formatDraftPreview } from "../utils/drafts";
 import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
+import {
+  INITIAL_MACHINE_PRESENCE_STATE,
+  formatTopBarPresenceLabel,
+  isEntityMachineOffline,
+  type MachinePresenceState,
+} from "../utils/machinePresence";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import {
   LIST_VIEW_MODE_META,
@@ -146,6 +152,8 @@ export interface ConversationListProps {
   connected: boolean;
   socialConnected?: boolean;
   pureSocialMode?: boolean;
+  machinePresence?: MachinePresenceState;
+  outboxCountsByEntity?: Record<string, number>;
   onOpenAddFriend?: () => void;
   onOpenMyFriendCard?: () => void;
   onOpenOnboarding?: () => void;
@@ -297,6 +305,8 @@ export function ConversationList({
   connected,
   socialConnected = false,
   pureSocialMode = false,
+  machinePresence,
+  outboxCountsByEntity,
   onOpenAddFriend,
   onOpenMyFriendCard,
   onOpenOnboarding,
@@ -855,6 +865,7 @@ export function ConversationList({
     for (const e of entities) {
       const archived = isEntityArchived(e, personalization);
       const isHiddenFromMessages = hiddenSet.has(e.entity_id);
+      const hasPendingOutbox = (outboxCountsByEntity?.[e.entity_id] ?? 0) > 0;
       const rawNotifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
       // Built-in File Transfer Assistant is protected from being folded into Message Assistant
       const notifyMode: NotifyMode =
@@ -876,8 +887,9 @@ export function ConversationList({
         continue;
       }
 
-      // Archived sessions stay cleanly separated from active main folders/list into their dedicated archive shelf
-      if (archived) {
+      // Archived sessions stay cleanly separated from active main folders/list into their dedicated archive shelf,
+      // except when an entity has pending outbox messages that must stay visible in the main list.
+      if (archived && !hasPendingOutbox) {
         if (!isHiddenFromMessages) {
           if (isBoardOnlyMode) {
             if (e.kind === "board") {
@@ -921,7 +933,7 @@ export function ConversationList({
         continue;
       }
 
-      if (notifyMode === "assistant") {
+      if (notifyMode === "assistant" && !hasPendingOutbox) {
         if (matchesSearchAndDims(e)) {
           assistantItems.push(e);
         }
@@ -936,7 +948,7 @@ export function ConversationList({
       );
       const isActiveSelected = e.entity_id === selectedEntityId && !isHiddenFromMessages;
 
-      if (!inMainByRule && !isActiveSelected) {
+      if (!inMainByRule && !isActiveSelected && !hasPendingOutbox) {
         if (e.kind === "conversation" || e.kind === "peer") {
           hiddenCount += 1;
         }
@@ -987,6 +999,7 @@ export function ConversationList({
     mutedSet,
     chattedEntityIds,
     selectedEntityId,
+    outboxCountsByEntity,
     matchesSearchAndDims,
     sortEntities,
   ]);
@@ -1499,6 +1512,10 @@ export function ConversationList({
       ? resolveSafeAvatarUrl(item.avatar_url) || customAvatar
       : customAvatar;
     const { title: displayTitle } = getReadableEntityTitle(item, personalization);
+    const entityMachineOffline = machinePresence
+      ? isEntityMachineOffline(item.entity_id, item, machinePresence)
+      : false;
+    const outboxCount = outboxCountsByEntity?.[item.entity_id] ?? 0;
     const presenceInfo = transfer ? null : getPresenceDisplay(presenceByEntity[item.entity_id]);
     const compactRow = Boolean(rowOpts?.compactFolderRow);
     const canReorderItem =
@@ -1649,7 +1666,7 @@ export function ConversationList({
             displayTitle.slice(0, 1).toUpperCase()
           )}
 
-          {presenceInfo?.active ? (
+          {(friend || connected) && !entityMachineOffline && presenceInfo?.active ? (
             <span
               className={`absolute -bottom-0.5 -right-0.5 rounded-full border-2 animate-pulse ${
                 compactRow ? "w-2.5 h-2.5" : "w-3 h-3"
@@ -1659,7 +1676,7 @@ export function ConversationList({
                 borderColor: "rgba(var(--surface-rgb), 0.95)",
               }}
             />
-          ) : item.online && !item.blocked ? (
+          ) : (friend || connected) && !entityMachineOffline && item.online && !item.blocked ? (
             <span
               className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2"
               style={{
@@ -1687,6 +1704,20 @@ export function ConversationList({
               >
                 {displayTitle}
               </span>
+              {outboxCount > 0 && (
+                <span
+                  className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0 tabular-nums whitespace-nowrap"
+                  style={{
+                    background: "rgba(229, 153, 24, 0.18)",
+                    color: "var(--warn)",
+                    border: "1px solid rgba(229, 153, 24, 0.34)",
+                  }}
+                  title={`有 ${outboxCount} 条待发消息，电脑上线后自动发送`}
+                >
+                  <Clock className="w-2.5 h-2.5 shrink-0" />
+                  <span>待发 {outboxCount}</span>
+                </span>
+              )}
               {compactRow && cliSession && rowOpts?.showCliBadgeInCompact && (
                 <span
                   className="inline-flex items-center gap-0.5 px-1 py-[0.5px] rounded text-[9px] font-semibold shrink-0"
@@ -1881,10 +1912,25 @@ export function ConversationList({
               ) : null}
               {mTag && (
                 <span
-                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                  className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-md text-[10px] font-medium shrink-0"
+                  style={
+                    entityMachineOffline
+                      ? {
+                          background: "rgba(148, 163, 184, 0.16)",
+                          color: "var(--text-muted)",
+                          opacity: 0.85,
+                        }
+                      : { background: "var(--accent-soft)", color: "var(--accent-strong)" }
+                  }
+                  title={entityMachineOffline ? `${mTag}当前离线，发送将自动暂存待发` : undefined}
                 >
-                  {mTag}
+                  {entityMachineOffline && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: "var(--text-muted)", opacity: 0.7 }}
+                    />
+                  )}
+                  <span>{entityMachineOffline ? `${mTag} · 离线` : mTag}</span>
                 </span>
               )}
               {hTag && (
@@ -1991,7 +2037,7 @@ export function ConversationList({
                   </div>
                 );
               }
-              if (presenceInfo?.active) {
+              if ((friend || connected) && !entityMachineOffline && presenceInfo?.active) {
                 return (
                   <div
                     className="flex items-center gap-1.5 catlink-scaled-preview font-medium truncate min-w-0"
@@ -2083,28 +2129,55 @@ export function ConversationList({
           >
             <BookUser className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={connected || !onOpenOnboarding ? onOpenSettings : onOpenOnboarding}
-            className="glass-chrome spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer"
-          >
-            <span
-              className="w-2 h-2 rounded-full"
-              style={{
-                background: connected || socialConnected ? "var(--ok)" : "var(--danger)",
-              }}
-            />
-            <Radio className="w-3 h-3 opacity-80" />
-            <span>
-              {connected
-                ? "443 在线"
+          {(() => {
+            const effectivePresence = machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE;
+            const allDesktopsOffline = Boolean(
+              connected &&
+                !pureSocialMode &&
+                effectivePresence.known &&
+                effectivePresence.onlineMachines.length === 0
+            );
+            const presenceShortLabel = formatTopBarPresenceLabel({
+              connected,
+              socialConnected,
+              presence: effectivePresence,
+              compact: true,
+              pureSocialMode,
+            });
+            const hasCachedEntities = entities.some((e) => e.entity_id !== TRANSFER_ENTITY_ID);
+            const capsuleLabel = allDesktopsOffline
+              ? presenceShortLabel
+              : connected && !pureSocialMode
+                ? presenceShortLabel || "在线"
                 : socialConnected
                   ? "社交在线"
-                  : pureSocialMode
+                  : pureSocialMode || hasCachedEntities
                     ? "未连线"
-                    : "待配对"}
-            </span>
-          </button>
+                    : "待配对";
+            const dotBackground = allDesktopsOffline
+              ? "var(--warn)"
+              : connected || socialConnected
+                ? "var(--ok)"
+                : "var(--danger)";
+            const capsuleTitle = allDesktopsOffline
+              ? "云链路已连通，当前没有在线电脑，发送将自动暂存待发"
+              : undefined;
+            return (
+              <button
+                type="button"
+                onClick={connected || !onOpenOnboarding ? onOpenSettings : onOpenOnboarding}
+                title={capsuleTitle}
+                className="glass-chrome spring-btn flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ background: dotBackground }}
+                />
+                <Radio className="w-3 h-3 opacity-80 shrink-0" />
+                <span>{capsuleLabel}</span>
+              </button>
+            );
+          })()}
         </div>
       </div>
 

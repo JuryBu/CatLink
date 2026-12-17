@@ -43,6 +43,8 @@ import javax.net.ssl.X509TrustManager
 data class RpcHttpResponse(
     val status: Int,
     val bodyJson: String,
+    val handledByMachine: String? = null,
+    val handledByPeerId: String? = null,
 )
 
 data class DownloadedFileResult(
@@ -159,6 +161,11 @@ class CloudRelay5gTransport(
     private val pingExecutor = Executors.newSingleThreadScheduledExecutor()
     private val pingScheduleLock = Any()
     private val scheduledPingFuture = AtomicReference<ScheduledFuture<*>?>(null)
+    private val bridgeRouter = RelayBridgeRouter()
+    @Volatile
+    private var activeConnectionGen: Long = 0L
+    private val offlineDebounceLock = Any()
+    private val offlineDebounceFuture = AtomicReference<ScheduledFuture<*>?>(null)
     private val cursorLock = Any()
     private var endpointCursor = 0
 
@@ -188,6 +195,52 @@ class CloudRelay5gTransport(
     fun currentNodeId(): String = currentNodeId
 
     fun gatewayPeerId(): String = gatewayPeerId
+
+    fun getOnlineSnapshotJson(): String = bridgeRouter.buildOnlineSnapshotJson()
+
+    fun markPresenceNonAuthoritative() {
+        bridgeRouter.markNonAuthoritative()
+    }
+
+    fun isPresenceAuthoritative(): Boolean = bridgeRouter.isPresenceAuthoritative()
+
+    private fun cancelOfflineDebounce() {
+        synchronized(offlineDebounceLock) {
+            offlineDebounceFuture.getAndSet(null)?.cancel(false)
+        }
+    }
+
+    private fun scheduleOfflineDebounce(connGen: Long, delayMs: Long) {
+        synchronized(offlineDebounceLock) {
+            offlineDebounceFuture.getAndSet(null)?.cancel(false)
+            if (!running.get() || pingExecutor.isShutdown) return
+            if (activeConnectionGen != connGen) return
+            val safeDelay = delayMs.coerceAtLeast(1L)
+            try {
+                val next = pingExecutor.schedule(
+                    Runnable {
+                        if (!running.get() || activeConnectionGen != connGen) return@Runnable
+                        val flushed = bridgeRouter.flushExpiredOfflineDebounces(connGen)
+                        if (!flushed.accepted) return@Runnable
+                        for (ev in flushed.events) {
+                            try {
+                                onRealtimeEvent(ev)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        val remainingDelay = flushed.pendingOfflineDelayMs
+                        if (remainingDelay != null && running.get() && activeConnectionGen == connGen) {
+                            scheduleOfflineDebounce(connGen, remainingDelay)
+                        }
+                    },
+                    safeDelay,
+                    TimeUnit.MILLISECONDS,
+                )
+                offlineDebounceFuture.set(next)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun setPowerSaveMode(enabled: Boolean) {
         val changed = backgroundPowerSave != enabled
@@ -351,6 +404,8 @@ class CloudRelay5gTransport(
         synchronized(pingScheduleLock) {
             scheduledPingFuture.getAndSet(null)?.cancel(false)
         }
+        cancelOfflineDebounce()
+        bridgeRouter.onDisconnected()
         closeActiveSocket("stop")
         failAllInflight(IllegalStateException("5G cloud transport closed"))
         devicePrivacySnapshots.clear()
@@ -391,27 +446,149 @@ class CloudRelay5gTransport(
         query: Map<String, String>,
         bodyJson: String?,
         timeoutMs: Long = 15_000L,
+        pinnedMachineId: String? = null,
+    ): RpcHttpResponse {
+        if (!connected.get()) {
+            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
+        }
+        val upperMethod = method.uppercase(Locale.ROOT)
+        val decision = bridgeRouter.resolveRoute(
+            method = upperMethod,
+            path = path,
+            query = query,
+            bodyJson = bodyJson,
+            pinnedMachineHeader = pinnedMachineId,
+        )
+        when (decision) {
+            is BridgeRouteDecision.OfflineTarget,
+            is BridgeRouteDecision.NoOnlineBridge,
+            is BridgeRouteDecision.InvalidTarget -> {
+                return RpcHttpResponse(
+                    status = bridgeRouter.httpStatusForDecision(decision),
+                    bodyJson = bridgeRouter.buildOfflineEnvelopeJson(decision),
+                )
+            }
+            is BridgeRouteDecision.FallbackLegacy -> {
+                val parsedBody = parseRpcRequestBody(bodyJson)
+                val targetEntity = decision.targetRpcEntity.ifBlank { rpcEntity }
+                val rawResp = sendSingleRpcAttempt(
+                    upperMethod = upperMethod,
+                    path = path,
+                    query = query,
+                    parsedBody = parsedBody,
+                    targetRpcEntity = targetEntity,
+                    timeoutMs = timeoutMs,
+                )
+                return enrichRpcResponseWithPeer(rawResp, null)
+            }
+            is BridgeRouteDecision.RouteTo -> {
+                val parsedBody = parseRpcRequestBody(bodyJson)
+                val isIdempotentRead = upperMethod == "GET" || upperMethod == "HEAD"
+                val hasExplicitPin = !pinnedMachineId.isNullOrBlank()
+                val allowTimeoutFallback = isIdempotentRead && !hasExplicitPin
+                val attempts = if (allowTimeoutFallback && decision.fallbackPeers.isNotEmpty()) {
+                    val list = ArrayList<Pair<OnlineBridgePeer, String>>(1 + decision.fallbackPeers.size)
+                    list.add(decision.peer to decision.targetRpcEntity)
+                    for (fb in decision.fallbackPeers) {
+                        list.add(fb to bridgeRouter.rpcEntityForPeer(fb))
+                    }
+                    list
+                } else {
+                    listOf(decision.peer to decision.targetRpcEntity)
+                }
+
+                for (idx in attempts.indices) {
+                    val (attemptPeer, targetEntity) = attempts[idx]
+                    try {
+                        val rawResp = sendSingleRpcAttempt(
+                            upperMethod = upperMethod,
+                            path = path,
+                            query = query,
+                            parsedBody = parsedBody,
+                            targetRpcEntity = targetEntity,
+                            timeoutMs = timeoutMs,
+                        )
+                        bridgeRouter.clearTemporaryFailure(attemptPeer.peerId)
+                        return enrichRpcResponseWithPeer(rawResp, attemptPeer)
+                    } catch (t: Throwable) {
+                        if (t is OutOfMemoryError) throw t
+                        if (allowTimeoutFallback && isTimeoutThrowable(t)) {
+                            bridgeRouter.recordTemporaryFailure(attemptPeer.peerId)
+                            if (idx + 1 < attempts.size) {
+                                CatLinkDiagLogger.log(
+                                    "WARN",
+                                    "Relay5G",
+                                    "Read RPC $upperMethod $path timed out on ${attemptPeer.machineId} (${attemptPeer.peerId}), trying fallback peer"
+                                )
+                                continue
+                            }
+                        }
+                        throw t
+                    }
+                }
+                throw IllegalStateException("5G RPC $upperMethod $path 无可用目标节点")
+            }
+        }
+    }
+
+    private fun parseRpcRequestBody(bodyJson: String?): Any? {
+        if (bodyJson.isNullOrBlank()) return null
+        val trimmed = bodyJson.trim()
+        return try {
+            when {
+                trimmed.startsWith("{") -> JSONObject(trimmed)
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                else -> bodyJson
+            }
+        } catch (_: Exception) {
+            bodyJson
+        }
+    }
+
+    private fun isTimeoutThrowable(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is TimeoutException || cur is SocketTimeoutException) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun enrichRpcResponseWithPeer(
+        rawResp: RpcHttpResponse,
+        attemptPeer: OnlineBridgePeer?,
+    ): RpcHttpResponse {
+        val replyPeerId = rawResp.handledByPeerId?.trim()?.takeIf { it.isNotEmpty() }
+        val knownReplyPeer = if (replyPeerId != null) {
+            bridgeRouter.onlinePeers().firstOrNull { it.peerId == replyPeerId }
+        } else {
+            null
+        }
+        val finalPeerId = replyPeerId ?: attemptPeer?.peerId
+        val finalMachineId = knownReplyPeer?.machineId
+            ?: rawResp.handledByMachine?.trim()?.takeIf { it.isNotEmpty() }
+            ?: attemptPeer?.machineId
+        return rawResp.copy(
+            handledByMachine = finalMachineId,
+            handledByPeerId = finalPeerId,
+        )
+    }
+
+    private fun sendSingleRpcAttempt(
+        upperMethod: String,
+        path: String,
+        query: Map<String, String>,
+        parsedBody: Any?,
+        targetRpcEntity: String,
+        timeoutMs: Long,
     ): RpcHttpResponse {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
         val nowMs = System.currentTimeMillis()
         val reqId = "rpc_${nowMs}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-        val upperMethod = method.uppercase(Locale.ROOT)
-        val parsedBody: Any? = if (!bodyJson.isNullOrBlank()) {
-            val trimmed = bodyJson.trim()
-            try {
-                when {
-                    trimmed.startsWith("{") -> JSONObject(trimmed)
-                    trimmed.startsWith("[") -> JSONArray(trimmed)
-                    else -> bodyJson
-                }
-            } catch (_: Exception) {
-                bodyJson
-            }
-        } else {
-            null
-        }
         val proofV2 = CatLinkRelayCrypto.computeRpcTokenProofV2(
             authToken = authToken,
             reqId = reqId,
@@ -442,7 +619,7 @@ class CloudRelay5gTransport(
             val plainPayload = JSONObject()
                 .put("op", "catlink_rpc")
                 .put("source", peerId)
-                .put("recipients", JSONArray().put(rpcEntity))
+                .put("recipients", JSONArray().put(targetRpcEntity))
                 .put("body", reqObj.toString())
                 .toString()
 
@@ -451,8 +628,8 @@ class CloudRelay5gTransport(
             val rawPlain = plainPayload.toByteArray(Charsets.UTF_8)
             val env = if (clusterSecret.isNotBlank()) {
                 val nonce = ByteArray(12).also { random.nextBytes(it) }
-                val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, rpcEntity)
-                val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, peerId, rpcEntity, "system_control", createdAt)
+                val key = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, targetRpcEntity)
+                val aad = CatLinkRelayCrypto.buildEnvelopeAad(msgId, peerId, targetRpcEntity, "system_control", createdAt)
                 val encrypted = CatLinkRelayCrypto.chacha20Poly1305Encrypt(key, nonce, rawPlain, aad)
 
                 JSONObject()
@@ -460,7 +637,7 @@ class CloudRelay5gTransport(
                     .put("dedupe_key", "catlink-rpc-req:$reqId")
                     .put("from_peer", peerId)
                     .put("from_machine", machineId)
-                    .put("target_entity", rpcEntity)
+                    .put("target_entity", targetRpcEntity)
                     .put("origin_kind", "system_control")
                     .put("created_at_ms", createdAt)
                     .put("compression", "none")
@@ -477,7 +654,7 @@ class CloudRelay5gTransport(
                     deviceEd25519Seed32 = tenantAuth.deviceEd25519Seed32,
                     domainId = effectiveDomainId,
                     tenantUid = tenantAuth.uid,
-                    targetEntity = rpcEntity,
+                    targetEntity = targetRpcEntity,
                     msgId = msgId,
                     fromPeer = tenantPeer,
                     originKind = "system_control",
@@ -492,7 +669,7 @@ class CloudRelay5gTransport(
                     .put("from_uid", tenantAuth.uid)
                     .put("from_peer", tenantPeer)
                     .put("from_machine", machineId)
-                    .put("target_entity", rpcEntity)
+                    .put("target_entity", targetRpcEntity)
                     .put("origin_kind", "system_control")
                     .put("enc_scheme", encV3.encScheme)
                     .put("msg_salt_hex", encV3.msgSaltHex)
@@ -516,11 +693,39 @@ class CloudRelay5gTransport(
             CatLinkDiagLogger.log(
                 "WARN",
                 "Relay5G",
-                "RPC $upperMethod $path failed: ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+                "RPC $upperMethod $path (target=$targetRpcEntity) failed: ${t.javaClass.simpleName}: ${t.message ?: "error"}"
             )
             throw t
         } finally {
             pendingRpcs.remove(reqId, future)
+        }
+    }
+
+    private fun injectHandledByMachineIntoDataJson(bodyJson: String, machineId: String): String {
+        return try {
+            val root = JSONObject(bodyJson)
+            val dataObj = root.optJSONObject("data")
+            if (dataObj != null) {
+                if (dataObj.isNull("handled_by_machine") || dataObj.optString("handled_by_machine", "").trim().isEmpty()) {
+                    dataObj.put("handled_by_machine", machineId)
+                }
+                root.toString()
+            } else {
+                bodyJson
+            }
+        } catch (_: Exception) {
+            bodyJson
+        }
+    }
+
+    private fun isSourceMachineOfflineResponse(bodyJson: String): Boolean {
+        if (bodyJson.isBlank()) return false
+        return try {
+            val root = JSONObject(bodyJson)
+            val code = root.optString("error_code", "").trim()
+            code == "SOURCE_MACHINE_OFFLINE"
+        } catch (_: Exception) {
+            bodyJson.contains("SOURCE_MACHINE_OFFLINE")
         }
     }
 
@@ -536,6 +741,7 @@ class CloudRelay5gTransport(
         mimeType: String,
         scope: String,
         tempDir: File,
+        pinnedMachineId: String? = null,
     ): RpcHttpResponse {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
@@ -543,6 +749,37 @@ class CloudRelay5gTransport(
         if (contentLength <= 0L) {
             throw IllegalArgumentException("上传文件不能为空")
         }
+        val normalizedScope = if (scope.equals("transfer", ignoreCase = true)) "transfer" else "uploads"
+        // Pre-check bridge availability BEFORE allocating semaphore, encrypting, or uploading any bytes via 0x20.
+        val routeDecision = bridgeRouter.resolveRoute(
+            method = "POST",
+            path = "/api/v1/files/upload",
+            query = mapOf("scope" to normalizedScope),
+            bodyJson = null,
+            pinnedMachineHeader = pinnedMachineId,
+        )
+        when (routeDecision) {
+            is BridgeRouteDecision.OfflineTarget,
+            is BridgeRouteDecision.NoOnlineBridge,
+            is BridgeRouteDecision.InvalidTarget -> {
+                return RpcHttpResponse(
+                    status = bridgeRouter.httpStatusForDecision(routeDecision),
+                    bodyJson = bridgeRouter.buildOfflineEnvelopeJson(routeDecision),
+                )
+            }
+            is BridgeRouteDecision.RouteTo,
+            is BridgeRouteDecision.FallbackLegacy -> Unit
+        }
+        val selectedPeer = (routeDecision as? BridgeRouteDecision.RouteTo)?.peer
+        val expectedReceiverPeers = if (selectedPeer != null) {
+            bridgeRouter.findOnlinePeersForMachine(selectedPeer.machineId)
+                .map { it.peerId }
+                .distinct()
+                .ifEmpty { listOf(selectedPeer.peerId) }
+        } else {
+            listOf(gatewayPeerId)
+        }
+
         val isTenantV3 = clusterSecret.isBlank()
         val maxPlainBytes = if (isTenantV3) {
             io.github.jurybu.catlink.social.SocialCrypto.CBIN_V2_MAX_PLAIN_BYTES
@@ -620,13 +857,17 @@ class CloudRelay5gTransport(
 
             // 2. Send 0x20 BUNDLE_UPLOAD_INIT and await cloud readiness
             val initReqId = "binit_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+            val expectedReceiversJson = JSONArray()
+            for (peerId in expectedReceiverPeers) {
+                expectedReceiversJson.put(peerId)
+            }
             val initObj = JSONObject()
                 .put("req_id", initReqId)
                 .put("bundle_id", bundleId)
                 .put("bundle_sha256", stats.bundleSha256)
                 .put("total_bytes", stats.totalEncryptedBytes)
                 .put("target_entity", ownerEntity)
-                .put("expected_receivers", JSONArray().put(gatewayPeerId))
+                .put("expected_receivers", expectedReceiversJson)
                 .put("ttl_sec", DEFAULT_BUNDLE_TTL_SEC)
             if (isTenantV3) {
                 initObj.put("namespace", "tenant")
@@ -721,7 +962,6 @@ class CloudRelay5gTransport(
             }
 
             // 5. Notify gateway via RPC to pull, verify, decrypt and delete cloud bundle via 0x25
-            val normalizedScope = if (scope.equals("transfer", ignoreCase = true)) "transfer" else "uploads"
             val importBody = JSONObject()
                 .put("bundle_id", bundleId)
                 .put("node_id", targetNodeId)
@@ -738,12 +978,34 @@ class CloudRelay5gTransport(
                 importBody.put("namespace", "tenant")
             }
 
-            return dispatchRpc(
+            val importResp = dispatchRpc(
                 method = "POST",
                 path = "/api/v1/files/import-bundle",
                 query = emptyMap(),
                 bodyJson = importBody.toString(),
                 timeoutMs = dynamicTimeoutMs,
+                pinnedMachineId = selectedPeer?.machineId ?: pinnedMachineId,
+            )
+            val isHandledResponse = importResp.status in 200..499
+            val finalMachine = if (isHandledResponse) {
+                importResp.handledByMachine ?: selectedPeer?.machineId
+            } else {
+                importResp.handledByMachine
+            }
+            val finalPeer = if (isHandledResponse) {
+                importResp.handledByPeerId ?: selectedPeer?.peerId
+            } else {
+                importResp.handledByPeerId
+            }
+            val finalBody = if (importResp.status in 200..299 && !finalMachine.isNullOrBlank()) {
+                injectHandledByMachineIntoDataJson(importResp.bodyJson, finalMachine)
+            } else {
+                importResp.bodyJson
+            }
+            return importResp.copy(
+                bodyJson = finalBody,
+                handledByMachine = finalMachine,
+                handledByPeerId = finalPeer,
             )
         } catch (t: Throwable) {
             if (t is OutOfMemoryError) throw t
@@ -773,6 +1035,7 @@ class CloudRelay5gTransport(
         fileId: String,
         query: Map<String, String>,
         tempDir: File,
+        pinnedMachineId: String? = null,
     ): DownloadedFileResult {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
@@ -791,14 +1054,113 @@ class CloudRelay5gTransport(
             inlineMaxBytes = INLINE_MAX_BYTES,
         )
         val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
+        val exportPath = "/api/v1/files/$fileId/export-bundle"
+        val reqBodyStr = reqBody.toString()
 
-        val rpcResp = dispatchRpc(
+        val routeDecision = bridgeRouter.resolveRoute(
             method = "POST",
-            path = "/api/v1/files/$fileId/export-bundle",
+            path = exportPath,
             query = rpcQuery,
-            bodyJson = reqBody.toString(),
-            timeoutMs = 120_000L,
+            bodyJson = reqBodyStr,
+            pinnedMachineHeader = pinnedMachineId,
         )
+        val rpcResp: RpcHttpResponse = when (routeDecision) {
+            is BridgeRouteDecision.OfflineTarget,
+            is BridgeRouteDecision.NoOnlineBridge,
+            is BridgeRouteDecision.InvalidTarget -> {
+                val errStatus = bridgeRouter.httpStatusForDecision(routeDecision)
+                val errJson = bridgeRouter.buildOfflineEnvelopeJson(routeDecision)
+                val errBytes = errJson.toByteArray(Charsets.UTF_8)
+                return DownloadedFileResult(
+                    status = errStatus,
+                    contentType = "application/json; charset=utf-8",
+                    fileName = "",
+                    contentLength = errBytes.size.toLong(),
+                    errorBodyJson = errJson,
+                )
+            }
+            is BridgeRouteDecision.FallbackLegacy -> {
+                val legacyEntity = routeDecision.targetRpcEntity.ifBlank { rpcEntity }
+                sendSingleRpcAttempt(
+                    upperMethod = "POST",
+                    path = exportPath,
+                    query = rpcQuery,
+                    parsedBody = reqBody,
+                    targetRpcEntity = legacyEntity,
+                    timeoutMs = 120_000L,
+                )
+            }
+            is BridgeRouteDecision.RouteTo -> {
+                val candidates = ArrayList<OnlineBridgePeer>(1 + routeDecision.fallbackPeers.size)
+                candidates.add(routeDecision.peer)
+                candidates.addAll(routeDecision.fallbackPeers)
+                val attemptedPeers = LinkedHashSet<String>()
+                val allowTimeoutFallback = pinnedMachineId.isNullOrBlank()
+                var selectedResp: RpcHttpResponse? = null
+                var lastTimeoutError: Throwable? = null
+                for (idx in candidates.indices) {
+                    val candidate = candidates[idx]
+                    if (!attemptedPeers.add(candidate.peerId)) continue
+                    val targetEntity = if (candidate.peerId == routeDecision.peer.peerId) {
+                        routeDecision.targetRpcEntity
+                    } else {
+                        bridgeRouter.rpcEntityForPeer(candidate)
+                    }
+                    val resp = try {
+                        enrichRpcResponseWithPeer(
+                            sendSingleRpcAttempt(
+                                upperMethod = "POST",
+                                path = exportPath,
+                                query = rpcQuery,
+                                parsedBody = reqBody,
+                                targetRpcEntity = targetEntity,
+                                timeoutMs = 120_000L,
+                            ),
+                            candidate,
+                        )
+                    } catch (t: Throwable) {
+                        if (t is OutOfMemoryError) throw t
+                        if (allowTimeoutFallback && isTimeoutThrowable(t)) {
+                            bridgeRouter.recordTemporaryFailure(candidate.peerId)
+                            lastTimeoutError = t
+                            if (idx + 1 < candidates.size) {
+                                CatLinkDiagLogger.log(
+                                    "WARN",
+                                    "Relay5G",
+                                    "export-bundle for $fileId timed out on ${candidate.machineId}, trying fallback peer"
+                                )
+                                continue
+                            }
+                        }
+                        throw t
+                    }
+                    bridgeRouter.clearTemporaryFailure(candidate.peerId)
+                    selectedResp = resp
+                    val isRetryableMiss = resp.status == 404 ||
+                        (resp.status == 503 && isSourceMachineOfflineResponse(resp.bodyJson))
+                    if (!isRetryableMiss) {
+                        break
+                    }
+                    CatLinkDiagLogger.log(
+                        "INFO",
+                        "Relay5G",
+                        "export-bundle for $fileId returned ${resp.status} from ${candidate.machineId}, checking fallback peers"
+                    )
+                }
+                if (selectedResp == null && lastTimeoutError != null) {
+                    throw lastTimeoutError
+                }
+                selectedResp ?: RpcHttpResponse(
+                    status = 503,
+                    bodyJson = bridgeRouter.buildOfflineEnvelopeJson(
+                        BridgeRouteDecision.NoOnlineBridge(
+                            onlineMachines = bridgeRouter.onlineMachines(),
+                            onlinePeers = bridgeRouter.onlinePeers(),
+                        )
+                    ),
+                )
+            }
+        }
         if (rpcResp.status !in 200..299) {
             val errBytes = rpcResp.bodyJson.toByteArray(Charsets.UTF_8)
             return DownloadedFileResult(
@@ -1124,7 +1486,8 @@ class CloudRelay5gTransport(
                     host = host,
                     port = port,
                     subscribedEntities = emptyList(),
-                )
+                    isPrimaryConnection = false,
+                ).negotiatedNodeId
                 if (negotiatedNodeId.isNotEmpty()) {
                     endpointNodeIds[ep.url] = negotiatedNodeId
                 }
@@ -1422,6 +1785,11 @@ class CloudRelay5gTransport(
         }
     }
 
+    private data class HandshakeOutcome(
+        val negotiatedNodeId: String,
+        val presenceResult: PresenceApplyResult? = null,
+    )
+
     private fun performClientAuthHandshake(
         input: DataInputStream,
         output: OutputStream,
@@ -1430,7 +1798,9 @@ class CloudRelay5gTransport(
         port: Int,
         subscribedEntities: List<String>,
         useWriteLock: Boolean = false,
-    ): String {
+        isPrimaryConnection: Boolean = false,
+        connectionGen: Long = 0L,
+    ): HandshakeOutcome {
         if (clusterSecret.isBlank()) {
             return performTenantV3AuthHandshake(
                 input = input,
@@ -1440,6 +1810,8 @@ class CloudRelay5gTransport(
                 port = port,
                 subscribedEntities = subscribedEntities,
                 useWriteLock = useWriteLock,
+                isPrimaryConnection = isPrimaryConnection,
+                connectionGen = connectionGen,
             )
         }
         // 1. Send CRLY\x01 preface
@@ -1502,11 +1874,17 @@ class CloudRelay5gTransport(
             CatLinkDiagLogger.log("ERROR", "Relay5G", "Handshake auth ok=false on ${ep.label.ifBlank { "node" }}")
             throw SecurityException("Auth rejected: $authOk")
         }
+        val presenceResult = if (isPrimaryConnection) {
+            bridgeRouter.applyAuthOk(connectionGen, hello, authOk)
+        } else {
+            null
+        }
         val authNodeId = authOk.optString("node_id", "").trim()
-        return authNodeId
+        val resolvedNodeId = authNodeId
             .ifBlank { helloNodeId }
             .ifBlank { ep.label.trim() }
             .ifBlank { "$host:$port" }
+        return HandshakeOutcome(resolvedNodeId, presenceResult)
     }
 
     private fun performTenantV3AuthHandshake(
@@ -1517,7 +1895,9 @@ class CloudRelay5gTransport(
         port: Int,
         subscribedEntities: List<String>,
         useWriteLock: Boolean,
-    ): String {
+        isPrimaryConnection: Boolean = false,
+        connectionGen: Long = 0L,
+    ): HandshakeOutcome {
         val tenantAuth = tenantAuthProvider?.invoke()
             ?: throw SecurityException("Missing cluster_secret and secretless tenant v3 credentials")
         if (useWriteLock) {
@@ -1614,12 +1994,20 @@ class CloudRelay5gTransport(
         if (!authOk.optBoolean("ok", true)) {
             throw SecurityException("Tenant v3 auth rejected: $authOk")
         }
-        negotiatedDomainId = effectiveDomainId
+        if (isPrimaryConnection) {
+            negotiatedDomainId = effectiveDomainId
+        }
+        val presenceResult = if (isPrimaryConnection) {
+            bridgeRouter.applyAuthOk(connectionGen, hello, authOk)
+        } else {
+            null
+        }
         val authNodeId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(authOk, "node_id")
-        return authNodeId
+        val resolvedNodeId = authNodeId
             .ifBlank { helloNodeId }
             .ifBlank { ep.label.trim() }
             .ifBlank { "$host:$port" }
+        return HandshakeOutcome(resolvedNodeId, presenceResult)
     }
 
     private fun refreshGatewayPeerIdAsync() {
@@ -1657,6 +2045,10 @@ class CloudRelay5gTransport(
                 val epLabel = currentEp.label.ifBlank { currentEp.nodeId.ifBlank { "cloud_node_$epIdx" } }
                 var currentSock: SSLSocket? = null
                 try {
+                    cancelOfflineDebounce()
+                    val connGen = bridgeRouter.beginNewConnection()
+                    activeConnectionGen = connGen
+
                     val uri = URI(currentEp.url)
                     val host = uri.host ?: throw IllegalArgumentException("Invalid endpoint host")
                     val port = if (uri.port > 0) uri.port else 443
@@ -1673,7 +2065,7 @@ class CloudRelay5gTransport(
                     val output = sslSock.outputStream
                     outStream = output
 
-                    val negotiatedNodeId = performClientAuthHandshake(
+                    val handshakeOutcome = performClientAuthHandshake(
                         input = input,
                         output = output,
                         ep = currentEp,
@@ -1681,7 +2073,10 @@ class CloudRelay5gTransport(
                         port = port,
                         subscribedEntities = listOf(ownerEntity),
                         useWriteLock = true,
+                        isPrimaryConnection = true,
+                        connectionGen = connGen,
                     )
+                    val negotiatedNodeId = handshakeOutcome.negotiatedNodeId
                     if (!running.get()) {
                         throw IOException("transport stopped")
                     }
@@ -1701,6 +2096,24 @@ class CloudRelay5gTransport(
                     rescheduleHeartbeat(timing.pingIntervalMs)
                     CatLinkDiagLogger.log("INFO", "Relay5G", "Connected node=$negotiatedNodeId label=$epLabel")
                     onConnectionState(true, "${currentEp.label.ifBlank { currentNodeId }} 5G加密直连")
+
+                    val onlinePeersNow = bridgeRouter.onlinePeers()
+                    val primaryPeer = onlinePeersNow.firstOrNull { it.isPrimary } ?: onlinePeersNow.firstOrNull()
+                    if (primaryPeer != null && primaryPeer.peerId.isNotBlank() && primaryPeer.peerId != peerId) {
+                        gatewayPeerId = primaryPeer.peerId
+                    }
+                    val presenceRes = handshakeOutcome.presenceResult
+                    if (presenceRes != null && presenceRes.accepted) {
+                        if (presenceRes.events.isNotEmpty()) {
+                            for (ev in presenceRes.events) {
+                                onRealtimeEvent(ev)
+                            }
+                        } else if (presenceRes.authoritative) {
+                            val snapJson = bridgeRouter.buildOnlineSnapshotJson()
+                            onRealtimeEvent("""{"type":"machine_presence","data":$snapJson}""")
+                        }
+                    }
+
                     refreshGatewayPeerIdAsync()
 
                     // 5. Frame dispatch loop
@@ -1724,6 +2137,8 @@ class CloudRelay5gTransport(
                 } catch (t: Throwable) {
                     if (t is OutOfMemoryError) throw t
                     connected.set(false)
+                    cancelOfflineDebounce()
+                    bridgeRouter.onDisconnected()
                     currentNodeId = ""
                     currentEndpointUrl = ""
                     val oldSock = socket
@@ -1797,6 +2212,26 @@ class CloudRelay5gTransport(
 
             FRAME_PONG -> {
                 lastPongAtMs.set(System.currentTimeMillis())
+            }
+
+            FRAME_PEER_PRESENCE -> {
+                try {
+                    val connGen = activeConnectionGen
+                    val frameJson = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    val res = bridgeRouter.applyPeerPresence(connGen, frameJson)
+                    if (res.accepted) {
+                        for (ev in res.events) {
+                            onRealtimeEvent(ev)
+                        }
+                        val delayMs = res.pendingOfflineDelayMs
+                        if (delayMs != null) {
+                            scheduleOfflineDebounce(connGen, delayMs)
+                        } else {
+                            cancelOfflineDebounce()
+                        }
+                    }
+                } catch (_: Exception) {
+                }
             }
 
             FRAME_BUNDLE_COMPLETE -> {
@@ -2060,7 +2495,22 @@ class CloudRelay5gTransport(
                         if (encoding == "deflate-base64") {
                             bodyStr = inflateZlibBase64(bodyStr)
                         }
-                        pendingRpcs.remove(reqId)?.complete(RpcHttpResponse(status, bodyStr))
+                        val replyPeerId = fromPeer.takeIf { it.isNotBlank() && it != peerId }
+                        val replyMachineId = if (replyPeerId != null) {
+                            bridgeRouter.onlinePeers().firstOrNull { it.peerId == replyPeerId }?.machineId
+                                ?: io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_machine")
+                                    .takeIf { RelayBridgeRouter.isValidMachineId(it) }
+                        } else {
+                            null
+                        }
+                        pendingRpcs.remove(reqId)?.complete(
+                            RpcHttpResponse(
+                                status = status,
+                                bodyJson = bodyStr,
+                                handledByMachine = replyMachineId,
+                                handledByPeerId = replyPeerId,
+                            )
+                        )
                         return
                     }
 
@@ -2799,6 +3249,7 @@ class CloudRelay5gTransport(
         private const val FRAME_AUTH_OK = 0x03
         private const val FRAME_PING = 0x06
         private const val FRAME_PONG = 0x07
+        private const val FRAME_PEER_PRESENCE = 0x08
         private const val FRAME_RELAY_ENVELOPE = 0x10
         private const val FRAME_STATE_TRACK_UPDATE = 0x12
         private const val FRAME_BUNDLE_UPLOAD_INIT = 0x20

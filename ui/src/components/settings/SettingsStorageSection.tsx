@@ -8,6 +8,7 @@ const DEFAULT_TEMP_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
 const DEFAULT_UPLOADS_BUDGET_BYTES = 512 * 1024 * 1024;
 const DEFAULT_CHAT_THUMBS_BUDGET_BYTES = 128 * 1024 * 1024;
 const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024;
+const DEFAULT_OUTBOX_BUDGET_BYTES = 256 * 1024 * 1024;
 
 function formatBudgetMiB(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
@@ -24,6 +25,8 @@ function formatBudgetMiB(bytes: number): string {
 export interface SettingsStorageSectionProps {
   imageCacheBytes: number;
   backendStorage: BackendStorageStats | null;
+  outboxBytes?: number;
+  outboxItemCount?: number;
   onClearMemoryCache: (options?: { clearUploads?: boolean }) => Promise<void>;
   onClearAllLocalMessages: () => void;
   onNotifyTip: (msg: string) => void;
@@ -32,6 +35,8 @@ export interface SettingsStorageSectionProps {
 export function SettingsStorageSection({
   imageCacheBytes,
   backendStorage,
+  outboxBytes,
+  outboxItemCount,
   onClearMemoryCache,
   onClearAllLocalMessages,
   onNotifyTip,
@@ -91,8 +96,19 @@ export function SettingsStorageSection({
     const transferFiles =
       backendStorage?.transfer_store?.files ?? backendStorage?.transfer_store?.tracked_items;
 
+    const safeOutboxBytes = Math.max(0, outboxBytes ?? 0);
+    const safeOutboxCount = Math.max(0, Math.floor(outboxItemCount ?? 0));
+    const showOutboxSegment = safeOutboxBytes > 0 || safeOutboxCount > 0;
+
     const totalBytes =
-      localConfigBytes + memImgBytes + ringBytes + chatThumbsBytes + uploadBytes + bundleBytes + transferBytes;
+      localConfigBytes +
+      memImgBytes +
+      ringBytes +
+      chatThumbsBytes +
+      uploadBytes +
+      bundleBytes +
+      transferBytes +
+      (showOutboxSegment ? safeOutboxBytes : 0);
 
     type StorageSegment = {
       id: string;
@@ -106,6 +122,19 @@ export function SettingsStorageSection({
     };
 
     const segments: StorageSegment[] = [
+      ...(showOutboxSegment
+        ? [
+            {
+              id: "local_outbox",
+              label: "本地待发箱（自动保护）",
+              bytes: safeOutboxBytes,
+              color: "#f59e0b",
+              budgetBytes: DEFAULT_OUTBOX_BUDGET_BYTES,
+              protectedBadge: "自动保护",
+              detail: `已用 ${formatBytes(safeOutboxBytes)} / 256 MiB（${safeOutboxCount} 条待发）· 发送成功或取消后自动释放，清缓存不会误删`,
+            } satisfies StorageSegment,
+          ]
+        : []),
       {
         id: "chat_thumbs",
         label: "聊天缩略图永久层（永不裂图）",
@@ -180,7 +209,7 @@ export function SettingsStorageSection({
       transferBudgetBytes,
       segments,
     };
-  }, [imageCacheBytes, backendStorage]);
+  }, [imageCacheBytes, backendStorage, outboxBytes, outboxItemCount]);
 
   return (
     <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-5">
@@ -210,6 +239,7 @@ export function SettingsStorageSection({
         <div className="flex-1 w-full min-w-0 grid grid-cols-1 gap-2.5">
           {storageSummary.segments.map((seg) => {
             const isTransferSeg = seg.id === "transfer_store";
+            const isOutboxSeg = seg.id === "local_outbox";
             const hasBudget = Boolean(seg.budgetBytes && seg.budgetBytes > 0);
             const sharePct =
               storageSummary.totalBytes > 0
@@ -226,12 +256,16 @@ export function SettingsStorageSection({
                 key={seg.id}
                 className="p-3 rounded-2xl space-y-1.5 min-w-0"
                 style={{
-                  background: isTransferSeg
-                    ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
-                    : "rgba(var(--surface-rgb), 0.44)",
-                  border: isTransferSeg
-                    ? "1px solid rgba(20, 184, 166, 0.34)"
-                    : "1px solid var(--border-subtle)",
+                  background: isOutboxSeg
+                    ? "linear-gradient(135deg, rgba(245, 158, 11, 0.12) 0%, rgba(229, 153, 24, 0.08) 100%)"
+                    : isTransferSeg
+                      ? "linear-gradient(135deg, rgba(6, 182, 212, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%)"
+                      : "rgba(var(--surface-rgb), 0.44)",
+                  border: isOutboxSeg
+                    ? "1px solid rgba(229, 153, 24, 0.36)"
+                    : isTransferSeg
+                      ? "1px solid rgba(20, 184, 166, 0.34)"
+                      : "1px solid var(--border-subtle)",
                 }}
               >
                 <div className="flex items-center justify-between gap-x-2 gap-y-1 flex-wrap">
@@ -244,10 +278,17 @@ export function SettingsStorageSection({
                     {seg.protectedBadge && (
                       <span
                         className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0"
-                        style={{
-                          background: "rgba(16, 185, 129, 0.16)",
-                          color: "var(--ok)",
-                        }}
+                        style={
+                          isOutboxSeg
+                            ? {
+                                background: "rgba(229, 153, 24, 0.18)",
+                                color: "var(--warn)",
+                              }
+                            : {
+                                background: "rgba(16, 185, 129, 0.16)",
+                                color: "var(--ok)",
+                              }
+                        }
                       >
                         <ShieldCheck className="w-2.5 h-2.5" />
                         <span>{seg.protectedBadge}</span>

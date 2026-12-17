@@ -260,6 +260,7 @@ export interface BoardPostItem {
   seq?: number;
   floor?: number;
   post_id?: string;
+  origin_client_post_id?: string;
   author_title?: string;
   author_key?: string;
   author_entity_id?: string;
@@ -407,6 +408,25 @@ export interface LanMeshStatus {
   rtt_ms?: number | null;
 }
 
+export interface OnlineBridgePeer {
+  peer_id: string;
+  machine_id: string;
+  role?: string;
+  rpc_entities?: string[];
+  is_primary?: boolean;
+}
+
+export interface MachinePresenceEventPayload {
+  machine_id?: string;
+  online?: boolean;
+  peers?: OnlineBridgePeer[];
+  online_peers?: OnlineBridgePeer[];
+  online_machines?: string[];
+  observed_at_ms?: number;
+  authoritative?: boolean;
+  source?: "lan_ws" | "cloud_5g" | string;
+}
+
 export interface GatewayStatusSnapshot {
   peer_id: string;
   machine_id: string;
@@ -415,6 +435,8 @@ export interface GatewayStatusSnapshot {
   subscribed_entities: string[];
   nodes: CloudNodeMetric[];
   lan_mesh?: LanMeshStatus;
+  online_machines?: string[];
+  online_peers?: OnlineBridgePeer[];
   ring_stats?: {
     envelopes: number;
     totalBytes: number;

@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  Clock,
   FileCode2,
   FileImage,
   FileText,
@@ -22,6 +23,13 @@ import {
 } from "lucide-react";
 import type { DirectoryEntity } from "../api/types";
 import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
+import {
+  INITIAL_MACHINE_PRESENCE_STATE,
+  evaluateTargetAvailability,
+  formatMachineDisplayName,
+  type MachinePresenceState,
+  type TargetAvailability,
+} from "../utils/machinePresence";
 import { formatBytes } from "../utils/themeSchedule";
 import {
   buildInitialShareComposerText,
@@ -33,6 +41,75 @@ import {
 
 const MAX_COMPOSER_DRAFT_CHARS = 8000;
 
+function isRemoteOnlyForwardFile(file: IncomingShareFileItem): boolean {
+  const url = (file.url || "").trim();
+  const lower = url.toLowerCase();
+  if (
+    lower.startsWith("data:image/") ||
+    lower.startsWith("blob:") ||
+    url.startsWith("/shared-inbox/") ||
+    url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
+    url.startsWith("/social-media/") ||
+    url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+    url.startsWith("http://catlink-social-media.localhost/")
+  ) {
+    return false;
+  }
+  if (
+    url.startsWith("/api/v1/files/") ||
+    url.startsWith("/api/v1/bundles/") ||
+    file.source_url?.startsWith("/api/v1/files/") ||
+    file.source_url?.startsWith("/api/v1/bundles/") ||
+    Boolean(file.file_id && file.source_scope !== "social")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { name?: unknown }).name === "AbortError";
+}
+
+function getCandidateStatusBadge(
+  availability: TargetAvailability,
+  machineNames?: Record<string, string>
+): { label: string; bg: string; color: string } | null {
+  switch (availability.kind) {
+    case "target_machine_offline":
+      return {
+        label: "离线",
+        bg: "rgba(148, 163, 184, 0.18)",
+        color: "var(--text-muted)",
+      };
+    case "all_machines_offline":
+      return {
+        label: "电脑离线",
+        bg: "rgba(229, 153, 24, 0.16)",
+        color: "var(--warn)",
+      };
+    case "network_offline":
+      return {
+        label: "未连网",
+        bg: "rgba(148, 163, 184, 0.18)",
+        color: "var(--text-muted)",
+      };
+    case "failover_online": {
+      const name = availability.activeMachine
+        ? formatMachineDisplayName(availability.activeMachine, machineNames)
+        : "活机";
+      return {
+        label: `经${name}`,
+        bg: "rgba(18, 184, 134, 0.16)",
+        color: "var(--ok)",
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 export interface ShareTargetModalProps {
   payload: IncomingSharePayload;
   entities: DirectoryEntity[];
@@ -43,10 +120,21 @@ export interface ShareTargetModalProps {
   connected: boolean;
   socialConnected?: boolean;
   pureSocialMode?: boolean;
+  machinePresence?: MachinePresenceState;
+  machineNames?: Record<string, string>;
   resolvePreviewUrl?: (file: IncomingShareFileItem) => string | null;
   onShareFileExternal?: (
     file: IncomingShareFileItem
   ) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  onEnqueueOfflineShare?: (payload: {
+    batchId: string;
+    targetEntityId: string;
+    text: string;
+    files: IncomingShareFileItem[];
+    isForward: boolean;
+    signal?: AbortSignal;
+  }) => Promise<void>;
+  onToast?: (msg: string) => void;
   onClose: (batchId: string) => void;
   onSendDirect: (params: {
     batchId: string;
@@ -54,6 +142,8 @@ export interface ShareTargetModalProps {
     text: string;
     files: IncomingShareFileItem[];
     onProgress?: (label: string) => void;
+    signal?: AbortSignal;
+    onStageChange?: (stage: "upload" | "dispatch") => void;
   }) => Promise<void>;
   onFillToComposer: (params: {
     batchId: string;
@@ -61,6 +151,7 @@ export interface ShareTargetModalProps {
     text: string;
     files: IncomingShareFileItem[];
     onProgress?: (label: string) => void;
+    signal?: AbortSignal;
   }) => Promise<void>;
 }
 
@@ -95,8 +186,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   connected,
   socialConnected = false,
   pureSocialMode = false,
+  machinePresence,
+  machineNames,
   resolvePreviewUrl,
   onShareFileExternal,
+  onEnqueueOfflineShare,
+  onToast,
   onClose,
   onSendDirect,
   onFillToComposer,
@@ -105,6 +200,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   const sourceEntityId = payload.source_entity_id || null;
   const platform = detectPlatform();
   const isDesktop = platform === "tauri";
+  const effectivePresence = machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE;
 
   const [noteText, setNoteText] = useState(() => buildInitialShareComposerText(payload));
   const [keptFiles, setKeptFiles] = useState<IncomingShareFileItem[]>(() => payload.files);
@@ -143,8 +239,28 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   busyModeRef.current = busyMode;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const sendStageRef = useRef<"upload" | "dispatch" | null>(null);
+  const userCancelledRef = useRef(false);
+  const dispatchDismissTimerRef = useRef<number | null>(null);
+
+  const clearDispatchDismissTimer = useCallback(() => {
+    if (dispatchDismissTimerRef.current !== null) {
+      window.clearTimeout(dispatchDismissTimerRef.current);
+      dispatchDismissTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
+    clearDispatchDismissTimer();
+    if (abortControllerRef.current && sendStageRef.current !== "dispatch") {
+      abortControllerRef.current.abort();
+    }
+    abortControllerRef.current = null;
+    sendStageRef.current = null;
+    userCancelledRef.current = false;
     userPickedTargetRef.current = false;
     setNoteText(buildInitialShareComposerText(payload));
     setKeptFiles(payload.files);
@@ -163,9 +279,64 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
         sourceEntityId: payload.source_entity_id || null,
       })
     );
-    // Intentionally reset selection only when a new batch payload arrives
+    // Intentionally reset selection and busy state whenever a new batch payload arrives
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [payload]);
+  }, [payload.batch_id, payload]);
+
+  useEffect(() => {
+    return () => {
+      clearDispatchDismissTimer();
+      if (abortControllerRef.current && sendStageRef.current !== "dispatch") {
+        abortControllerRef.current.abort();
+      }
+      abortControllerRef.current = null;
+      sendStageRef.current = null;
+    };
+  }, [clearDispatchDismissTimer]);
+
+  const handleCancelOrDismiss = useCallback(() => {
+    const batchId = activeBatchIdRef.current;
+    if (!busyModeRef.current) {
+      clearDispatchDismissTimer();
+      onCloseRef.current(batchId);
+      return;
+    }
+
+    if (sendStageRef.current === "dispatch") {
+      const dispatchNotice = selectedTargetIsFriendRef.current
+        ? "好友消息正在后台发出，可在聊天页查看结果"
+        : "消息可能已发出，已交由待发箱跟踪";
+      sendStageRef.current = null;
+      setBusyMode(null);
+      setProgressLabel("");
+      setErrorMsg(null);
+      if (onToastRef.current) {
+        onToastRef.current(dispatchNotice);
+        clearDispatchDismissTimer();
+        onCloseRef.current(batchId);
+        return;
+      }
+      setInfoTip(dispatchNotice);
+      clearDispatchDismissTimer();
+      dispatchDismissTimerRef.current = window.setTimeout(() => {
+        dispatchDismissTimerRef.current = null;
+        if (activeBatchIdRef.current === batchId) {
+          onCloseRef.current(batchId);
+        }
+      }, 750);
+      return;
+    }
+
+    // Upload or composer-fill stage: abort in-flight work and keep batchId so the user can re-pick or retry
+    userCancelledRef.current = true;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    sendStageRef.current = null;
+    setBusyMode(null);
+    setProgressLabel("");
+    setErrorMsg(null);
+    setInfoTip("已取消当前上传，可改选目标或重新提交");
+  }, [clearDispatchDismissTimer]);
 
   // If cold-start directory loaded asynchronously after modal opened, auto-skip sourceEntityId once other targets arrive
   useEffect(() => {
@@ -180,27 +351,22 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   // Register Android back button / edge-swipe handler (priority 85, between UpdateModal 80 and AdbAuthModal 90)
   useEffect(() => {
     return registerCatLinkBackHandler(() => {
-      if (busyModeRef.current) {
-        return true;
-      }
-      onCloseRef.current(activeBatchIdRef.current);
+      handleCancelOrDismiss();
       return true;
     }, 85);
-  }, []);
+  }, [handleCancelOrDismiss]);
 
-  // Desktop Escape key dismissal when idle
+  // Desktop Escape key dismissal / safe cancel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (!busyModeRef.current) {
-          onCloseRef.current(activeBatchIdRef.current);
-        }
+        handleCancelOrDismiss();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [handleCancelOrDismiss]);
 
   const candidates = useMemo(
     () =>
@@ -231,6 +397,38 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     [candidates, selectedEntityId]
   );
 
+  const selectedAvailability = useMemo<TargetAvailability | null>(() => {
+    if (!selectedCandidate) return null;
+    return evaluateTargetAvailability({
+      entityId: selectedCandidate.entity_id,
+      entity: selectedCandidate.entity,
+      connected,
+      socialConnected,
+      isAndroidNativeSocial: detectPlatform() === "android",
+      pureSocialMode,
+      presence: effectivePresence,
+      machineNames,
+    });
+  }, [selectedCandidate, connected, socialConnected, pureSocialMode, effectivePresence, machineNames]);
+
+  const selectedTargetIsFriend = selectedCandidate?.kind === "friend";
+  const selectedTargetIsFriendRef = useRef(selectedTargetIsFriend);
+  selectedTargetIsFriendRef.current = selectedTargetIsFriend;
+  const allDesktopsOfflineOrDisconnected =
+    !connected || (effectivePresence.known && effectivePresence.onlineMachines.length === 0);
+  const remoteForwardUnavailable = Boolean(
+    isForward &&
+      !selectedTargetIsFriend &&
+      keptFiles.length > 0 &&
+      keptFiles.some(isRemoteOnlyForwardFile) &&
+      allDesktopsOfflineOrDisconnected
+  );
+  const willQueueOfflineOutbox = Boolean(
+    !selectedTargetIsFriend &&
+      selectedAvailability?.shouldQueueOutbox &&
+      !remoteForwardUnavailable
+  );
+
   const hasContentToSend = keptFiles.length > 0 || noteText.trim().length > 0;
   const canSubmit = Boolean(selectedCandidate && hasContentToSend && !busyMode);
   const textExceedsDraftLimit = noteText.trim().length > MAX_COMPOSER_DRAFT_CHARS;
@@ -242,25 +440,88 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     const trimmedText = noteText.trim();
 
     const targetIsFriend = selectedCandidate.kind === "friend";
-    const targetConnected = targetIsFriend ? (socialConnected || connected) : connected;
+    const friendConnected = Boolean(selectedAvailability?.canSendOnline);
 
-    if (mode === "send" && !targetConnected) {
-      setErrorMsg(
-        targetIsFriend
-          ? "当前尚未连接到好友加密通道，请稍候重连后再试"
-          : keptFiles.length > 0
-            ? "当前尚未连接到猫猫连线网关，请稍候连线恢复后重试"
-            : "当前尚未连接到猫猫连线网关，请稍候恢复后重试，或点「填入输入框」暂存文字草稿"
-      );
+    if (mode === "send" && targetIsFriend && !friendConnected) {
+      setErrorMsg("当前尚未连接到好友加密通道，请稍候重连后再试");
       return;
     }
-    if (mode === "fill" && keptFiles.length > 0 && !targetConnected) {
-      setErrorMsg("带附件填入输入框需先准备好发送通道，当前未连线，请稍候连线恢复后重试");
+
+    if (mode === "send" && !targetIsFriend && remoteForwardUnavailable) {
+      setErrorMsg("电脑均离线，无法转发未缓存的远端文件");
       return;
     }
+
+    if (mode === "send" && !targetIsFriend && selectedAvailability?.shouldQueueOutbox) {
+      if (!onEnqueueOfflineShare) {
+        if (!connected) {
+          setErrorMsg(
+            keptFiles.length > 0
+              ? "当前尚未连接到猫猫连线网关，请稍候连线恢复后重试"
+              : "当前尚未连接到猫猫连线网关，请稍候恢复后重试，或点「填入输入框」暂存文字草稿"
+          );
+          return;
+        }
+      } else {
+        const offlineController = new AbortController();
+        abortControllerRef.current = offlineController;
+        userCancelledRef.current = false;
+        setBusyMode("send");
+        setErrorMsg(null);
+        setInfoTip(null);
+        setProgressLabel("正在暂存待发...");
+        sendStageRef.current = "upload";
+        try {
+          await onEnqueueOfflineShare({
+            batchId,
+            targetEntityId,
+            text: trimmedText,
+            files: keptFiles,
+            isForward,
+            signal: offlineController.signal,
+          });
+        } catch (err) {
+          if (activeBatchIdRef.current !== batchId) return;
+          if (isAbortLikeError(err) || userCancelledRef.current) {
+            return;
+          }
+          setErrorMsg(err instanceof Error ? err.message : "暂存待发失败，请重试");
+        } finally {
+          if (abortControllerRef.current === offlineController) {
+            abortControllerRef.current = null;
+          }
+          sendStageRef.current = null;
+          if (activeBatchIdRef.current === batchId) {
+            setBusyMode(null);
+            setProgressLabel("");
+          }
+        }
+        return;
+      }
+    }
+
+    if (mode === "fill" && keptFiles.length > 0) {
+      const targetReadyForFill = targetIsFriend
+        ? friendConnected
+        : !remoteForwardUnavailable;
+      if (!targetReadyForFill) {
+        setErrorMsg(
+          remoteForwardUnavailable
+            ? "电脑均离线，无法转发未缓存的远端文件"
+            : "带附件填入输入框需先准备好发送通道，当前未连线，请稍候连线恢复后重试"
+        );
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    userCancelledRef.current = false;
+    sendStageRef.current = mode === "send" ? (keptFiles.length > 0 ? "upload" : "dispatch") : "upload";
 
     setBusyMode(mode);
     setErrorMsg(null);
+    setInfoTip(null);
     setProgressLabel(
       mode === "send"
         ? isForward
@@ -270,8 +531,19 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     );
     try {
       const guardedProgress = (label: string) => {
+        if (activeBatchIdRef.current !== batchId) return;
+        setProgressLabel(label);
+        if (mode === "send") {
+          if (/(?:上传|读取|准备|下载|拉取)/.test(label) && sendStageRef.current !== "dispatch") {
+            sendStageRef.current = "upload";
+          } else if (/(?:发送|转发|投递|提交)/.test(label)) {
+            sendStageRef.current = "dispatch";
+          }
+        }
+      };
+      const guardedStageChange = (stage: "upload" | "dispatch") => {
         if (activeBatchIdRef.current === batchId) {
-          setProgressLabel(label);
+          sendStageRef.current = stage;
         }
       };
       if (mode === "send") {
@@ -281,6 +553,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           text: trimmedText,
           files: keptFiles,
           onProgress: guardedProgress,
+          signal: controller.signal,
+          onStageChange: guardedStageChange,
         });
       } else {
         await onFillToComposer({
@@ -289,10 +563,14 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           text: trimmedText,
           files: keptFiles,
           onProgress: guardedProgress,
+          signal: controller.signal,
         });
       }
     } catch (err) {
       if (activeBatchIdRef.current !== batchId) return;
+      if (userCancelledRef.current || isAbortLikeError(err)) {
+        return;
+      }
       const msg =
         err instanceof Error
           ? err.message
@@ -300,8 +578,15 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             ? "转发失败，请重试"
             : "分享发送失败，请重试";
       setErrorMsg(msg);
-      setBusyMode(null);
-      setProgressLabel("");
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      sendStageRef.current = null;
+      if (activeBatchIdRef.current === batchId) {
+        setBusyMode(null);
+        setProgressLabel("");
+      }
     }
   };
 
@@ -369,14 +654,13 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           </div>
           <button
             type="button"
-            disabled={Boolean(busyMode)}
-            onClick={() => onClose(payload.batch_id)}
-            className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-opacity hover:opacity-80 disabled:opacity-40 cursor-pointer"
+            onClick={handleCancelOrDismiss}
+            className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-opacity hover:opacity-80 cursor-pointer"
             style={{
               background: "rgba(var(--surface-muted-rgb), 0.85)",
               color: "var(--text-secondary)",
             }}
-            aria-label={isForward ? "取消转发" : "取消分享"}
+            aria-label={busyMode ? "取消当前操作" : isForward ? "取消转发" : "取消分享"}
           >
             <X className="w-4 h-4" />
           </button>
@@ -632,6 +916,17 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
               ) : (
                 candidates.map((cand) => {
                   const selected = cand.entity_id === selectedEntityId;
+                  const candAvailability = evaluateTargetAvailability({
+                    entityId: cand.entity_id,
+                    entity: cand.entity,
+                    connected,
+                    socialConnected,
+                    isAndroidNativeSocial: detectPlatform() === "android",
+                    pureSocialMode,
+                    presence: effectivePresence,
+                    machineNames,
+                  });
+                  const statusBadge = getCandidateStatusBadge(candAvailability, machineNames);
                   return (
                     <button
                       key={cand.entity_id}
@@ -706,11 +1001,24 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                             </span>
                           )}
                         </div>
-                        <div
-                          className="text-[11px] truncate"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          {cand.subtitle}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="text-[11px] truncate min-w-0"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {cand.subtitle}
+                          </span>
+                          {statusBadge && (
+                            <span
+                              className="text-[10px] px-1.5 py-[0.5px] rounded-full shrink-0 font-medium whitespace-nowrap"
+                              style={{
+                                background: statusBadge.bg,
+                                color: statusBadge.color,
+                              }}
+                            >
+                              {statusBadge.label}
+                            </span>
+                          )}
                         </div>
                       </div>
                       <div
@@ -764,43 +1072,69 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           className="shrink-0 px-4 pt-2.5 pb-1 border-t flex items-center gap-2"
           style={{ borderColor: "var(--border-subtle)" }}
         >
-          <button
-            type="button"
-            disabled={!canSubmit}
-            onClick={() => void handleAction("fill")}
-            className="flex-1 min-w-0 h-10 rounded-xl px-3 text-[13px] font-medium flex items-center justify-center gap-1.5 border transition-opacity disabled:opacity-40 cursor-pointer"
-            style={{
-              background: "rgba(var(--surface-muted-rgb), 0.82)",
-              borderColor: "var(--border-subtle)",
-              color: "var(--text-primary)",
-            }}
-          >
-            {busyMode === "fill" ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                <span className="truncate">{progressLabel || "载入中..."}</span>
-              </>
-            ) : (
-              <>
-                <PencilLine className="w-4 h-4 shrink-0" />
-                <span className="truncate">填入输入框</span>
-              </>
-            )}
-          </button>
+          {busyMode ? (
+            <button
+              type="button"
+              onClick={handleCancelOrDismiss}
+              className="flex-1 min-w-0 h-10 rounded-xl px-3 text-[13px] font-medium flex items-center justify-center gap-1.5 border transition-opacity cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-muted-rgb), 0.86)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <X className="w-4 h-4 shrink-0" />
+              <span className="truncate">取消</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSubmit}
+              onClick={() => void handleAction("fill")}
+              className="flex-1 min-w-0 h-10 rounded-xl px-3 text-[13px] font-medium flex items-center justify-center gap-1.5 border transition-opacity disabled:opacity-40 cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-muted-rgb), 0.82)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <PencilLine className="w-4 h-4 shrink-0" />
+              <span className="truncate">填入输入框</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={!canSubmit}
             onClick={() => void handleAction("send")}
             className="flex-[1.35] min-w-0 h-10 rounded-xl px-3 text-[13px] font-semibold flex items-center justify-center gap-1.5 transition-opacity disabled:opacity-40 cursor-pointer"
-            style={{
-              background: "var(--accent)",
-              color: "var(--accent-text)",
-            }}
+            style={
+              willQueueOfflineOutbox && !busyMode
+                ? {
+                    background: "#d97706",
+                    color: "#ffffff",
+                  }
+                : {
+                    background: "var(--accent)",
+                    color: "var(--accent-text)",
+                  }
+            }
           >
-            {busyMode === "send" ? (
+            {busyMode === "send" || busyMode === "fill" ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                <span className="truncate">{progressLabel || (isForward ? "转发中..." : "发送中...")}</span>
+                <span className="truncate">
+                  {progressLabel ||
+                    (busyMode === "fill"
+                      ? "载入中..."
+                      : isForward
+                        ? "转发中..."
+                        : "发送中...")}
+                </span>
+              </>
+            ) : willQueueOfflineOutbox ? (
+              <>
+                <Clock className="w-4 h-4 shrink-0" />
+                <span className="truncate">暂存待发</span>
               </>
             ) : (
               <>

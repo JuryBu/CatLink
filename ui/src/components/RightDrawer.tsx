@@ -1677,7 +1677,7 @@ export function RightDrawer({
                   >
                     <span className="flex items-center gap-1.5 min-w-0">
                       <Palette className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">去调整全局外观与透明度（含实时预览）</span>
+                      <span className="truncate">调整全局外观与透明度</span>
                     </span>
                     <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                   </button>

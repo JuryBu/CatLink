@@ -41,8 +41,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -68,6 +71,8 @@ class MainActivity : ComponentActivity() {
     private var isPickingExternalFile: Boolean = false
     private var hasPendingFileChooserResult: Boolean = false
     private var pendingFileChooserUris: Array<Uri>? = null
+    private var pendingCameraCaptureUri: Uri? = null
+    private var pendingCameraCaptureFile: File? = null
     private var pendingWebPermRequest: PermissionRequest? = null
     private var pendingWebPermResources: List<String> = emptyList()
     private var pendingTargetEntity: String? = null
@@ -94,6 +99,100 @@ class MainActivity : ComponentActivity() {
         if (isActivityResumed) {
             deliverPendingFileChooserResult()
         }
+    }
+
+    private val cameraCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        isPickingExternalFile = false
+        val uri = pendingCameraCaptureUri
+        val file = pendingCameraCaptureFile
+        pendingCameraCaptureUri = null
+        pendingCameraCaptureFile = null
+        if (success && uri != null && file != null && file.isFile && file.length() > 0L) {
+            pendingFileChooserUris = arrayOf(uri)
+        } else {
+            try {
+                file?.delete()
+            } catch (_: Throwable) {
+            }
+            pendingFileChooserUris = null
+        }
+        hasPendingFileChooserResult = true
+        if (isActivityResumed) {
+            deliverPendingFileChooserResult()
+        }
+    }
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (!launchNativeCameraCapture()) {
+                isPickingExternalFile = false
+                pendingFileChooserUris = null
+                hasPendingFileChooserResult = true
+                if (isActivityResumed) {
+                    deliverPendingFileChooserResult()
+                }
+            }
+        } else {
+            isPickingExternalFile = false
+            pendingFileChooserUris = null
+            hasPendingFileChooserResult = true
+            Toast.makeText(this, "未授予相机权限，无法打开拍照", Toast.LENGTH_SHORT).show()
+            if (isActivityResumed) {
+                deliverPendingFileChooserResult()
+            }
+        }
+    }
+
+    private fun launchNativeCameraCapture(): Boolean {
+        return try {
+            val dir = File(cacheDir, "camera_captures")
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                outFile
+            )
+            pendingCameraCaptureFile = outFile
+            pendingCameraCaptureUri = contentUri
+            isPickingExternalFile = true
+            cameraCaptureLauncher.launch(contentUri)
+            true
+        } catch (err: Throwable) {
+            CatLinkDiagLogger.log("WARN", "MainActivity", "launchNativeCameraCapture failed: ${err.message}")
+            try {
+                pendingCameraCaptureFile?.delete()
+            } catch (_: Throwable) {
+            }
+            pendingCameraCaptureFile = null
+            pendingCameraCaptureUri = null
+            isPickingExternalFile = false
+            Toast.makeText(this, "未能拉起系统相机，请稍后重试", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+
+    private fun cleanupStaleCameraCapturesAsync() {
+        val dir = File(cacheDir, "camera_captures")
+        Thread({
+            try {
+                if (!dir.isDirectory) return@Thread
+                val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) {
+                        try {
+                            f.delete()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }, "catlink-camera-gc").apply { isDaemon = true }.start()
     }
 
     private fun deliverPendingFileChooserResult() {
@@ -173,6 +272,7 @@ class MainActivity : ComponentActivity() {
         store = RelayConfigStore(this)
         AppSelfUpdater.cleanupOldUpdateFilesAsync(applicationContext.cacheDir)
         io.github.jurybu.catlink.files.IncomingShareManager.cleanupStaleInboxAsync(applicationContext.cacheDir)
+        cleanupStaleCameraCapturesAsync()
         pendingTargetEntity = intent?.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
         intent?.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let {
             pendingPairingUri = it
@@ -393,12 +493,39 @@ class MainActivity : ComponentActivity() {
                     hasPendingFileChooserResult = false
                     pendingFileChooserUris = null
                     val accept = fileChooserParams?.acceptTypes?.firstOrNull { it.isNotBlank() } ?: "*/*"
-                    // Hide soft keyboard cleanly before opening system gallery/document picker
+                    val wantsCameraCapture =
+                        fileChooserParams?.isCaptureEnabled == true &&
+                            accept.startsWith("image/", ignoreCase = true)
+                    // Hide soft keyboard cleanly before opening system gallery/document/camera picker
                     // so IME insets do not linger as a blank half-screen gap upon return.
                     try {
                         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
                         imm?.hideSoftInputFromWindow((webView ?: rootLayout).windowToken, 0)
                     } catch (_: Throwable) {
+                    }
+                    if (wantsCameraCapture) {
+                        val hasCamPerm = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        return if (hasCamPerm) {
+                            if (launchNativeCameraCapture()) {
+                                true
+                            } else {
+                                filePathCallback = null
+                                false
+                            }
+                        } else {
+                            try {
+                                isPickingExternalFile = true
+                                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                                true
+                            } catch (_: Exception) {
+                                isPickingExternalFile = false
+                                filePathCallback = null
+                                false
+                            }
+                        }
                     }
                     isPickingExternalFile = true
                     return try {
@@ -494,6 +621,79 @@ class MainActivity : ComponentActivity() {
         webView.loadUrl(initialEntryUrl)
     }
 
+    private fun sanitizeOutboxVaultResponseMime(rawMime: String?): Pair<String, Boolean> {
+        val clean = rawMime?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val isSafePassiveImage = clean == "image/png" ||
+            clean == "image/jpeg" ||
+            clean == "image/webp" ||
+            clean == "image/gif" ||
+            clean == "image/bmp" ||
+            clean == "image/avif" ||
+            clean == "image/heic" ||
+            clean == "image/heif"
+        val isSafePassiveAv = (clean.startsWith("audio/") || clean.startsWith("video/")) &&
+            !clean.contains("svg") &&
+            !clean.contains("html") &&
+            !clean.contains("xml") &&
+            !clean.contains("script")
+        return if (isSafePassiveImage || isSafePassiveAv) {
+            clean to true
+        } else {
+            "application/octet-stream" to false
+        }
+    }
+
+    private fun buildOutboxVaultNotFoundResponse(): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            404,
+            "Not Found",
+            hashMapOf(
+                "Cache-Control" to "no-store",
+                "X-Content-Type-Options" to "nosniff",
+                "Content-Security-Policy" to "default-src 'none'; sandbox",
+            ),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    private fun createOutboxVaultAssetPathHandler(): WebViewAssetLoader.PathHandler {
+        val appCtx = applicationContext
+        return WebViewAssetLoader.PathHandler { relPath ->
+            val cleanId = relPath.trimStart('/')
+            if (!io.github.jurybu.catlink.files.NativeOutboxFileVault.isValidVaultId(cleanId)) {
+                return@PathHandler buildOutboxVaultNotFoundResponse()
+            }
+            val vault = RelayPushService.getOutboxVault(appCtx)
+            val meta = vault.getMeta(cleanId) ?: return@PathHandler buildOutboxVaultNotFoundResponse()
+            val dataFile = vault.resolveDataFile(cleanId) ?: return@PathHandler buildOutboxVaultNotFoundResponse()
+            if (!dataFile.isFile) return@PathHandler buildOutboxVaultNotFoundResponse()
+            try {
+                val (safeMime, allowInline) = sanitizeOutboxVaultResponseMime(meta.mimeType)
+                val headers = hashMapOf(
+                    "Cache-Control" to "no-store",
+                    "Content-Length" to dataFile.length().toString(),
+                    "X-Content-Type-Options" to "nosniff",
+                    "Content-Security-Policy" to "default-src 'none'; sandbox",
+                )
+                if (!allowInline) {
+                    headers["Content-Disposition"] = "attachment"
+                }
+                WebResourceResponse(
+                    safeMime,
+                    null,
+                    200,
+                    "OK",
+                    headers,
+                    FileInputStream(dataFile),
+                )
+            } catch (_: Throwable) {
+                buildOutboxVaultNotFoundResponse()
+            }
+        }
+    }
+
     private fun rebuildAssetLoader(): String {
         val ota = WebOtaManager.resolveActiveWebDir(
             context = this,
@@ -506,6 +706,10 @@ class MainActivity : ComponentActivity() {
                     .addPathHandler(
                         io.github.jurybu.catlink.files.IncomingShareProtocol.SHARED_ASSET_PATH_PREFIX,
                         io.github.jurybu.catlink.files.IncomingShareManager.createAssetPathHandler(),
+                    )
+                    .addPathHandler(
+                        OUTBOX_VAULT_ASSET_PATH_PREFIX,
+                        createOutboxVaultAssetPathHandler(),
                     )
                     .addPathHandler(
                         io.github.jurybu.catlink.social.SocialManager.SOCIAL_MEDIA_PATH_PREFIX,
@@ -532,6 +736,10 @@ class MainActivity : ComponentActivity() {
             .addPathHandler(
                 io.github.jurybu.catlink.files.IncomingShareProtocol.SHARED_ASSET_PATH_PREFIX,
                 io.github.jurybu.catlink.files.IncomingShareManager.createAssetPathHandler(),
+            )
+            .addPathHandler(
+                OUTBOX_VAULT_ASSET_PATH_PREFIX,
+                createOutboxVaultAssetPathHandler(),
             )
             .addPathHandler(
                 io.github.jurybu.catlink.social.SocialManager.SOCIAL_MEDIA_PATH_PREFIX,
@@ -1676,11 +1884,93 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun getLocalBridgeSecret(): String = RelayPushService.localBridgeSecret
+
+        @JavascriptInterface
+        fun getOnlineMachinesJson(): String {
+            return try {
+                RelayPushService.getOnlineMachinesJson()
+            } catch (_: Throwable) {
+                """{"authoritative":false,"source":"cloud_5g","online_machines":[],"online_peers":[],"observed_at_ms":0}"""
+            }
+        }
+
+        @JavascriptInterface
+        fun adoptIncomingShareToOutboxVault(batchId: String?, keptFileIdsJson: String?): String {
+            return try {
+                val keptIds = LinkedHashSet<String>()
+                val rawJson = keptFileIdsJson?.trim().orEmpty()
+                if (rawJson.startsWith("[")) {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val id = arr.optString(i, "").trim()
+                        if (id.isNotEmpty()) keptIds.add(id)
+                    }
+                }
+                val vault = RelayPushService.getOutboxVault(applicationContext)
+                io.github.jurybu.catlink.files.IncomingShareManager.adoptBatchFilesToOutboxVault(
+                    cacheDir = applicationContext.cacheDir,
+                    batchId = batchId.orEmpty().trim(),
+                    keptFileIds = keptIds,
+                    vault = vault,
+                ).toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "ADOPT_FAILED")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteOutboxVaultFile(vaultId: String?): Boolean {
+            val clean = vaultId?.trim().orEmpty()
+            if (clean.isEmpty()) return false
+            return try {
+                RelayPushService.getOutboxVault(applicationContext).delete(clean)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun reconcileOutboxVault(activeVaultIdsJson: String?): Int {
+            return try {
+                val activeIds = LinkedHashSet<String>()
+                val rawJson = activeVaultIdsJson?.trim().orEmpty()
+                if (rawJson.startsWith("[")) {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val id = arr.optString(i, "").trim()
+                        if (id.isNotEmpty()) activeIds.add(id)
+                    }
+                }
+                RelayPushService.getOutboxVault(applicationContext).reconcileOrphans(activeIds)
+            } catch (_: Throwable) {
+                0
+            }
+        }
+
+        @JavascriptInterface
+        fun getOutboxVaultStatsJson(): String {
+            return try {
+                val vault = RelayPushService.getOutboxVault(applicationContext)
+                JSONObject()
+                    .put("total_bytes", vault.totalBytes())
+                    .put("file_count", vault.listIds().size)
+                    .toString()
+            } catch (_: Throwable) {
+                """{"total_bytes":0,"file_count":0}"""
+            }
+        }
+
+        @JavascriptInterface
         fun getSocialLocalBaseUrl(): String = ""
     }
 
     companion object {
         const val EXTRA_FROM_SHARE_INGRESS = "io.github.jurybu.catlink.EXTRA_FROM_SHARE_INGRESS"
+        private const val OUTBOX_VAULT_ASSET_PATH_PREFIX = "/outbox-vault/"
         private const val MAX_LOCAL_DOWNLOAD_BYTES = 128L * 1024L * 1024L
 
         private fun dispatchIpGeoRequest(

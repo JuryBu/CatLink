@@ -2727,6 +2727,7 @@ function AdaptiveImageGrid({
   const [manualLoadedMap, setManualLoadedMap] = useState<Record<string, boolean>>({});
   const [fallbackRawMap, setFallbackRawMap] = useState<Record<string, boolean>>({});
   const [loadFailedMap, setLoadFailedMap] = useState<Record<string, boolean>>({});
+  const [offlineHintMap, setOfflineHintMap] = useState<Record<string, string>>({});
   const mountedRef = useRef<boolean>(true);
   const requestedKeysRef = useRef<Set<string>>(new Set());
   const thumbRetryCountRef = useRef<Record<string, number>>({});
@@ -2761,10 +2762,21 @@ function AdaptiveImageGrid({
       void loadCachedImageUrl(bubbleUrl)
         .then((resolved) => {
           if (!mountedRef.current) return;
+          if (resolved && resolved.startsWith("__CATLINK_SOURCE_OFFLINE__:")) {
+            const hint = resolved.slice("__CATLINK_SOURCE_OFFLINE__:".length).trim() || "来源电脑离线，上线后可查看";
+            setOfflineHintMap((prev) => (prev[img.key] === hint ? prev : { ...prev, [img.key]: hint }));
+            return;
+          }
           if (resolved) {
             setResolvedMap((prev) =>
               prev[img.key] === resolved ? prev : { ...prev, [img.key]: resolved }
             );
+            setOfflineHintMap((prev) => {
+              if (!prev[img.key]) return prev;
+              const copy = { ...prev };
+              delete copy[img.key];
+              return copy;
+            });
             setLoadFailedMap((prev) => {
               if (!prev[img.key]) return prev;
               const copy = { ...prev };
@@ -2798,6 +2810,12 @@ function AdaptiveImageGrid({
       delete copy[item.key];
       return copy;
     });
+    setOfflineHintMap((prev) => {
+      if (!prev[item.key]) return prev;
+      const copy = { ...prev };
+      delete copy[item.key];
+      return copy;
+    });
     setFallbackRawMap((prev) => {
       const copy = { ...prev };
       delete copy[item.key];
@@ -2811,6 +2829,11 @@ function AdaptiveImageGrid({
     void loadCachedImageUrl(bubbleUrl)
       .then((resolved) => {
         if (!mountedRef.current) return;
+        if (resolved && resolved.startsWith("__CATLINK_SOURCE_OFFLINE__:")) {
+          const hint = resolved.slice("__CATLINK_SOURCE_OFFLINE__:".length).trim() || "来源电脑离线，上线后可查看";
+          setOfflineHintMap((prev) => ({ ...prev, [item.key]: hint }));
+          return;
+        }
         if (resolved) {
           setResolvedMap((prev) => ({ ...prev, [item.key]: resolved }));
         } else {
@@ -3010,6 +3033,39 @@ function AdaptiveImageGrid({
       );
     }
 
+    if (offlineHintMap[item.key]) {
+      return (
+        <div className={hasTopGap ? "mt-2" : ""}>
+          <button
+            type="button"
+            onClick={() => handleRetryFailedImg(item)}
+            className="spring-btn flex items-center gap-2.5 px-3.5 py-3 rounded-2xl cursor-pointer max-w-[260px] text-left"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.44)",
+              border: "1px dashed rgba(229, 153, 24, 0.46)",
+              color: "var(--text-secondary)",
+            }}
+            title={`${offlineHintMap[item.key]}，点击重新尝试`}
+          >
+            <span
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+              style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
+            >
+              <ImageIcon className="w-4 h-4" />
+            </span>
+            <div className="min-w-0 flex-1 catlink-scaled-preview">
+              <div className="font-medium truncate" style={{ color: "var(--warn)" }}>
+                {offlineHintMap[item.key]}
+              </div>
+              <div className="text-[0.86em] opacity-70 truncate">
+                {item.name} · 点击重试
+              </div>
+            </div>
+          </button>
+        </div>
+      );
+    }
+
     if (loadFailedMap[item.key]) {
       return (
         <div className={hasTopGap ? "mt-2" : ""}>
@@ -3151,7 +3207,40 @@ function AdaptiveImageGrid({
           );
         }
 
-        if (loadFailedMap[item.key]) {
+        if (offlineHintMap[item.key]) {
+      return (
+        <div className={hasTopGap ? "mt-2" : ""}>
+          <button
+            type="button"
+            onClick={() => handleRetryFailedImg(item)}
+            className="spring-btn flex items-center gap-2.5 px-3.5 py-3 rounded-2xl cursor-pointer max-w-[260px] text-left"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.44)",
+              border: "1px dashed rgba(229, 153, 24, 0.46)",
+              color: "var(--text-secondary)",
+            }}
+            title={`${offlineHintMap[item.key]}，点击重新尝试`}
+          >
+            <span
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+              style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
+            >
+              <ImageIcon className="w-4 h-4" />
+            </span>
+            <div className="min-w-0 flex-1 catlink-scaled-preview">
+              <div className="font-medium truncate" style={{ color: "var(--warn)" }}>
+                {offlineHintMap[item.key]}
+              </div>
+              <div className="text-[0.86em] opacity-70 truncate">
+                {item.name} · 点击重试
+              </div>
+            </div>
+          </button>
+        </div>
+      );
+    }
+
+    if (loadFailedMap[item.key]) {
           return (
             <button
               key={item.key}

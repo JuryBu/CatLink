@@ -124,6 +124,8 @@ export interface SettingsPageProps {
   connectionDetail: string;
   imageCacheBytes: number;
   backendStorage: BackendStorageStats | null;
+  outboxBytes?: number;
+  outboxItemCount?: number;
   profileSyncStatus: "synced" | "syncing" | "local_only" | "error";
   lastProfileSyncedAtMs?: number | null;
   appRuntimeInfo: AppRuntimeInfo;
@@ -368,6 +370,8 @@ export function SettingsPage({
   connectionDetail,
   imageCacheBytes,
   backendStorage,
+  outboxBytes = 0,
+  outboxItemCount = 0,
   profileSyncStatus,
   lastProfileSyncedAtMs = null,
   appRuntimeInfo,
@@ -2911,6 +2915,8 @@ export function SettingsPage({
               <SettingsStorageSection
                 imageCacheBytes={imageCacheBytes}
                 backendStorage={backendStorage}
+                outboxBytes={outboxBytes}
+                outboxItemCount={outboxItemCount}
                 onClearMemoryCache={onClearMemoryCache}
                 onClearAllLocalMessages={onClearAllLocalMessages}
                 onNotifyTip={setTip}

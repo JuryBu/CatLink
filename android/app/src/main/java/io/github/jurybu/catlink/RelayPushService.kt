@@ -33,7 +33,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
@@ -42,14 +44,17 @@ import java.util.concurrent.atomic.AtomicInteger
 class RelayPushService : Service() {
 
     private lateinit var store: RelayConfigStore
+    @Volatile private var outboxVault: io.github.jurybu.catlink.files.NativeOutboxFileVault? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientCache = ConcurrentHashMap<String, OkHttpClient>()
     private var localBridge: LocalHttpProxyBridge? = null
+    private val cloud5gLock = Any()
     @Volatile private var activeWs: WebSocket? = null
     @Volatile private var cloud5gTransport: CloudRelay5gTransport? = null
     @Volatile private var lanWsConnected = false
     @Volatile private var cloud5gConnected = false
     @Volatile private var socialConnected = false
+    @Volatile private var lastLanMachineId: String? = null
     private var activeEndpointIndex = 0
     private var backoffMs = 1000L
     private var isDestroyedFlag = false
@@ -84,6 +89,19 @@ class RelayPushService : Service() {
         val startupCutoffMs = System.currentTimeMillis()
         cleanupOrphanedTempFilesAsync(startupCutoffMs)
         store = RelayConfigStore(this)
+        val vault = getOutboxVault(this)
+        outboxVault = vault
+        Thread({
+            try {
+                val cleaned = vault.cleanupOrphanTempFiles()
+                if (cleaned > 0) {
+                    CatLinkDiagLogger.log("INFO", "PushSvc", "Cleaned $cleaned orphan outbox temp files")
+                }
+            } catch (_: Throwable) {
+            }
+        }, "catlink-outbox-tmp-cleanup").apply {
+            isDaemon = true
+        }.start()
         io.github.jurybu.catlink.social.SocialManager.ensureInitializedAsync(this)
         ensureChannels()
         probeInitialNetworkState()
@@ -96,8 +114,13 @@ class RelayPushService : Service() {
             rpcFallbackProvider = { cloud5gTransport },
             tempDirProvider = { applicationContext.cacheDir },
             isLanConnectedProvider = { lanWsConnected },
+            outboxVaultProvider = { outboxVault ?: getOutboxVault(applicationContext) },
+            ensureCloud5gAwake = { wakeCloud5gForFailover() },
+            hasConfigured5gProvider = { hasCloud5gConfigured(store.loadConnectionConfig()) },
+            lanMachineIdProvider = { lastLanMachineId },
         ).also {
             localBridgePort = it.start()
+            localBridgeSecret = it.localBridgeSecret
             CatLinkDiagLogger.log("INFO", "PushSvc", "Service created, localBridgePort=$localBridgePort")
             dispatchEventToUi("""{"type":"bridge_ready","data":{"port":$localBridgePort}}""")
         }
@@ -257,6 +280,8 @@ class RelayPushService : Service() {
         }
         localBridge = null
         localBridgePort = 0
+        localBridgeSecret = ""
+        lastLanMachineId = null
         lastPostedServiceStatusText = ""
         snapshotConnected = false
         snapshotLanConnected = false
@@ -286,6 +311,8 @@ class RelayPushService : Service() {
         localBridge?.stop()
         localBridge = null
         localBridgePort = 0
+        localBridgeSecret = ""
+        lastLanMachineId = null
         lastPostedServiceStatusText = ""
         snapshotConnected = false
         snapshotLanConnected = false
@@ -742,9 +769,16 @@ class RelayPushService : Service() {
     }
 
     private fun stopCloud5g() {
-        val old = cloud5gTransport
-        cloud5gTransport = null
-        cloud5gConnected = false
+        val old: CloudRelay5gTransport?
+        synchronized(cloud5gLock) {
+            old = cloud5gTransport
+            cloud5gTransport = null
+            cloud5gConnected = false
+        }
+        try {
+            old?.markPresenceNonAuthoritative()
+        } catch (_: Exception) {
+        }
         try {
             old?.stop()
         } catch (_: Exception) {
@@ -924,6 +958,7 @@ class RelayPushService : Service() {
 
     private fun closeActiveWs() {
         lanWsConnected = false
+        lastLanMachineId = null
         try {
             activeWs?.close(1000, "reloading")
         } catch (_: Exception) {
@@ -949,55 +984,77 @@ class RelayPushService : Service() {
         }
     }
 
-    private fun ensureCloud5gStarted(cfg: ConnectionConfig): Boolean {
+    private fun hasCloud5gConfigured(cfg: ConnectionConfig): Boolean {
+        val cloudNodes = cfg.cloudRpcEndpoints()
+        return cloudNodes.isNotEmpty() &&
+            (cfg.clusterSecret.isNotBlank() || io.github.jurybu.catlink.social.LogicalArrayManager.hasTenantV35gCredentials(this, cfg))
+    }
+
+    private fun wakeCloud5gForFailover() {
+        if (isDestroyedFlag) return
+        val cfg = store.loadConnectionConfig()
+        if (!hasCloud5gConfigured(cfg)) return
+        mainHandler.removeCallbacks(pauseCloud5gRunnable)
+        CatLinkDiagLogger.log("INFO", "PushSvc", "Waking 5G cloud transport for failover / directed machine routing")
+        ensureCloud5gStarted(cfg, bypassLanPause = true)
+        // Re-arm idle sleep when LAN WS stays healthy so Wi-Fi never keeps dual transports alive forever.
+        if (CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
+            mainHandler.postDelayed(pauseCloud5gRunnable, 90_000L)
+        }
+    }
+
+    private fun ensureCloud5gStarted(cfg: ConnectionConfig, bypassLanPause: Boolean = false): Boolean {
         if (isDestroyedFlag) return false
         val cloudNodes = cfg.cloudRpcEndpoints()
-        val hasCloud5gConfigured = cloudNodes.isNotEmpty() &&
-            (cfg.clusterSecret.isNotBlank() || io.github.jurybu.catlink.social.LogicalArrayManager.hasTenantV35gCredentials(this, cfg))
-        if (!hasCloud5gConfigured) return false
+        if (!hasCloud5gConfigured(cfg)) return false
         if (CatLinkNativeHelpers.isNetworkCompletelyOffline(hasWifiTransport, hasCellularTransport, activeNetworkHandle)) {
             return false
         }
-        if (CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
+        if (!bypassLanPause && CatLinkNativeHelpers.shouldPauseCloud5gForLan(hasWifiTransport, lanWsConnected)) {
             return true
         }
-        if (cloud5gTransport == null) {
-            var createdRef: CloudRelay5gTransport? = null
-            val transport = CloudRelay5gTransport(
-                endpoints = cloudNodes,
-                clusterSecret = cfg.clusterSecret,
-                authToken = cfg.authToken,
-                ownerEntity = cfg.ownerPeerId,
-                onRealtimeEvent = { rawJson ->
-                    if (createdRef != null && cloud5gTransport === createdRef) {
-                        handleIncomingRealtimeFrame(rawJson)
-                    }
-                },
-                onConnectionState = { isOk, detail ->
-                    if (createdRef != null && cloud5gTransport === createdRef) {
-                        cloud5gConnected = isOk
-                        if (isOk) {
-                            lastCloud5gLabel = detail
-                        } else {
-                            lastOfflineReason = detail
+        val toStart: CloudRelay5gTransport? = synchronized(cloud5gLock) {
+            if (isDestroyedFlag || cloud5gTransport != null) {
+                null
+            } else {
+                var createdRef: CloudRelay5gTransport? = null
+                val transport = CloudRelay5gTransport(
+                    endpoints = cloudNodes,
+                    clusterSecret = cfg.clusterSecret,
+                    authToken = cfg.authToken,
+                    ownerEntity = cfg.ownerPeerId,
+                    onRealtimeEvent = { rawJson ->
+                        if (createdRef != null && cloud5gTransport === createdRef && !lanWsConnected) {
+                            handleIncomingRealtimeFrame(rawJson)
                         }
-                        syncStatusSnapshot(if (isOk) null else detail)
-                        if (!lanWsConnected) {
-                            updateServiceStatus(if (isOk) "已连线 · $detail" else detail)
-                            dispatchEventToUi(buildNativeStatusEventJson())
+                    },
+                    onConnectionState = { isOk, detail ->
+                        if (createdRef != null && cloud5gTransport === createdRef) {
+                            cloud5gConnected = isOk
+                            if (isOk) {
+                                lastCloud5gLabel = detail
+                            } else {
+                                lastOfflineReason = detail
+                            }
+                            syncStatusSnapshot(if (isOk) null else detail)
+                            if (!lanWsConnected) {
+                                updateServiceStatus(if (isOk) "已连线 · $detail" else detail)
+                                dispatchEventToUi(buildNativeStatusEventJson())
+                            }
                         }
-                    }
-                },
-                initialGatewayPeerId = cfg.bridgePeerId,
-                tenantAuthProvider = {
-                    io.github.jurybu.catlink.social.LogicalArrayManager.buildTenantV3TransportAuth(applicationContext, store.loadConnectionConfig())
-                },
-            )
-            transport.backgroundPowerSave = !isAppForeground
-            createdRef = transport
-            cloud5gTransport = transport
-            transport.start()
+                    },
+                    initialGatewayPeerId = cfg.bridgePeerId,
+                    tenantAuthProvider = {
+                        io.github.jurybu.catlink.social.LogicalArrayManager.buildTenantV3TransportAuth(applicationContext, store.loadConnectionConfig())
+                    },
+                )
+                transport.backgroundPowerSave = !isAppForeground
+                createdRef = transport
+                cloud5gTransport = transport
+                transport
+            }
         }
+        toStart?.start()
         return true
     }
 
@@ -1135,6 +1192,7 @@ class RelayPushService : Service() {
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (activeWs !== webSocket) return
+                    maybeRecordLanMachineId(text)
                     handleIncomingRealtimeFrame(text)
                 }
 
@@ -1143,6 +1201,7 @@ class RelayPushService : Service() {
                     mainHandler.removeCallbacks(pauseCloud5gRunnable)
                     activeWs = null
                     lanWsConnected = false
+                    lastLanMachineId = null
                     CatLinkDiagLogger.log("WARN", "LanWS", "Closed code=$code reason=$reason")
                     scheduleFailoverReconnect("连接已断开 ($code)")
                 }
@@ -1152,6 +1211,7 @@ class RelayPushService : Service() {
                     mainHandler.removeCallbacks(pauseCloud5gRunnable)
                     activeWs = null
                     lanWsConnected = false
+                    lastLanMachineId = null
                     CatLinkDiagLogger.log("WARN", "LanWS", "Failure: ${t.javaClass.simpleName}: ${t.message ?: "network"}")
                     scheduleFailoverReconnect("重试中 · ${t.message ?: "网络波动"}")
                 }
@@ -1246,6 +1306,35 @@ class RelayPushService : Service() {
             }
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    private fun optCleanJsonString(obj: JSONObject?, key: String): String {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return ""
+        return obj.optString(key, "").trim()
+    }
+
+    private fun maybeRecordLanMachineId(rawJson: String) {
+        if (!rawJson.contains("hello") && !rawJson.contains("machine_presence")) return
+        try {
+            val root = JSONObject(rawJson)
+            val evType = optCleanJsonString(root, "type")
+            if (evType == "hello") {
+                val data = root.optJSONObject("data") ?: root
+                val candidate = optCleanJsonString(data, "machine_id")
+                    .ifEmpty { optCleanJsonString(data, "local_machine_id") }
+                if (RelayBridgeRouter.isValidMachineId(candidate)) {
+                    lastLanMachineId = candidate
+                }
+            } else if (evType == "machine_presence") {
+                val data = root.optJSONObject("data") ?: return
+                val hostMachine = optCleanJsonString(data, "local_machine_id")
+                    .ifEmpty { optCleanJsonString(data, "host_machine_id") }
+                if (RelayBridgeRouter.isValidMachineId(hostMachine)) {
+                    lastLanMachineId = hostMachine
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -1810,6 +1899,51 @@ class RelayPushService : Service() {
         var localBridgePort: Int = 0
 
         @Volatile
+        var localBridgeSecret: String = ""
+
+        private val outboxVaultLock = Any()
+
+        @Volatile
+        private var sharedOutboxVault: io.github.jurybu.catlink.files.NativeOutboxFileVault? = null
+
+        fun getOutboxVault(context: Context): io.github.jurybu.catlink.files.NativeOutboxFileVault {
+            activeInstance?.outboxVault?.let { return it }
+            sharedOutboxVault?.let { return it }
+            synchronized(outboxVaultLock) {
+                activeInstance?.outboxVault?.let { return it }
+                sharedOutboxVault?.let { return it }
+                val dir = File(context.applicationContext.filesDir, "outbox")
+                val created = io.github.jurybu.catlink.files.NativeOutboxFileVault(dir)
+                sharedOutboxVault = created
+                return created
+            }
+        }
+
+        fun getOnlineMachinesJson(): String {
+            val svc = activeInstance
+            if (svc != null && svc.lanWsConnected) {
+                return JSONObject()
+                    .put("authoritative", false)
+                    .put("source", "lan_ws")
+                    .put("online_machines", JSONArray())
+                    .put("online_peers", JSONArray())
+                    .put("observed_at_ms", System.currentTimeMillis())
+                    .toString()
+            }
+            val t5g = svc?.cloud5gTransport
+            if (t5g != null) {
+                return t5g.getOnlineSnapshotJson()
+            }
+            return JSONObject()
+                .put("authoritative", false)
+                .put("source", "cloud_5g")
+                .put("online_machines", JSONArray())
+                .put("online_peers", JSONArray())
+                .put("observed_at_ms", System.currentTimeMillis())
+                .toString()
+        }
+
+        @Volatile
         var isAppForeground: Boolean = false
 
         fun setAppForegroundState(@Suppress("UNUSED_PARAMETER") context: Context, foreground: Boolean) {
@@ -1881,6 +2015,16 @@ class RelayPushService : Service() {
                     val stateRaw = io.github.jurybu.catlink.adb.AdbAuthorizationManager.getStateJson(svc)
                     emitToListeners("""{"type":"adb_state_changed","data":$stateRaw}""")
                 } catch (_: Throwable) {
+                }
+                if (!svc.lanWsConnected) {
+                    val t5g = svc.cloud5gTransport
+                    if (t5g != null && t5g.isPresenceAuthoritative()) {
+                        try {
+                            val snapJson = t5g.getOnlineSnapshotJson()
+                            emitToListeners("""{"type":"machine_presence","data":$snapJson}""")
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
             }
         }

@@ -99,7 +99,7 @@ object CatLinkNativeHelpers {
     )
 
     private val JSON_SECRET_REGEX = Regex(
-        "(\"(?:auth_token|cluster_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)\"\\s*:\\s*\")[^\"]*(\")",
+        "(\"(?:auth_token|cluster_secret|local_bridge_secret|token_proof|token_proof_v2|sync_proof|sync_proof_v2|sync_proof_v3|ticket|hmac|password|secret|token|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)\"\\s*:\\s*\")[^\"]*(\")",
         RegexOption.IGNORE_CASE,
     )
 
@@ -109,7 +109,7 @@ object CatLinkNativeHelpers {
     )
 
     private val KV_SECRET_REGEX = Regex(
-        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
+        "(\\b(?:auth_token|authToken|cluster_secret|clusterSecret|x-catlink-local-secret|local_bridge_secret|token_proof|token_proof_v2|sync_proof_v3|ticket|hmac|password|account_master_seed|master_seed|device_ed25519_seed|account_sync_key|local_store_key|dm_epoch_key|room_epoch_key|recovery_code|file_key_b64|file_key_hex|ed25519_id_sk|x25519_id_sk|device_ed25519_sk|device_enroll_token|socialReadToken|wrapped_master_seed|wrapped_device_seed|transfer_key|d1_key|domain_root_seed|domain_root_sk|wrapped_domain_root_seed|tenant_root_key|lan_auth_key|operator_ed25519_sk|operator_ed25519_seed|operator_cert|delegation_cert|operator_delegation_cert|tenant_grant_cert|access_pass_a1|access_pass_uri|array_access_pass_b64|hook_token)\\s*[=:]\\s*)([^\\s,;}\"'&]+)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -674,7 +674,12 @@ object CatLinkNativeHelpers {
             ) {
                 return true
             }
-            if (msg.contains("failed to connect") || msg.contains("network is unreachable")) {
+            if (msg.contains("failed to connect") ||
+                msg.contains("network is unreachable") ||
+                msg.contains("ehostunreach") ||
+                msg.contains("host is unreachable") ||
+                msg.contains("enetunreach")
+            ) {
                 return true
             }
             cur = cur.cause

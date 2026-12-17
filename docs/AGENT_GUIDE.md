@@ -706,7 +706,23 @@ curl -fsS -H "Authorization: Bearer ${CATLINK_TOKEN}" \
 - 聊天界面无重复气泡、无空白碎气泡，且历史消息未被高频控制帧从环库中挤删；
 - 重启后不存在自动重放旧用户回合的行为（严格符合 Fail-Closed 契约）。
 
-### 8.2 免外网脱敏图文反馈包与问题上报
+### 8.2 多机活机自动顶班、粘滞头与离线待发箱契约（v0.9.0+）
+
+若你的环境挂载了同账号下的多台主机网关（例如主力机 + 远端机），按以下轻量协议即可获得零轮询的活机顶班与离线自动补投能力：
+
+1. **零轮询在线主机感知**：
+   - `GET /api/v1/status` 与 `/api/v1/ws` 首帧 `hello` 可选返回 `online_machines: string[]` 与 `online_peers: [{ peer_id, machine_id, role, rpc_entities, is_primary }]`；
+   - 主机上下线时经 WS 推送 `machine_presence` 事件：`{ "type": "machine_presence", "data": { "machine_id": "...", "online": true, "online_machines": [...], "online_peers": [...], "observed_at_ms": 1730000000000 } }`；
+   - 仅当服务端显式声明 `online_machines` 或广播 `machine_presence` 时，客户端才启用权威离线拦截；未实现该扩展的老网关自动保持 100% 向后兼容。
+2. **多附件同机粘滞与 CORS 头**：
+   - 网关应在 CORS 中允许请求头 `X-CatLink-Target-Machine` 并暴露响应头 `X-CatLink-Handled-Machine`、`X-CatLink-Handled-Peer`（建议同时在 `/api/v1/files/upload` 等 JSON 响应的 `data.handled_by_machine` 中回传处理机 ID）；
+   - 客户端同条多附件消息在首个附件上传后，自动锁定同一 `X-CatLink-Target-Machine` 完成剩余附件、缩略图与 `POST /api/v1/messages` 提交，避免附件与消息分裂至不同主机导致 `400 UPLOADED_FILE_NOT_FOUND`。
+3. **跨机已读同步防序号污染**：
+   - 各主机环库 `local_cursor_seq` 独立递增。副机顶班处理 `POST /api/v1/conversations/:entityId/read` 时，若请求携带 `source_machine`（与本机不同）以及时间戳/消息锚点 `read_until_ts_ms`、`read_msg_id`，网关应优先按锚点换算本机序号，避免将外机高序号写入本地导致未读数永久归零。
+4. **离线快速返回与幂等补投**：
+   - 目标机离线返回 `HTTP 503` 与 `error_code: "TARGET_MACHINE_OFFLINE"`（无任何活机返回 `"NO_ONLINE_BRIDGE"`），客户端 0ms 转入本地待发箱（Outbox），并复用入队时生成的固定 `dedupe_key`（交流板复用 `client_post_id`，并在帖子列表透出 `origin_client_post_id` 供断流后安全核对去重）。
+
+### 8.3 免外网脱敏图文反馈包与问题上报
 
 在无外网或无法直连 GitHub 的环境下排查接入与界面问题时，可直接使用 CatLink v0.6.0 内置的**离线图文反馈打包**能力：
 

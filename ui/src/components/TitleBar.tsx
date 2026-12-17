@@ -1,10 +1,15 @@
 import { BellOff, Minus, Palette, Radio, Square, X } from "lucide-react";
 import { detectPlatform, getDesktopWindowApi } from "../api/platform";
 import type { GatewayStatusSnapshot, ResolvedTheme } from "../api/types";
+import {
+  formatMachineDisplayName,
+  type MachinePresenceState,
+} from "../utils/machinePresence";
 
 interface TitleBarProps {
   connected: boolean;
   status: GatewayStatusSnapshot | null;
+  machinePresence?: MachinePresenceState;
   resolvedTheme: ResolvedTheme;
   isDnd: boolean;
   onToggleDnd: () => void;
@@ -12,38 +17,74 @@ interface TitleBarProps {
   onOpenAppearancePage: () => void;
 }
 
-function getBestLinkSummary(connected: boolean, status: GatewayStatusSnapshot | null): {
+function getBestLinkSummary(
+  connected: boolean,
+  status: GatewayStatusSnapshot | null,
+  machinePresence?: MachinePresenceState
+): {
   tone: "ok" | "warn" | "offline";
   text: string;
+  title: string;
 } {
+  const defaultTitle = "查看云阵列健康度与热插拔控制";
+
   if (!connected && !status) {
-    return { tone: "offline", text: "未连线 · 点击配置" };
+    return { tone: "offline", text: "未连线 · 点击配置", title: defaultTitle };
   }
+
+  if (connected && machinePresence?.known && machinePresence.onlineMachines.length === 0) {
+    return {
+      tone: "warn",
+      text: "云已通 · 电脑离线",
+      title: "当前没有在线电脑，发送将自动暂存待发",
+    };
+  }
+
+  let base: { tone: "ok" | "warn" | "offline"; text: string };
   const activeNodes = (status?.nodes || []).filter((n) => n.state === "ACTIVE" && n.connected !== false);
   if (status?.lan_mesh?.enabled && (status.lan_mesh.connected_peers?.length ?? 0) > 0) {
     const rtt = status.lan_mesh.rtt_ms != null ? `${Math.round(status.lan_mesh.rtt_ms)}ms` : "1ms";
     const cloudTag = activeNodes.length > 1 ? `云阵列(${activeNodes.length})` : "云阵列";
-    return { tone: "ok", text: `局域网 ${rtt} · ${cloudTag}` };
-  }
-  if (activeNodes.length > 0) {
+    base = { tone: "ok", text: `局域网 ${rtt} · ${cloudTag}` };
+  } else if (activeNodes.length > 0) {
     const bestRtt = activeNodes
       .map((n) => n.ewma_rtt_ms ?? n.last_rtt_ms)
       .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
       .sort((a, b) => a - b)[0];
     const rttLabel = bestRtt != null ? `${Math.round(bestRtt)}ms` : "在线";
-    return {
+    base = {
       tone: "ok",
       text: `${activeNodes.length > 1 ? `云阵列(${activeNodes.length}) 443` : activeNodes[0].node_id} · ${rttLabel}`,
     };
+  } else {
+    base = connected
+      ? { tone: "ok", text: "实时通道已连接" }
+      : { tone: "warn", text: "重连中..." };
   }
-  return connected
-    ? { tone: "ok", text: "实时通道已连接" }
-    : { tone: "warn", text: "重连中..." };
+
+  if (connected && machinePresence?.known && machinePresence.onlineMachines.length > 0) {
+    const onlineCount = machinePresence.onlineMachines.length;
+    const onlineNames = machinePresence.onlineMachines
+      .map((m) => formatMachineDisplayName(m))
+      .filter(Boolean)
+      .join("、");
+    const shouldAppendCount = onlineCount > 1 || base.text === "实时通道已连接";
+    return {
+      tone: base.tone,
+      text: shouldAppendCount ? `${base.text} · ${onlineCount}台在线` : base.text,
+      title: onlineNames
+        ? `在线电脑（${onlineCount}台）：${onlineNames} · 点击查看云阵列健康度与热插拔控制`
+        : defaultTitle,
+    };
+  }
+
+  return { ...base, title: defaultTitle };
 }
 
 export function TitleBar({
   connected,
   status,
+  machinePresence,
   resolvedTheme,
   isDnd,
   onToggleDnd,
@@ -51,7 +92,7 @@ export function TitleBar({
   onOpenAppearancePage,
 }: TitleBarProps) {
   const isTauri = detectPlatform() === "tauri";
-  const link = getBestLinkSummary(connected, status);
+  const link = getBestLinkSummary(connected, status, machinePresence);
 
   const themeBadge =
     resolvedTheme === "light"
@@ -119,7 +160,7 @@ export function TitleBar({
           type="button"
           onClick={onToggleCloudDrawer}
           className="glass-chrome spring-btn flex items-center gap-1.5 lg:gap-2 px-2.5 lg:px-3 py-1.5 rounded-full text-[11.5px] lg:text-[12px] font-medium cursor-pointer truncate max-w-[180px] lg:max-w-none"
-          title="查看云阵列健康度与热插拔控制"
+          title={link.title}
         >
           <span
             className="w-2 h-2 rounded-full shrink-0"

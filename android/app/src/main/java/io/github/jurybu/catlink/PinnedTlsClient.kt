@@ -170,6 +170,15 @@ interface Proxy5gTransport {
         timeoutMs: Long = 15_000L,
     ): RpcHttpResponse
 
+    fun dispatchRpc(
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        bodyJson: String?,
+        timeoutMs: Long,
+        pinnedMachineId: String?,
+    ): RpcHttpResponse = dispatchRpc(method, path, query, bodyJson, timeoutMs)
+
     fun uploadFileOver5g(
         input: InputStream,
         contentLength: Long,
@@ -179,11 +188,28 @@ interface Proxy5gTransport {
         tempDir: File,
     ): RpcHttpResponse
 
+    fun uploadFileOver5g(
+        input: InputStream,
+        contentLength: Long,
+        fileName: String,
+        mimeType: String,
+        scope: String,
+        tempDir: File,
+        pinnedMachineId: String?,
+    ): RpcHttpResponse = uploadFileOver5g(input, contentLength, fileName, mimeType, scope, tempDir)
+
     fun downloadFileOver5g(
         fileId: String,
         query: Map<String, String>,
         tempDir: File,
     ): DownloadedFileResult
+
+    fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String?,
+    ): DownloadedFileResult = downloadFileOver5g(fileId, query, tempDir)
 }
 
 private class CloudRelay5gTransportAdapter(
@@ -197,7 +223,16 @@ private class CloudRelay5gTransportAdapter(
         query: Map<String, String>,
         bodyJson: String?,
         timeoutMs: Long,
-    ): RpcHttpResponse = delegate.dispatchRpc(method, path, query, bodyJson, timeoutMs)
+    ): RpcHttpResponse = delegate.dispatchRpc(method, path, query, bodyJson, timeoutMs, null)
+
+    override fun dispatchRpc(
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        bodyJson: String?,
+        timeoutMs: Long,
+        pinnedMachineId: String?,
+    ): RpcHttpResponse = delegate.dispatchRpc(method, path, query, bodyJson, timeoutMs, pinnedMachineId)
 
     override fun uploadFileOver5g(
         input: InputStream,
@@ -206,13 +241,30 @@ private class CloudRelay5gTransportAdapter(
         mimeType: String,
         scope: String,
         tempDir: File,
-    ): RpcHttpResponse = delegate.uploadFileOver5g(input, contentLength, fileName, mimeType, scope, tempDir)
+    ): RpcHttpResponse = delegate.uploadFileOver5g(input, contentLength, fileName, mimeType, scope, tempDir, null)
+
+    override fun uploadFileOver5g(
+        input: InputStream,
+        contentLength: Long,
+        fileName: String,
+        mimeType: String,
+        scope: String,
+        tempDir: File,
+        pinnedMachineId: String?,
+    ): RpcHttpResponse = delegate.uploadFileOver5g(input, contentLength, fileName, mimeType, scope, tempDir, pinnedMachineId)
 
     override fun downloadFileOver5g(
         fileId: String,
         query: Map<String, String>,
         tempDir: File,
-    ): DownloadedFileResult = delegate.downloadFileOver5g(fileId, query, tempDir)
+    ): DownloadedFileResult = delegate.downloadFileOver5g(fileId, query, tempDir, null)
+
+    override fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String?,
+    ): DownloadedFileResult = delegate.downloadFileOver5g(fileId, query, tempDir, pinnedMachineId)
 }
 
 /**
@@ -228,7 +280,12 @@ class LocalHttpProxyBridge(
     private val tempDirProvider: () -> File = { File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp") },
     private val rpcTransportProvider: (() -> Proxy5gTransport?)? = null,
     private val isLanConnectedProvider: () -> Boolean = { false },
+    private val outboxVaultProvider: (() -> io.github.jurybu.catlink.files.NativeOutboxFileVault?) = { null },
+    private val ensureCloud5gAwake: (() -> Unit) = {},
+    private val hasConfigured5gProvider: () -> Boolean = { false },
+    private val lanMachineIdProvider: () -> String? = { null },
 ) {
+    val localBridgeSecret: String = generateLocalBridgeSecret()
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val workerThreadSeq = AtomicInteger(0)
@@ -278,10 +335,11 @@ class LocalHttpProxyBridge(
     private fun awaitRpc5gConnected(
         maxWaitMs: Long = CLOUD_READY_WAIT_MS,
         clientSocket: Socket? = null,
+        allowNullWhileWaiting: Boolean = false,
     ): Proxy5gTransport? {
         val immediate = resolveRpc5g()
         if (immediate != null && immediate.isConnected()) return immediate
-        if (immediate == null || maxWaitMs <= 0L) return null
+        if (maxWaitMs <= 0L || (immediate == null && !allowNullWhileWaiting)) return null
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
         while (running.get() && System.nanoTime() < deadline) {
             if (clientSocket != null && (clientSocket.isClosed || clientSocket.isInputShutdown)) {
@@ -408,6 +466,21 @@ class LocalHttpProxyBridge(
             val pathOnly = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
             val queryMap = parseQueryString(if (qIdx >= 0 && qIdx + 1 < rawPath.length) rawPath.substring(qIdx + 1) else "")
 
+            // Local persistent outbox vault endpoints: intercepted BEFORE upstream availability checks
+            // so attachments can be staged even in airplane mode / offline cold start.
+            if (pathOnly.startsWith("/_local/outbox/")) {
+                handleLocalOutboxRequest(
+                    socket = sock,
+                    method = method,
+                    pathOnly = pathOnly,
+                    queryMap = queryMap,
+                    headers = headers,
+                    input = input,
+                    output = output,
+                )
+                return
+            }
+
             // Constant-time strict caller token authentication before touching any 5G or LAN upstream
             val configuredToken = tokenProvider().trim()
             if (configuredToken.isNotEmpty() && pathOnly != "/api/v1/health") {
@@ -436,7 +509,8 @@ class LocalHttpProxyBridge(
 
             val endpoint = endpointProvider()
             val rpc5g = resolveRpc5g()
-            if ((endpoint == null || endpoint.url.isBlank()) && (rpc5g == null || !rpc5g.isConnected())) {
+            val hasConfigured5g = hasConfigured5gProvider()
+            if ((endpoint == null || endpoint.url.isBlank()) && (rpc5g == null || !rpc5g.isConnected()) && !hasConfigured5g) {
                 writeJsonError(output, 503, "Service Unavailable", "NOT_CONFIGURED", "尚未配置猫猫连线网关地址")
                 return
             }
@@ -474,14 +548,33 @@ class LocalHttpProxyBridge(
                 }
             }
 
-            // 1. Primary 5G cloud-array mode (cloud_rpc endpoint or no LAN HTTP endpoint).
-            //    When endpoint is cloud_rpc and 5G is mid-handshake (100-250ms), wait briefly before failing 503.
-            val activeRpc5g = if (endpoint == null || endpoint.mode == "cloud_rpc") {
-                awaitRpc5gConnected(if (endpoint?.mode == "cloud_rpc") CLOUD_READY_WAIT_MS else 0L, socket)
+            // 1. Primary 5G cloud-array mode (cloud_rpc endpoint, no LAN HTTP endpoint, or explicit
+            //    X-CatLink-Target-Machine pointing to a different desktop than the current LAN host).
+            val pinnedMachineHeader = headers["x-catlink-target-machine"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (pinnedMachineHeader != null && !RelayBridgeRouter.isValidMachineId(pinnedMachineHeader)) {
+                writeJsonError(output, 400, "Bad Request", "INVALID_TARGET_MACHINE", "非法的目标机器标识")
+                return
+            }
+            val lanMachineId = lanMachineIdProvider()?.trim()?.takeIf { it.isNotEmpty() }
+            val force5gForTargetMachine = pinnedMachineHeader != null &&
+                (lanMachineId == null || pinnedMachineHeader != lanMachineId) &&
+                (rpc5g != null || hasConfigured5g)
+            val routeDirectTo5g = endpoint == null || endpoint.mode == "cloud_rpc" || force5gForTargetMachine
+
+            val activeRpc5g = if (routeDirectTo5g) {
+                if (resolveRpc5g() == null && hasConfigured5g) {
+                    ensureCloud5gAwake()
+                }
+                val waitMs = if (endpoint?.mode == "cloud_rpc" || force5gForTargetMachine || hasConfigured5g) {
+                    CLOUD_READY_WAIT_MS
+                } else {
+                    0L
+                }
+                awaitRpc5gConnected(waitMs, socket, allowNullWhileWaiting = hasConfigured5g)
             } else {
                 if (rpc5g != null && rpc5g.isConnected()) rpc5g else null
             }
-            if (activeRpc5g != null && (endpoint == null || endpoint.mode == "cloud_rpc")) {
+            if (activeRpc5g != null && routeDirectTo5g) {
                 if (isUploadRoute) {
                     handle5gFileUpload(
                         rpc5g = activeRpc5g,
@@ -520,20 +613,34 @@ class LocalHttpProxyBridge(
                     )
                     return
                 }
+                if (contentLength > MAX_JSON_RPC_BODY_BYTES) {
+                    writeJsonError(output, 413, "Payload Too Large", "HTTP_BODY_TOO_LARGE", "5G JSON 请求体超过 2 MiB 限制")
+                    return
+                }
+                val bodyBytes = if (contentLength > 0L) readExact(input, contentLength.toInt()) else null
                 handle5gJsonRpc(
                     rpc5g = activeRpc5g,
                     method = method,
                     pathOnly = pathOnly,
                     queryMap = queryMap,
-                    input = input,
-                    contentLength = contentLength,
+                    headers = headers,
+                    bodyBytes = bodyBytes,
                     output = output,
                 )
                 return
             }
 
+            if (force5gForTargetMachine) {
+                CatLinkDiagLogger.log("WARN", "Proxy", "5G channel not ready (503) for directed target=$pinnedMachineHeader $method $pathOnly")
+                writeJsonError(output, 503, "Service Unavailable", "CLOUD_5G_CONNECTING", "云阵列 5G 加密通道正在重连，请稍候")
+                return
+            }
             if (endpoint == null) {
-                writeJsonError(output, 503, "Service Unavailable", "UPSTREAM_UNREACHABLE", "无可用链路")
+                if (hasConfigured5g) {
+                    writeJsonError(output, 503, "Service Unavailable", "CLOUD_5G_CONNECTING", "云阵列 5G 加密通道正在重连，请稍候")
+                } else {
+                    writeJsonError(output, 503, "Service Unavailable", "UPSTREAM_UNREACHABLE", "无可用链路")
+                }
                 return
             }
             if (endpoint.mode == "cloud_rpc") {
@@ -546,7 +653,7 @@ class LocalHttpProxyBridge(
             //    and seamless 5G failover if LAN becomes unreachable before response headers are sent.
             val targetUrl = "${endpoint.url.trimEnd('/')}${if (rawPath.startsWith('/')) rawPath else "/$rawPath"}"
             val contentType = headers["content-type"]?.toMediaTypeOrNull()
-            val hasRpc5gTransport = rpc5g != null
+            val hasRpc5gTransport = rpc5g != null || hasConfigured5g
 
             var stagedUploadFile: File? = null
             var smallBodyBytes: ByteArray? = null
@@ -570,6 +677,7 @@ class LocalHttpProxyBridge(
                 headers["x-file-name"]?.let { reqBuilder.header("X-Filename", it) }
                 headers["x-mime-type"]?.let { reqBuilder.header("X-Mime-Type", it) }
                 headers["x-catlink-scope"]?.let { reqBuilder.header("X-CatLink-Scope", it) }
+                headers["x-catlink-target-machine"]?.let { reqBuilder.header("X-CatLink-Target-Machine", it) }
                 headers["range"]?.let { reqBuilder.header("Range", it) }
                 headers["if-none-match"]?.let { reqBuilder.header("If-None-Match", it) }
 
@@ -689,7 +797,21 @@ class LocalHttpProxyBridge(
                         upstreamWriteStarted = upstreamWriteStarted.get(),
                         error = e,
                     )
-                    val liveRpc5g = if (canFailover) awaitRpc5gConnected(CLOUD_FAILOVER_WAIT_MS, socket) else null
+                    val liveRpc5g = if (canFailover) {
+                        val current5g = resolveRpc5g()
+                        if (current5g == null && hasConfigured5g) {
+                            ensureCloud5gAwake()
+                            awaitRpc5gConnected(
+                                maxWaitMs = maxOf(CLOUD_FAILOVER_WAIT_MS, CLOUD_READY_WAIT_MS),
+                                clientSocket = socket,
+                                allowNullWhileWaiting = true,
+                            )
+                        } else {
+                            awaitRpc5gConnected(CLOUD_FAILOVER_WAIT_MS, socket)
+                        }
+                    } else {
+                        null
+                    }
                     if (liveRpc5g != null) {
                         CatLinkDiagLogger.log(
                             "WARN",
@@ -733,31 +855,16 @@ class LocalHttpProxyBridge(
                             return
                         }
                         if (contentLength == 0L || smallBodyBytes != null) {
-                            try {
-                                val bodyStr = smallBodyBytes?.let { String(it, Charsets.UTF_8) }
-                                val rpcResp = liveRpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr, rpcTimeoutMsForPath(pathOnly))
-                                if (rpcResp.status >= 500) {
-                                    CatLinkDiagLogger.log(
-                                        "WARN",
-                                        "Proxy",
-                                        "5G failover RPC $method $pathOnly returned HTTP ${rpcResp.status}"
-                                    )
-                                }
-                                writeSimpleResponse(
-                                    output,
-                                    rpcResp.status,
-                                    reasonPhrase(rpcResp.status),
-                                    "application/json; charset=utf-8",
-                                    rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
-                                )
-                                return
-                            } catch (e5g: Exception) {
-                                CatLinkDiagLogger.log(
-                                    "WARN",
-                                    "Proxy",
-                                    "5G failover RPC failed (502) for $method $pathOnly: ${e5g.javaClass.simpleName}: ${e5g.message ?: "err"}"
-                                )
-                            }
+                            handle5gJsonRpc(
+                                rpc5g = liveRpc5g,
+                                method = method,
+                                pathOnly = pathOnly,
+                                queryMap = queryMap,
+                                headers = headers,
+                                bodyBytes = smallBodyBytes,
+                                output = output,
+                            )
+                            return
                         }
                     } else {
                         CatLinkDiagLogger.log(
@@ -801,6 +908,507 @@ class LocalHttpProxyBridge(
         }
     }
 
+    private fun buildHandledMachineHeaders(resp: RpcHttpResponse): Map<String, String> {
+        val out = LinkedHashMap<String, String>(2)
+        resp.handledByMachine?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            out["X-CatLink-Handled-Machine"] = it
+        }
+        resp.handledByPeerId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            out["X-CatLink-Handled-Peer"] = it
+        }
+        return out
+    }
+
+    private fun injectHandledMachineIntoUploadJson(bodyJson: String, machineId: String): String {
+        return try {
+            val root = JSONObject(bodyJson)
+            val dataObj = root.optJSONObject("data")
+            if (dataObj != null) {
+                if (dataObj.isNull("handled_by_machine") || dataObj.optString("handled_by_machine", "").trim().isEmpty()) {
+                    dataObj.put("handled_by_machine", machineId)
+                }
+                root.toString()
+            } else {
+                bodyJson
+            }
+        } catch (_: Exception) {
+            bodyJson
+        }
+    }
+
+    private fun extractUploadDataField(bodyJson: String, field: String): String? {
+        return try {
+            val root = JSONObject(bodyJson)
+            if (!root.optBoolean("ok", true)) return null
+            val dataObj = root.optJSONObject("data") ?: return null
+            if (!dataObj.has(field) || dataObj.isNull(field)) return null
+            dataObj.optString(field, "").trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun handleLocalOutboxRequest(
+        socket: Socket,
+        method: String,
+        pathOnly: String,
+        queryMap: Map<String, String>,
+        headers: Map<String, String>,
+        input: InputStream,
+        output: OutputStream,
+    ) {
+        // 1. Fail-Closed security checks: strict Origin allowlist (if present) + constant-time local secret header.
+        //    Never accept query tokens (?token= / ?secret=) for local vault endpoints.
+        if (headers.containsKey("origin")) {
+            val origin = headers["origin"]?.trim().orEmpty()
+            if (origin != ALLOWED_WEBVIEW_ORIGIN) {
+                writeJsonError(output, 403, "Forbidden", "FORBIDDEN_LOCAL_OUTBOX", "非法来源访问本地待发箱")
+                return
+            }
+        }
+        val providedSecret = headers["x-catlink-local-secret"]?.trim().orEmpty()
+        val secretOk = providedSecret.isNotEmpty() &&
+            localBridgeSecret.isNotEmpty() &&
+            MessageDigest.isEqual(
+                providedSecret.toByteArray(Charsets.UTF_8),
+                localBridgeSecret.toByteArray(Charsets.UTF_8),
+            )
+        if (!secretOk) {
+            writeJsonError(output, 403, "Forbidden", "FORBIDDEN_LOCAL_OUTBOX", "缺少或无效的本地待发箱访问密钥")
+            return
+        }
+
+        val transferEncoding = headers["transfer-encoding"]?.lowercase(Locale.ROOT).orEmpty()
+        if (transferEncoding.contains("chunked")) {
+            writeJsonError(
+                output,
+                411,
+                "Length Required",
+                "LENGTH_REQUIRED",
+                "Chunked transfer encoding is not supported; Content-Length is required",
+            )
+            return
+        }
+        val contentLengthHeader = headers["content-length"]
+        val contentLength = if (contentLengthHeader != null) {
+            val parsed = contentLengthHeader.toLongOrNull()
+            if (parsed == null || parsed < 0L) {
+                writeJsonError(output, 400, "Bad Request", "INVALID_CONTENT_LENGTH", "非法的 Content-Length")
+                return
+            }
+            parsed
+        } else {
+            0L
+        }
+
+        val vault = outboxVaultProvider()
+        if (vault == null) {
+            writeJsonError(output, 503, "Service Unavailable", "OUTBOX_VAULT_UNAVAILABLE", "本地待发附件保险箱尚未初始化")
+            return
+        }
+
+        // Route A: POST /_local/outbox/files (offline/airplane-safe streaming staging)
+        if (method == "POST" && pathOnly == "/_local/outbox/files") {
+            if (contentLength <= 0L) {
+                writeJsonError(output, 400, "Bad Request", "FILE_EMPTY", "待暂存文件不能为空")
+                return
+            }
+            if (contentLength > MAX_FILE_UPLOAD_BYTES) {
+                writeJsonError(output, 413, "Payload Too Large", "VAULT_QUOTA_EXCEEDED", "单文件大小不能超过 64 MiB")
+                return
+            }
+            val headerNameRaw = headers["x-filename"] ?: headers["x-file-name"] ?: ""
+            val decodedHeaderName = if (headerNameRaw.isNotBlank()) tryUrlDecode(headerNameRaw) else ""
+            val fileName = queryMap["filename"]?.takeIf { it.isNotBlank() }
+                ?: decodedHeaderName.takeIf { it.isNotBlank() }
+                ?: "attachment.bin"
+            val mimeType = headers["x-mime-type"]?.takeIf { it.isNotBlank() }
+                ?: headers["content-type"]?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
+                ?: "application/octet-stream"
+
+            try {
+                val meta = vault.stageStream(
+                    input = BoundedInputStream(input, contentLength),
+                    expectedBytes = contentLength,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                )
+                if (meta.sizeBytes != contentLength) {
+                    vault.delete(meta.vaultId)
+                    writeJsonError(output, 400, "Bad Request", "UPLOAD_TRUNCATED", "暂存附件数据流提前中断")
+                    return
+                }
+                val data = JSONObject()
+                    .put("vault_id", meta.vaultId)
+                    .put("name", meta.fileName)
+                    .put("mime_type", meta.mimeType)
+                    .put("size_bytes", meta.sizeBytes)
+                    .put("sha256", meta.sha256)
+                val body = JSONObject()
+                    .put("ok", true)
+                    .put("data", data)
+                    .toString()
+                writeSimpleResponse(
+                    output = output,
+                    status = 200,
+                    reason = "OK",
+                    contentType = "application/json; charset=utf-8",
+                    body = body.toByteArray(Charsets.UTF_8),
+                )
+            } catch (e: io.github.jurybu.catlink.files.VaultQuotaExceededException) {
+                writeJsonError(output, 413, "Payload Too Large", "VAULT_QUOTA_EXCEEDED", e.message ?: "本地待发箱空间已满")
+            } catch (e: Exception) {
+                if (isExpectedClientDisconnect(e)) return
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "Proxy",
+                    "Local outbox stage failed: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+                )
+                writeJsonError(output, 500, "Internal Server Error", "OUTBOX_STAGE_FAILED", e.message ?: "本地暂存附件失败")
+            }
+            return
+        }
+
+        // Route B: POST /_local/outbox/upload/<vaultId>
+        val uploadPrefix = "/_local/outbox/upload/"
+        if (method == "POST" && pathOnly.startsWith(uploadPrefix)) {
+            val configuredToken = tokenProvider().trim()
+            if (configuredToken.isNotEmpty()) {
+                val authHeader = headers["authorization"]?.trim().orEmpty()
+                val bearer = if (authHeader.length > 7 && authHeader.substring(0, 7).lowercase(Locale.ROOT) == "bearer ") {
+                    authHeader.substring(7).trim()
+                } else {
+                    ""
+                }
+                val tokenOk = bearer.isNotEmpty() && MessageDigest.isEqual(
+                    bearer.toByteArray(Charsets.UTF_8),
+                    configuredToken.toByteArray(Charsets.UTF_8),
+                )
+                if (!tokenOk) {
+                    writeJsonError(output, 401, "Unauthorized", "UNAUTHORIZED", "Missing or invalid caller authorization")
+                    return
+                }
+            }
+
+            // Drain any tiny unexpected request body safely so client socket stays clean.
+            if (contentLength in 1L..65_536L) {
+                readExact(input, contentLength.toInt())
+            } else if (contentLength > 65_536L) {
+                writeJsonError(output, 413, "Payload Too Large", "BODY_NOT_ALLOWED", "本地待发箱补传接口不接受请求体")
+                return
+            }
+
+            val rawVaultId = pathOnly.removePrefix(uploadPrefix)
+            if (rawVaultId.contains('/') || rawVaultId.contains('\\') || rawVaultId.contains('%') ||
+                !io.github.jurybu.catlink.files.NativeOutboxFileVault.isValidVaultId(rawVaultId)
+            ) {
+                writeJsonError(output, 400, "Bad Request", "INVALID_VAULT_ID", "非法的本地待发附件标识")
+                return
+            }
+
+            val meta = vault.getMeta(rawVaultId)
+            val dataFile = vault.resolveDataFile(rawVaultId)
+            if (meta == null || dataFile == null || !dataFile.isFile) {
+                writeJsonError(output, 404, "Not Found", "VAULT_FILE_NOT_FOUND", "本地待发附件不存在或已被清理")
+                return
+            }
+            val fileLen = dataFile.length()
+            if (fileLen <= 0L) {
+                writeJsonError(output, 400, "Bad Request", "FILE_EMPTY", "本地待发附件为空")
+                return
+            }
+
+            val scope = if (queryMap["scope"]?.trim().equals("transfer", ignoreCase = true)) "transfer" else "uploads"
+            val includeThumb = queryMap["thumb"]?.trim() == "1" ||
+                queryMap["thumb"]?.trim().equals("true", ignoreCase = true)
+            val pinnedMachine = headers["x-catlink-target-machine"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (pinnedMachine != null && !RelayBridgeRouter.isValidMachineId(pinnedMachine)) {
+                writeJsonError(output, 400, "Bad Request", "INVALID_TARGET_MACHINE", "非法的目标机器标识")
+                return
+            }
+
+            val endpoint = endpointProvider()
+            val hasConfigured5g = hasConfigured5gProvider()
+            val lanMachineId = lanMachineIdProvider()?.trim()?.takeIf { it.isNotEmpty() }
+            val canUseLan = endpoint != null &&
+                endpoint.url.isNotBlank() &&
+                endpoint.mode != "cloud_rpc" &&
+                (pinnedMachine == null ||
+                    (lanMachineId != null && pinnedMachine == lanMachineId) ||
+                    (lanMachineId == null && !hasConfigured5g && resolveRpc5g() == null))
+
+            var uploadResp: RpcHttpResponse? = null
+            var usedLan = false
+            var lanFailure: Exception? = null
+
+            if (canUseLan && endpoint != null) {
+                val encodedName = try {
+                    URLEncoder.encode(meta.fileName, "UTF-8").replace("+", "%20")
+                } catch (_: Exception) {
+                    "attachment.bin"
+                }
+                val scopeQuery = if (scope == "transfer") "&scope=transfer" else ""
+                val uploadUrl = "${endpoint.url.trimEnd('/')}/api/v1/files/upload?filename=$encodedName$scopeQuery"
+                val upstreamWriteStarted = AtomicBoolean(false)
+                val mediaType = meta.mimeType.toMediaTypeOrNull()
+
+                val baseClient = clientProvider(endpoint)
+                fun executeLanOutboxUpload(): Response {
+                    var attempt = 0
+                    while (true) {
+                        attempt += 1
+                        upstreamWriteStarted.set(false)
+                        val usedFreshConn = AtomicBoolean(false)
+                        val callClient = baseClient.newBuilder()
+                            .eventListener(object : EventListener() {
+                                override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                                    usedFreshConn.set(true)
+                                }
+                            })
+                            .build()
+                        val reqBuilder = Request.Builder().url(uploadUrl)
+                        headers["authorization"]?.let { reqBuilder.header("Authorization", it) }
+                        reqBuilder.header("X-Filename", encodedName)
+                        reqBuilder.header("X-Mime-Type", meta.mimeType)
+                        if (scope == "transfer") {
+                            reqBuilder.header("X-CatLink-Scope", "transfer")
+                        }
+                        if (pinnedMachine != null) {
+                            reqBuilder.header("X-CatLink-Target-Machine", pinnedMachine)
+                        }
+                        val reqBody = TrackingRequestBody(
+                            FileStreamingRequestBody(dataFile, fileLen, mediaType),
+                            upstreamWriteStarted,
+                        )
+                        try {
+                            return callClient.newCall(reqBuilder.post(reqBody).build()).execute()
+                        } catch (ioEx: IOException) {
+                            if (attempt == 1 && !usedFreshConn.get()) {
+                                try {
+                                    baseClient.connectionPool.evictAll()
+                                } catch (_: Exception) {
+                                }
+                                continue
+                            }
+                            throw ioEx
+                        }
+                    }
+                }
+                try {
+                    executeLanOutboxUpload().use { resp ->
+                        val bodyText = resp.body?.string().orEmpty()
+                        val handledMachine = resp.header("X-CatLink-Handled-Machine")?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: lanMachineId
+                        val handledPeer = resp.header("X-CatLink-Handled-Peer")?.trim()?.takeIf { it.isNotEmpty() }
+                        uploadResp = RpcHttpResponse(
+                            status = resp.code,
+                            bodyJson = bodyText,
+                            handledByMachine = handledMachine,
+                            handledByPeerId = handledPeer,
+                        )
+                        usedLan = true
+                    }
+                } catch (e: Exception) {
+                    lanFailure = e
+                    val canFailover = !upstreamWriteStarted.get() &&
+                        CatLinkNativeHelpers.isSafeToFailoverAfterLanError("POST", false, e) &&
+                        (resolveRpc5g() != null || hasConfigured5g)
+                    if (canFailover) {
+                        CatLinkDiagLogger.log(
+                            "WARN",
+                            "Proxy",
+                            "Local outbox LAN upload failed (${e.javaClass.simpleName}), seamlessly switching to 5G for $rawVaultId"
+                        )
+                        if (resolveRpc5g() == null && hasConfigured5g) {
+                            ensureCloud5gAwake()
+                        }
+                        val live5g = awaitRpc5gConnected(
+                            maxWaitMs = maxOf(CLOUD_FAILOVER_WAIT_MS, CLOUD_READY_WAIT_MS),
+                            clientSocket = socket,
+                            allowNullWhileWaiting = hasConfigured5g,
+                        )
+                        if (live5g != null) {
+                            try {
+                                uploadResp = FileInputStream(dataFile).use { fis ->
+                                    live5g.uploadFileOver5g(
+                                        input = fis,
+                                        contentLength = fileLen,
+                                        fileName = meta.fileName,
+                                        mimeType = meta.mimeType,
+                                        scope = scope,
+                                        tempDir = resolveTempDir(),
+                                        pinnedMachineId = pinnedMachine,
+                                    )
+                                }
+                            } catch (e5g: Exception) {
+                                CatLinkDiagLogger.log(
+                                    "WARN",
+                                    "Proxy",
+                                    "Local outbox 5G failover upload failed for $rawVaultId: ${e5g.javaClass.simpleName}: ${e5g.message}"
+                                )
+                                writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_UPLOAD_FAILED", e5g.message ?: "5g_upload_error")
+                                return
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Direct 5G path (cloud_rpc, no LAN endpoint, or pinnedMachine != lanMachineId)
+                if (resolveRpc5g() == null && hasConfigured5g) {
+                    ensureCloud5gAwake()
+                }
+                val live5g = awaitRpc5gConnected(
+                    maxWaitMs = CLOUD_READY_WAIT_MS,
+                    clientSocket = socket,
+                    allowNullWhileWaiting = hasConfigured5g,
+                )
+                if (live5g == null) {
+                    if (!hasConfigured5g && endpoint == null) {
+                        writeJsonError(output, 503, "Service Unavailable", "NOT_CONFIGURED", "尚未配置电脑网关或云阵列 5G 通道")
+                    } else {
+                        writeJsonError(output, 503, "Service Unavailable", "CLOUD_5G_CONNECTING", "云阵列 5G 加密通道正在重连，请稍候")
+                    }
+                    return
+                }
+                try {
+                    uploadResp = FileInputStream(dataFile).use { fis ->
+                        live5g.uploadFileOver5g(
+                            input = fis,
+                            contentLength = fileLen,
+                            fileName = meta.fileName,
+                            mimeType = meta.mimeType,
+                            scope = scope,
+                            tempDir = resolveTempDir(),
+                            pinnedMachineId = pinnedMachine,
+                        )
+                    }
+                } catch (e5g: Exception) {
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "Proxy",
+                        "Local outbox 5G upload failed for $rawVaultId: ${e5g.javaClass.simpleName}: ${e5g.message}"
+                    )
+                    writeJsonError(output, 502, "Bad Gateway", "CLOUD_5G_UPLOAD_FAILED", e5g.message ?: "5g_upload_error")
+                    return
+                }
+            }
+
+            val finalResp = uploadResp
+            if (finalResp == null) {
+                val errMsg = lanFailure?.message ?: "无可用链路上传待发附件"
+                writeJsonError(output, 502, "Bad Gateway", "UPSTREAM_UNREACHABLE", errMsg)
+                return
+            }
+
+            val effectiveHandledMachine = finalResp.handledByMachine?.trim()?.takeIf { it.isNotEmpty() }
+                ?: extractUploadDataField(finalResp.bodyJson, "handled_by_machine")
+                ?: if (usedLan) lanMachineId else null
+            val effectiveResp = finalResp.copy(
+                handledByMachine = effectiveHandledMachine,
+                bodyJson = if (finalResp.status in 200..299 && !effectiveHandledMachine.isNullOrBlank()) {
+                    injectHandledMachineIntoUploadJson(finalResp.bodyJson, effectiveHandledMachine)
+                } else {
+                    finalResp.bodyJson
+                },
+            )
+
+            // Best-effort native thumbnail upload pinned to the same handled machine (never blocks/fails main upload).
+            if (includeThumb && effectiveResp.status in 200..299) {
+                val uploadedFileId = extractUploadDataField(effectiveResp.bodyJson, "file_id")
+                if (!uploadedFileId.isNullOrBlank()) {
+                    uploadOutboxThumbnailBestEffort(
+                        vault = vault,
+                        vaultId = rawVaultId,
+                        fileId = uploadedFileId,
+                        targetMachine = effectiveHandledMachine ?: pinnedMachine,
+                        preferLan = usedLan,
+                        endpoint = endpoint,
+                        lanMachineId = lanMachineId,
+                        authHeader = headers["authorization"],
+                    )
+                }
+            }
+
+            writeSimpleResponse(
+                output = output,
+                status = effectiveResp.status,
+                reason = reasonPhrase(effectiveResp.status),
+                contentType = "application/json; charset=utf-8",
+                body = effectiveResp.bodyJson.toByteArray(Charsets.UTF_8),
+                extraHeaders = buildHandledMachineHeaders(effectiveResp),
+            )
+            return
+        }
+
+        writeJsonError(output, 404, "Not Found", "NOT_FOUND", "未知的本地待发箱接口路径")
+    }
+
+    private fun uploadOutboxThumbnailBestEffort(
+        vault: io.github.jurybu.catlink.files.NativeOutboxFileVault,
+        vaultId: String,
+        fileId: String,
+        targetMachine: String?,
+        preferLan: Boolean,
+        endpoint: RelayEndpoint?,
+        lanMachineId: String?,
+        authHeader: String?,
+    ) {
+        try {
+            val thumbBytes = vault.generateThumbnailBytes(vaultId) ?: return
+            if (thumbBytes.isEmpty()) return
+            val canThumbLan = preferLan &&
+                endpoint != null &&
+                endpoint.url.isNotBlank() &&
+                endpoint.mode != "cloud_rpc" &&
+                (targetMachine == null || lanMachineId == null || targetMachine == lanMachineId)
+            if (canThumbLan && endpoint != null) {
+                val encodedFileId = try {
+                    URLEncoder.encode(fileId, "UTF-8").replace("+", "%20")
+                } catch (_: Exception) {
+                    fileId
+                }
+                val thumbUrl = "${endpoint.url.trimEnd('/')}/api/v1/files/$encodedFileId/thumb"
+                val reqBuilder = Request.Builder()
+                    .url(thumbUrl)
+                    .put(thumbBytes.toRequestBody("image/jpeg".toMediaTypeOrNull()))
+                if (!authHeader.isNullOrBlank()) {
+                    reqBuilder.header("Authorization", authHeader)
+                }
+                if (!targetMachine.isNullOrBlank()) {
+                    reqBuilder.header("X-CatLink-Target-Machine", targetMachine)
+                }
+                clientProvider(endpoint).newCall(reqBuilder.build()).execute().use { _ -> }
+                return
+            }
+            val live5g = resolveRpc5g()?.takeIf { it.isConnected() } ?: return
+            val thumbPayload = CatLinkNativeHelpers.buildThumbRpcPayloadJson(
+                rawBytes = thumbBytes,
+                contentTypeHeader = "image/jpeg",
+                explicitMimeHeader = "image/jpeg",
+            ) ?: return
+            val encodedFileId5g = try {
+                URLEncoder.encode(fileId, "UTF-8").replace("+", "%20")
+            } catch (_: Exception) {
+                fileId
+            }
+            live5g.dispatchRpc(
+                method = "PUT",
+                path = "/api/v1/files/$encodedFileId5g/thumb",
+                query = emptyMap(),
+                bodyJson = thumbPayload,
+                timeoutMs = 15_000L,
+                pinnedMachineId = targetMachine,
+            )
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Proxy",
+                "Best-effort outbox thumbnail upload skipped for $fileId: ${t.javaClass.simpleName}"
+            )
+        }
+    }
+
     private fun handle5gFileUpload(
         rpc5g: Proxy5gTransport,
         input: InputStream,
@@ -824,6 +1432,7 @@ class LocalHttpProxyBridge(
         val scope = headers["x-catlink-scope"]?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
             ?: queryMap["scope"]?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
             ?: "uploads"
+        val pinnedMachine = headers["x-catlink-target-machine"]?.trim()?.takeIf { it.isNotEmpty() }
 
         try {
             val rpcResp = rpc5g.uploadFileOver5g(
@@ -833,6 +1442,7 @@ class LocalHttpProxyBridge(
                 mimeType = mimeType,
                 scope = scope,
                 tempDir = resolveTempDir(),
+                pinnedMachineId = pinnedMachine,
             )
             writeSimpleResponse(
                 output = output,
@@ -840,6 +1450,7 @@ class LocalHttpProxyBridge(
                 reason = reasonPhrase(rpcResp.status),
                 contentType = "application/json; charset=utf-8",
                 body = rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
+                extraHeaders = buildHandledMachineHeaders(rpcResp),
             )
         } catch (e: Exception) {
             CatLinkDiagLogger.log(
@@ -872,14 +1483,16 @@ class LocalHttpProxyBridge(
             writeJsonError(output, 413, "Payload Too Large", "THUMB_TOO_LARGE", "缩略图大小不能超过 128 KiB")
             return
         }
+        val pinnedMachine = headers["x-catlink-target-machine"]?.trim()?.takeIf { it.isNotEmpty() }
         try {
-            val rpcResp = rpc5g.dispatchRpc("PUT", pathOnly, queryMap, bodyJson)
+            val rpcResp = rpc5g.dispatchRpc("PUT", pathOnly, queryMap, bodyJson, 15_000L, pinnedMachine)
             writeSimpleResponse(
                 output = output,
                 status = rpcResp.status,
                 reason = reasonPhrase(rpcResp.status),
                 contentType = "application/json; charset=utf-8",
                 body = rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
+                extraHeaders = buildHandledMachineHeaders(rpcResp),
             )
         } catch (e: Exception) {
             CatLinkDiagLogger.log(
@@ -953,8 +1566,9 @@ class LocalHttpProxyBridge(
         output: OutputStream,
     ) {
         var headersSent = false
+        val pinnedMachine = headers["x-catlink-target-machine"]?.trim()?.takeIf { it.isNotEmpty() }
         try {
-            rpc5g.downloadFileOver5g(fileId, queryMap, resolveTempDir()).use { dl ->
+            rpc5g.downloadFileOver5g(fileId, queryMap, resolveTempDir(), pinnedMachine).use { dl ->
                 if (dl.errorBodyJson != null) {
                     val errBytes = dl.errorBodyJson.toByteArray(Charsets.UTF_8)
                     headersSent = true
@@ -1080,21 +1694,29 @@ class LocalHttpProxyBridge(
         method: String,
         pathOnly: String,
         queryMap: Map<String, String>,
-        input: InputStream,
-        contentLength: Long,
+        headers: Map<String, String>,
+        bodyBytes: ByteArray?,
         output: OutputStream,
     ) {
-        if (contentLength > MAX_JSON_RPC_BODY_BYTES) {
+        if (bodyBytes != null && bodyBytes.size.toLong() > MAX_JSON_RPC_BODY_BYTES) {
             writeJsonError(output, 413, "Payload Too Large", "HTTP_BODY_TOO_LARGE", "5G JSON 请求体超过 2 MiB 限制")
             return
         }
+        val pinnedMachine = headers["x-catlink-target-machine"]?.trim()?.takeIf { it.isNotEmpty() }
         try {
-            val bodyStr = if (contentLength > 0L) {
-                String(readExact(input, contentLength.toInt()), Charsets.UTF_8)
+            val bodyStr = if (bodyBytes != null && bodyBytes.isNotEmpty()) {
+                String(bodyBytes, Charsets.UTF_8)
             } else {
                 null
             }
-            val rpcResp = rpc5g.dispatchRpc(method, pathOnly, queryMap, bodyStr, rpcTimeoutMsForPath(pathOnly))
+            val rpcResp = rpc5g.dispatchRpc(
+                method = method,
+                path = pathOnly,
+                query = queryMap,
+                bodyJson = bodyStr,
+                timeoutMs = rpcTimeoutMsForPath(pathOnly),
+                pinnedMachineId = pinnedMachine,
+            )
             if (rpcResp.status >= 500) {
                 CatLinkDiagLogger.log("WARN", "Proxy", "5G RPC $method $pathOnly returned HTTP ${rpcResp.status}")
             }
@@ -1104,6 +1726,7 @@ class LocalHttpProxyBridge(
                 reason = reasonPhrase(rpcResp.status),
                 contentType = "application/json; charset=utf-8",
                 body = rpcResp.bodyJson.toByteArray(Charsets.UTF_8),
+                extraHeaders = buildHandledMachineHeaders(rpcResp),
             )
         } catch (e: Exception) {
             CatLinkDiagLogger.log(
@@ -1147,6 +1770,8 @@ class LocalHttpProxyBridge(
             resp.header("ETag")?.let { add("ETag" to it) }
             resp.header("X-Content-Type-Options")?.let { add("X-Content-Type-Options" to it) }
             resp.header("X-CatLink-Variant")?.let { add("X-CatLink-Variant" to it) }
+            resp.header("X-CatLink-Handled-Machine")?.let { add("X-CatLink-Handled-Machine" to it) }
+            resp.header("X-CatLink-Handled-Peer")?.let { add("X-CatLink-Handled-Peer" to it) }
         }
         val noBody = requestMethod == "HEAD" || resp.code == 204 || resp.code == 304
         val respBody = resp.body
@@ -1356,8 +1981,8 @@ class LocalHttpProxyBridge(
         sb.append("Access-Control-Allow-Origin: https://appassets.androidplatform.net\r\n")
         sb.append("Vary: Origin\r\n")
         sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n")
-        sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range, If-None-Match\r\n")
-        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-CatLink-Variant\r\n")
+        sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range, If-None-Match, X-CatLink-Target-Machine, X-CatLink-Local-Secret\r\n")
+        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-CatLink-Variant, X-CatLink-Handled-Machine, X-CatLink-Handled-Peer\r\n")
         sb.append("Cache-Control: no-store\r\n")
         sb.append("Connection: close\r\n")
         for ((k, v) in extraHeaders) {
@@ -1368,6 +1993,29 @@ class LocalHttpProxyBridge(
         }
         sb.append("\r\n")
         output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+    }
+
+    private fun writeSimpleResponse(
+        output: OutputStream,
+        status: Int,
+        reason: String,
+        contentType: String,
+        body: ByteArray,
+        extraHeaders: Map<String, String>,
+    ) {
+        val headerList = if (extraHeaders.isEmpty()) {
+            emptyList()
+        } else {
+            extraHeaders.entries.map { it.key to it.value }
+        }
+        writeSimpleResponse(
+            output = output,
+            status = status,
+            reason = reason,
+            contentType = contentType,
+            body = body,
+            extraHeaders = headerList,
+        )
     }
 
     private fun writeSimpleResponse(
@@ -1520,7 +2168,18 @@ class LocalHttpProxyBridge(
     }
 
     companion object {
+        private const val ALLOWED_WEBVIEW_ORIGIN = "https://appassets.androidplatform.net"
         private const val STREAM_BUF_BYTES = 65_536
+
+        private fun generateLocalBridgeSecret(): String {
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            val sb = StringBuilder(64)
+            for (b in bytes) {
+                sb.append(String.format(Locale.ROOT, "%02x", b))
+            }
+            return sb.toString()
+        }
         private const val MAX_JSON_RPC_BODY_BYTES = 2L * 1024L * 1024L
         private const val MAX_LAN_STAGE_FAILOVER_BYTES = 16L * 1024L * 1024L
         private const val MAX_FILE_UPLOAD_BYTES = 64L * 1024L * 1024L

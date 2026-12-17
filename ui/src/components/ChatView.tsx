@@ -75,6 +75,14 @@ import {
 } from "../api/platform";
 import { appendDiagLog } from "../utils/diagLog";
 import {
+  INITIAL_MACHINE_PRESENCE_STATE,
+  evaluateTargetAvailability,
+  isEntityMachineOffline,
+  type MachinePresenceState,
+} from "../utils/machinePresence";
+import type { OutboxItem } from "../utils/outboxStore";
+import { OutboxBubbleList } from "./OutboxBubbleList";
+import {
   NOTIFY_MODE_META,
   TRANSFER_ENTITY_ID,
   formatHostName,
@@ -242,19 +250,46 @@ export interface ChatViewProps {
   onUploadFile: (
     file: File | Blob,
     explicitName?: string,
-    options?: { scope?: "uploads" | "transfer"; targetEntityId?: string }
-  ) => Promise<{ file_id: string; name: string; bytes: number; mime_type?: string; sha256?: string }>;
+    options?: { scope?: "uploads" | "transfer"; targetEntityId?: string; targetMachine?: string }
+  ) => Promise<{
+    file_id: string;
+    name: string;
+    bytes: number;
+    mime_type?: string;
+    sha256?: string;
+    handled_by_machine?: string;
+  }>;
   onSendMessage: (payload: {
     target_entity_id: string;
     body: string;
     in_reply_to: string | null;
     reply_target?: CleanMessageView | null;
     file_ids: string[];
+    pending_uploads?: PendingUpload[];
     bundle_ref: BundleRef | null;
     context_refs?: ContextReference[];
     mentions?: string[];
     delivery_mode?: "interrupt" | "queue";
     meta?: Record<string, unknown>;
+  }) => Promise<void>;
+  connected?: boolean;
+  socialConnected?: boolean;
+  machinePresence?: MachinePresenceState;
+  machineNames?: Record<string, string>;
+  outboxItems?: OutboxItem[];
+  suppressedOutboxDedupeKeys?: Set<string>;
+  onRetryOutboxItem?: (id: string) => void;
+  onCancelOutboxItem?: (id: string) => void;
+  getOutboxBlobForPreview?: (blobKey: string) => Promise<Blob | null>;
+  onEnqueueOfflineVoice?: (params: {
+    targetEntityId: string;
+    isTransfer: boolean;
+    replyTargetSnapshot: CleanMessageView | null;
+    replyMsgId: string | null;
+    blob: Blob;
+    fileName: string;
+    mimeType: string;
+    durationMs: number;
   }) => Promise<void>;
   capabilities?: GatewayCapabilities;
   runState?: ConversationRunStateEvent | null;
@@ -288,6 +323,9 @@ export interface PendingUpload {
   file_id: string;
   mime_type?: string;
   previewUrl?: string;
+  localFile?: Blob | File;
+  localVaultId?: string;
+  uploadedByMachine?: string;
 }
 
 interface DraftStickerState {
@@ -707,6 +745,16 @@ export function ChatView({
   onLoadMore,
   onUploadFile,
   onSendMessage,
+  connected = true,
+  socialConnected = false,
+  machinePresence,
+  machineNames,
+  outboxItems,
+  suppressedOutboxDedupeKeys,
+  onRetryOutboxItem,
+  onCancelOutboxItem,
+  getOutboxBlobForPreview,
+  onEnqueueOfflineVoice,
   capabilities,
   runState = null,
   slashCommands,
@@ -848,6 +896,7 @@ export function ChatView({
   const stickyBottomUntilRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const stickerInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2131,6 +2180,7 @@ export function ChatView({
         in_reply_to: effectiveReplyId,
         reply_target: submittedReplyTarget,
         file_ids: fileIds,
+        ...(submittedUploads.length > 0 ? { pending_uploads: submittedUploads } : {}),
         bundle_ref: null,
         ...(submittedContextRefs.length > 0 ? { context_refs: submittedContextRefs } : {}),
         ...(mentionAliases.length > 0 ? { mentions: mentionAliases } : {}),
@@ -2337,6 +2387,34 @@ export function ChatView({
     }
     void (async () => {
       try {
+        const effPresence = machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE;
+        const voiceAvail = evaluateTargetAvailability({
+          entityId: targetEntityId,
+          entity,
+          connected,
+          socialConnected,
+          isAndroidNativeSocial: detectPlatform() === "android",
+          presence: effPresence,
+          machineNames,
+        });
+        if (!isFriendChat && onEnqueueOfflineVoice && !voiceAvail.canSendOnline) {
+          await onEnqueueOfflineVoice({
+            targetEntityId,
+            isTransfer: isTransferAtRecord,
+            replyTargetSnapshot,
+            replyMsgId,
+            blob,
+            fileName,
+            mimeType,
+            durationMs,
+          });
+          if (replyMsgId) {
+            setReplyTargetForEntity(targetEntityId, (prev) =>
+              prev && prev.msg_id === replyMsgId ? null : prev
+            );
+          }
+          return;
+        }
         const uploaded = await onUploadFile(
           blob,
           fileName,
@@ -2350,6 +2428,17 @@ export function ChatView({
           in_reply_to: replyMsgId,
           reply_target: replyTargetSnapshot,
           file_ids: [uploaded.file_id],
+          pending_uploads: [
+            {
+              id: `voice_${Date.now()}`,
+              name: uploaded.name || fileName,
+              bytes: uploaded.bytes || blob.size,
+              file_id: uploaded.file_id,
+              mime_type: uploaded.mime_type || mimeType,
+              localFile: blob,
+              uploadedByMachine: uploaded.handled_by_machine,
+            },
+          ],
           bundle_ref: null,
           meta: {
             voice: {
@@ -2366,6 +2455,45 @@ export function ChatView({
           );
         }
       } catch (err) {
+        const errCode =
+          err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code || "")
+            : "";
+        const errStatus =
+          err && typeof err === "object" && "status" in err
+            ? Number((err as { status?: unknown }).status || 0)
+            : 0;
+        const errMsg = err instanceof Error ? err.message : "";
+        const isOfflineFallback =
+          !isFriendChat &&
+          Boolean(onEnqueueOfflineVoice) &&
+          (errStatus === 503 ||
+            errCode === "TARGET_MACHINE_OFFLINE" ||
+            errCode === "NO_ONLINE_BRIDGE" ||
+            errCode === "NOT_CONFIGURED" ||
+            /超时|离线|未连|Failed to fetch|NetworkError/i.test(errMsg));
+        if (isOfflineFallback && onEnqueueOfflineVoice) {
+          try {
+            await onEnqueueOfflineVoice({
+              targetEntityId,
+              isTransfer: isTransferAtRecord,
+              replyTargetSnapshot,
+              replyMsgId,
+              blob,
+              fileName,
+              mimeType,
+              durationMs,
+            });
+            if (replyMsgId) {
+              setReplyTargetForEntity(targetEntityId, (prev) =>
+                prev && prev.msg_id === replyMsgId ? null : prev
+              );
+            }
+            return;
+          } catch {
+            // fall through to show error
+          }
+        }
         if (mountedRef.current) {
           setEntityErrorTip(
             targetEntityId,
@@ -3273,6 +3401,14 @@ export function ChatView({
     [isFriendChat, isTransferEntity, messages, ownerPeerId]
   );
 
+  const visibleOutboxItems = useMemo(
+    () =>
+      (outboxItems || []).filter(
+        (it) => !suppressedOutboxDedupeKeys?.has(it.dedupeKey)
+      ),
+    [outboxItems, suppressedOutboxDedupeKeys]
+  );
+
   if (!entity) {
     return (
       <main className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -3356,11 +3492,35 @@ export function ChatView({
   }
   const defaultSubtitle = defaultSubtitleParts.join(" · ") || resolvedTitle;
 
+  const effectiveMachinePresence = machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE;
+  const entityMachineOffline = isEntityMachineOffline(
+    entity.entity_id,
+    entity,
+    effectiveMachinePresence
+  );
+  const targetAvailability = evaluateTargetAvailability({
+    entityId: entity.entity_id,
+    entity,
+    connected,
+    socialConnected,
+    isAndroidNativeSocial: detectPlatform() === "android",
+    presence: effectiveMachinePresence,
+    machineNames,
+  });
+
   // Header subtitle prioritizes live presence state (strictly clean E2EE status for human friend DMs)
   const headerPresenceInfo = (() => {
     if (isTransferEntity) {
+      if (targetAvailability.kind === "all_machines_offline" || targetAvailability.kind === "network_offline") {
+        return {
+          text: targetAvailability.subtitle || "电脑均离线 · 发送将自动暂存",
+          color: "var(--warn)",
+          dotColor: "var(--warn)",
+          pulse: false,
+        };
+      }
       return {
-        text: defaultSubtitle,
+        text: targetAvailability.subtitle || defaultSubtitle,
         color: "#0ea5e9",
         dotColor: "#06b6d4",
         pulse: false,
@@ -3379,6 +3539,14 @@ export function ChatView({
         text: entity.online ? "在线 · 端到端加密" : "离线 · 端到端加密",
         color: entity.online ? "var(--ok)" : "var(--text-secondary)",
         dotColor: entity.online ? "var(--ok)" : null,
+        pulse: false,
+      };
+    }
+    if (entityMachineOffline || !connected) {
+      return {
+        text: targetAvailability.subtitle || "目标电脑离线 · 发送将自动暂存",
+        color: "var(--warn)",
+        dotColor: "var(--warn)",
         pulse: false,
       };
     }
@@ -3425,7 +3593,7 @@ export function ChatView({
           return {
             text: defaultSubtitleParts.length > 0 ? `目标当前空闲 · ${defaultSubtitle}` : "目标当前空闲",
             color: "var(--text-secondary)",
-            dotColor: entity.online ? "var(--ok)" : null,
+            dotColor: entity.online && !entityMachineOffline ? "var(--ok)" : null,
             pulse: false,
           };
         }
@@ -3447,7 +3615,7 @@ export function ChatView({
         return {
           text: rawPresenceText || (defaultSubtitleParts.length > 0 ? `目标当前空闲 · ${defaultSubtitle}` : "目标当前空闲"),
           color: "var(--text-secondary)",
-          dotColor: entity.online ? "var(--ok)" : null,
+          dotColor: entity.online && !entityMachineOffline ? "var(--ok)" : null,
           pulse: false,
         };
     }
@@ -3459,6 +3627,8 @@ export function ChatView({
   const activeNotifyMeta = NOTIFY_MODE_META[effectiveNotifyMode];
 
   const isPresenceWorking =
+    connected &&
+    !entityMachineOffline &&
     !isTransferEntity &&
     !isFriendChat &&
     (isRunStateActive(runState) ||
@@ -3599,6 +3769,17 @@ export function ChatView({
           e.target.value = "";
         }}
       />
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={(e) => {
+          void handleFilesSelected(e.target.files);
+          e.target.value = "";
+        }}
+      />
 
       {/* Telegram-style Floating Frosted Glass Header Pill (strictly zero overflow on 360px/390px!) */}
       <div
@@ -3688,7 +3869,7 @@ export function ChatView({
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <h1 className="font-semibold text-[13px] sm:text-[13.5px] truncate">{resolvedTitle}</h1>
-              {entity.online && !isFriendBlocked && (
+              {entity.online && !isFriendBlocked && !entityMachineOffline && (isFriendChat || connected) && (
                 <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--ok)" }} />
               )}
             </div>
@@ -3851,7 +4032,7 @@ export function ChatView({
           </div>
         )}
 
-        {messages.length === 0 ? (
+        {messages.length === 0 && visibleOutboxItems.length === 0 ? (
           isTransferEntity ? (
             <div className="flex justify-center py-10 px-3">
               <div className="glass-panel rounded-[22px] px-5 py-4 max-w-md text-center space-y-2">
@@ -3979,6 +4160,18 @@ export function ChatView({
               </Fragment>
             );
           })
+        )}
+
+        {visibleOutboxItems.length > 0 && onRetryOutboxItem && onCancelOutboxItem && (
+          <OutboxBubbleList
+            items={visibleOutboxItems}
+            deliveredDedupeKeys={suppressedOutboxDedupeKeys}
+            machineNames={machineNames}
+            compactBubbles={compactBubbles}
+            onRetryItem={onRetryOutboxItem}
+            onCancelItem={onCancelOutboxItem}
+            getBlobForPreview={getOutboxBlobForPreview}
+          />
         )}
 
         {/* Live presence capsule at bottom of chat flow */}
@@ -4955,7 +5148,7 @@ export function ChatView({
           {composerMoreOpen && (
             <div
               ref={composerMoreRef}
-              className="sm:hidden anim-pop glass-panel w-full max-w-[296px] rounded-[20px] p-2 shadow-2xl grid grid-cols-4 gap-1.5"
+              className="sm:hidden anim-pop glass-panel w-full max-w-[336px] rounded-[20px] p-2 shadow-2xl grid grid-cols-5 gap-1"
               style={{ background: "rgba(var(--surface-elevated-rgb), 0.95)" }}
             >
               <button
@@ -4965,7 +5158,7 @@ export function ChatView({
                   setComposerMoreOpen(false);
                   imageInputRef.current?.click();
                 }}
-                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-0.5 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
               >
                 <span
                   className="w-8 h-8 rounded-full flex items-center justify-center"
@@ -4973,7 +5166,25 @@ export function ChatView({
                 >
                   <ImageIcon className="w-4 h-4" />
                 </span>
-                <span className="text-[10.5px] font-medium">发图片</span>
+                <span className="text-[10px] font-medium whitespace-nowrap">发图片</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => {
+                  setComposerMoreOpen(false);
+                  cameraInputRef.current?.click();
+                }}
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-0.5 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+              >
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center"
+                  style={{ background: "rgba(16, 185, 129, 0.16)", color: "#10b981" }}
+                >
+                  <Camera className="w-4 h-4" />
+                </span>
+                <span className="text-[10px] font-medium whitespace-nowrap">拍照片</span>
               </button>
 
               <button
@@ -4983,7 +5194,7 @@ export function ChatView({
                   setComposerMoreOpen(false);
                   fileInputRef.current?.click();
                 }}
-                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-0.5 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
               >
                 <span
                   className="w-8 h-8 rounded-full flex items-center justify-center"
@@ -4995,7 +5206,7 @@ export function ChatView({
                     <Paperclip className="w-4 h-4" />
                   )}
                 </span>
-                <span className="text-[10.5px] font-medium">发文件</span>
+                <span className="text-[10px] font-medium whitespace-nowrap">发文件</span>
               </button>
 
               <button
@@ -5005,7 +5216,7 @@ export function ChatView({
                   setMentionTrigger(null);
                   setStickerPanelOpen((v) => !v);
                 }}
-                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer"
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-0.5 rounded-2xl hover:bg-black/8 cursor-pointer"
               >
                 <span
                   className="w-8 h-8 rounded-full flex items-center justify-center"
@@ -5013,7 +5224,7 @@ export function ChatView({
                 >
                   <Smile className="w-4 h-4" />
                 </span>
-                <span className="text-[10.5px] font-medium">表情包</span>
+                <span className="text-[10px] font-medium whitespace-nowrap">表情包</span>
               </button>
 
               <button
@@ -5023,7 +5234,7 @@ export function ChatView({
                   setComposerMoreOpen(false);
                   void handleStartVoiceRecording();
                 }}
-                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
+                className="spring-btn flex flex-col items-center justify-center gap-1 py-2 px-0.5 rounded-2xl hover:bg-black/8 cursor-pointer disabled:opacity-50"
               >
                 <span
                   className="w-8 h-8 rounded-full flex items-center justify-center"
@@ -5035,7 +5246,7 @@ export function ChatView({
                     <Mic className="w-4 h-4" />
                   )}
                 </span>
-                <span className="text-[10.5px] font-medium">录语音</span>
+                <span className="text-[10px] font-medium whitespace-nowrap">录语音</span>
               </button>
             </div>
           )}
@@ -5106,7 +5317,7 @@ export function ChatView({
                     setStickerPanelOpen(false);
                     setComposerMoreOpen((v) => !v);
                   }}
-                  title="更多输入功能（图片、文件、表情、语音）"
+                  title="更多输入功能（图片、拍照、文件、表情、语音）"
                   aria-label="展开更多输入功能"
                   aria-expanded={composerMoreOpen}
                   className="spring-btn p-1.5 rounded-full opacity-80 hover:opacity-100 cursor-pointer shrink-0"
