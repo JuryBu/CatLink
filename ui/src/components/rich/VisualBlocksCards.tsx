@@ -25,7 +25,11 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { copyTextToClipboard, registerCatLinkBackHandler } from "../../api/platform";
+import {
+  copyTextToClipboard,
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+} from "../../api/platform";
 import type {
   AgentChartBlock,
   AgentDiagramBlock,
@@ -127,6 +131,8 @@ export interface VectorZoomModalProps {
   /** Disable zoom/pan gestures when showing scrollable tabular mode */
   disableZoomGestures?: boolean;
   surfaceTone: "light" | "dark";
+  /** Optional layered back/Escape hook: return true to consume without closing the modal */
+  onBackOrEscape?: () => boolean | void;
   onClose: () => void;
 }
 
@@ -139,6 +145,7 @@ export function VectorZoomModal({
   footerNote,
   disableZoomGestures = false,
   surfaceTone,
+  onBackOrEscape,
   onClose,
 }: VectorZoomModalProps): JSX.Element | null {
   const [transform, setTransform] = useState<VectorZoomTransform>({
@@ -173,6 +180,8 @@ export function VectorZoomModal({
   } | null>(null);
   const multiTouchUsedRef = useRef(false);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const onBackOrEscapeRef = useRef(onBackOrEscape);
+  onBackOrEscapeRef.current = onBackOrEscape;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -266,10 +275,18 @@ export function VectorZoomModal({
   }, [getMetrics]);
 
   useEffect(() => {
+    const handleDismissBack = () => {
+      if (onBackOrEscapeRef.current?.()) {
+        return;
+      }
+      onCloseRef.current();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented || hasCatLinkBackHandlerAbove(60)) return;
         e.preventDefault();
-        onCloseRef.current();
+        e.stopPropagation();
+        handleDismissBack();
       } else if (!disableZoomGestures && (e.key === "+" || e.key === "=")) {
         e.preventDefault();
         adjustScaleAt((s) => s + 0.35);
@@ -283,7 +300,7 @@ export function VectorZoomModal({
     };
     window.addEventListener("keydown", onKey);
     const unreg = registerCatLinkBackHandler(() => {
-      onCloseRef.current();
+      handleDismissBack();
       return true;
     }, 60);
     return () => {
@@ -1416,7 +1433,17 @@ export function ChartBlockCard({ block }: { block: AgentChartBlock }): JSX.Eleme
               </div>
             ) : null
           }
-          onClose={() => setFullscreen(false)}
+          onBackOrEscape={() => {
+            if (fullscreenTable) {
+              setFullscreenTable(false);
+              return true;
+            }
+            return false;
+          }}
+          onClose={() => {
+            setFullscreen(false);
+            setFullscreenTable(false);
+          }}
         />
       )}
     </div>

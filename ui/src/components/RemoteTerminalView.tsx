@@ -18,7 +18,12 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { CatLinkGatewayClient } from "../api/client";
-import { copyTextToClipboard, detectPlatform } from "../api/platform";
+import {
+  copyTextToClipboard,
+  detectPlatform,
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+} from "../api/platform";
 import type { RemoteDeviceCard, RemoteTerminalTransportMode } from "../api/remoteTypes";
 import {
   TERMINAL_COPY_FALLBACK_MAX_CHARS,
@@ -550,7 +555,7 @@ export function RemoteTerminalView({
     }
   }, []);
 
-  // Close device switcher dropdown on outside pointer click (mouse & touch) or Escape key
+  // Close device switcher dropdown on outside pointer click (mouse & touch)
   useEffect(() => {
     if (!showDevicePicker) return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -558,18 +563,53 @@ export function RemoteTerminalView({
         setShowDevicePicker(false);
       }
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setShowDevicePicker(false);
-      }
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
     };
   }, [showDevicePicker]);
+
+  const showDevicePickerRef = useRef(showDevicePicker);
+  showDevicePickerRef.current = showDevicePicker;
+  const showSnippetsRef = useRef(showSnippets);
+  showSnippetsRef.current = showSnippets;
+  const hasTerminalOverlayOpen = showDevicePicker || showSnippets;
+
+  useEffect(() => {
+    if (!hasTerminalOverlayOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented || hasCatLinkBackHandlerAbove(25)) {
+        return;
+      }
+      if (showDevicePickerRef.current) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setShowDevicePicker(false);
+        return;
+      }
+      if (showSnippetsRef.current) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setShowSnippets(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      if (showDevicePickerRef.current) {
+        setShowDevicePicker(false);
+        return true;
+      }
+      if (showSnippetsRef.current) {
+        setShowSnippets(false);
+        return true;
+      }
+      return false;
+    }, 25);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      unregisterBack();
+    };
+  }, [hasTerminalOverlayOpen]);
 
   // Initialize xterm.js terminal instance + FitAddon + ResizeObserver + visualViewport listener
   useEffect(() => {

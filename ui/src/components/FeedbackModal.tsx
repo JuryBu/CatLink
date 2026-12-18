@@ -23,6 +23,7 @@ import { createPortal } from "react-dom";
 import {
   copyTextToClipboard,
   exportOfflineZipFile,
+  hasCatLinkBackHandlerAbove,
   openExternalUrl,
   registerCatLinkBackHandler,
 } from "../api/platform";
@@ -116,11 +117,10 @@ export function FeedbackModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!busyRef.current) onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(72)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!busyRef.current) onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     const unregisterBack = registerCatLinkBackHandler(() => {

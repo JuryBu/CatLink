@@ -11,7 +11,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type JSX } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import { formatBytes } from "../utils/themeSchedule";
 
 export type WallpaperOverlayMode = "chat" | "list" | "settings" | "clean";
@@ -110,16 +110,16 @@ export function WallpaperCropModal({
   // Esc key & Android back dismissal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCancelRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(56)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCancelRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     const unregisterBack = registerCatLinkBackHandler(() => {
       onCancelRef.current();
       return true;
-    }, 30);
+    }, 56);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       unregisterBack();

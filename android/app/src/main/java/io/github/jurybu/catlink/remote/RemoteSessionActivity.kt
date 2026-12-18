@@ -2512,6 +2512,7 @@ class RemoteSessionActivity : ComponentActivity() {
                                             startOrRestartEngine()
                                         }
                                     } else {
+                                        fatalErrorOccurred = true
                                         val hint = "$message（请放行电脑 47989 局域网防火墙，或确认云阵列 443 中继在线）"
                                         lastSteadyStatusBase = null
                                         statusPill.text = hint
@@ -2525,6 +2526,7 @@ class RemoteSessionActivity : ComponentActivity() {
                         mainHandler.post {
                             if (gen != sessionGeneration.get() || released.get()) return@post
                             if (fatal) {
+                                fatalErrorOccurred = true
                                 stopRemoteHeartbeatLoop()
                             }
                             lastSteadyStatusBase = null
@@ -2675,14 +2677,45 @@ class RemoteSessionActivity : ComponentActivity() {
         }
     }
 
+    private var lastRemoteBackPressAtMs: Long = 0L
+    @Volatile
+    private var fatalErrorOccurred: Boolean = false
+    private var activeToast: Toast? = null
+
     private fun setupBackHandler() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    qualityDrawer != null -> closeQualityDrawer()
-                    keyboardVisible -> setKeyboardPanelVisible(false, manualClose = true)
-                    selectionBubble != null -> dismissSelectionBubble()
-                    else -> disconnectAndFinish(releaseGpuImmediately = false)
+                    qualityDrawer != null -> {
+                        lastRemoteBackPressAtMs = 0L
+                        closeQualityDrawer()
+                    }
+                    keyboardVisible -> {
+                        lastRemoteBackPressAtMs = 0L
+                        setKeyboardPanelVisible(false, manualClose = true)
+                    }
+                    selectionBubble != null -> {
+                        lastRemoteBackPressAtMs = 0L
+                        dismissSelectionBubble()
+                    }
+                    ::antiMisclickRail.isInitialized && antiMisclickRail.isExpanded() -> {
+                        lastRemoteBackPressAtMs = 0L
+                        antiMisclickRail.setExpanded(false)
+                    }
+                    fatalErrorOccurred && engine?.isConnected() != true -> {
+                        lastRemoteBackPressAtMs = 0L
+                        disconnectAndFinish(releaseGpuImmediately = false)
+                    }
+                    else -> {
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (lastRemoteBackPressAtMs > 0L && nowMs - lastRemoteBackPressAtMs <= REMOTE_BACK_EXIT_CONFIRM_WINDOW_MS) {
+                            lastRemoteBackPressAtMs = 0L
+                            disconnectAndFinish(releaseGpuImmediately = false)
+                        } else {
+                            lastRemoteBackPressAtMs = nowMs
+                            showShortToast("再按一次返回退出远程桌面")
+                        }
+                    }
                 }
             }
         })
@@ -2933,11 +2966,13 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     private fun showShortToast(msg: String) {
-        Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+        activeToast?.cancel()
+        activeToast = Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).also { it.show() }
     }
 
     private fun showLongToast(msg: String) {
-        Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+        activeToast?.cancel()
+        activeToast = Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).also { it.show() }
     }
 
     companion object {
@@ -2947,6 +2982,7 @@ class RemoteSessionActivity : ComponentActivity() {
         private const val USER_ACTIVITY_THROTTLE_MS = 500L
         private const val MANUAL_CLOSE_SUPPRESS_RADIUS_DP = 72f
         private const val MANUAL_CLOSE_SUPPRESS_COOLDOWN_MS = 4_000L
+        private const val REMOTE_BACK_EXIT_CONFIRM_WINDOW_MS = 2_000L
 
         fun createLaunchIntent(context: Context, specJson: String): Intent =
             Intent(context, RemoteSessionActivity::class.java).apply {

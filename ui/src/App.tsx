@@ -113,7 +113,7 @@ import {
 } from "./utils/remotePrefs";
 import { AppearancePage } from "./components/AppearancePage";
 import { ChatView, type PendingUpload, type SelectedMention } from "./components/ChatView";
-import { ContactsView } from "./components/ContactsView";
+import { ContactsView, type ContactsPersistedViewState } from "./components/ContactsView";
 import { ConversationList } from "./components/ConversationList";
 import { CreateBoardModal } from "./components/CreateBoardModal";
 import { DevicesPage } from "./components/DevicesPage";
@@ -147,6 +147,18 @@ import {
   saveCachedDirectoryEntities,
   synthesizeOfflineRequiredEntities,
 } from "./utils/directoryCache";
+import {
+  computeTabSwitchCleanup,
+  evaluateDoubleBackExit,
+  resolveChatBackTarget,
+  resolveDefaultTabForEntity,
+  type ChatReturnOrigin,
+} from "./utils/navigationStack";
+import {
+  groupBoardPostHitsByEntity,
+  isBoardEntityId,
+  planCrossMachineBoardSearchTargets,
+} from "./utils/boardSearch";
 import {
   INITIAL_MACHINE_PRESENCE_STATE,
   applyAndroidSnapshotToMachinePresence,
@@ -405,6 +417,7 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("connection");
   const [sectionNavNonce, setSectionNavNonce] = useState(0);
   const [inAssistantView, setInAssistantView] = useState(false);
+  const [inArchivedView, setInArchivedView] = useState(false);
   const [rightDrawerMode, setRightDrawerMode] = useState<"session" | "cloud">("session");
   const [connected, setConnected] = useState(false);
   const [connectionDetail, setConnectionDetail] = useState("初始化中...");
@@ -554,6 +567,20 @@ export function App() {
   const selectedEntityRef = useRef<string | null>(null);
   const activeTabRef = useRef<MainNavTab>(activeTab);
   const mobileInChatRef = useRef<boolean>(mobileInChat);
+  const inAssistantViewRef = useRef<boolean>(inAssistantView);
+  const inArchivedViewRef = useRef<boolean>(inArchivedView);
+  const scopedSearchEntityIdRef = useRef<string | null>(scopedSearchEntityId);
+  const selectedRemoteDeviceIdRef = useRef<string | null>(selectedRemoteDeviceId);
+  const activeTerminalDeviceIdRef = useRef<string | null>(activeTerminalDeviceId);
+  const isNarrowViewportRef = useRef<boolean>(isNarrowViewport);
+  const isDrawerOverlayViewportRef = useRef<boolean>(
+    typeof window !== "undefined" ? window.innerWidth < 1024 : detectPlatform() === "android"
+  );
+  const gatewayStatusRef = useRef<GatewayStatusSnapshot | null>(gatewayStatus);
+  const chatReturnOriginRef = useRef<ChatReturnOrigin | null>(null);
+  const contactsPersistedStateRef = useRef<ContactsPersistedViewState | null>(null);
+  const skipAutoLoadEntityRef = useRef<{ entityId: string; untilMs: number } | null>(null);
+  const lastRootBackAtRef = useRef<number>(0);
   const msgNotesRef = useRef<Record<string, string>>(loadPersistedMsgNotes());
   const connectionRef = useRef<ConnectionProfile>(connection);
   const personalizationRef = useRef<UiPersonalization>(personalization);
@@ -609,6 +636,13 @@ export function App() {
   selectedEntityRef.current = selectedEntityId;
   activeTabRef.current = activeTab;
   mobileInChatRef.current = mobileInChat;
+  inAssistantViewRef.current = inAssistantView;
+  inArchivedViewRef.current = inArchivedView;
+  scopedSearchEntityIdRef.current = scopedSearchEntityId;
+  selectedRemoteDeviceIdRef.current = selectedRemoteDeviceId;
+  activeTerminalDeviceIdRef.current = activeTerminalDeviceId;
+  isNarrowViewportRef.current = isNarrowViewport;
+  gatewayStatusRef.current = gatewayStatus;
   connectionRef.current = connection;
   personalizationRef.current = personalization;
   presenceRef.current = presenceByEntity;
@@ -637,6 +671,7 @@ export function App() {
     const mq = window.matchMedia("(max-width: 767px)");
     const sync = () => {
       setIsNarrowViewport(mq.matches || window.innerWidth < 768);
+      isDrawerOverlayViewportRef.current = window.innerWidth < 1024;
     };
     sync();
     mq.addEventListener?.("change", sync);
@@ -1893,7 +1928,9 @@ export function App() {
           prev.some((e) => e.entity_id === eid) ? prev : [tempEntity, ...prev]
         );
       }
+      chatReturnOriginRef.current = null;
       setInAssistantView(false);
+      setInArchivedView(false);
       setSelectedEntityId(eid);
       setActiveTab("messages");
       setMobileInChat(true);
@@ -3940,8 +3977,13 @@ export function App() {
       } else if (ev.type === "open_entity" && ev.data) {
         const d = ev.data as { entity_id?: string };
         if (d.entity_id) {
-          setActiveTab("messages");
-          setSelectedEntityId(d.entity_id === "P_owner" ? "owner:inbox" : d.entity_id);
+          const nextEid = d.entity_id === "P_owner" ? "owner:inbox" : d.entity_id;
+          chatReturnOriginRef.current = null;
+          setInAssistantView(false);
+          setInArchivedView(false);
+          setScopedSearchEntityId(null);
+          setActiveTab(resolveDefaultTabForEntity(nextEid));
+          setSelectedEntityId(nextEid);
           setMobileInChat(true);
         }
       } else if (ev.type === "open_pairing_uri" && ev.data) {
@@ -4234,6 +4276,18 @@ export function App() {
   // Load messages and mark read ONLY when the user genuinely enters/views the conversation
   useEffect(() => {
     if (!selectedEntityId) return;
+    const skip = skipAutoLoadEntityRef.current;
+    const shouldSkipDuplicateLoad =
+      skip !== null && skip.entityId === selectedEntityId && Date.now() <= skip.untilMs;
+    if (shouldSkipDuplicateLoad) {
+      skipAutoLoadEntityRef.current = null;
+      if (isActivelyViewingEntity(selectedEntityId)) {
+        setEntities((prev) =>
+          prev.map((e) => (e.entity_id === selectedEntityId ? { ...e, unread_count: 0 } : e))
+        );
+      }
+      return;
+    }
     if (isActivelyViewingEntity(selectedEntityId)) {
       setEntities((prev) =>
         prev.map((e) => (e.entity_id === selectedEntityId ? { ...e, unread_count: 0 } : e))
@@ -5535,33 +5589,116 @@ export function App() {
       .catch(() => null);
   }, [activeTab]);
 
-  // Android hardware/gesture back button handling (ordered stack: base priority 0 < modals/sheets)
+  const handleSelectMainTab = useCallback(
+    (nextTab: MainNavTab) => {
+      const plan = computeTabSwitchCleanup(
+        activeTabRef.current,
+        nextTab,
+        isDrawerOverlayViewportRef.current
+      );
+      if (plan.resetActiveTerminal && activeTerminalDeviceIdRef.current) {
+        setActiveTerminalDeviceId(null);
+      }
+      if (plan.resetSelectedRemoteDevice && selectedRemoteDeviceIdRef.current) {
+        setSelectedRemoteDeviceId(null);
+        setRemoteError(null);
+      }
+      if (plan.resetAssistantView && inAssistantViewRef.current) {
+        setInAssistantView(false);
+      }
+      if (plan.resetArchivedView && inArchivedViewRef.current) {
+        setInArchivedView(false);
+      }
+      if (plan.resetScopedSearch && scopedSearchEntityIdRef.current) {
+        setScopedSearchEntityId(null);
+      }
+      if (plan.closeRightDrawer && personalizationRef.current.show_right_drawer) {
+        updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true });
+      }
+      if (plan.clearChatReturnOrigin) {
+        chatReturnOriginRef.current = null;
+      }
+      setActiveTab(nextTab);
+      if (plan.resetMobileInChat) {
+        setMobileInChat(false);
+      }
+    },
+    [updatePersonalization]
+  );
+
+  const handleExitMobileChat = useCallback(() => {
+    const resolution = resolveChatBackTarget(chatReturnOriginRef.current, activeTabRef.current);
+    chatReturnOriginRef.current = null;
+    if (resolution.nextTab !== activeTabRef.current) {
+      setActiveTab(resolution.nextTab);
+    }
+    setInAssistantView(resolution.nextInAssistantView);
+    setInArchivedView(resolution.nextInArchivedView);
+    if (resolution.nextSelectedRemoteDeviceId !== undefined) {
+      setSelectedRemoteDeviceId(resolution.nextSelectedRemoteDeviceId);
+    }
+    setMobileInChat(resolution.nextMobileInChat);
+  }, []);
+
+  const handleCloseScopedSearch = useCallback(() => {
+    setScopedSearchEntityId(null);
+    const origin = chatReturnOriginRef.current;
+    chatReturnOriginRef.current = null;
+    if (origin?.restoreChatEntityId && isNarrowViewportRef.current) {
+      setSelectedEntityId(origin.restoreChatEntityId);
+      setActiveTab(resolveDefaultTabForEntity(origin.restoreChatEntityId));
+      setMobileInChat(true);
+    }
+  }, []);
+
+  const handleSelectMainTabRef = useRef(handleSelectMainTab);
+  handleSelectMainTabRef.current = handleSelectMainTab;
+  const handleExitMobileChatRef = useRef(handleExitMobileChat);
+  handleExitMobileChatRef.current = handleExitMobileChat;
+  const showSocialToastRef = useRef(showSocialToast);
+  showSocialToastRef.current = showSocialToast;
+
+  // Android hardware/gesture back button handling (single stable priority-0 handler reading latest refs)
   useEffect(() => {
     return registerCatLinkBackHandler(() => {
-      if (activeTab === "devices" && activeTerminalDeviceId) {
+      const curTab = activeTabRef.current;
+      const curIsChatMode = curTab === "messages" || curTab === "boards";
+      if (curTab === "devices" && activeTerminalDeviceIdRef.current) {
         setActiveTerminalDeviceId(null);
         return true;
       }
-      if (activeTab === "devices" && selectedRemoteDeviceId) {
+      if (curTab === "devices" && selectedRemoteDeviceIdRef.current) {
         setSelectedRemoteDeviceId(null);
         setRemoteError(null);
         return true;
       }
-      if (mobileInChat) {
-        setMobileInChat(false);
+      if (mobileInChatRef.current) {
+        handleExitMobileChatRef.current();
         return true;
       }
-      if (inAssistantView) {
+      if (curIsChatMode && inAssistantViewRef.current) {
         setInAssistantView(false);
         return true;
       }
-      if (activeTab !== "messages") {
-        setActiveTab("messages");
+      if (curIsChatMode && inArchivedViewRef.current) {
+        setInArchivedView(false);
         return true;
+      }
+      if (curTab !== "messages") {
+        handleSelectMainTabRef.current("messages");
+        return true;
+      }
+      if (detectPlatform() === "android") {
+        const decision = evaluateDoubleBackExit(Date.now(), lastRootBackAtRef.current);
+        lastRootBackAtRef.current = decision.nextLastBackAtMs;
+        if (decision.shouldShowToast) {
+          showSocialToastRef.current("再按一次返回退出到桌面");
+        }
+        return decision.handled;
       }
       return false;
     }, 0);
-  }, [mobileInChat, inAssistantView, activeTab, selectedRemoteDeviceId, activeTerminalDeviceId]);
+  }, []);
 
   const mutedSet = useMemo(() => new Set(connection.muted_entities), [connection.muted_entities]);
 
@@ -5819,6 +5956,10 @@ export function App() {
       const nextHidden = Array.from(new Set([...personalizationRef.current.hidden_from_messages, eid]));
       updatePersonalization({ hidden_from_messages: nextHidden });
       if (selectedEntityRef.current === eid) {
+        chatReturnOriginRef.current = null;
+        if (isDrawerOverlayViewportRef.current && personalizationRef.current.show_right_drawer) {
+          updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true });
+        }
         setMobileInChat(false);
         const fallback = entitiesRef.current.find(
           (e) => e.entity_id !== eid && !nextHidden.includes(e.entity_id)
@@ -7030,16 +7171,27 @@ export function App() {
       signal?: AbortSignal;
     }): Promise<MessageSearchResponse> => {
       const client = clientRef.current;
-      const hasGw = Boolean(client && client.hasCredentials());
+      const hasGw = Boolean(client && client.hasCredentials() && connectedRef.current);
+      const androidConn = detectPlatform() === "android" ? getAndroidConnectionState() : null;
+      const canRouteByMachine = Boolean(
+        androidConn && (androidConn.mode === "cloud_5g" || Boolean(androidConn.cloud_5g_connected))
+      );
+      const boardMachineMatch =
+        canRouteByMachine && params.entity_id ? /^board:([^:]+):/.exec(params.entity_id) : null;
       const [gwRes, socialHits] = await Promise.all([
         hasGw && (!params.entity_id || !isFriendEntityId(params.entity_id))
-          ? client!.searchMessages(params).catch(() => ({
-              supported: false,
-              q: params.q,
-              total_hits: 0,
-              groups: [],
-              hits: [],
-            }))
+          ? client!
+              .searchMessages({
+                ...params,
+                targetMachine: boardMachineMatch ? boardMachineMatch[1] : undefined,
+              })
+              .catch(() => ({
+                supported: false,
+                q: params.q,
+                total_hits: 0,
+                groups: [],
+                hits: [],
+              }))
           : Promise.resolve<MessageSearchResponse>({
               supported: false,
               q: params.q,
@@ -7098,6 +7250,191 @@ export function App() {
     [social.socialClient, social.socialSupported]
   );
 
+  const handleSearchBoardsPostsRemote = useCallback(
+    async (params: {
+      q: string;
+      machine_id?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    }): Promise<MessageSearchResponse> => {
+      const client = clientRef.current;
+      const trimmed = params.q.trim();
+      if (!trimmed || !client || !client.hasCredentials() || !connectedRef.current) {
+        return {
+          supported: Boolean(client?.hasCredentials() && connectedRef.current),
+          q: trimmed,
+          total_hits: 0,
+          groups: [],
+          hits: [],
+        };
+      }
+      const androidConn = detectPlatform() === "android" ? getAndroidConnectionState() : null;
+      // On Android, PinnedTlsClient supports automatic 5G bypass for any non-LAN X-CatLink-Target-Machine
+      // whenever cloud_5g_connected is true (even while LAN is active), enabling full per-machine board scans.
+      const supportsPerMachineHeader = Boolean(
+        androidConn && (androidConn.mode === "cloud_5g" || Boolean(androidConn.cloud_5g_connected))
+      );
+      const presenceSnap = machinePresenceRef.current;
+      const presenceKnown =
+        presenceSnap.onlineMachines.length > 0 ||
+        Boolean(gatewayStatusRef.current && Array.isArray(gatewayStatusRef.current.online_machines));
+      const plan = planCrossMachineBoardSearchTargets({
+        entities: entitiesRef.current,
+        onlineMachines: presenceSnap.onlineMachines,
+        presenceKnown,
+        primaryMachineId: gatewayStatusRef.current?.machine_id || null,
+        machineFilter: params.machine_id || "all",
+        supportsPerMachineTargetHeader: supportsPerMachineHeader,
+        maxRemotePerBoardFallback: 12,
+      });
+
+      const batches: MessageSearchResponse["hits"][] = [];
+      let anySupported = false;
+      const perReqLimit = Math.max(80, Math.min(200, params.limit ?? 160));
+      const supplementalTargets = new Map<string, { entityId: string; targetMachine?: string; latestAt: number }>();
+
+      const collectGlobalScanResult = (res: MessageSearchResponse, targetMachine?: string) => {
+        if (res.supported) anySupported = true;
+        const boardHits = (res.hits || []).filter((h) => isBoardEntityId(h.entity_id));
+        batches.push(boardHits);
+        const hitCountByBoard = new Map<string, number>();
+        for (const h of boardHits) {
+          hitCountByBoard.set(h.entity_id, (hitCountByBoard.get(h.entity_id) || 0) + 1);
+        }
+        // Defend against high-frequency terms where direct-chat hits crowd out board posts in the global slice(0, limit):
+        // res.groups contains un-truncated board groups, so fetch missing/under-represented boards directly via entity_id.
+        for (const g of res.groups || []) {
+          if (!isBoardEntityId(g.entity_id)) continue;
+          const got = hitCountByBoard.get(g.entity_id) || 0;
+          if (got === 0 || (g.count > got && got < 3)) {
+            const existing = supplementalTargets.get(g.entity_id);
+            if (!existing || (g.latest_at_ms || 0) > existing.latestAt) {
+              supplementalTargets.set(g.entity_id, {
+                entityId: g.entity_id,
+                targetMachine,
+                latestAt: g.latest_at_ms || 0,
+              });
+            }
+          }
+        }
+      };
+
+      const phase1Tasks: Array<() => Promise<void>> = [];
+      for (const m of plan.targetMachines) {
+        phase1Tasks.push(async () => {
+          const targetHeader = supportsPerMachineHeader ? m : undefined;
+          const res = await client.searchMessages({
+            q: trimmed,
+            limit: perReqLimit,
+            targetMachine: targetHeader,
+            signal: params.signal,
+          });
+          collectGlobalScanResult(res, targetHeader);
+        });
+      }
+      if (plan.includeDefaultGlobalScan && phase1Tasks.length === 0) {
+        phase1Tasks.push(async () => {
+          const res = await client.searchMessages({
+            q: trimmed,
+            limit: perReqLimit,
+            signal: params.signal,
+          });
+          collectGlobalScanResult(res, undefined);
+        });
+      }
+      for (const boardEntityId of plan.fallbackBoardEntityIds) {
+        phase1Tasks.push(async () => {
+          const res = await client.searchMessages({
+            q: trimmed,
+            entity_id: boardEntityId,
+            limit: 60,
+            signal: params.signal,
+          });
+          if (res.supported) anySupported = true;
+          batches.push((res.hits || []).filter((h) => isBoardEntityId(h.entity_id)));
+        });
+      }
+
+      const runBounded = async (jobs: Array<() => Promise<void>>) => {
+        let cursor = 0;
+        const workerCount = Math.min(4, jobs.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < jobs.length) {
+              if (params.signal?.aborted) return;
+              const myIdx = cursor++;
+              try {
+                await jobs[myIdx]();
+              } catch (err) {
+                if (isAbortError(err)) return;
+              }
+            }
+          })
+        );
+      };
+
+      await runBounded(phase1Tasks);
+
+      // Phase 2: fetch any board posts crowded out of global slice(0, limit) by direct chats
+      const fallbackSet = new Set(plan.fallbackBoardEntityIds);
+      const supplementList = Array.from(supplementalTargets.values())
+        .filter((item) => !fallbackSet.has(item.entityId))
+        .sort((a, b) => b.latestAt - a.latestAt)
+        .slice(0, 12);
+
+      if (supplementList.length > 0 && !params.signal?.aborted) {
+        await runBounded(
+          supplementList.map((item) => async () => {
+            const res = await client.searchMessages({
+              q: trimmed,
+              entity_id: item.entityId,
+              limit: 60,
+              targetMachine: item.targetMachine,
+              signal: params.signal,
+            });
+            if (res.supported) anySupported = true;
+            batches.push((res.hits || []).filter((h) => isBoardEntityId(h.entity_id)));
+          })
+        );
+      }
+
+      const groupedMap = groupBoardPostHitsByEntity(batches);
+      const filterMachineNorm =
+        params.machine_id && params.machine_id !== "all"
+          ? params.machine_id.trim().toLowerCase()
+          : "";
+      const filteredGroupedEntries = Object.entries(groupedMap).filter(([eid]) => {
+        if (!filterMachineNorm) return true;
+        const ent = entitiesRef.current.find((e) => e.entity_id === eid);
+        const mFromEnt = ent?.machine_id?.trim().toLowerCase() || "";
+        const mFromId = /^board:([^:]+):/i.exec(eid)?.[1]?.trim().toLowerCase() || "";
+        return (mFromEnt || mFromId) === filterMachineNorm;
+      });
+      const allHits = filteredGroupedEntries
+        .flatMap(([, list]) => list)
+        .sort(
+          (a, b) =>
+            (b.created_at_ms || 0) - (a.created_at_ms || 0) ||
+            (b.floor_number ?? b.local_cursor_seq ?? 0) - (a.floor_number ?? a.local_cursor_seq ?? 0)
+        );
+      const groups: MessageSearchResponse["groups"] = filteredGroupedEntries.map(([eid, list]) => ({
+        entity_id: eid,
+        count: list.length,
+        latest_at_ms: list[0]?.created_at_ms || 0,
+        latest_msg_id: list[0]?.msg_id || "",
+        latest_snippet: list[0]?.snippet || list[0]?.body || "",
+      }));
+      return {
+        supported: anySupported,
+        q: trimmed,
+        total_hits: allHits.length,
+        groups,
+        hits: allHits,
+      };
+    },
+    []
+  );
+
   const handleJumpToMessage = useCallback(
     (entityId: string, msgId: string, cursorSeq?: number) => {
       if (!entityId) return;
@@ -7113,8 +7450,9 @@ export function App() {
       }
       setScopedSearchEntityId(null);
       setInAssistantView(false);
+      setInArchivedView(false);
       setSelectedEntityId(entityId);
-      setActiveTab(entityId.startsWith("board:") ? "boards" : "messages");
+      setActiveTab(resolveDefaultTabForEntity(entityId));
       setMobileInChat(true);
       setChatJumpTarget({
         entityId,
@@ -7126,7 +7464,9 @@ export function App() {
         (m) => m.msg_id === msgId
       );
       if (!alreadyLoaded) {
-        if (entityId.startsWith("board:") && typeof cursorSeq === "number" && cursorSeq > 0) {
+        // Prevent the selectedEntityId useEffect from concurrently firing a tail fetch that would create a gap hole
+        skipAutoLoadEntityRef.current = { entityId, untilMs: Date.now() + 1_500 };
+        if (isBoardEntityId(entityId) && typeof cursorSeq === "number" && cursorSeq > 0) {
           void loadMessagesForEntity(entityId, undefined, cursorSeq);
         } else {
           void loadMessagesForEntity(entityId);
@@ -7157,7 +7497,9 @@ export function App() {
         setBoardModalState(null);
         await refreshDirectoryAndStatus(client, true);
         if (res.entity_id) {
+          chatReturnOriginRef.current = null;
           setInAssistantView(false);
+          setInArchivedView(false);
           setSelectedEntityId(res.entity_id);
           setActiveTab("boards");
           setMobileInChat(true);
@@ -7280,7 +7622,9 @@ export function App() {
           { skipCloudSync: true }
         );
       }
+      chatReturnOriginRef.current = null;
       setInAssistantView(false);
+      setInArchivedView(false);
       if (!entitiesRef.current.some((e) => e.entity_id === targetEid)) {
         const coords = parseEntityCoordinates({
           entity_id: targetEid,
@@ -7336,7 +7680,7 @@ export function App() {
           prev.some((e) => e.entity_id === targetEid) ? prev : [fallbackEntity, ...prev]
         );
       }
-      setActiveTab("messages");
+      setActiveTab(resolveDefaultTabForEntity(targetEid));
       setSelectedEntityId(targetEid);
       setMobileInChat(true);
     },
@@ -8540,8 +8884,7 @@ export function App() {
             }
           }}
           onOpenAppearancePage={() => {
-            setActiveTab("appearance");
-            setMobileInChat(false);
+            handleSelectMainTab("appearance");
           }}
         />
 
@@ -8620,11 +8963,7 @@ export function App() {
               (activeTab === "devices" && Boolean(activeTerminalDevice))
             }
             onSelect={(tab) => {
-              if (tab !== "devices" && activeTerminalDeviceId) {
-                setActiveTerminalDeviceId(null);
-              }
-              setActiveTab(tab);
-              setMobileInChat(false);
+              handleSelectMainTab(tab);
             }}
           />
 
@@ -8651,27 +8990,41 @@ export function App() {
                   outboxCountsByEntity={outbox.countsByEntity}
                   inAssistantView={inAssistantView}
                   onChangeAssistantView={setInAssistantView}
+                  inArchivedView={inArchivedView}
+                  onChangeArchivedView={setInArchivedView}
+                  isListVisible={!isNarrowViewport || !mobileInChat}
                   scopedSearchEntityId={scopedSearchEntityId}
-                  onCloseScopedSearch={() => setScopedSearchEntityId(null)}
+                  onCloseScopedSearch={handleCloseScopedSearch}
                   onSearchMessagesRemote={handleSearchMessagesRemote}
-                  onJumpToMessage={handleJumpToMessage}
+                  onSearchBoardsRemote={handleSearchBoardsPostsRemote}
+                  onJumpToMessage={(eid, msgId, cursorSeq) => {
+                    chatReturnOriginRef.current = {
+                      tab: activeTab,
+                      inAssistantView,
+                      inArchivedView,
+                    };
+                    handleJumpToMessage(eid, msgId, cursorSeq);
+                  }}
                   onCreateBoard={() => {
                     setBoardModalError(null);
                     setBoardModalState({ open: true, mode: "create" });
                   }}
                   onSelectEntity={(eid) => {
+                    chatReturnOriginRef.current = {
+                      tab: activeTab,
+                      inAssistantView,
+                      inArchivedView,
+                    };
                     setSelectedEntityId(eid);
                     setMobileInChat(true);
                   }}
                   onOpenContacts={() => {
-                    setActiveTab("contacts");
-                    setMobileInChat(false);
+                    handleSelectMainTab("contacts");
                   }}
                   onOpenSettings={() => {
                     setSettingsSection("connection");
                     setSectionNavNonce((n) => n + 1);
-                    setActiveTab("settings");
-                    setMobileInChat(false);
+                    handleSelectMainTab("settings");
                   }}
                   onTogglePin={handleTogglePin}
                   onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
@@ -8686,8 +9039,7 @@ export function App() {
                   onOpenOnboarding={() => {
                     setSettingsSection("connection");
                     setSectionNavNonce((n) => n + 1);
-                    setActiveTab("settings");
-                    setMobileInChat(false);
+                    handleSelectMainTab("settings");
                   }}
                 />
               </div>
@@ -8829,7 +9181,7 @@ export function App() {
                       custom_stickers: current.filter((s) => s.id !== stickerId),
                     });
                   }}
-                  onBackMobile={() => setMobileInChat(false)}
+                  onBackMobile={handleExitMobileChat}
                   onToggleRightDrawer={() => {
                     setRightDrawerMode("session");
                     updatePersonalization(
@@ -8925,8 +9277,10 @@ export function App() {
                   onToggleMyContact={handleToggleMyContact}
                   onHideFromMessages={handleHideFromMessages}
                   onOpenGlobalAppearance={() => {
-                    setActiveTab("appearance");
-                    setMobileInChat(false);
+                    if (isDrawerOverlayViewportRef.current && personalizationRef.current.show_right_drawer) {
+                      updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true });
+                    }
+                    handleSelectMainTab("appearance");
                   }}
                   onInviteBoardMembers={
                     selectedEntity?.kind === "board"
@@ -8951,8 +9305,12 @@ export function App() {
                   }}
                   onSearchInConversation={(targetEid) => {
                     updatePersonalization({ show_right_drawer: false }, { skipCloudSync: true });
+                    chatReturnOriginRef.current = {
+                      tab: activeTabRef.current,
+                      restoreChatEntityId: targetEid,
+                    };
                     setScopedSearchEntityId(targetEid);
-                    setActiveTab(targetEid.startsWith("board:") ? "boards" : "messages");
+                    setActiveTab(resolveDefaultTabForEntity(targetEid));
                     setMobileInChat(false);
                   }}
                   onTriggerSync={async () => {
@@ -8999,9 +9357,11 @@ export function App() {
                     ),
                   });
                 }
+                chatReturnOriginRef.current = { tab: "contacts" };
                 setInAssistantView(false);
+                setInArchivedView(false);
                 setSelectedEntityId(eid);
-                setActiveTab(eid.startsWith("board:") ? "boards" : "messages");
+                setActiveTab(resolveDefaultTabForEntity(eid));
                 setMobileInChat(true);
               }}
               onAddToMyContacts={(eid) => handleToggleMyContact(eid, true)}
@@ -9014,6 +9374,16 @@ export function App() {
               onSearchRemote={async (params) => {
                 if (!clientRef.current?.hasCredentials()) return { supported: false, hits: [] };
                 return clientRef.current.searchConversations(params);
+              }}
+              onSearchBoardPostsRemote={handleSearchBoardsPostsRemote}
+              onJumpToMessage={(eid, msgId, cursorSeq) => {
+                chatReturnOriginRef.current = { tab: "contacts" };
+                handleJumpToMessage(eid, msgId, cursorSeq);
+              }}
+              isActiveTab={activeTab === "contacts"}
+              initialPersistedState={contactsPersistedStateRef.current}
+              onPersistStateChange={(st) => {
+                contactsPersistedStateRef.current = st;
               }}
               onRefreshDirectory={async () => {
                 if (clientRef.current) {
@@ -9097,6 +9467,10 @@ export function App() {
                 onCancelRemoteLaunch={handleCancelRemoteLaunch}
                 onStopRemoteSession={handleStopRemoteSession}
                 onOpenTransferAssistant={() => {
+                  chatReturnOriginRef.current = {
+                    tab: "devices",
+                    selectedRemoteDeviceId,
+                  };
                   setSelectedEntityId(TRANSFER_ENTITY_ID);
                   setActiveTab("messages");
                   setMobileInChat(true);

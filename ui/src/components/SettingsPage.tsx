@@ -80,6 +80,7 @@ import {
 } from "../utils/soundEffects";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
+import { MOBILE_FLOATING_NAV_SAFE_PB_CLASS } from "../utils/navigationStack";
 import type { UpdateCheckResult, UpdateProgressEvent } from "../utils/updater";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { PairingQrModal, PairingQrSvg } from "./PairingQrModal";
@@ -877,7 +878,7 @@ export function SettingsPage({
 
   return (
     <main
-      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 pb-28 md:pb-8 min-w-0"
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-8 min-w-0`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <input

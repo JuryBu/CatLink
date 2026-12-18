@@ -13,7 +13,11 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { readNativeClipboardText, registerCatLinkBackHandler } from "../../api/platform";
+import {
+  hasCatLinkBackHandlerAbove,
+  readNativeClipboardText,
+  registerCatLinkBackHandler,
+} from "../../api/platform";
 import {
   parseArrayPassUriPreview,
   translateArrayErrorMessage,
@@ -62,10 +66,10 @@ export function ArrayPassJoinModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(36)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     const unregisterBack = registerCatLinkBackHandler(() => {

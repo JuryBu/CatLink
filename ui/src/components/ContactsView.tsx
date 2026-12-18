@@ -11,7 +11,9 @@ import {
   FolderOpen,
   Hash,
   History,
+  Loader2,
   MessageCircle,
+  MessageSquare,
   Plus,
   QrCode,
   RefreshCw,
@@ -26,10 +28,13 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type {
   ConversationSearchHit,
   DirectoryEntity,
+  MessageSearchHit,
+  MessageSearchResponse,
   UiPersonalization,
 } from "../api/types";
 import {
@@ -46,8 +51,27 @@ import {
   isSocialEntityId,
   normalizeMachineIdKey,
 } from "../utils/entityHelpers";
-import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
+import {
+  filterAndRankBoards,
+  groupBoardPostHitsByEntity,
+  isBoardDirectoryEntity,
+  type BoardStatusFilter,
+} from "../utils/boardSearch";
+import { buildHighlightSegments } from "../utils/messageSearch";
+import { MOBILE_FLOATING_NAV_SAFE_PB_CLASS } from "../utils/navigationStack";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
+
+export type ContactsSectionTab = "friends" | "my" | "boards" | "shared" | "recent" | "history";
+
+export interface ContactsPersistedViewState {
+  activeSection: ContactsSectionTab;
+  query: string;
+  machineFilter: string;
+  boardStatusFilter: BoardStatusFilter;
+  boardPostHitsByEntity: Record<string, MessageSearchHit[]>;
+  boardPostSearchedQuery: string | null;
+  boardPostSearchSupported: boolean | null;
+}
 
 export interface ContactsViewProps {
   entities: DirectoryEntity[];
@@ -62,18 +86,69 @@ export interface ContactsViewProps {
   onOpenAddFriend?: () => void;
   onOpenMyFriendCard?: () => void;
   pureSocialMode?: boolean;
+  isActiveTab?: boolean;
+  initialPersistedState?: ContactsPersistedViewState | null;
+  onPersistStateChange?: (state: ContactsPersistedViewState) => void;
   onSearchRemote: (params: {
     q: string;
     machine_id?: string;
     host?: string;
     workspace?: string;
   }) => Promise<{ supported: boolean; hits: ConversationSearchHit[] }>;
+  onSearchBoardPostsRemote?: (params: {
+    q: string;
+    machine_id?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }) => Promise<MessageSearchResponse>;
+  onJumpToMessage?: (entityId: string, msgId: string, cursorSeq?: number) => void;
   onRefreshDirectory: () => Promise<void>;
 }
 
-type ContactsSectionTab = "friends" | "my" | "boards" | "shared" | "recent" | "history";
-
 const HOST_OPTIONS = ["all", "AG", "Codex", "WSF", "CC", "DSH"] as const;
+
+const BOARD_STATUS_OPTIONS: Array<{ id: BoardStatusFilter; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "active", label: "活跃" },
+  { id: "archived", label: "已归档" },
+  { id: "joined", label: "已加入" },
+  { id: "spectate", label: "可旁观" },
+];
+
+const BOARD_POST_SEARCH_DEBOUNCE_MS = 360;
+
+function BoardHighlightSnippet({
+  text,
+  query,
+  maxLen = 92,
+}: {
+  text: string;
+  query: string;
+  maxLen?: number;
+}) {
+  const segments = useMemo(
+    () => buildHighlightSegments(text, query, maxLen),
+    [text, query, maxLen]
+  );
+  if (segments.length === 0) return null;
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.highlight ? (
+          <span
+            key={idx}
+            className="font-semibold"
+            style={{ color: "var(--accent-strong)" }}
+          >
+            {seg.text}
+          </span>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        )
+      )}
+    </>
+  );
+}
 
 function resolveSafeAvatarUrl(url?: string | null): string | null {
   const dataUrl = sanitizeRasterImageDataUrl(url);
@@ -107,22 +182,66 @@ export function ContactsView({
   onOpenAddFriend,
   onOpenMyFriendCard,
   pureSocialMode = false,
+  isActiveTab = true,
+  initialPersistedState = null,
+  onPersistStateChange,
   onSearchRemote,
+  onSearchBoardPostsRemote,
+  onJumpToMessage,
   onRefreshDirectory,
 }: ContactsViewProps) {
-  const [activeSection, setActiveSection] = useState<ContactsSectionTab>(
-    pureSocialMode ? "friends" : "my"
+  const [activeSection, setActiveSection] = useState<ContactsSectionTab>(() => {
+    if (pureSocialMode) return "friends";
+    return initialPersistedState?.activeSection ?? "my";
+  });
+  const [query, setQuery] = useState(() => initialPersistedState?.query ?? "");
+  const [machineFilter, setMachineFilter] = useState<string>(
+    () => initialPersistedState?.machineFilter ?? "all"
   );
-  const [query, setQuery] = useState("");
-  const [machineFilter, setMachineFilter] = useState<string>("all");
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+  const [boardStatusFilter, setBoardStatusFilter] = useState<BoardStatusFilter>(
+    () => initialPersistedState?.boardStatusFilter ?? "all"
+  );
 
   const [refreshing, setRefreshing] = useState(false);
   const [searchingRemote, setSearchingRemote] = useState(false);
   const [remoteSearchedQuery, setRemoteSearchedQuery] = useState<string | null>(null);
   const [remoteSupported, setRemoteSupported] = useState<boolean | null>(null);
   const [remoteHits, setRemoteHits] = useState<ConversationSearchHit[]>([]);
+  const remoteSearchAbortRef = useRef<AbortController | null>(null);
+  const remoteSearchReqSeqRef = useRef(0);
+  const prevQueryTrimmedRef = useRef(query.trim());
+
+  const [boardPostHitsByEntity, setBoardPostHitsByEntity] = useState<
+    Record<string, MessageSearchHit[]>
+  >(() => initialPersistedState?.boardPostHitsByEntity ?? {});
+  const [searchingBoardPosts, setSearchingBoardPosts] = useState(false);
+  const [boardPostSearchedQuery, setBoardPostSearchedQuery] = useState<string | null>(
+    () => initialPersistedState?.boardPostSearchedQuery ?? null
+  );
+  const [boardPostSearchSupported, setBoardPostSearchSupported] = useState<boolean | null>(
+    () => initialPersistedState?.boardPostSearchSupported ?? null
+  );
+  const boardPostAbortRef = useRef<AbortController | null>(null);
+  const boardPostDebounceRef = useRef<number | null>(null);
+  const boardPostReqSeqRef = useRef(0);
+  const hydratedBoardSearchRef = useRef<{ query: string; machineFilter: string } | null>(
+    initialPersistedState &&
+      !pureSocialMode &&
+      initialPersistedState.activeSection === "boards" &&
+      initialPersistedState.query.trim().length > 0 &&
+      initialPersistedState.boardPostSearchedQuery === initialPersistedState.query.trim() &&
+      (Object.keys(initialPersistedState.boardPostHitsByEntity || {}).length > 0 ||
+        initialPersistedState.boardPostSearchSupported !== null)
+      ? {
+          query: initialPersistedState.query.trim(),
+          machineFilter: initialPersistedState.machineFilter || "all",
+        }
+      : null
+  );
+  const onPersistStateChangeRef = useRef(onPersistStateChange);
+  onPersistStateChangeRef.current = onPersistStateChange;
 
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
   const [renameTarget, setRenameTarget] = useState<DirectoryEntity | null>(null);
@@ -243,43 +362,217 @@ export function ContactsView({
     }
   }, [workspaceFilter, workspaceOptions]);
 
-  const boardEntities = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = entities.filter((e) => {
-      if (e.kind !== "board") return false;
-      if (
-        effectiveMachineFilter !== "all" &&
-        normalizeMachineIdKey(e.machine_id) !== effectiveMachineFilter
-      ) {
-        return false;
+  useEffect(() => {
+    onPersistStateChangeRef.current?.({
+      activeSection,
+      query,
+      machineFilter,
+      boardStatusFilter,
+      boardPostHitsByEntity,
+      boardPostSearchedQuery,
+      boardPostSearchSupported,
+    });
+  }, [
+    activeSection,
+    query,
+    machineFilter,
+    boardStatusFilter,
+    boardPostHitsByEntity,
+    boardPostSearchedQuery,
+    boardPostSearchSupported,
+  ]);
+
+  const clearRemoteSearch = useCallback(() => {
+    remoteSearchAbortRef.current?.abort();
+    remoteSearchAbortRef.current = null;
+    remoteSearchReqSeqRef.current += 1;
+    setSearchingRemote(false);
+    setRemoteSearchedQuery(null);
+    setRemoteHits([]);
+    setRemoteSupported(null);
+  }, []);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (prevQueryTrimmedRef.current.length > 0 && trimmed.length === 0) {
+      clearRemoteSearch();
+    }
+    prevQueryTrimmedRef.current = trimmed;
+  }, [query, clearRemoteSearch]);
+
+  const clearBoardPostSearch = useCallback(() => {
+    if (boardPostDebounceRef.current !== null) {
+      window.clearTimeout(boardPostDebounceRef.current);
+      boardPostDebounceRef.current = null;
+    }
+    boardPostAbortRef.current?.abort();
+    boardPostAbortRef.current = null;
+    boardPostReqSeqRef.current += 1;
+    setSearchingBoardPosts(false);
+    setBoardPostHitsByEntity({});
+    setBoardPostSearchedQuery(null);
+    setBoardPostSearchSupported(null);
+  }, []);
+
+  const executeBoardPostSearch = useCallback(
+    async (rawQuery: string, machineIdFilter: string) => {
+      hydratedBoardSearchRef.current = null;
+      const trimmed = rawQuery.trim();
+      if (!trimmed) {
+        clearBoardPostSearch();
+        return;
       }
-      if (!q) return true;
-      const readable = getReadableContactTitle(e, personalization).toLowerCase();
-      const memberHit = (e.members || []).some((m) =>
-        [m.alias, m.display_name, m.title, m.workspace, m.machine_id]
-          .filter(Boolean)
-          .some((s) => String(s).toLowerCase().includes(q))
-      );
-      return (
-        readable.includes(q) ||
-        e.title.toLowerCase().includes(q) ||
-        e.entity_id.toLowerCase().includes(q) ||
-        (e.board_id || "").toLowerCase().includes(q) ||
-        (e.machine_id || "").toLowerCase().includes(q) ||
-        formatMachineName(e.machine_id).toLowerCase().includes(q) ||
-        (e.last_preview || "").toLowerCase().includes(q) ||
-        memberHit
-      );
+      if (!onSearchBoardPostsRemote) {
+        boardPostAbortRef.current?.abort();
+        boardPostAbortRef.current = null;
+        boardPostReqSeqRef.current += 1;
+        setBoardPostHitsByEntity({});
+        setBoardPostSearchedQuery(trimmed);
+        setBoardPostSearchSupported(false);
+        setSearchingBoardPosts(false);
+        return;
+      }
+      if (boardPostDebounceRef.current !== null) {
+        window.clearTimeout(boardPostDebounceRef.current);
+        boardPostDebounceRef.current = null;
+      }
+      boardPostAbortRef.current?.abort();
+      const controller = new AbortController();
+      boardPostAbortRef.current = controller;
+      const reqId = ++boardPostReqSeqRef.current;
+      setBoardPostHitsByEntity({});
+      setBoardPostSearchedQuery(null);
+      setSearchingBoardPosts(true);
+      try {
+        const res = await onSearchBoardPostsRemote({
+          q: trimmed,
+          machine_id: machineIdFilter !== "all" ? machineIdFilter : undefined,
+          limit: 120,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || boardPostReqSeqRef.current !== reqId) return;
+        const grouped = groupBoardPostHitsByEntity([res.hits || []]);
+        setBoardPostHitsByEntity(grouped);
+        setBoardPostSearchedQuery(trimmed);
+        setBoardPostSearchSupported(typeof res.supported === "boolean" ? res.supported : true);
+      } catch {
+        if (!controller.signal.aborted && boardPostReqSeqRef.current === reqId) {
+          setBoardPostHitsByEntity({});
+          setBoardPostSearchedQuery(trimmed);
+          setBoardPostSearchSupported(false);
+        }
+      } finally {
+        if (boardPostReqSeqRef.current === reqId) {
+          setSearchingBoardPosts(false);
+          if (boardPostAbortRef.current === controller) {
+            boardPostAbortRef.current = null;
+          }
+        }
+      }
+    },
+    [clearBoardPostSearch, onSearchBoardPostsRemote]
+  );
+
+  // Debounced cross-machine board post search while typing in the Boards section
+  useEffect(() => {
+    const trimmed = query.trim();
+    const hydrated = hydratedBoardSearchRef.current;
+    if (
+      hydrated &&
+      !pureSocialMode &&
+      activeSection === "boards" &&
+      trimmed === hydrated.query &&
+      effectiveMachineFilter === hydrated.machineFilter
+    ) {
+      return;
+    }
+    hydratedBoardSearchRef.current = null;
+
+    if (pureSocialMode || activeSection !== "boards" || !trimmed) {
+      clearBoardPostSearch();
+      return;
+    }
+
+    // Immediately invalidate stale board post results & cancel in-flight requests on query/machine change
+    clearBoardPostSearch();
+
+    if (!onSearchBoardPostsRemote) {
+      return;
+    }
+    boardPostDebounceRef.current = window.setTimeout(() => {
+      boardPostDebounceRef.current = null;
+      void executeBoardPostSearch(trimmed, effectiveMachineFilter);
+    }, BOARD_POST_SEARCH_DEBOUNCE_MS);
+    return () => {
+      if (boardPostDebounceRef.current !== null) {
+        window.clearTimeout(boardPostDebounceRef.current);
+        boardPostDebounceRef.current = null;
+      }
+    };
+  }, [
+    pureSocialMode,
+    activeSection,
+    query,
+    effectiveMachineFilter,
+    onSearchBoardPostsRemote,
+    clearBoardPostSearch,
+    executeBoardPostSearch,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (boardPostDebounceRef.current !== null) {
+        window.clearTimeout(boardPostDebounceRef.current);
+        boardPostDebounceRef.current = null;
+      }
+      boardPostAbortRef.current?.abort();
+      boardPostAbortRef.current = null;
+      boardPostReqSeqRef.current += 1;
+      remoteSearchAbortRef.current?.abort();
+      remoteSearchAbortRef.current = null;
+      remoteSearchReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const totalBoardCount = useMemo(
+    () => entities.filter((e) => isBoardDirectoryEntity(e)).length,
+    [entities]
+  );
+
+  const rankedBoardMatches = useMemo(
+    () =>
+      filterAndRankBoards(entities, {
+        query,
+        machineFilter: effectiveMachineFilter,
+        statusFilter: boardStatusFilter,
+        personalization,
+        postHitsByBoard: boardPostHitsByEntity,
+      }),
+    [
+      entities,
+      query,
+      effectiveMachineFilter,
+      boardStatusFilter,
+      personalization,
+      boardPostHitsByEntity,
+    ]
+  );
+
+  const historyCrossMatchedBoards = useMemo(() => {
+    if (!query.trim()) return [];
+    return filterAndRankBoards(entities, {
+      query,
+      machineFilter: effectiveMachineFilter,
+      statusFilter: "all",
+      personalization,
+      postHitsByBoard: boardPostHitsByEntity,
     });
-    return [...list].sort((a, b) => {
-      const tDiff = (b.last_activity_ms || 0) - (a.last_activity_ms || 0);
-      if (tDiff !== 0) return tDiff;
-      return getReadableContactTitle(a, personalization).localeCompare(
-        getReadableContactTitle(b, personalization),
-        "zh-CN"
-      );
-    });
-  }, [entities, query, effectiveMachineFilter, personalization]);
+  }, [entities, query, effectiveMachineFilter, personalization, boardPostHitsByEntity]);
+
+  const totalBoardPostHitsCount = useMemo(
+    () => rankedBoardMatches.reduce((sum, item) => sum + item.postHits.length, 0),
+    [rankedBoardMatches]
+  );
 
   const visibleRemoteHits = useMemo(
     () =>
@@ -449,6 +742,10 @@ export function ContactsView({
 
   const handleTriggerRemoteSearch = async () => {
     const trimmed = query.trim();
+    remoteSearchAbortRef.current?.abort();
+    const controller = new AbortController();
+    remoteSearchAbortRef.current = controller;
+    const reqSeq = ++remoteSearchReqSeqRef.current;
     setSearchingRemote(true);
     setActiveSection("history");
     try {
@@ -461,12 +758,29 @@ export function ContactsView({
             ? effectiveWorkspaceFilter
             : undefined,
       });
+      if (controller.signal.aborted || remoteSearchReqSeqRef.current !== reqSeq) return;
       setRemoteSearchedQuery(trimmed || "(全机条件筛选)");
       setRemoteSupported(res.supported);
       setRemoteHits(res.hits || []);
+    } catch {
+      if (!controller.signal.aborted && remoteSearchReqSeqRef.current === reqSeq) {
+        setRemoteSearchedQuery(trimmed || "(全机条件筛选)");
+        setRemoteSupported(false);
+        setRemoteHits([]);
+      }
     } finally {
-      setSearchingRemote(false);
+      if (remoteSearchReqSeqRef.current === reqSeq) {
+        setSearchingRemote(false);
+        if (remoteSearchAbortRef.current === controller) {
+          remoteSearchAbortRef.current = null;
+        }
+      }
     }
+  };
+
+  const handleTriggerBoardPostSearch = async () => {
+    setActiveSection("boards");
+    await executeBoardPostSearch(query, effectiveMachineFilter);
   };
 
   const handleOpenHit = (hit: ConversationSearchHit) => {
@@ -506,12 +820,101 @@ export function ContactsView({
     setRenameTarget(null);
   };
 
+  const hasBoardPostHits = Object.keys(boardPostHitsByEntity).length > 0;
+
   const hasActiveFilter =
     query.trim().length > 0 ||
     effectiveMachineFilter !== "all" ||
     hostFilter !== "all" ||
     effectiveWorkspaceFilter !== "all" ||
-    remoteSearchedQuery !== null;
+    boardStatusFilter !== "all" ||
+    remoteSearchedQuery !== null ||
+    boardPostSearchedQuery !== null ||
+    hasBoardPostHits;
+
+  const hasActiveBoardFilter =
+    query.trim().length > 0 ||
+    effectiveMachineFilter !== "all" ||
+    boardStatusFilter !== "all" ||
+    boardPostSearchedQuery !== null ||
+    hasBoardPostHits;
+
+  const hideTransferBannerOnMobile =
+    activeSection === "boards" && hasActiveBoardFilter;
+
+  const resetAllFilters = useCallback(() => {
+    hydratedBoardSearchRef.current = null;
+    setQuery("");
+    setMachineFilter("all");
+    setHostFilter("all");
+    setWorkspaceFilter("all");
+    setBoardStatusFilter("all");
+    clearRemoteSearch();
+    clearBoardPostSearch();
+  }, [clearBoardPostSearch, clearRemoteSearch]);
+
+  // Window-level Escape listener for the remark rename modal (works even when input is blurred)
+  useEffect(() => {
+    if (!renameTarget) return;
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (
+        ev.key !== "Escape" ||
+        ev.defaultPrevented ||
+        hasCatLinkBackHandlerAbove(50)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      setRenameTarget(null);
+    };
+    window.addEventListener("keydown", handleEsc);
+    return () => window.removeEventListener("keydown", handleEsc);
+  }, [renameTarget]);
+
+  // Stable back-stack registration using refs (priority 50 for rename modal, priority 10 for clearing active search/filters)
+  const backStateRef = useRef({
+    isActiveTab,
+    renameTarget,
+    hasActiveFilter,
+    resetAllFilters,
+  });
+  backStateRef.current = {
+    isActiveTab,
+    renameTarget,
+    hasActiveFilter,
+    resetAllFilters,
+  };
+
+  useEffect(() => {
+    const unregModal = registerCatLinkBackHandler(
+      () => {
+        if (backStateRef.current.renameTarget) {
+          setRenameTarget(null);
+          return true;
+        }
+        return false;
+      },
+      50,
+      () => Boolean(backStateRef.current.renameTarget)
+    );
+
+    const unregSearchClear = registerCatLinkBackHandler(
+      () => {
+        const s = backStateRef.current;
+        if (!s.isActiveTab || !s.hasActiveFilter) return false;
+        s.resetAllFilters();
+        return true;
+      },
+      10,
+      () => Boolean(backStateRef.current.isActiveTab && backStateRef.current.hasActiveFilter)
+    );
+
+    return () => {
+      unregModal();
+      unregSearchClear();
+    };
+  }, []);
 
   const renderEntityCard = (
     entity: DirectoryEntity,
@@ -892,7 +1295,7 @@ export function ContactsView({
     : [
         { id: "friends", label: "真人好友", count: friendEntities.length, Icon: UserCheck },
         { id: "my", label: "我的通讯录", count: myContacts.length, Icon: BookUser },
-        { id: "boards", label: "协作交流板", count: boardEntities.length, Icon: Hash },
+        { id: "boards", label: "协作交流板", count: rankedBoardMatches.length, Icon: Hash },
         { id: "shared", label: "跨机共有通讯录", count: sharedContactsGrouped.total, Icon: Users },
         { id: "recent", label: "各机器最近对话", count: recentLiveTree.total, Icon: Server },
         {
@@ -905,7 +1308,7 @@ export function ContactsView({
 
   return (
     <main
-      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-5 md:px-6 pb-28 md:pb-6 min-w-0"
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-5 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6 min-w-0`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <div className="max-w-5xl mx-auto space-y-4">
@@ -939,8 +1342,8 @@ export function ContactsView({
               {pureSocialMode
                 ? `已添加 ${allFriendEntities.length} 位好友`
                 : allFriendEntities.length > 0
-                  ? `${allFriendEntities.length} 位好友 · ${chatableEntities.length} 会话 · ${entities.filter((e) => e.kind === "board").length} 板`
-                  : `已同步 ${chatableEntities.length} 会话 · ${entities.filter((e) => e.kind === "board").length} 板`}
+                  ? `${allFriendEntities.length} 位好友 · ${chatableEntities.length} 会话 · ${totalBoardCount} 板`
+                  : `已同步 ${chatableEntities.length} 会话 · ${totalBoardCount} 板`}
             </span>
             {onOpenAddFriend && (
               <button
@@ -999,7 +1402,9 @@ export function ContactsView({
             <button
               type="button"
               onClick={handleOpenTransferAssistant}
-              className="glass-panel spring-btn w-full text-left rounded-[22px] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer"
+              className={`glass-panel spring-btn w-full text-left rounded-[22px] p-3.5 sm:p-4 ${
+                hideTransferBannerOnMobile ? "hidden sm:flex" : "flex"
+              } flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer`}
               style={{
                 background:
                   "linear-gradient(135deg, rgba(6, 182, 212, 0.14) 0%, rgba(16, 185, 129, 0.10) 52%, rgba(var(--surface-rgb), 0.48) 100%)",
@@ -1100,7 +1505,9 @@ export function ContactsView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    if (!pureSocialMode && activeSection === "history") {
+                    if (!pureSocialMode && activeSection === "boards") {
+                      void handleTriggerBoardPostSearch();
+                    } else if (!pureSocialMode && activeSection === "history") {
                       void handleTriggerRemoteSearch();
                     }
                   }
@@ -1108,7 +1515,9 @@ export function ContactsView({
                 placeholder={
                   pureSocialMode || activeSection === "friends"
                     ? "输入好友昵称、备注名或安全核验短码..."
-                    : "输入对话标题、备注名、工作区或记忆正文关键词..."
+                    : activeSection === "boards"
+                      ? "输入交流板名、成员名、机器或帖子正文关键词..."
+                      : "输入对话标题、备注名、工作区或记忆正文关键词..."
                 }
                 className="w-full min-w-0 bg-transparent outline-none text-[13px] selectable-text placeholder:opacity-55"
                 style={{ color: "var(--text-primary)" }}
@@ -1117,10 +1526,10 @@ export function ContactsView({
                 <button
                   type="button"
                   onClick={() => {
+                    hydratedBoardSearchRef.current = null;
                     setQuery("");
-                    setRemoteSearchedQuery(null);
-                    setRemoteHits([]);
-                    setRemoteSupported(null);
+                    clearRemoteSearch();
+                    clearBoardPostSearch();
                   }}
                   aria-label="清空搜索"
                   className="opacity-60 hover:opacity-100 cursor-pointer shrink-0"
@@ -1130,7 +1539,29 @@ export function ContactsView({
               )}
             </div>
 
-            {!pureSocialMode && activeSection !== "friends" && (
+            {!pureSocialMode && activeSection === "boards" && (
+              <button
+                type="button"
+                disabled={searchingBoardPosts || !query.trim()}
+                title={
+                  !query.trim()
+                    ? "请先输入关键词再搜全机交流板与帖子"
+                    : "立即搜全机交流板与帖子"
+                }
+                onClick={() => void handleTriggerBoardPostSearch()}
+                className="spring-btn px-4 py-2 rounded-2xl text-[12.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+              >
+                {searchingBoardPosts ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>搜全机交流板与帖子</span>
+              </button>
+            )}
+
+            {!pureSocialMode && activeSection !== "friends" && activeSection !== "boards" && (
               <button
                 type="button"
                 disabled={searchingRemote}
@@ -1148,8 +1579,68 @@ export function ContactsView({
             )}
           </div>
 
-          {/* 3-dimensional filters: Machine + Host + Workspace (AI sections only) */}
-          {!pureSocialMode && activeSection !== "friends" && (
+          {/* Board-dedicated compact 2-row filters: Machine + Board Status */}
+          {!pureSocialMode && activeSection === "boards" && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[11px] font-medium opacity-65 shrink-0">机器</span>
+                {machineOptions.map((m) => {
+                  const active = effectiveMachineFilter === m;
+                  return (
+                    <button
+                      key={`board_m_${m}`}
+                      type="button"
+                      onClick={() => setMachineFilter(m)}
+                      className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                      style={{
+                        background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.42)",
+                        color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {m === "all" ? "全部机器" : formatMachineName(m)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[11px] font-medium opacity-65 shrink-0">状态</span>
+                  {BOARD_STATUS_OPTIONS.map((opt) => {
+                    const active = boardStatusFilter === opt.id;
+                    return (
+                      <button
+                        key={`board_s_${opt.id}`}
+                        type="button"
+                        onClick={() => setBoardStatusFilter(opt.id)}
+                        className="spring-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                        style={{
+                          background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.42)",
+                          color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {hasActiveBoardFilter && (
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    title="重置所有筛选"
+                    className="spring-btn px-2.5 py-1 rounded-xl text-[11px] opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                    style={{ background: "rgba(var(--surface-rgb), 0.42)" }}
+                  >
+                    重置
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 3-dimensional filters: Machine + Host + Workspace (non-board AI sections only) */}
+          {!pureSocialMode && activeSection !== "friends" && activeSection !== "boards" && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center">
             {/* Machine */}
             <div className="lg:col-span-4 flex items-center gap-1.5 flex-wrap">
@@ -1219,15 +1710,7 @@ export function ContactsView({
               {hasActiveFilter && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setQuery("");
-                    setMachineFilter("all");
-                    setHostFilter("all");
-                    setWorkspaceFilter("all");
-                    setRemoteSearchedQuery(null);
-                    setRemoteHits([]);
-                    setRemoteSupported(null);
-                  }}
+                  onClick={resetAllFilters}
                   title="重置所有筛选"
                   className="spring-btn px-2 py-1 rounded-xl text-[11px] opacity-75 hover:opacity-100 cursor-pointer shrink-0"
                   style={{ background: "rgba(var(--surface-rgb), 0.42)" }}
@@ -1425,10 +1908,43 @@ export function ContactsView({
         {!pureSocialMode && activeSection === "boards" && (
           <section className="glass-panel rounded-[24px] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div>
-                <div className="text-[13.5px] font-semibold">全机协作交流板</div>
-                <div className="text-[11px] opacity-70">
-                  浏览与查找全部已连接机器上的协作交流板（支持按板名、机器与成员名称检索），随时旁观、加入或发起新板。
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-semibold flex items-center gap-2 flex-wrap">
+                  <span>全机协作交流板</span>
+                  {searchingBoardPosts && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium"
+                      style={{
+                        background: "var(--accent-soft)",
+                        color: "var(--accent-strong)",
+                      }}
+                    >
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>正在跨机检索交流板帖子…</span>
+                    </span>
+                  )}
+                  {!searchingBoardPosts && boardPostSearchedQuery && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums"
+                      style={{
+                        background:
+                          boardPostSearchSupported === false
+                            ? "rgba(229, 153, 24, 0.16)"
+                            : "rgba(18, 184, 134, 0.14)",
+                        color:
+                          boardPostSearchSupported === false ? "var(--warn)" : "var(--ok)",
+                      }}
+                    >
+                      {boardPostSearchSupported === false
+                        ? "已本地匹配板名与成员"
+                        : totalBoardPostHitsCount > 0
+                          ? `跨机命中 ${totalBoardPostHitsCount} 条帖子`
+                          : "已搜全机帖子（无正文命中）"}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] opacity-70 mt-0.5">
+                  跨全部已连接机器模糊搜板名、成员、状态与帖子正文，点命中楼层即可直达对应帖子。
                 </div>
               </div>
               {onCreateBoard && (
@@ -1444,151 +1960,308 @@ export function ContactsView({
               )}
             </div>
 
-            {boardEntities.length === 0 ? (
+            {rankedBoardMatches.length === 0 ? (
               <div className="py-10 text-center space-y-2.5 opacity-80">
-                <Hash className="w-6 h-6 mx-auto opacity-60" />
-                <div className="text-[13px] font-medium">
-                  {query.trim() || effectiveMachineFilter !== "all"
-                    ? "当前筛选条件下未找到协作交流板"
-                    : "暂无已发现的协作交流板"}
-                </div>
-                <p className="text-[11.5px]">
-                  可点击「刷新目录」同步最新交流板，或点右上角「创建交流板」拉群开启多端协作。
-                </p>
+                {searchingBoardPosts ? (
+                  <>
+                    <Loader2
+                      className="w-6 h-6 mx-auto animate-spin"
+                      style={{ color: "var(--accent-strong)" }}
+                    />
+                    <div className="text-[13px] font-medium">正在跨机检索交流板与帖子正文…</div>
+                  </>
+                ) : (
+                  <>
+                    <Hash className="w-6 h-6 mx-auto opacity-60" />
+                    <div className="text-[13px] font-medium">
+                      {hasActiveBoardFilter
+                        ? "当前筛选条件下未找到协作交流板"
+                        : "暂无已发现的协作交流板"}
+                    </div>
+                    <p className="text-[11.5px]">
+                      {hasActiveBoardFilter
+                        ? "试试放宽机器或状态筛选，或更换板名、成员与帖子关键词。"
+                        : "可点击「刷新目录」同步最新交流板，或点右上角「创建交流板」拉群开启多端协作。"}
+                    </p>
+                    {hasActiveBoardFilter && (
+                      <button
+                        type="button"
+                        onClick={resetAllFilters}
+                        className="spring-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium cursor-pointer"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.52)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        重置筛选
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
-                {boardEntities.map((board) => {
+                {rankedBoardMatches.map(({ board, matchedMembers, postHits, archived, joined }) => {
                   const title = getReadableContactTitle(board, personalization);
                   const customAvatar = sanitizeRasterImageDataUrl(entityAvatars[board.entity_id]);
                   const memberCount =
                     board.member_count && board.member_count > 0
                       ? board.member_count
                       : board.members?.length || 0;
-                  const notJoined = !isOwnerSubscribedToBoard(board);
+                  const notJoined = !joined;
+                  const activeHighlightQuery = query.trim() || boardPostSearchedQuery || "";
+                  const previewPostHits = postHits.slice(0, 3);
                   return (
                     <div
                       key={board.entity_id}
-                      className="rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      className="rounded-2xl p-3 space-y-2.5"
                       style={{
                         background: "rgba(var(--surface-rgb), 0.44)",
                         border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-                        <div
-                          className="w-10 h-10 rounded-[14px] shrink-0 flex items-center justify-center font-semibold"
-                          style={{
-                            background: customAvatar ? "transparent" : "rgba(16, 185, 129, 0.18)",
-                            color: "var(--ok)",
-                          }}
-                        >
-                          {customAvatar ? (
-                            <img
-                              src={customAvatar}
-                              alt={title}
-                              className="w-10 h-10 rounded-[14px] object-cover"
-                            />
-                          ) : (
-                            <Hash className="w-4 h-4" />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-semibold text-[13px] truncate max-w-full">
-                              {title}
-                            </span>
-                            {notJoined ? (
-                              <span
-                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                                style={{
-                                  background: "rgba(229, 153, 24, 0.16)",
-                                  color: "var(--warn)",
-                                }}
-                              >
-                                未加入 · 可旁观
-                              </span>
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+                          <div
+                            className="w-10 h-10 rounded-[14px] shrink-0 flex items-center justify-center font-semibold"
+                            style={{
+                              background: customAvatar ? "transparent" : "rgba(16, 185, 129, 0.18)",
+                              color: "var(--ok)",
+                            }}
+                          >
+                            {customAvatar ? (
+                              <img
+                                src={customAvatar}
+                                alt={title}
+                                className="w-10 h-10 rounded-[14px] object-cover"
+                              />
                             ) : (
-                              <span
-                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                                style={{
-                                  background: "rgba(18, 184, 134, 0.15)",
-                                  color: "var(--ok)",
-                                }}
-                              >
-                                已加入
-                              </span>
+                              <Hash className="w-4 h-4" />
                             )}
-                            {board.last_activity_ms ? (
-                              <span className="text-[10.5px] opacity-60 tabular-nums flex items-center gap-0.5">
-                                <Clock className="w-2.5 h-2.5" />
-                                {formatRelativeTimeShort(board.last_activity_ms)}
-                              </span>
-                            ) : null}
                           </div>
-                          <div className="flex items-center gap-1 mt-1 flex-wrap">
-                            {board.machine_id && (
-                              <span
-                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                                style={{
-                                  background: "var(--accent-soft)",
-                                  color: "var(--accent-strong)",
-                                }}
-                              >
-                                {formatMachineName(board.machine_id)}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-semibold text-[13px] truncate max-w-full">
+                                {activeHighlightQuery ? (
+                                  <BoardHighlightSnippet
+                                    text={title}
+                                    query={activeHighlightQuery}
+                                    maxLen={64}
+                                  />
+                                ) : (
+                                  title
+                                )}
                               </span>
+                              {archived && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                  style={{
+                                    background: "rgba(148, 163, 184, 0.22)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  <Archive className="w-2.5 h-2.5 shrink-0" />
+                                  <span>已归档</span>
+                                </span>
+                              )}
+                              {notJoined ? (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                  style={{
+                                    background: "rgba(229, 153, 24, 0.16)",
+                                    color: "var(--warn)",
+                                  }}
+                                >
+                                  未加入 · 可旁观
+                                </span>
+                              ) : (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                  style={{
+                                    background: "rgba(18, 184, 134, 0.15)",
+                                    color: "var(--ok)",
+                                  }}
+                                >
+                                  已加入
+                                </span>
+                              )}
+                              {board.last_activity_ms ? (
+                                <span className="text-[10.5px] opacity-60 tabular-nums flex items-center gap-0.5">
+                                  <Clock className="w-2.5 h-2.5" />
+                                  {formatRelativeTimeShort(board.last_activity_ms)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="flex items-center gap-1 mt-1 flex-wrap">
+                              {board.machine_id && (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                  style={{
+                                    background: "var(--accent-soft)",
+                                    color: "var(--accent-strong)",
+                                  }}
+                                >
+                                  {formatMachineName(board.machine_id)}
+                                </span>
+                              )}
+                              {memberCount > 0 && (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                  style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                                >
+                                  {memberCount} 位成员
+                                </span>
+                              )}
+                              {board.latest_floor ? (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80"
+                                  style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
+                                >
+                                  最新 #{board.latest_floor} 楼
+                                </span>
+                              ) : null}
+                              {matchedMembers.length > 0 && (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium max-w-[220px] truncate"
+                                  style={{
+                                    background: "rgba(16, 185, 129, 0.14)",
+                                    color: "var(--ok)",
+                                  }}
+                                  title={`匹配成员：${matchedMembers.join("、")}`}
+                                >
+                                  匹配成员：{matchedMembers.slice(0, 2).join("、")}
+                                  {matchedMembers.length > 2 ? ` 等${matchedMembers.length}人` : ""}
+                                </span>
+                              )}
+                              {postHits.length > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md text-[10px] font-semibold tabular-nums"
+                                  style={{
+                                    background: "var(--accent-soft)",
+                                    color: "var(--accent-strong)",
+                                  }}
+                                >
+                                  <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+                                  <span>匹配 {postHits.length} 条帖子</span>
+                                </span>
+                              )}
+                            </div>
+                            {board.last_preview && previewPostHits.length === 0 && (
+                              <p
+                                className="text-[11.5px] truncate mt-1"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {board.last_preview}
+                              </p>
                             )}
-                            {memberCount > 0 && (
-                              <span
-                                className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                                style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
-                              >
-                                {memberCount} 位成员
-                              </span>
-                            )}
-                            {board.latest_floor ? (
-                              <span
-                                className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80"
-                                style={{ background: "rgba(var(--surface-rgb), 0.45)" }}
-                              >
-                                最新 #{board.latest_floor} 楼
-                              </span>
-                            ) : null}
                           </div>
-                          {board.last_preview && (
-                            <p
-                              className="text-[11.5px] truncate mt-1"
-                              style={{ color: "var(--text-secondary)" }}
-                            >
-                              {board.last_preview}
-                            </p>
-                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                          <button
+                            type="button"
+                            onClick={() => openRename(board)}
+                            title="修改交流板备注名"
+                            className="spring-btn p-1.5 rounded-xl cursor-pointer opacity-75 hover:opacity-100"
+                            style={{
+                              background: "rgba(var(--surface-rgb), 0.5)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenConversation(board.entity_id, board)}
+                            className="spring-btn px-3 py-1.5 rounded-xl text-[11.5px] font-medium flex items-center gap-1 cursor-pointer"
+                            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>{notJoined ? "查看板子" : "进入交流板"}</span>
+                          </button>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
-                        <button
-                          type="button"
-                          onClick={() => openRename(board)}
-                          title="修改交流板备注名"
-                          className="spring-btn p-1.5 rounded-xl cursor-pointer opacity-75 hover:opacity-100"
-                          style={{
-                            background: "rgba(var(--surface-rgb), 0.5)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenConversation(board.entity_id, board)}
-                          className="spring-btn px-3 py-1.5 rounded-xl text-[11.5px] font-medium flex items-center gap-1 cursor-pointer"
-                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          <span>{notJoined ? "查看板子" : "进入交流板"}</span>
-                        </button>
-                      </div>
+                      {/* Matched cross-machine board post snippets (up to 3) */}
+                      {previewPostHits.length > 0 && (
+                        <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
+                          {previewPostHits.map((hit) => {
+                            const floorNum =
+                              typeof hit.floor_number === "number" && hit.floor_number > 0
+                                ? hit.floor_number
+                                : null;
+                            return (
+                              <button
+                                key={`${board.entity_id}:${hit.msg_id}`}
+                                type="button"
+                                onClick={() =>
+                                  onJumpToMessage
+                                    ? onJumpToMessage(
+                                        board.entity_id,
+                                        hit.msg_id,
+                                        hit.local_cursor_seq ?? hit.floor_number ?? undefined
+                                      )
+                                    : onOpenConversation(board.entity_id, board)
+                                }
+                                className="spring-btn w-full text-left px-2.5 py-2 rounded-xl flex items-start gap-2 cursor-pointer hover:bg-[rgba(128,148,178,0.12)]"
+                                style={{
+                                  background: "rgba(var(--surface-elevated-rgb), 0.45)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center justify-between gap-2 min-w-0">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      {floorNum !== null && (
+                                        <span
+                                          className="px-1.5 py-[0.5px] rounded-md text-[10px] font-semibold shrink-0 tabular-nums"
+                                          style={{
+                                            background: "var(--accent-soft)",
+                                            color: "var(--accent-strong)",
+                                          }}
+                                        >
+                                          #{floorNum} 楼
+                                        </span>
+                                      )}
+                                      {hit.sender_title && (
+                                        <span className="text-[11px] font-medium opacity-80 truncate">
+                                          {hit.sender_title}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {hit.created_at_ms ? (
+                                      <span className="text-[10px] opacity-55 shrink-0 tabular-nums">
+                                        {formatRelativeTimeShort(hit.created_at_ms)}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <div
+                                    className="text-[11.5px] leading-snug line-clamp-2 break-words [overflow-wrap:anywhere]"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    <BoardHighlightSnippet
+                                      text={hit.snippet || hit.body}
+                                      query={activeHighlightQuery}
+                                      maxLen={100}
+                                    />
+                                  </div>
+                                </div>
+                                <ChevronRight className="w-3.5 h-3.5 opacity-55 shrink-0 mt-0.5" />
+                              </button>
+                            );
+                          })}
+                          {postHits.length > 3 && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenConversation(board.entity_id, board)}
+                              className="w-full text-center text-[11px] font-medium py-1 rounded-xl opacity-80 hover:opacity-100 cursor-pointer"
+                              style={{ color: "var(--accent-strong)" }}
+                            >
+                              还有 {postHits.length - 3} 条匹配帖子，进入交流板查看 →
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1767,6 +2440,32 @@ export function ContactsView({
         {/* Section 4: History Bindings & Remote Full-Machine Fuzzy Search Results */}
         {!pureSocialMode && activeSection === "history" && (
           <div className="space-y-3">
+            {/* Cross-link capsule when current search query also matches collaboration boards */}
+            {query.trim().length > 0 && historyCrossMatchedBoards.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (boardStatusFilter !== "all" && rankedBoardMatches.length === 0) {
+                    setBoardStatusFilter("all");
+                  }
+                  setActiveSection("boards");
+                }}
+                className="spring-btn w-full sm:w-auto inline-flex items-center justify-between sm:justify-start gap-2 px-3.5 py-2 rounded-full text-[12px] font-semibold cursor-pointer"
+                style={{
+                  background: "rgba(16, 185, 129, 0.14)",
+                  color: "var(--ok)",
+                  border: "1px solid rgba(16, 185, 129, 0.28)",
+                }}
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Hash className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    同时匹配到 {historyCrossMatchedBoards.length} 个协作交流板，点此直看 →
+                  </span>
+                </span>
+              </button>
+            )}
+
             {/* Remote Search Results Card */}
             {remoteSearchedQuery !== null && (
               <section className="glass-panel rounded-[24px] p-4 space-y-3">
@@ -1940,6 +2639,9 @@ export function ContactsView({
                   e.preventDefault();
                   submitRename();
                 } else if (e.key === "Escape") {
+                  if (e.defaultPrevented || hasCatLinkBackHandlerAbove(50)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
                   setRenameTarget(null);
                 }
               }}

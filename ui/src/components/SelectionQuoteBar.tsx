@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { copyTextToClipboard } from "../api/platform";
+import { copyTextToClipboard, registerCatLinkBackHandler } from "../api/platform";
 import {
   formatQuoteExcerptPreview,
   normalizeQuoteExcerptText,
@@ -262,6 +262,15 @@ export function SelectionQuoteBar({
       }
     };
   }, [active, dismissSelection, scheduleSelectionSync]);
+
+  const hasActiveSelection = Boolean(active && selectionState);
+  useEffect(() => {
+    if (!hasActiveSelection) return;
+    return registerCatLinkBackHandler(() => {
+      dismissSelection(true);
+      return true;
+    }, 28);
+  }, [hasActiveSelection, dismissSelection]);
 
   // Keep desktop floating pill aligned on scroll/resize and hide if scrolled out of container bounds
   useEffect(() => {

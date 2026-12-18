@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type {
   CleanMessageView,
   DirectoryEntity,
@@ -53,6 +53,8 @@ import {
   type AggregatedEntitySearchGroup,
   type UnifiedMessageHit,
 } from "../utils/messageSearch";
+import { isBoardDirectoryEntity } from "../utils/boardSearch";
+import { MOBILE_FLOATING_NAV_SAFE_PB_CLASS } from "../utils/navigationStack";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 
 export interface GlobalChatSearchPanelProps {
@@ -62,6 +64,8 @@ export interface GlobalChatSearchPanelProps {
   onQueryChange?: (nextQuery: string) => void;
   /** When set, directly enters single-conversation chat history search mode for this entity */
   scopedEntityId?: string | null;
+  /** Search scope mode: "all" (default) searches all conversations & boards; "boards" restricts strictly to collaboration boards */
+  scopeMode?: "all" | "boards";
   /** Full entity directory used to resolve titles, avatars, machine/host tags and entity matches */
   entities: DirectoryEntity[];
   /** Optional pre-filtered matching entities for Section 1; automatically computed if omitted */
@@ -98,6 +102,8 @@ export interface GlobalChatSearchPanelProps {
   ) => Promise<MessageSearchHit[] | MessageSearchResponse | void> | void;
   /** Optional close callback (primarily for single-conversation modal/drawer search mode) */
   onClose?: () => void;
+  /** Whether the parent container hosting this panel is currently visible (default true) */
+  isVisible?: boolean;
   /** Optional extra container classes */
   className?: string;
 }
@@ -173,10 +179,21 @@ function entityMatchesTokens(
   const displayTitle = getFriendlyDisplayTitle(entity, personalization);
   const friend = isFriendEntity(entity);
   const room = isRoomEntity(entity);
+  const board = isBoardDirectoryEntity(entity);
   const transferKeywords = isTransferEntityId(entity.entity_id, entity.kind)
     ? "文件传输助手 手机 电脑 互传 备忘 transfer file"
     : "";
-  const boardKeywords = isBoardEntityId(entity.entity_id, entity.kind) ? "交流板 board" : "";
+  const boardKeywords = board ? "交流板 board" : "";
+  const boardMemberParts = board
+    ? (entity.members || []).flatMap((m) => [
+        m.alias || "",
+        m.display_name || "",
+        m.title || "",
+        m.workspace || "",
+        m.machine_id || "",
+        m.machine_id ? formatMachineName(m.machine_id) : "",
+      ])
+    : [];
   const friendKeywords = friend ? "好友 真人 端到端加密 friend dm" : room ? "群聊 混合群聊 room" : "";
   const haystack = [
     displayTitle,
@@ -184,6 +201,7 @@ function entityMatchesTokens(
     entity.alias || "",
     entity.title || "",
     entity.note || "",
+    ...(board ? [entity.board_id || "", ...boardMemberParts] : []),
     ...(friend || room
       ? [entity.peer_uid || "", entity.safety_code || "", friendKeywords]
       : [
@@ -367,6 +385,7 @@ export function GlobalChatSearchPanel({
   query: controlledQuery,
   onQueryChange,
   scopedEntityId,
+  scopeMode = "all",
   entities,
   matchedEntities: matchedEntitiesProp,
   messagesByEntity,
@@ -382,10 +401,12 @@ export function GlobalChatSearchPanel({
   onJumpToMessage,
   onFetchScopedEntityHits,
   onClose,
+  isVisible = true,
   className = "",
 }: GlobalChatSearchPanelProps) {
   const isScopedMode = Boolean(scopedEntityId && scopedEntityId.trim());
   const normalizedScopedEntityId = isScopedMode ? scopedEntityId!.trim() : null;
+  const isBoardsScope = scopeMode === "boards" && !isScopedMode;
 
   const [internalQuery, setInternalQuery] = useState(controlledQuery ?? "");
   const isQueryControlled = controlledQuery !== undefined && (!isScopedMode || onQueryChange !== undefined);
@@ -509,33 +530,57 @@ export function GlobalChatSearchPanel({
     return () => window.clearTimeout(timer);
   }, [isScopedMode, normalizedScopedEntityId, trimmedQuery, onFetchScopedEntityHits, triggerScopedFetch]);
 
+  // Register Android/mobile back handler and Escape listener for smooth navigation out of drill-down or scoped modal
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
+
   useEffect(() => {
-    if (isScopedMode || !drillEntityId) return;
+    if (isScopedMode ? !onClose : !drillEntityId) return;
     const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
+      if (ev.key !== "Escape") return;
+      if (
+        ev.defaultPrevented ||
+        !isVisibleRef.current ||
+        hasCatLinkBackHandlerAbove(isScopedMode ? 25 : 22)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (isScopedMode) {
+        onCloseRef.current?.();
+      } else {
         setDrillEntityId(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isScopedMode, drillEntityId]);
-
-  // Register Android/mobile back handler for smooth navigation out of drill-down or scoped modal
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  }, [isScopedMode, onClose, drillEntityId]);
 
   useEffect(() => {
     if (isScopedMode && onClose) {
-      return registerCatLinkBackHandler(() => {
-        onCloseRef.current?.();
-        return true;
-      }, 25);
+      return registerCatLinkBackHandler(
+        () => {
+          if (!isVisibleRef.current) return false;
+          onCloseRef.current?.();
+          return true;
+        },
+        25,
+        () => isVisibleRef.current
+      );
     }
     if (!isScopedMode && drillEntityId) {
-      return registerCatLinkBackHandler(() => {
-        setDrillEntityId(null);
-        return true;
-      }, 22);
+      return registerCatLinkBackHandler(
+        () => {
+          if (!isVisibleRef.current) return false;
+          setDrillEntityId(null);
+          return true;
+        },
+        22,
+        () => isVisibleRef.current
+      );
     }
     return undefined;
   }, [isScopedMode, onClose, drillEntityId]);
@@ -543,18 +588,38 @@ export function GlobalChatSearchPanel({
   // Section 1: matching conversations & boards (global mode only)
   const resolvedMatchedEntities = useMemo(() => {
     if (isScopedMode || tokens.length === 0) return [];
-    if (matchedEntitiesProp) return matchedEntitiesProp;
+    if (matchedEntitiesProp) {
+      return isBoardsScope
+        ? matchedEntitiesProp.filter((e) => isBoardDirectoryEntity(e))
+        : matchedEntitiesProp;
+    }
     return entities
-      .filter((e) => entityMatchesTokens(e, tokens, personalization))
+      .filter(
+        (e) =>
+          (!isBoardsScope || isBoardDirectoryEntity(e)) &&
+          entityMatchesTokens(e, tokens, personalization)
+      )
       .sort((a, b) => (b.last_activity_ms || 0) - (a.last_activity_ms || 0));
-  }, [isScopedMode, tokens, matchedEntitiesProp, entities, personalization]);
+  }, [isScopedMode, isBoardsScope, tokens, matchedEntitiesProp, entities, personalization]);
+
+  // Restrict local in-memory messages strictly to board:* entities when scopeMode === "boards"
+  const effectiveMessagesByEntity = useMemo(() => {
+    if (!isBoardsScope) return messagesByEntity;
+    const filtered: Record<string, CleanMessageView[]> = {};
+    for (const [eid, msgs] of Object.entries(messagesByEntity)) {
+      if (eid.startsWith("board:") || isBoardEntityId(eid, entityMap.get(eid)?.kind)) {
+        filtered[eid] = msgs;
+      }
+    }
+    return filtered;
+  }, [isBoardsScope, messagesByEntity, entityMap]);
 
   // Local in-memory message search (global or scoped)
   const localHits = useMemo(() => {
     if (tokens.length === 0) return [];
     return searchLocalMessages({
       query: trimmedQuery,
-      messagesByEntity,
+      messagesByEntity: effectiveMessagesByEntity,
       entityIdFilter: normalizedScopedEntityId ?? undefined,
       ownerPeerId,
       selfUid,
@@ -564,7 +629,7 @@ export function GlobalChatSearchPanel({
   }, [
     tokens.length,
     trimmedQuery,
-    messagesByEntity,
+    effectiveMessagesByEntity,
     normalizedScopedEntityId,
     ownerPeerId,
     selfUid,
@@ -578,6 +643,9 @@ export function GlobalChatSearchPanel({
     if (Array.isArray(remoteHits)) {
       for (const h of remoteHits) {
         if (normalizedScopedEntityId && h.entity_id !== normalizedScopedEntityId) continue;
+        if (isBoardsScope && !isBoardEntityId(h.entity_id, entityMap.get(h.entity_id)?.kind)) {
+          continue;
+        }
         out.push(h);
       }
     }
@@ -586,16 +654,24 @@ export function GlobalChatSearchPanel({
       scopedFetchCache.query === trimmedQuery &&
       (!normalizedScopedEntityId || scopedFetchCache.entityId === normalizedScopedEntityId)
     ) {
-      out.push(...scopedFetchCache.hits);
+      for (const h of scopedFetchCache.hits) {
+        if (isBoardsScope && !isBoardEntityId(h.entity_id, entityMap.get(h.entity_id)?.kind)) {
+          continue;
+        }
+        out.push(h);
+      }
     }
     return out;
-  }, [remoteHits, scopedFetchCache, trimmedQuery, normalizedScopedEntityId]);
+  }, [remoteHits, scopedFetchCache, trimmedQuery, normalizedScopedEntityId, isBoardsScope, entityMap]);
 
   const effectiveRemoteGroups = useMemo(() => {
     const out: MessageSearchGroup[] = [];
     if (Array.isArray(remoteGroups)) {
       for (const g of remoteGroups) {
         if (normalizedScopedEntityId && g.entity_id !== normalizedScopedEntityId) continue;
+        if (isBoardsScope && !isBoardEntityId(g.entity_id, entityMap.get(g.entity_id)?.kind)) {
+          continue;
+        }
         out.push(g);
       }
     }
@@ -604,10 +680,15 @@ export function GlobalChatSearchPanel({
       scopedFetchCache.query === trimmedQuery &&
       (!normalizedScopedEntityId || scopedFetchCache.entityId === normalizedScopedEntityId)
     ) {
-      out.push(...scopedFetchCache.groups);
+      for (const g of scopedFetchCache.groups) {
+        if (isBoardsScope && !isBoardEntityId(g.entity_id, entityMap.get(g.entity_id)?.kind)) {
+          continue;
+        }
+        out.push(g);
+      }
     }
     return out;
-  }, [remoteGroups, scopedFetchCache, trimmedQuery, normalizedScopedEntityId]);
+  }, [remoteGroups, scopedFetchCache, trimmedQuery, normalizedScopedEntityId, isBoardsScope, entityMap]);
 
   const mergedSearch = useMemo(() => {
     if (tokens.length === 0) {
@@ -692,7 +773,11 @@ export function GlobalChatSearchPanel({
       // Single concrete hit jumps straight to the target message bubble; multi-hit drills into detail list
       if (group.count <= 1 && group.hits.length === 1 && group.hits[0].msg_id) {
         const hit = group.hits[0];
-        onJumpToMessage(hit.entity_id, hit.msg_id, hit.local_cursor_seq ?? undefined);
+        onJumpToMessage(
+          hit.entity_id,
+          hit.msg_id,
+          hit.local_cursor_seq ?? hit.floor_number ?? undefined
+        );
         return;
       }
       setDrillEntityId(group.entity_id);
@@ -719,7 +804,11 @@ export function GlobalChatSearchPanel({
         >
           <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
           <span className="truncate">
-            {pureSocialMode || isScopedFriend || isDrillFriend ? "检索本机加密记录中" : "检索全机中"}
+            {pureSocialMode || isScopedFriend || isDrillFriend
+              ? "检索本机加密记录中"
+              : isBoardsScope
+                ? "检索全机交流板中"
+                : "检索全机中"}
           </span>
         </span>
       );
@@ -753,7 +842,11 @@ export function GlobalChatSearchPanel({
             <Database className="w-2.5 h-2.5 shrink-0" />
           )}
           <span className="truncate">
-            {hasFriendHits ? "已搜本机加密记录" : "已搜全机历史"}
+            {hasFriendHits
+              ? "已搜本机加密记录"
+              : isBoardsScope
+                ? "已搜全机交流板"
+                : "已搜全机历史"}
           </span>
         </span>
       );
@@ -967,7 +1060,11 @@ export function GlobalChatSearchPanel({
               key={`${hit.entity_id}:${hit.msg_id}`}
               type="button"
               onClick={() =>
-                onJumpToMessage(hit.entity_id, hit.msg_id, hit.local_cursor_seq ?? undefined)
+                onJumpToMessage(
+                  hit.entity_id,
+                  hit.msg_id,
+                  hit.local_cursor_seq ?? hit.floor_number ?? undefined
+                )
               }
               className="spring-btn w-full min-w-0 text-left px-2.5 py-2.5 rounded-[15px] flex items-start gap-2.5 cursor-pointer hover:bg-[rgba(128,148,178,0.12)]"
               style={{
@@ -1062,10 +1159,7 @@ export function GlobalChatSearchPanel({
         className={`w-full min-w-0 max-w-full flex flex-col h-full overflow-hidden glass-panel ${className}`}
       >
         {/* Top frosted header + entity pill + search box */}
-        <div
-          className="px-3 pt-3 pb-2.5 shrink-0 space-y-2 border-b border-[var(--border-subtle)]"
-          style={{ paddingTop: "calc(12px + var(--safe-top))" }}
-        >
+        <div className="px-3 pt-1 pb-2.5 shrink-0 space-y-2 border-b border-[var(--border-subtle)]">
           <div className="flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               {onClose && (
@@ -1128,6 +1222,15 @@ export function GlobalChatSearchPanel({
               onChange={(e) => handleUpdateQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
+                  if (
+                    e.defaultPrevented ||
+                    !isVisibleRef.current ||
+                    hasCatLinkBackHandlerAbove(25)
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.stopPropagation();
                   if (effectiveQuery) {
                     handleUpdateQuery("");
                   } else {
@@ -1167,7 +1270,9 @@ export function GlobalChatSearchPanel({
         </div>
 
         {/* Scrollable hit detail list */}
-        <div className="catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden px-2.5 py-2 pb-24 md:pb-3">
+        <div
+          className={`catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden px-2.5 py-2 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-3`}
+        >
           {renderEntityHitDetailList(normalizedScopedEntityId, activeDetailGroup)}
         </div>
       </div>
@@ -1217,13 +1322,16 @@ export function GlobalChatSearchPanel({
 
           <div className="flex items-center justify-between gap-2 px-0.5 flex-wrap">
             <span className="text-[11px] opacity-75 truncate">
-              共 <strong style={{ color: "var(--accent-strong)" }}>{drillCount}</strong> 条相关聊天记录
+              共 <strong style={{ color: "var(--accent-strong)" }}>{drillCount}</strong> 条相关
+              {isBoardsScope ? "帖子记录" : "聊天记录"}
             </span>
             {renderRemoteStatusBadge()}
           </div>
         </div>
 
-        <div className="catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden px-2 py-2 pb-28 md:pb-3">
+        <div
+          className={`catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden px-2 py-2 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-3`}
+        >
           {renderEntityHitDetailList(drillEntityId, activeDetailGroup)}
         </div>
       </div>
@@ -1247,12 +1355,18 @@ export function GlobalChatSearchPanel({
       >
         <Sparkles className="w-5 h-5 mb-2 opacity-60" />
         <div className="text-[12.5px] font-medium">
-          {pureSocialMode ? "搜索好友与加密聊天记录" : "全局搜会话与聊天记录"}
+          {isBoardsScope
+            ? "搜全机协作交流板与帖子"
+            : pureSocialMode
+              ? "搜索好友与加密聊天记录"
+              : "全局搜会话与聊天记录"}
         </div>
         <p className="text-[11px] mt-1 leading-relaxed opacity-80">
-          {pureSocialMode
-            ? "输入关键词实时匹配好友昵称、备注名与本机加密聊天记录。"
-            : "输入关键词实时匹配好友、会话标题、备注名与历史消息。"}
+          {isBoardsScope
+            ? "输入关键词实时匹配交流板名称、成员与全机交流板帖子正文。"
+            : pureSocialMode
+              ? "输入关键词实时匹配好友昵称、备注名与本机加密聊天记录。"
+              : "输入关键词实时匹配好友、会话标题、备注名与历史消息。"}
         </p>
       </div>
     );
@@ -1260,18 +1374,20 @@ export function GlobalChatSearchPanel({
 
   return (
     <div
-      className={`catlink-mobile-list-fade w-full min-w-0 max-w-full flex-1 overflow-y-auto overflow-x-hidden px-2 pb-28 md:pb-3 space-y-3 ${className}`}
+      className={`catlink-mobile-list-fade w-full min-w-0 max-w-full flex-1 overflow-y-auto overflow-x-hidden px-2 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-3 space-y-3 ${className}`}
     >
       {/* Section 1: Matching conversations & boards */}
       {resolvedMatchedEntities.length > 0 && (
         <div className="space-y-1 min-w-0">
           <div className="flex items-center justify-between gap-2 px-1.5 pt-1">
             <span className="text-[11px] font-semibold tracking-wide opacity-70 truncate">
-              {pureSocialMode
-                ? "真人好友"
-                : resolvedMatchedEntities.some((e) => isFriendEntity(e))
-                  ? "好友与会话"
-                  : "会话与交流板"}
+              {isBoardsScope
+                ? "匹配的协作交流板"
+                : pureSocialMode
+                  ? "真人好友"
+                  : resolvedMatchedEntities.some((e) => isFriendEntity(e))
+                    ? "好友与会话"
+                    : "会话与交流板"}
             </span>
             <span
               className="px-1.5 py-[1px] rounded-full text-[10px] font-semibold tabular-nums shrink-0"
@@ -1356,13 +1472,13 @@ export function GlobalChatSearchPanel({
             >
               {showAllEntities ? (
                 <>
-                  <span>收起部分会话</span>
+                  <span>{isBoardsScope ? "收起部分交流板" : "收起部分会话"}</span>
                   <ChevronUp className="w-3.5 h-3.5 shrink-0" />
                 </>
               ) : (
                 <>
                   <span className="truncate">
-                    展开全部 {resolvedMatchedEntities.length} 个会话
+                    展开全部 {resolvedMatchedEntities.length} 个{isBoardsScope ? "交流板" : "会话"}
                     {hiddenEntitiesCount > 0 ? `（还有 ${hiddenEntitiesCount} 个）` : ""}
                   </span>
                   <ChevronDown className="w-3.5 h-3.5 shrink-0" />
@@ -1378,11 +1494,12 @@ export function GlobalChatSearchPanel({
         <div className="flex items-center justify-between gap-1.5 px-1.5 pt-0.5 flex-wrap">
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="text-[11px] font-semibold tracking-wide opacity-70 shrink-0">
-              聊天记录
+              {isBoardsScope ? "全机交流板帖子记录" : "聊天记录"}
             </span>
             {mergedSearch.totalHits > 0 && (
               <span className="text-[10.5px] opacity-75 truncate">
-                找到 <strong style={{ color: "var(--accent-strong)" }}>{mergedSearch.totalHits}</strong> 条相关记录
+                找到 <strong style={{ color: "var(--accent-strong)" }}>{mergedSearch.totalHits}</strong> 条相关
+                {isBoardsScope ? "帖子" : "记录"}
               </span>
             )}
           </div>
@@ -1479,7 +1596,7 @@ export function GlobalChatSearchPanel({
                       >
                         <span className="truncate font-medium">
                           <span style={{ color: "var(--accent-strong)" }}>{group.count}</span>{" "}
-                          条相关聊天记录
+                          {isBoardsScope ? "条相关帖子记录" : "条相关聊天记录"}
                         </span>
                         <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
                       </div>
@@ -1524,18 +1641,26 @@ export function GlobalChatSearchPanel({
               className="w-3.5 h-3.5 animate-spin shrink-0"
               style={{ color: "var(--accent-strong)" }}
             />
-            <span className="truncate">正在检索全机历史聊天记录…</span>
+            <span className="truncate">
+              {isBoardsScope ? "正在检索全机交流板帖子记录…" : "正在检索全机历史聊天记录…"}
+            </span>
           </div>
         ) : hasAnyResults ? (
           <div className="px-2.5 py-2 text-[11px] opacity-65">
-            未找到包含「{trimmedQuery}」的聊天记录
+            {isBoardsScope
+              ? `未找到包含「${trimmedQuery}」的交流板帖子记录`
+              : `未找到包含「${trimmedQuery}」的聊天记录`}
           </div>
         ) : (
           <div className="px-4 py-8 text-center space-y-2 opacity-80">
             <Search className="w-6 h-6 mx-auto opacity-50" />
-            <div className="text-[12.5px] font-medium">未找到相关会话或聊天记录</div>
+            <div className="text-[12.5px] font-medium">
+              {isBoardsScope ? "未找到相关交流板或帖子记录" : "未找到相关会话或聊天记录"}
+            </div>
             <p className="text-[11px] leading-relaxed opacity-75 break-words">
-              试试更换关键词，或用空格分隔多个词缩小匹配范围。
+              {isBoardsScope
+                ? "试试更换板名、成员名或帖子正文关键词，或用空格分隔多个词缩小范围。"
+                : "试试更换关键词，或用空格分隔多个词缩小匹配范围。"}
             </p>
           </div>
         )}

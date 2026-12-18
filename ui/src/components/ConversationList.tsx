@@ -40,6 +40,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type {
   CleanMessageView,
   ContextReference,
@@ -77,6 +78,9 @@ import {
 } from "../utils/entityHelpers";
 import { formatDraftPreview } from "../utils/drafts";
 import { isOwnerSubscribedToBoard } from "../utils/boardHelpers";
+import { isBoardDirectoryEntity, isBoardEntityId } from "../utils/boardSearch";
+import { matchesAllTokens, tokenizeSearchQuery } from "../utils/messageSearch";
+import { MOBILE_FLOATING_NAV_SAFE_PB_CLASS } from "../utils/navigationStack";
 import {
   INITIAL_MACHINE_PRESENCE_STATE,
   formatTopBarPresenceLabel,
@@ -159,11 +163,20 @@ export interface ConversationListProps {
   onOpenOnboarding?: () => void;
   inAssistantView?: boolean;
   onChangeAssistantView?: (open: boolean) => void;
+  inArchivedView?: boolean;
+  onChangeArchivedView?: (open: boolean) => void;
+  isListVisible?: boolean;
   scopedSearchEntityId?: string | null;
   onCloseScopedSearch?: () => void;
   onSearchMessagesRemote?: (params: {
     q: string;
     entity_id?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }) => Promise<MessageSearchResponse>;
+  onSearchBoardsRemote?: (params: {
+    q: string;
+    machine_id?: string;
     limit?: number;
     signal?: AbortSignal;
   }) => Promise<MessageSearchResponse>;
@@ -312,9 +325,13 @@ export function ConversationList({
   onOpenOnboarding,
   inAssistantView: inAssistantViewProp,
   onChangeAssistantView,
+  inArchivedView: inArchivedViewProp,
+  onChangeArchivedView,
+  isListVisible = true,
   scopedSearchEntityId = null,
   onCloseScopedSearch,
   onSearchMessagesRemote,
+  onSearchBoardsRemote,
   onJumpToMessage,
   onCreateBoard,
   onSelectEntity,
@@ -329,13 +346,14 @@ export function ConversationList({
 }: ConversationListProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ListFilterKind>(defaultFilter);
+  const isBoardOnlyTab = defaultFilter === "board";
   const [machineFilter, setMachineFilter] = useState<string>("all");
   const [hostFilter, setHostFilter] = useState<string>("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const [surfaceFilter, setSurfaceFilter] = useState<ListSurfaceFilter>("all");
   const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [localInAssistantView, setLocalInAssistantView] = useState(false);
-  const [inArchivedView, setInArchivedView] = useState(false);
+  const [localInArchivedView, setLocalInArchivedView] = useState(false);
   const [folderReorderMode, setFolderReorderMode] = useState(false);
   const [dragState, setDragState] = useState<FolderDragState | null>(null);
   const dragStateRef = useRef<FolderDragState | null>(null);
@@ -404,10 +422,25 @@ export function ConversationList({
     ? Boolean(inAssistantViewProp)
     : localInAssistantView;
 
+  const isArchivedControlled = inArchivedViewProp !== undefined;
+  const inArchivedView = isArchivedControlled
+    ? Boolean(inArchivedViewProp)
+    : localInArchivedView;
+
+  const setArchivedState = useCallback(
+    (open: boolean) => {
+      if (!isArchivedControlled) {
+        setLocalInArchivedView(open);
+      }
+      onChangeArchivedView?.(open);
+    },
+    [isArchivedControlled, onChangeArchivedView]
+  );
+
   const setInAssistantView = useCallback(
     (open: boolean) => {
       if (open) {
-        setInArchivedView(false);
+        setArchivedState(false);
         setFolderReorderMode(false);
       }
       if (!isAssistantControlled) {
@@ -415,19 +448,29 @@ export function ConversationList({
       }
       onChangeAssistantView?.(open);
     },
-    [isAssistantControlled, onChangeAssistantView]
+    [isAssistantControlled, onChangeAssistantView, setArchivedState]
   );
 
   const openArchivedView = useCallback(
     (open: boolean) => {
       if (open) {
-        setInAssistantView(false);
+        if (!isAssistantControlled) {
+          setLocalInAssistantView(false);
+        }
+        onChangeAssistantView?.(false);
         setFolderReorderMode(false);
       }
-      setInArchivedView(open);
+      setArchivedState(open);
     },
-    [setInAssistantView]
+    [isAssistantControlled, onChangeAssistantView, setArchivedState]
   );
+
+  const resetDimFilters = useCallback(() => {
+    setMachineFilter("all");
+    setHostFilter("all");
+    setWorkspaceFilter("all");
+    setSurfaceFilter("all");
+  }, []);
 
   const [menuState, setMenuState] = useState<{
     entityId: string;
@@ -448,9 +491,199 @@ export function ConversationList({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const prevDefaultFilterRef = useRef<ListFilterKind>(defaultFilter);
   useEffect(() => {
     setFilter(defaultFilter);
-  }, [defaultFilter]);
+    if (prevDefaultFilterRef.current !== defaultFilter) {
+      prevDefaultFilterRef.current = defaultFilter;
+      if (!isArchivedControlled) {
+        openArchivedView(false);
+      }
+      setQuery("");
+      setPlusMenuOpen(false);
+      setMenuState(null);
+      setRenameTarget(null);
+      setFolderAssignTarget(null);
+      setFolderReorderMode(false);
+      dragStateRef.current = null;
+      setDragState(null);
+      setFiltersExpanded(false);
+      resetDimFilters();
+    }
+  }, [defaultFilter, isArchivedControlled, openArchivedView, resetDimFilters]);
+
+  useEffect(() => {
+    if (isListVisible) return;
+    setMenuState(null);
+    setPlusMenuOpen(false);
+    dragStateRef.current = null;
+    setDragState(null);
+    setRenameTarget(null);
+    setFolderAssignTarget(null);
+  }, [isListVisible]);
+
+  useEffect(() => {
+    if (!renameTarget && !folderAssignTarget) return;
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (
+        ev.key !== "Escape" ||
+        ev.defaultPrevented ||
+        !backStateRef.current.isListVisible ||
+        hasCatLinkBackHandlerAbove(50)
+      ) {
+        return;
+      }
+      if (renameTarget) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setRenameTarget(null);
+        return;
+      }
+      if (folderAssignTarget) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setFolderAssignTarget(null);
+      }
+    };
+    window.addEventListener("keydown", handleEsc);
+    return () => window.removeEventListener("keydown", handleEsc);
+  }, [renameTarget, folderAssignTarget]);
+
+  const backStateRef = useRef({
+    isListVisible,
+    renameTarget,
+    folderAssignTarget,
+    menuState,
+    plusMenuOpen,
+    dragState,
+    folderReorderMode,
+    filtersExpanded,
+    query,
+    inArchivedView,
+    inAssistantView,
+    openArchivedView,
+  });
+  backStateRef.current = {
+    isListVisible,
+    renameTarget,
+    folderAssignTarget,
+    menuState,
+    plusMenuOpen,
+    dragState,
+    folderReorderMode,
+    filtersExpanded,
+    query,
+    inArchivedView,
+    inAssistantView,
+    openArchivedView,
+  };
+
+  useEffect(() => {
+    const unregModals = registerCatLinkBackHandler(
+      () => {
+        const s = backStateRef.current;
+        if (!s.isListVisible) return false;
+        if (s.renameTarget) {
+          setRenameTarget(null);
+          return true;
+        }
+        if (s.folderAssignTarget) {
+          setFolderAssignTarget(null);
+          return true;
+        }
+        return false;
+      },
+      50,
+      () =>
+        Boolean(
+          backStateRef.current.isListVisible &&
+            (backStateRef.current.renameTarget || backStateRef.current.folderAssignTarget)
+        )
+    );
+
+    const unregOverlays = registerCatLinkBackHandler(
+      () => {
+        const s = backStateRef.current;
+        if (!s.isListVisible) return false;
+        if (s.dragState) {
+          dragStateRef.current = null;
+          setDragState(null);
+          return true;
+        }
+        if (s.menuState) {
+          setMenuState(null);
+          return true;
+        }
+        if (s.plusMenuOpen) {
+          setPlusMenuOpen(false);
+          return true;
+        }
+        return false;
+      },
+      40,
+      () =>
+        Boolean(
+          backStateRef.current.isListVisible &&
+            (backStateRef.current.dragState ||
+              backStateRef.current.menuState ||
+              backStateRef.current.plusMenuOpen)
+        )
+    );
+
+    const unregSubModes = registerCatLinkBackHandler(
+      () => {
+        const s = backStateRef.current;
+        if (!s.isListVisible) return false;
+        if (s.folderReorderMode) {
+          setFolderReorderMode(false);
+          return true;
+        }
+        if (s.filtersExpanded) {
+          setFiltersExpanded(false);
+          return true;
+        }
+        return false;
+      },
+      18,
+      () =>
+        Boolean(
+          backStateRef.current.isListVisible &&
+            (backStateRef.current.folderReorderMode || backStateRef.current.filtersExpanded)
+        )
+    );
+
+    const unregSearchOrArchive = registerCatLinkBackHandler(
+      () => {
+        const s = backStateRef.current;
+        if (!s.isListVisible) return false;
+        if (!s.inAssistantView && !s.inArchivedView && s.query.trim().length > 0) {
+          setQuery("");
+          return true;
+        }
+        if (s.inArchivedView) {
+          s.openArchivedView(false);
+          return true;
+        }
+        return false;
+      },
+      10,
+      () => {
+        const s = backStateRef.current;
+        return Boolean(
+          s.isListVisible &&
+            ((!s.inAssistantView && !s.inArchivedView && s.query.trim().length > 0) ||
+              s.inArchivedView)
+        );
+      }
+    );
+
+    return () => {
+      unregModals();
+      unregOverlays();
+      unregSubModes();
+      unregSearchOrArchive();
+    };
+  }, []);
 
   useEffect(() => {
     if (!plusMenuOpen) return;
@@ -460,7 +693,17 @@ export function ConversationList({
       }
     };
     const handleEsc = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setPlusMenuOpen(false);
+      if (
+        ev.key !== "Escape" ||
+        ev.defaultPrevented ||
+        !backStateRef.current.isListVisible ||
+        hasCatLinkBackHandlerAbove(40)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      setPlusMenuOpen(false);
     };
     window.addEventListener("mousedown", handleOutside);
     window.addEventListener("keydown", handleEsc);
@@ -470,43 +713,6 @@ export function ConversationList({
     };
   }, [plusMenuOpen]);
 
-  // Debounced full-history message search when top search input has a keyword
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed || !onSearchMessagesRemote || scopedSearchEntityId) {
-      setRemoteSearchHits([]);
-      setRemoteSearchGroups([]);
-      setRemoteSearching(false);
-      return;
-    }
-    const controller = new AbortController();
-    setRemoteSearching(true);
-    const timer = window.setTimeout(() => {
-      void onSearchMessagesRemote({ q: trimmed, limit: 80, signal: controller.signal })
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          setRemoteSearchSupported(res.supported);
-          setRemoteSearchHits(res.hits || []);
-          setRemoteSearchGroups(res.groups || []);
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) {
-            setRemoteSearchHits([]);
-            setRemoteSearchGroups([]);
-          }
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) {
-            setRemoteSearching(false);
-          }
-        });
-    }, 220);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [onSearchMessagesRemote, query, scopedSearchEntityId]);
-
   useEffect(() => {
     if (!menuState) return;
     const handlePointerDown = (ev: MouseEvent) => {
@@ -515,7 +721,17 @@ export function ConversationList({
       }
     };
     const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setMenuState(null);
+      if (
+        ev.key !== "Escape" ||
+        ev.defaultPrevented ||
+        !backStateRef.current.isListVisible ||
+        hasCatLinkBackHandlerAbove(40)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      setMenuState(null);
     };
     window.addEventListener("mousedown", handlePointerDown);
     window.addEventListener("keydown", handleKeyDown);
@@ -567,11 +783,72 @@ export function ConversationList({
 
   const effectiveMachineFilter = machineOptions.includes(machineFilter) ? machineFilter : "all";
 
+  // Debounced full-history search when top search input has a keyword (board tab prefers cross-machine board search)
+  useEffect(() => {
+    const trimmed = query.trim();
+    const useBoardsRemote = isBoardOnlyTab && Boolean(onSearchBoardsRemote);
+    if (
+      !trimmed ||
+      scopedSearchEntityId ||
+      (!useBoardsRemote && !onSearchMessagesRemote)
+    ) {
+      setRemoteSearchHits([]);
+      setRemoteSearchGroups([]);
+      setRemoteSearching(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRemoteSearchHits([]);
+    setRemoteSearchGroups([]);
+    setRemoteSearching(true);
+    const timer = window.setTimeout(() => {
+      const reqPromise = useBoardsRemote
+        ? onSearchBoardsRemote!({
+            q: trimmed,
+            machine_id: effectiveMachineFilter !== "all" ? effectiveMachineFilter : undefined,
+            limit: 80,
+            signal: controller.signal,
+          })
+        : onSearchMessagesRemote!({ q: trimmed, limit: 80, signal: controller.signal });
+      void reqPromise
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setRemoteSearchSupported(res.supported);
+          setRemoteSearchHits(res.hits || []);
+          setRemoteSearchGroups(res.groups || []);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setRemoteSearchHits([]);
+            setRemoteSearchGroups([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setRemoteSearching(false);
+          }
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    isBoardOnlyTab,
+    onSearchBoardsRemote,
+    onSearchMessagesRemote,
+    effectiveMachineFilter,
+    query,
+    scopedSearchEntityId,
+  ]);
+
   // Scope host & workspace tabs to conversations actually eligible for the current list view
   // so hidden catalog entries (collapsed at the bottom) do not spawn empty host buttons like WSF.
   const hostTabScopeEntities = useMemo(() => {
     if (pureSocialMode || filter === "friends") return [];
-    if (query.trim().length > 0) return entities;
+    if (query.trim().length > 0) {
+      return isBoardOnlyTab ? entities.filter(isBoardDirectoryEntity) : entities;
+    }
     const isBoardTab = defaultFilter === "board";
     const isBoardOnlyMode = isBoardTab || filter === "board";
     const hiddenSet = new Set(personalization.hidden_from_messages || []);
@@ -718,11 +995,12 @@ export function ConversationList({
     (effectiveSurfaceFilter !== "all" ? 1 : 0);
 
   const matchesSearchAndDims = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const tokens = tokenizeSearchQuery(query);
     const applyAiDimFilters = !pureSocialMode && filter !== "friends";
     return (e: DirectoryEntity) => {
       const friend = isFriendEntity(e);
       const room = isRoomEntity(e);
+      const board = isBoardDirectoryEntity(e);
       const cliSession = isEntityCliSession(e);
       const hostBucket = formatEntityHostBucket(e);
       if (applyAiDimFilters) {
@@ -752,60 +1030,86 @@ export function ConversationList({
           return false;
         }
       }
-      if (!q) return true;
-      const readable = getReadableEntityTitle(e, personalization).title.toLowerCase();
+      if (tokens.length === 0) return true;
+      const readable = getReadableEntityTitle(e, personalization).title;
+      const pendingUploads = pendingUploadsByEntity?.[e.entity_id] || [];
+      const replyTarget = replyTargetByEntity?.[e.entity_id];
+      const entityMentions = mentionsByEntity?.[e.entity_id] || [];
+      const entityContextRefs = contextRefsByEntity?.[e.entity_id] || [];
+
+      const haystackParts: string[] = [
+        readable,
+        personalization.entity_aliases?.[e.entity_id] || "",
+        e.alias || "",
+        e.title || "",
+        e.note || "",
+        e.entity_id,
+        e.last_preview || "",
+        formatDraftPreview(draftByEntity?.[e.entity_id]),
+      ];
+
       if (isTransferEntity(e)) {
-        const transferKeywords = "文件传输助手 手机 电脑 互传 备忘 transfer file";
-        if (transferKeywords.includes(q)) return true;
+        haystackParts.push("文件传输助手 手机 电脑 互传 备忘 transfer file");
       }
       if (friend) {
-        const friendKeywords = "好友 真人 端到端加密 friend dm";
-        if (
-          friendKeywords.includes(q) ||
-          (e.peer_uid || "").toLowerCase().includes(q) ||
-          (e.safety_code || "").toLowerCase().includes(q)
-        ) {
-          return true;
+        haystackParts.push(
+          "好友 真人 端到端加密 friend dm",
+          e.peer_uid || "",
+          e.safety_code || ""
+        );
+      }
+      if (cliSession) {
+        haystackParts.push("cli 命令行 终端 terminal");
+      }
+      if (isEntityArchived(e, personalization)) {
+        haystackParts.push("归档 已归档 archived");
+      }
+      if (!friend && !room) {
+        haystackParts.push(
+          e.workspace || "",
+          e.group || "",
+          e.machine_id || "",
+          e.machine_id ? formatMachineName(e.machine_id) : "",
+          formatHostName(e.host),
+          hostBucket
+        );
+      }
+      if (board) {
+        haystackParts.push("交流板 board", e.board_id || "");
+        for (const m of e.members || []) {
+          haystackParts.push(
+            m.alias || "",
+            m.display_name || "",
+            m.title || "",
+            m.workspace || "",
+            m.machine_id || "",
+            m.machine_id ? formatMachineName(m.machine_id) : ""
+          );
         }
       }
-      if (cliSession && "cli 命令行 终端 terminal".includes(q)) {
-        return true;
+      if (pendingUploads.length > 0) {
+        haystackParts.push("草稿 待发附件");
+        for (const u of pendingUploads) {
+          if (u.name) haystackParts.push(u.name);
+        }
       }
-      if (isEntityArchived(e, personalization) && "归档 已归档 archived".includes(q)) {
-        return true;
+      if (replyTarget) {
+        haystackParts.push("草稿 回复引用", replyTarget.body || "");
       }
-      return (
-        readable.includes(q) ||
-        e.title.toLowerCase().includes(q) ||
-        e.entity_id.toLowerCase().includes(q) ||
-        (!friend && !room && (e.workspace || "").toLowerCase().includes(q)) ||
-        (!friend && !room && (e.group || "").toLowerCase().includes(q)) ||
-        (!friend && !room && (e.machine_id || "").toLowerCase().includes(q)) ||
-        (!friend && !room && Boolean(e.machine_id) && formatMachineName(e.machine_id).toLowerCase().includes(q)) ||
-        (!friend && !room && formatHostName(e.host).toLowerCase().includes(q)) ||
-        (!friend && !room && hostBucket.toLowerCase().includes(q)) ||
-        (e.last_preview || "").toLowerCase().includes(q) ||
-        formatDraftPreview(draftByEntity?.[e.entity_id]).toLowerCase().includes(q) ||
-        ((pendingUploadsByEntity?.[e.entity_id]?.length || 0) > 0 &&
-          ("草稿 待发附件".includes(q) ||
-            (pendingUploadsByEntity?.[e.entity_id] || []).some((u) =>
-              (u.name || "").toLowerCase().includes(q)
-            ))) ||
-        (Boolean(replyTargetByEntity?.[e.entity_id]) &&
-          ("草稿 回复引用".includes(q) ||
-            (replyTargetByEntity?.[e.entity_id]?.body || "").toLowerCase().includes(q))) ||
-        ((mentionsByEntity?.[e.entity_id]?.length || 0) > 0 &&
-          ("草稿 提及 @".includes(q) ||
-            (mentionsByEntity?.[e.entity_id] || []).some(
-              (m) =>
-                m.label.toLowerCase().includes(q) || m.alias.toLowerCase().includes(q)
-            ))) ||
-        ((contextRefsByEntity?.[e.entity_id]?.length || 0) > 0 &&
-          ("草稿 上下文引用".includes(q) ||
-            (contextRefsByEntity?.[e.entity_id] || []).some((r) =>
-              (r.label || r.title || "").toLowerCase().includes(q)
-            )))
-      );
+      if (entityMentions.length > 0) {
+        haystackParts.push("草稿 提及 @");
+        for (const m of entityMentions) {
+          haystackParts.push(m.label || "", m.alias || "");
+        }
+      }
+      if (entityContextRefs.length > 0) {
+        haystackParts.push("草稿 上下文引用");
+        for (const r of entityContextRefs) {
+          haystackParts.push(r.label || "", r.title || "");
+        }
+      }
+
+      return matchesAllTokens(haystackParts.filter(Boolean).join(" "), tokens);
     };
   }, [
     query,
@@ -845,13 +1149,68 @@ export function ConversationList({
 
   const globalSearchMatchedEntities = useMemo(() => {
     if (!query.trim()) return [];
-    const matched = entities.filter(
-      (e) =>
+    const matched = entities.filter((e) => {
+      if (isBoardOnlyTab && !isBoardDirectoryEntity(e)) return false;
+      return (
         matchesSearchAndDims(e) &&
         (e.kind !== "peer" || e.entity_id === INBOX_ENTITY_ID || e.entity_id === TRANSFER_ENTITY_ID)
-    );
+      );
+    });
     return sortEntities(matched);
-  }, [entities, matchesSearchAndDims, query, sortEntities]);
+  }, [entities, isBoardOnlyTab, matchesSearchAndDims, query, sortEntities]);
+
+  const searchPanelEntities = useMemo(
+    () => (isBoardOnlyTab ? entities.filter(isBoardDirectoryEntity) : entities),
+    [isBoardOnlyTab, entities]
+  );
+
+  const searchPanelMessagesByEntity = useMemo(() => {
+    if (!isBoardOnlyTab || effectiveMachineFilter === "all") {
+      return messagesByEntity;
+    }
+    const allowedEntityIds = new Set<string>();
+    for (const e of entities) {
+      if (
+        isBoardDirectoryEntity(e) &&
+        normalizeMachineIdKey(e.machine_id) === effectiveMachineFilter
+      ) {
+        allowedEntityIds.add(e.entity_id);
+      }
+    }
+    const filtered: Record<string, CleanMessageView[]> = {};
+    for (const [eid, msgs] of Object.entries(messagesByEntity)) {
+      if (allowedEntityIds.has(eid)) {
+        filtered[eid] = msgs;
+        continue;
+      }
+      if (isBoardEntityId(eid)) {
+        const coords = parseEntityCoordinates({ entity_id: eid });
+        if (
+          coords.machine_id &&
+          normalizeMachineIdKey(coords.machine_id) === effectiveMachineFilter
+        ) {
+          filtered[eid] = msgs;
+        }
+      }
+    }
+    return filtered;
+  }, [isBoardOnlyTab, effectiveMachineFilter, entities, messagesByEntity]);
+
+  const searchPanelRemoteHits = useMemo(
+    () =>
+      isBoardOnlyTab
+        ? remoteSearchHits.filter((h) => isBoardEntityId(h.entity_id))
+        : remoteSearchHits,
+    [isBoardOnlyTab, remoteSearchHits]
+  );
+
+  const searchPanelRemoteGroups = useMemo(
+    () =>
+      isBoardOnlyTab
+        ? remoteSearchGroups.filter((g) => isBoardEntityId(g.entity_id))
+        : remoteSearchGroups,
+    [isBoardOnlyTab, remoteSearchGroups]
+  );
 
   const { mainList, assistantList, assistantUnreadTotal, archivedList, archivedUnreadTotal, hiddenCatalogCount } = useMemo(() => {
     const isBoardTab = defaultFilter === "board";
@@ -1014,9 +1373,9 @@ export function ConversationList({
   // If all archived conversations are restored while viewing Archive, smoothly return to main list
   useEffect(() => {
     if (inArchivedView && entities.length > 0 && archivedList.length === 0) {
-      setInArchivedView(false);
+      openArchivedView(false);
     }
-  }, [inArchivedView, entities.length, archivedList.length]);
+  }, [inArchivedView, entities.length, archivedList.length, openArchivedView]);
 
   const activeMenuEntity = useMemo(
     () => (menuState ? entities.find((e) => e.entity_id === menuState.entityId) || null : null),
@@ -1069,13 +1428,6 @@ export function ConversationList({
     setFolderAssignTarget(null);
   };
 
-  const resetDimFilters = () => {
-    setMachineFilter("all");
-    setHostFilter("all");
-    setWorkspaceFilter("all");
-    setSurfaceFilter("all");
-  };
-
   const handleToggleArchiveEntity = useCallback(
     (entity: DirectoryEntity) => {
       if (!onUpdatePersonalization) return;
@@ -1116,7 +1468,6 @@ export function ConversationList({
     [personalization.pinned_entities]
   );
 
-  const isBoardOnlyTab = defaultFilter === "board";
   const visibleItems = inAssistantView ? assistantList : inArchivedView ? archivedList : mainList;
   const showAiHostFilterStrip =
     !pureSocialMode &&
@@ -1403,10 +1754,18 @@ export function ConversationList({
     const handlePointerUp = (ev: PointerEvent) => finishDrag(ev, true);
     const handlePointerCancel = (ev: PointerEvent) => finishDrag(ev, false);
     const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        dragStateRef.current = null;
-        setDragState(null);
+      if (
+        ev.key !== "Escape" ||
+        ev.defaultPrevented ||
+        !backStateRef.current.isListVisible ||
+        hasCatLinkBackHandlerAbove(40)
+      ) {
+        return;
       }
+      ev.preventDefault();
+      ev.stopPropagation();
+      dragStateRef.current = null;
+      setDragState(null);
     };
 
     window.addEventListener("pointermove", handlePointerMove, { passive: false });
@@ -2186,6 +2545,7 @@ export function ConversationList({
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-2 pt-2.5 pb-2">
           <GlobalChatSearchPanel
             scopedEntityId={scopedSearchEntityId}
+            isVisible={isListVisible}
             entities={entities}
             messagesByEntity={messagesByEntity}
             personalization={personalization}
@@ -2813,15 +3173,17 @@ export function ConversationList({
 
       {/* Scrollable conversation list or unified QQ-style global search results */}
       {!scopedSearchEntityId && !inAssistantView && !inArchivedView && query.trim().length > 0 ? (
-        <div className="catlink-mobile-list-fade flex-1 min-h-0 overflow-hidden px-2 pb-24 md:pb-3 flex flex-col">
+        <div className="flex-1 min-h-0 overflow-hidden px-2 flex flex-col">
           <GlobalChatSearchPanel
             query={query}
             onQueryChange={setQuery}
-            entities={entities}
+            scopeMode={isBoardOnlyTab ? "boards" : "all"}
+            isVisible={isListVisible}
+            entities={searchPanelEntities}
             matchedEntities={globalSearchMatchedEntities}
-            messagesByEntity={messagesByEntity}
-            remoteHits={remoteSearchHits}
-            remoteGroups={remoteSearchGroups}
+            messagesByEntity={searchPanelMessagesByEntity}
+            remoteHits={searchPanelRemoteHits}
+            remoteGroups={searchPanelRemoteGroups}
             remoteSearching={remoteSearching}
             remoteSearchSupported={remoteSearchSupported}
             personalization={personalization}
@@ -2848,7 +3210,7 @@ export function ConversationList({
       ) : !scopedSearchEntityId ? (
       <div
         ref={listScrollRef}
-        className="catlink-mobile-list-fade flex-1 overflow-y-auto px-2 pb-28 md:pb-3 space-y-1"
+        className={`catlink-mobile-list-fade flex-1 overflow-y-auto px-2 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-3 space-y-1`}
       >
         {/* Folded Message Assistant capsule card at top of main list (including Board tab) */}
         {!inAssistantView &&
@@ -3653,6 +4015,15 @@ export function ConversationList({
                   e.preventDefault();
                   submitRename();
                 } else if (e.key === "Escape") {
+                  if (
+                    e.defaultPrevented ||
+                    !backStateRef.current.isListVisible ||
+                    hasCatLinkBackHandlerAbove(50)
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.stopPropagation();
                   setRenameTarget(null);
                 }
               }}
@@ -3722,6 +4093,15 @@ export function ConversationList({
                   e.preventDefault();
                   submitFolderAssign();
                 } else if (e.key === "Escape") {
+                  if (
+                    e.defaultPrevented ||
+                    !backStateRef.current.isListVisible ||
+                    hasCatLinkBackHandlerAbove(50)
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.stopPropagation();
                   setFolderAssignTarget(null);
                 }
               }}

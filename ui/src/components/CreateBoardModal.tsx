@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type { DirectoryEntity, UiPersonalization } from "../api/types";
 import { parseBoardIdentityKey } from "../utils/boardHelpers";
 import {
@@ -200,11 +200,10 @@ export function CreateBoardModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!busyRef.current) onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(65)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!busyRef.current) onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     const unregisterBack = registerCatLinkBackHandler(() => {

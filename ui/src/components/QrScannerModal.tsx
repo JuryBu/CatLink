@@ -1,7 +1,7 @@
 import jsQR from "jsqr";
 import { Camera, CameraOff, ImagePlus, Loader2, RefreshCw, ScanLine, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type JSX } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import { isSupportedCatLinkScanPayload } from "../social/cardUri";
 
 export interface QrScannerModalProps {
@@ -156,10 +156,10 @@ export function QrScannerModal({
   // Esc & Android back dismissal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        handleClose();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(30)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleClose();
     };
     window.addEventListener("keydown", onKeyDown);
     const unregisterBack = registerCatLinkBackHandler(() => {

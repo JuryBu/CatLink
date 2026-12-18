@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -189,6 +190,14 @@ export function DeviceDetailPanel({
 }: DeviceDetailPanelProps) {
   const [showSettings, setShowSettings] = useState(false);
   const [dismissedWarningKey, setDismissedWarningKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showSettings) return;
+    return registerCatLinkBackHandler(() => {
+      setShowSettings(false);
+      return true;
+    }, 10);
+  }, [showSettings]);
 
   const isFallbackSyncing = Boolean(device.is_fallback && loadingDevices);
   const remoteDisabled = isDeviceRemoteExplicitlyDisabled(device, loadingDevices);

@@ -28,7 +28,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
 import { createHtmlPreviewSource, decodeHtmlChunks, revokeDesktopHtmlPreview } from "../api/desktopPreview";
-import { copyTextToClipboard, detectPlatform, registerCatLinkBackHandler } from "../api/platform";
+import {
+  copyTextToClipboard,
+  detectPlatform,
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+} from "../api/platform";
 import {
   classifyFileAttachment,
   type FileAttachmentClassification,
@@ -251,10 +256,10 @@ export function FileAttachmentModal({
   useEffect(() => {
     if (!file || hasOverlayAbove || svgZoomOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(55)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
 

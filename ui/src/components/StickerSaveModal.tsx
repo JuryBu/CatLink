@@ -1,7 +1,7 @@
 import { Check, Loader2, Pencil, SmilePlus, X } from "lucide-react";
 import { useEffect, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type { CustomSticker } from "../api/types";
 import {
   MAX_CUSTOM_STICKERS,
@@ -154,11 +154,10 @@ export function StickerSaveModal(props: StickerSaveModalProps): JSX.Element {
   // Capture-phase Esc & high-priority Android Back dismissal so underlying modals (like Lightbox) stay intact
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!saving) onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(70)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!saving) onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     const unregisterBack = registerCatLinkBackHandler(() => {

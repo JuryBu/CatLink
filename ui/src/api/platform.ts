@@ -2228,10 +2228,30 @@ interface BackStackEntry {
   id: number;
   priority: number;
   handler: () => boolean;
+  isActive?: () => boolean;
 }
 
 let backHandlerSeq = 0;
 const backHandlerStack: BackStackEntry[] = [];
+
+/**
+ * Returns true if any currently active back-stack entry has a strictly higher priority
+ * than `priority`. Used by Escape-key listeners to yield cleanly to upper modals/overlays
+ * regardless of React mount order or capture/bubble phase.
+ */
+export function hasCatLinkBackHandlerAbove(priority: number): boolean {
+  for (const entry of backHandlerStack) {
+    if (entry.priority <= priority) continue;
+    try {
+      if (!entry.isActive || entry.isActive()) {
+        return true;
+      }
+    } catch {
+      // ignore individual predicate errors
+    }
+  }
+  return false;
+}
 
 function dispatchCatLinkBackStack(): boolean {
   if (backHandlerStack.length === 0) return false;
@@ -2241,6 +2261,9 @@ function dispatchCatLinkBackStack(): boolean {
   );
   for (const entry of ordered) {
     try {
+      if (entry.isActive && !entry.isActive()) {
+        continue;
+      }
       if (entry.handler()) {
         return true;
       }
@@ -2253,13 +2276,15 @@ function dispatchCatLinkBackStack(): boolean {
 
 export function registerCatLinkBackHandler(
   handler: () => boolean,
-  priority = 0
+  priority = 0,
+  isActive?: () => boolean
 ): () => void {
   if (typeof window === "undefined") return () => {};
   const entry: BackStackEntry = {
     id: ++backHandlerSeq,
     priority,
     handler,
+    isActive,
   };
   backHandlerStack.push(entry);
   window.__catlinkHandleBack = dispatchCatLinkBackStack;

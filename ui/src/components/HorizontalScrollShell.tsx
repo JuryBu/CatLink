@@ -9,6 +9,7 @@ import {
   type ReactNode,
   type TouchEvent as ReactTouchEvent,
 } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 
 export interface HorizontalScrollShellProps {
   children: ReactNode;
@@ -199,9 +200,15 @@ export function HorizontalScrollShell({
     };
     window.addEventListener("pointerdown", onOutsidePointerDown, true);
     window.addEventListener("keydown", onKeyDown);
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      setLocked(false);
+      lastTapRef.current = null;
+      return true;
+    }, 26);
     return () => {
       window.removeEventListener("pointerdown", onOutsidePointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
     };
   }, [locked]);
 

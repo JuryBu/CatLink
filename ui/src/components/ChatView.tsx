@@ -62,9 +62,11 @@ import {
   cancelAndroidNativeVoiceRecording,
   copyTextToClipboard,
   detectPlatform,
+  hasCatLinkBackHandlerAbove,
   openAttachmentInApp,
   openAttachmentWithExternalApp,
   queryAndroidCachedAttachments,
+  registerCatLinkBackHandler,
   saveAttachmentToDevice,
   shareAttachmentToApps,
   startAndroidNativeVoiceRecording,
@@ -1221,11 +1223,76 @@ export function ChatView({
     };
   }, []);
 
-  // Dismiss popovers on outside pointer down or Esc
+  const stopRecordingResources = useCallback(() => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (nativeVoiceActiveRef.current) {
+      nativeVoiceActiveRef.current = false;
+      nativeVoiceContextRef.current = null;
+      cancelAndroidNativeVoiceRecording();
+    }
+    const stream = mediaStreamRef.current;
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  const cancelVoiceRecording = useCallback(() => {
+    recordSessionSeqRef.current += 1;
+    recordCanceledRef.current = true;
+    requestingMicRef.current = false;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch {
+        // ignore stop errors
+      }
+    }
+    stopRecordingResources();
+    setRecording(false);
+    setRecordElapsedMs(0);
+  }, [stopRecordingResources]);
+
+  const isActiveChatVisibleRef = useRef<boolean>(isActiveChatVisible);
+  isActiveChatVisibleRef.current = isActiveChatVisible;
+  const recordingRef = useRef<boolean>(recording);
+  recordingRef.current = recording;
+  const draftStickerRef = useRef<DraftStickerState | null>(draftSticker);
+  draftStickerRef.current = draftSticker;
+  const stickerPanelOpenRef = useRef<boolean>(stickerPanelOpen);
+  stickerPanelOpenRef.current = stickerPanelOpen;
+  const composerMoreOpenRef = useRef<boolean>(composerMoreOpen);
+  composerMoreOpenRef.current = composerMoreOpen;
+  const notifyMenuOpenRef = useRef<boolean>(notifyMenuOpen);
+  notifyMenuOpenRef.current = notifyMenuOpen;
+  const editingQuoteExcerptIdRef = useRef<string | null>(editingQuoteExcerptId);
+  editingQuoteExcerptIdRef.current = editingQuoteExcerptId;
+  const cancelVoiceRecordingRef = useRef(cancelVoiceRecording);
+  cancelVoiceRecordingRef.current = cancelVoiceRecording;
+
+  // Dismiss active recording / popovers / quote excerpt editor on outside pointer down or Esc
   useEffect(() => {
-    if (!notifyMenuOpen && !stickerPanelOpen && !composerMoreOpen) return;
-    if (stickerSaveModalState) return;
+    if (
+      !notifyMenuOpen &&
+      !stickerPanelOpen &&
+      !composerMoreOpen &&
+      !recording &&
+      !draftSticker &&
+      !editingQuoteExcerptId
+    ) {
+      return;
+    }
+    if (stickerSaveModalState && !recording) return;
+    const hasPopover = notifyMenuOpen || stickerPanelOpen || composerMoreOpen;
     const onPointerDown = (e: PointerEvent) => {
+      if (!hasPopover) return;
       const target = e.target as Node | null;
       if (notifyMenuOpen && notifyMenuRef.current && target && !notifyMenuRef.current.contains(target)) {
         setNotifyMenuOpen(false);
@@ -1252,54 +1319,116 @@ export function ChatView({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setNotifyMenuOpen(false);
-        setStickerPanelOpen(false);
-        setComposerMoreOpen(false);
+        if (!isActiveChatVisible || e.defaultPrevented) return;
+        if (recording || requestingMicRef.current) {
+          if (hasCatLinkBackHandlerAbove(42)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          cancelVoiceRecording();
+          return;
+        }
+        if (hasCatLinkBackHandlerAbove(18)) return;
+        if (draftSticker) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDraftSticker(null);
+          return;
+        }
+        if (hasPopover) {
+          e.preventDefault();
+          e.stopPropagation();
+          setNotifyMenuOpen(false);
+          setStickerPanelOpen(false);
+          setComposerMoreOpen(false);
+          return;
+        }
+        if (editingQuoteExcerptId) {
+          e.preventDefault();
+          e.stopPropagation();
+          setEditingQuoteExcerptId(null);
+        }
       }
     };
-    window.addEventListener("pointerdown", onPointerDown);
+    if (hasPopover) {
+      window.addEventListener("pointerdown", onPointerDown);
+    }
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
+      if (hasPopover) {
+        window.removeEventListener("pointerdown", onPointerDown);
+      }
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [notifyMenuOpen, stickerPanelOpen, composerMoreOpen, stickerSaveModalState]);
+  }, [
+    notifyMenuOpen,
+    stickerPanelOpen,
+    composerMoreOpen,
+    recording,
+    draftSticker,
+    editingQuoteExcerptId,
+    stickerSaveModalState,
+    isActiveChatVisible,
+    cancelVoiceRecording,
+  ]);
 
-  const stopRecordingResources = useCallback(() => {
-    if (recordTimerRef.current !== null) {
-      window.clearInterval(recordTimerRef.current);
-      recordTimerRef.current = null;
-    }
-    if (nativeVoiceActiveRef.current) {
-      nativeVoiceActiveRef.current = false;
-      nativeVoiceContextRef.current = null;
-      cancelAndroidNativeVoiceRecording();
-    }
-    const stream = mediaStreamRef.current;
-    if (stream) {
-      for (const track of stream.getTracks()) {
-        track.stop();
-      }
-      mediaStreamRef.current = null;
-    }
-    mediaRecorderRef.current = null;
+  // High-priority back handler: cancel in-progress voice recording or pending mic request before leaving chat
+  useEffect(() => {
+    return registerCatLinkBackHandler(
+      () => {
+        if (!isActiveChatVisibleRef.current) return false;
+        if (recordingRef.current || requestingMicRef.current) {
+          cancelVoiceRecordingRef.current();
+          return true;
+        }
+        return false;
+      },
+      42,
+      () =>
+        Boolean(
+          isActiveChatVisibleRef.current && (recordingRef.current || requestingMicRef.current)
+        )
+    );
   }, []);
 
-  const cancelVoiceRecording = useCallback(() => {
-    recordSessionSeqRef.current += 1;
-    recordCanceledRef.current = true;
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== "inactive") {
-      try {
-        rec.stop();
-      } catch {
-        // ignore stop errors
-      }
-    }
-    stopRecordingResources();
-    setRecording(false);
-    setRecordElapsedMs(0);
-  }, [stopRecordingResources]);
+  // Layered back handler for in-chat transient overlays & quote excerpt editor
+  useEffect(() => {
+    return registerCatLinkBackHandler(
+      () => {
+        if (!isActiveChatVisibleRef.current) return false;
+        if (draftStickerRef.current) {
+          setDraftSticker(null);
+          return true;
+        }
+        if (stickerPanelOpenRef.current) {
+          setStickerPanelOpen(false);
+          return true;
+        }
+        if (composerMoreOpenRef.current) {
+          setComposerMoreOpen(false);
+          return true;
+        }
+        if (notifyMenuOpenRef.current) {
+          setNotifyMenuOpen(false);
+          return true;
+        }
+        if (editingQuoteExcerptIdRef.current) {
+          setEditingQuoteExcerptId(null);
+          return true;
+        }
+        return false;
+      },
+      18,
+      () =>
+        Boolean(
+          isActiveChatVisibleRef.current &&
+            (draftStickerRef.current ||
+              stickerPanelOpenRef.current ||
+              composerMoreOpenRef.current ||
+              notifyMenuOpenRef.current ||
+              editingQuoteExcerptIdRef.current)
+        )
+    );
+  }, []);
 
   // Cleanup on unmount: only revoke uncontrolled local previews (lifted App uploads survive tab switches)
   useEffect(() => {
@@ -1517,6 +1646,7 @@ export function ChatView({
     setPreviewFile(null);
     setLightboxState(null);
     setDraftSticker(null);
+    setEditingQuoteExcerptId(null);
     setStickerSaveModalState(null);
     setBoardMemberProfileActor(null);
     setMentionTrigger(null);
@@ -1528,10 +1658,16 @@ export function ChatView({
   // Clear all transient overlays & modal back-stack hooks whenever off-screen ChatView leaves viewport
   useEffect(() => {
     if (!isActiveChatVisible) {
+      if (recordingRef.current || requestingMicRef.current || nativeVoiceActiveRef.current) {
+        cancelVoiceRecording();
+      }
       setLightboxState(null);
       setActiveFileMenu(null);
       setPreviewFile(null);
       setMentionTrigger(null);
+      setSlashTrigger(null);
+      setEditingQuoteExcerptId(null);
+      setDraftSticker(null);
       setNotifyMenuOpen(false);
       setStickerPanelOpen(false);
       setComposerMoreOpen(false);
@@ -1539,7 +1675,7 @@ export function ChatView({
       setStickerSaveModalState(null);
       setBoardMemberProfileActor(null);
     }
-  }, [isActiveChatVisible]);
+  }, [isActiveChatVisible, cancelVoiceRecording]);
 
   const showFileToast = useCallback(
     (text: string, tone: "info" | "success" | "error" = "info") => {
@@ -2596,6 +2732,7 @@ export function ChatView({
         setRecordElapsedMs(0);
         setRecording(true);
         recordTimerRef.current = window.setInterval(() => {
+          if (sessionSeq !== recordSessionSeqRef.current) return;
           const elapsed = Date.now() - recordStartMsRef.current;
           if (elapsed >= MAX_RECORD_DURATION_MS) {
             setRecordElapsedMs(MAX_RECORD_DURATION_MS);
@@ -2605,7 +2742,9 @@ export function ChatView({
           setRecordElapsedMs(elapsed);
         }, 200);
       } finally {
-        requestingMicRef.current = false;
+        if (sessionSeq === recordSessionSeqRef.current) {
+          requestingMicRef.current = false;
+        }
       }
       return;
     }
@@ -2655,12 +2794,14 @@ export function ChatView({
       setRecording(true);
 
       recorder.ondataavailable = (ev) => {
+        if (sessionSeq !== recordSessionSeqRef.current) return;
         if (ev.data && ev.data.size > 0) {
           audioChunksRef.current.push(ev.data);
         }
       };
 
       recorder.onerror = () => {
+        if (sessionSeq !== recordSessionSeqRef.current) return;
         recordCanceledRef.current = true;
         audioChunksRef.current = [];
         stopRecordingResources();
@@ -2672,7 +2813,8 @@ export function ChatView({
       };
 
       recorder.onstop = () => {
-        const wasCanceled = recordCanceledRef.current || sessionSeq !== recordSessionSeqRef.current;
+        if (sessionSeq !== recordSessionSeqRef.current) return;
+        const wasCanceled = recordCanceledRef.current;
         const durationMs = Math.max(
           500,
           Math.min(MAX_RECORD_DURATION_MS, Date.now() - recordStartMsRef.current)
@@ -2711,6 +2853,7 @@ export function ChatView({
 
       recorder.start(200);
       recordTimerRef.current = window.setInterval(() => {
+        if (sessionSeq !== recordSessionSeqRef.current) return;
         const elapsed = Date.now() - recordStartMsRef.current;
         if (elapsed >= MAX_RECORD_DURATION_MS) {
           setRecordElapsedMs(MAX_RECORD_DURATION_MS);
@@ -2735,6 +2878,7 @@ export function ChatView({
         setRecordElapsedMs(elapsed);
       }, 200);
     } catch (err) {
+      if (sessionSeq !== recordSessionSeqRef.current) return;
       stopRecordingResources();
       const errName = err instanceof DOMException || err instanceof Error ? err.name : "";
       const errMsg = err instanceof Error ? err.message : String(err || "");
@@ -2756,7 +2900,9 @@ export function ChatView({
         }
       }
     } finally {
-      requestingMicRef.current = false;
+      if (sessionSeq === recordSessionSeqRef.current) {
+        requestingMicRef.current = false;
+      }
     }
   };
 
@@ -4283,9 +4429,9 @@ export function ChatView({
         style={{ paddingBottom: "calc(12px + var(--safe-bottom))" }}
       >
         <div className="max-w-4xl mx-auto space-y-1.5 pointer-events-auto relative min-w-0">
-          {/* / Slash Command & Skill Picker (strictly disabled in friend chats) */}
+          {/* / Slash Command & Skill Picker (strictly disabled in friend chats & when hidden) */}
           <SlashCommandPicker
-            open={slashPickerOpen && !isFriendChat}
+            open={slashPickerOpen && !isFriendChat && isActiveChatVisible}
             query={slashTrigger?.query || ""}
             commands={filteredSlashCommands}
             loading={loadingSlashCommands}
@@ -4293,9 +4439,9 @@ export function ChatView({
             onClose={closeSlashPicker}
           />
 
-          {/* @ / # Cross-window Context & Board Member Mention Picker (strictly disabled in friend chats) */}
+          {/* @ / # Cross-window Context & Board Member Mention Picker (strictly disabled in friend chats & when hidden) */}
           <MentionContextPicker
-            open={mentionPickerOpen && !isFriendChat}
+            open={mentionPickerOpen && !isFriendChat && isActiveChatVisible}
             triggerChar={mentionTrigger?.triggerChar || "@"}
             query={mentionTrigger?.query || ""}
             isBoard={isBoardEntity}
@@ -4927,7 +5073,9 @@ export function ChatView({
                                 e.preventDefault();
                                 setEditingQuoteExcerptId(null);
                               } else if (e.key === "Escape") {
+                                if (e.defaultPrevented || hasCatLinkBackHandlerAbove(18)) return;
                                 e.preventDefault();
+                                e.stopPropagation();
                                 setEditingQuoteExcerptId(null);
                               }
                             }}
@@ -5520,7 +5668,9 @@ export function ChatView({
                   if (e.nativeEvent.isComposing || isComposingRef.current) return;
                   if (slashPickerOpen) {
                     if (e.key === "Escape") {
+                      if (e.defaultPrevented || hasCatLinkBackHandlerAbove(22)) return;
                       e.preventDefault();
+                      e.stopPropagation();
                       closeSlashPicker();
                       return;
                     }
@@ -5533,7 +5683,9 @@ export function ChatView({
                     }
                   }
                   if (e.key === "Escape" && mentionPickerOpen) {
+                    if (e.defaultPrevented || hasCatLinkBackHandlerAbove(20)) return;
                     e.preventDefault();
+                    e.stopPropagation();
                     closeMentionPicker();
                     return;
                   }

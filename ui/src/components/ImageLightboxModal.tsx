@@ -14,7 +14,11 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
+import {
+  detectPlatform,
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+} from "../api/platform";
 
 export interface LightboxImageItem {
   url: string;
@@ -105,14 +109,21 @@ export function ImageLightboxModal({
   const suppressCloseClickRef = useRef<boolean>(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const hasOverlayAboveRef = useRef(hasOverlayAbove);
+  hasOverlayAboveRef.current = hasOverlayAbove;
 
   // High-priority Android back handler so system back closes lightbox before leaving chat
   useEffect(() => {
     if (safeCount <= 0) return;
-    return registerCatLinkBackHandler(() => {
-      onCloseRef.current();
-      return true;
-    }, 45);
+    return registerCatLinkBackHandler(
+      () => {
+        if (hasOverlayAboveRef.current) return false;
+        onCloseRef.current();
+        return true;
+      },
+      45,
+      () => !hasOverlayAboveRef.current
+    );
   }, [safeCount]);
 
   const clampPan = useCallback(
@@ -225,7 +236,9 @@ export function ImageLightboxModal({
         return;
       }
       if (e.key === "Escape") {
+        if (e.defaultPrevented || hasCatLinkBackHandlerAbove(45)) return;
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();

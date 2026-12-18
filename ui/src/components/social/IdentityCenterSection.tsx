@@ -30,7 +30,7 @@ import {
   ImagePlus,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from "react";
-import { readNativeClipboardText } from "../../api/platform";
+import { readNativeClipboardText, registerCatLinkBackHandler } from "../../api/platform";
 import {
   formatRecoveryCodeGroups,
   parseMigrationUriPreview,
@@ -385,6 +385,42 @@ export function IdentityCenterSection({
   const [restoreSuccess, setRestoreSuccess] = useState<string | null>(null);
 
   const timersRef = useRef<number[]>([]);
+  const confirmRevokeIdRef = useRef(confirmRevokeId);
+  confirmRevokeIdRef.current = confirmRevokeId;
+  const showRecoveryWarnRef = useRef(showRecoveryWarn);
+  showRecoveryWarnRef.current = showRecoveryWarn;
+  const recoveryPayloadRef = useRef(recoveryPayload);
+  recoveryPayloadRef.current = recoveryPayload;
+  const migrationQrRef = useRef(migrationQr);
+  migrationQrRef.current = migrationQr;
+
+  const hasSensitivePanelOpen = Boolean(
+    confirmRevokeId || showRecoveryWarn || migrationQr || recoveryPayload
+  );
+
+  useEffect(() => {
+    if (!hasSensitivePanelOpen) return;
+    return registerCatLinkBackHandler(() => {
+      if (confirmRevokeIdRef.current) {
+        setConfirmRevokeId(null);
+        return true;
+      }
+      if (showRecoveryWarnRef.current) {
+        setShowRecoveryWarn(false);
+        setRecoveryAckChecked(false);
+        return true;
+      }
+      if (recoveryPayloadRef.current) {
+        setRecoveryPayload(null);
+        return true;
+      }
+      if (migrationQrRef.current) {
+        setMigrationQr(null);
+        return true;
+      }
+      return false;
+    }, 18);
+  }, [hasSensitivePanelOpen]);
 
   useEffect(() => {
     setNicknameDraft(identity?.display_name ?? "");

@@ -8,7 +8,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useRef, useState, type JSX } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type { SlashCommandItem } from "../utils/agentProtocol";
 
 export interface SlashCommandPickerProps {
@@ -111,6 +111,7 @@ export function SlashCommandPicker({
       }
 
       if (e.key === "Escape") {
+        if (e.defaultPrevented || hasCatLinkBackHandlerAbove(22)) return;
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();

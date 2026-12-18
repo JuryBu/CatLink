@@ -1,7 +1,7 @@
 import { Check, Copy, QrCode, Smartphone, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { encode } from "uqr";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 
 export interface PairingQrSvgProps {
   value: string;
@@ -137,10 +137,10 @@ export function PairingQrModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(30)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     const unregisterBack = registerCatLinkBackHandler(() => {

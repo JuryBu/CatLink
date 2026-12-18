@@ -26,6 +26,7 @@ import {
 import {
   copyTextToClipboard,
   detectPlatform,
+  hasCatLinkBackHandlerAbove,
   registerCatLinkBackHandler,
 } from "../../api/platform";
 import type { AgentHtmlWidgetBlock } from "../../utils/agentBlocks";
@@ -251,10 +252,10 @@ export function HtmlWidgetBlockCard({
   useEffect(() => {
     if (!fullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeFullscreen();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(60)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeFullscreen();
     };
     window.addEventListener("keydown", onKeyDown);
     const unregister = registerCatLinkBackHandler(() => {

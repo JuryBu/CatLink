@@ -22,7 +22,11 @@ import {
   X,
 } from "lucide-react";
 import type { DirectoryEntity } from "../api/types";
-import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
+import {
+  detectPlatform,
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+} from "../api/platform";
 import {
   INITIAL_MACHINE_PRESENCE_STATE,
   evaluateTargetAvailability,
@@ -359,10 +363,10 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   // Desktop Escape key dismissal / safe cancel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        handleCancelOrDismiss();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(85)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleCancelOrDismiss();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

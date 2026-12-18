@@ -606,13 +606,42 @@ class MainActivity : ComponentActivity() {
 
         RelayPushService.registerRealtimeListener(realtimeEventListener)
 
+        var lastUnreadyBackPressAtMs = 0L
+        val backUiHandler = Handler(Looper.getMainLooper())
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                webView.evaluateJavascript(
-                    "(window.__catlinkHandleBack && window.__catlinkHandleBack()) ? 'handled' : 'exit'"
-                ) { result ->
-                    if (result != "\"handled\"") {
+                if (isFinishing || isDestroyed) return
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+                val fallbackEscape = Runnable {
+                    if (settled.compareAndSet(false, true) && !isFinishing && !isDestroyed) {
                         moveTaskToBack(true)
+                    }
+                }
+                backUiHandler.postDelayed(fallbackEscape, 350L)
+                webView.evaluateJavascript(
+                    "(window.__catlinkHandleBack && window.__catlinkHandleBack()) ? 'handled' : (window.__catlinkHandleBack ? 'exit' : 'unready')"
+                ) { result ->
+                    backUiHandler.removeCallbacks(fallbackEscape)
+                    if (!settled.compareAndSet(false, true)) return@evaluateJavascript
+                    if (isFinishing || isDestroyed) return@evaluateJavascript
+                    when (result) {
+                        "\"handled\"" -> {
+                            lastUnreadyBackPressAtMs = 0L
+                        }
+                        "\"unready\"" -> {
+                            // WebView still booting / refreshing OTA bundle: allow 2s double-back escape so user can never be trapped
+                            val nowMs = android.os.SystemClock.elapsedRealtime()
+                            if (webView.progress >= 100 || (lastUnreadyBackPressAtMs > 0L && nowMs - lastUnreadyBackPressAtMs <= 2_000L)) {
+                                lastUnreadyBackPressAtMs = 0L
+                                moveTaskToBack(true)
+                            } else {
+                                lastUnreadyBackPressAtMs = nowMs
+                            }
+                        }
+                        else -> {
+                            lastUnreadyBackPressAtMs = 0L
+                            moveTaskToBack(true)
+                        }
                     }
                 }
             }

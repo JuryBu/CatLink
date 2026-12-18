@@ -39,7 +39,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type {
   BackendStorageStats,
   BoardMemberInfo,
@@ -220,12 +220,55 @@ export function RightDrawer({
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const confirmFriendActionRef = useRef(confirmFriendAction);
+  confirmFriendActionRef.current = confirmFriendAction;
+  const editingMemberIdRef = useRef(editingMemberId);
+  editingMemberIdRef.current = editingMemberId;
+  const pendingAvatarFileRef = useRef(pendingAvatarFile);
+  pendingAvatarFileRef.current = pendingAvatarFile;
+  const pendingWallpaperFileRef = useRef(pendingWallpaperFile);
+  pendingWallpaperFileRef.current = pendingWallpaperFile;
 
   useEffect(() => {
-    return registerCatLinkBackHandler(() => {
+    const handleStepBack = (): boolean => {
+      if (confirmFriendActionRef.current) {
+        setConfirmFriendAction(null);
+        return true;
+      }
+      if (editingMemberIdRef.current) {
+        setEditingMemberId(null);
+        return true;
+      }
+      // On desktop (>= 1024px) RightDrawer is a docked side panel rather than a modal overlay
+      if (typeof window !== "undefined" && window.innerWidth >= 1024) {
+        return false;
+      }
       onCloseRef.current();
       return true;
-    }, 15);
+    };
+
+    const isDrawerBackActive = (): boolean => {
+      if (confirmFriendActionRef.current || editingMemberIdRef.current) {
+        return true;
+      }
+      return typeof window !== "undefined" && window.innerWidth < 1024;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(44)) return;
+      if (pendingAvatarFileRef.current || pendingWallpaperFileRef.current) return;
+      if (handleStepBack()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    const unregisterBack = registerCatLinkBackHandler(handleStepBack, 44, isDrawerBackActive);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+    };
   }, []);
 
   const entityId = entity?.entity_id || null;
@@ -243,6 +286,11 @@ export function RightDrawer({
     setFriendActionBusy(false);
     setCopiedSafetyCode(false);
   }, [entityId, savedAlias]);
+
+  useEffect(() => {
+    setPendingAvatarFile(null);
+    setPendingWallpaperFile(null);
+  }, [entityId]);
 
   const effectiveBoardMembers = useMemo(() => {
     if (!entity || entity.kind !== "board") return [];
@@ -1298,6 +1346,14 @@ export function RightDrawer({
                                               setEditingMemberId(null);
                                               setNotice("已保存成员备注名");
                                             } else if (e.key === "Escape") {
+                                              if (
+                                                e.defaultPrevented ||
+                                                hasCatLinkBackHandlerAbove(44)
+                                              ) {
+                                                return;
+                                              }
+                                              e.preventDefault();
+                                              e.stopPropagation();
                                               setEditingMemberId(null);
                                             }
                                           }}

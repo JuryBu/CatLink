@@ -10,7 +10,11 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { registerCatLinkBackHandler, type AppRuntimeInfo } from "../api/platform";
+import {
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+  type AppRuntimeInfo,
+} from "../api/platform";
 import { formatBytes } from "../utils/themeSchedule";
 import {
   formatTransferSpeed,
@@ -56,12 +60,25 @@ export function UpdateModal({
 
   useEffect(() => {
     if (!isVisible) return;
-    return registerCatLinkBackHandler(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(80)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!isBusyRef.current) {
+        onRemindLaterRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    const unregisterBack = registerCatLinkBackHandler(() => {
       if (!isBusyRef.current) {
         onRemindLaterRef.current();
       }
       return true;
     }, 80);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+    };
   }, [isVisible]);
 
   if (!isVisible || !updateCheckResult) {

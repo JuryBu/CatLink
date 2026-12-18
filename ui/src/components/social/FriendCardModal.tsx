@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { registerCatLinkBackHandler } from "../../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../../api/platform";
 import { redactSocialSecretsInText } from "../../social/cardUri";
 import type { CatLinkSocialClient } from "../../social/socialClient";
 import type {
@@ -111,10 +111,10 @@ export function FriendCardModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(35)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     const unregisterBack = registerCatLinkBackHandler(() => {

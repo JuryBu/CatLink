@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type JSX } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type {
   BoardMemberInfo,
   CleanMessageView,
@@ -153,11 +153,36 @@ export function MentionContextPicker({
   const convFetchSeqRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const pickingMsgsEntityIdRef = useRef(pickingMsgsEntityId);
+  pickingMsgsEntityIdRef.current = pickingMsgsEntityId;
+  const expandedEntityIdRef = useRef(expandedEntityId);
+  expandedEntityIdRef.current = expandedEntityId;
+  const transferExpandedRef = useRef(transferExpanded);
+  transferExpandedRef.current = transferExpanded;
+
+  const stepBackPickerRef = useRef<() => void>(() => {});
+  stepBackPickerRef.current = () => {
+    if (pickingMsgsEntityIdRef.current) {
+      setPickingMsgsEntityId(null);
+      setSelectedConvMsgIds([]);
+      setConvMsgsError(null);
+      return;
+    }
+    if (expandedEntityIdRef.current) {
+      setExpandedEntityId(null);
+      return;
+    }
+    if (transferExpandedRef.current) {
+      setTransferExpanded(false);
+      return;
+    }
+    onCloseRef.current();
+  };
 
   useEffect(() => {
     if (!open) return;
     return registerCatLinkBackHandler(() => {
-      onCloseRef.current();
+      stepBackPickerRef.current();
       return true;
     }, 20);
   }, [open]);
@@ -192,19 +217,20 @@ export function MentionContextPicker({
     }
   }, [open]);
 
-  // Esc closes the picker cleanly
+  // Esc steps back through sub-panels before closing the picker cleanly
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented || hasCatLinkBackHandlerAbove(20)) return;
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        stepBackPickerRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
+  }, [open]);
 
   const effectiveQuery = localQuery.trim().toLowerCase();
   const isCurrentFriendChat = isFriendEntityId(activeEntityId);

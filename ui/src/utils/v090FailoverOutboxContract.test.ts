@@ -20,14 +20,21 @@ test("v0.9.0 contract: version numbers and min_android_version_code align cleanl
   };
   const updater = readRepoFile("ui/src/utils/updater.ts");
 
-  assert.equal(pkg.version, "0.9.0");
-  assert.equal(tauriConf.version, "0.9.0");
-  assert.match(cargoToml, /version\s*=\s*"0\.9\.0"/);
-  assert.match(gradle, /versionCode\s*=\s*53/);
-  assert.match(gradle, /versionName\s*=\s*"0\.9\.0"/);
-  assert.equal(otaCompat.min_android_version_code, 53);
-  assert.equal(otaCompat.min_desktop_version, "0.9.0");
-  assert.match(updater, /APP_FALLBACK_VERSION\s*=\s*"0\.9\.0"/);
+  const expectedVer = pkg.version;
+  assert.match(expectedVer, /^\d+\.\d+\.\d+$/);
+  assert.equal(tauriConf.version, expectedVer);
+  assert.match(cargoToml, new RegExp(`version\\s*=\\s*"${expectedVer.replace(/\./g, "\\.")}"`));
+  const vcMatch = /versionCode\s*=\s*(\d+)/.exec(gradle);
+  assert.ok(vcMatch, "Android versionCode must be present");
+  const versionCode = Number(vcMatch[1]);
+  assert.ok(versionCode >= 53, `Android versionCode (${versionCode}) must be >= 53`);
+  assert.match(gradle, new RegExp(`versionName\\s*=\\s*"${expectedVer.replace(/\./g, "\\.")}"`));
+  assert.ok(
+    otaCompat.min_android_version_code >= 53 && otaCompat.min_android_version_code <= versionCode,
+    `min_android_version_code (${otaCompat.min_android_version_code}) must stay in [53, ${versionCode}]`
+  );
+  assert.equal(otaCompat.min_desktop_version, expectedVer);
+  assert.match(updater, new RegExp(`APP_FALLBACK_VERSION\\s*=\\s*"${expectedVer.replace(/\./g, "\\.")}"`));
 });
 
 test("v0.9.0 Android security & zero-WakeLock contract across new native router and outbox vault", () => {

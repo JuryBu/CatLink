@@ -20,7 +20,11 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { detectPlatform, registerCatLinkBackHandler } from "../api/platform";
+import {
+  detectPlatform,
+  hasCatLinkBackHandlerAbove,
+  registerCatLinkBackHandler,
+} from "../api/platform";
 import {
   classifyFileAttachment,
   type FileAttachmentClassification,
@@ -90,11 +94,10 @@ export function FileActionSheet({
   useEffect(() => {
     if (!file) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(65)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
 

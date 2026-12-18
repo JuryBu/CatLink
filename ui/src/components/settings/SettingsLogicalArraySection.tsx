@@ -19,7 +19,7 @@ import {
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
-import { copyTextToClipboard, detectPlatform } from "../../api/platform";
+import { copyTextToClipboard, detectPlatform, registerCatLinkBackHandler } from "../../api/platform";
 import { formatDomainPermissionLabel } from "../../social/arrayPassUri";
 import type {
   AdminDelegationCert,
@@ -80,6 +80,14 @@ export function SettingsLogicalArraySection({
   const [showRevokedDelegations, setShowRevokedDelegations] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
+
+  useEffect(() => {
+    if (!confirmLeaveOpen) return;
+    return registerCatLinkBackHandler(() => {
+      setConfirmLeaveOpen(false);
+      return true;
+    }, 18);
+  }, [confirmLeaveOpen]);
 
   // Domain init form (desktop root only)
   const [initName, setInitName] = useState("我的逻辑阵列");

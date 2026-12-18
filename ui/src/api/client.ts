@@ -1442,6 +1442,7 @@ export class CatLinkGatewayClient {
     q: string;
     entity_id?: string;
     limit?: number;
+    targetMachine?: string;
     signal?: AbortSignal;
   }): Promise<MessageSearchResponse> {
     const trimmed = params.q.trim();
@@ -1454,6 +1455,7 @@ export class CatLinkGatewayClient {
     if (params.limit !== undefined) {
       qs.set("limit", String(Math.max(1, Math.min(200, Math.round(params.limit)))));
     }
+    const cleanTarget = sanitizeTargetMachineHeader(params.targetMachine);
     try {
       const data = await this.requestJson<{
         q?: string;
@@ -1463,6 +1465,7 @@ export class CatLinkGatewayClient {
       }>(`/api/v1/messages/search?${qs.toString()}`, {
         timeoutMs: 10_000,
         signal: params.signal,
+        extraHeaders: cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : undefined,
       });
       const hits = Array.isArray(data?.hits) ? data.hits : [];
       const groups = Array.isArray(data?.groups) ? data.groups : [];

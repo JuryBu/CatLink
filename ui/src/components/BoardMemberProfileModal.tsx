@@ -9,9 +9,9 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useEffect, useState, type JSX } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 import { createPortal } from "react-dom";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import type { DirectoryEntity } from "../api/types";
 import {
   formatBoardFilterModeLabel,
@@ -46,6 +46,10 @@ export function BoardMemberProfileModal({
 }: BoardMemberProfileModalProps): JSX.Element | null {
   const [editingAlias, setEditingAlias] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
+  const editingAliasRef = useRef(editingAlias);
+  editingAliasRef.current = editingAlias;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open || !actor) {
@@ -59,22 +63,30 @@ export function BoardMemberProfileModal({
   useEffect(() => {
     if (!open) return;
     return registerCatLinkBackHandler(() => {
-      onClose();
+      if (editingAliasRef.current) {
+        setEditingAlias(false);
+        return true;
+      }
+      onCloseRef.current();
       return true;
     }, 35);
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(35)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (editingAliasRef.current) {
+        setEditingAlias(false);
+        return;
       }
+      onCloseRef.current();
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   if (!open || !actor || typeof document === "undefined") return null;
 
@@ -252,6 +264,8 @@ export function BoardMemberProfileModal({
                   e.preventDefault();
                   handleSaveAlias();
                 } else if (e.key === "Escape") {
+                  if (e.defaultPrevented || hasCatLinkBackHandlerAbove(35)) return;
+                  e.preventDefault();
                   e.stopPropagation();
                   setEditingAlias(false);
                 }

@@ -1,5 +1,6 @@
 import { HardDrive, ShieldCheck, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { registerCatLinkBackHandler } from "../../api/platform";
 import type { BackendStorageStats } from "../../api/types";
 import { estimateLocalStorageFootprintBytes } from "../../utils/storageBudget";
 import { formatBytes } from "../../utils/themeSchedule";
@@ -45,6 +46,27 @@ export function SettingsStorageSection({
   const [clearingUploads, setClearingUploads] = useState(false);
   const [confirmClearUploads, setConfirmClearUploads] = useState(false);
   const [confirmClearMessages, setConfirmClearMessages] = useState(false);
+
+  const confirmClearUploadsRef = useRef(confirmClearUploads);
+  confirmClearUploadsRef.current = confirmClearUploads;
+  const confirmClearMessagesRef = useRef(confirmClearMessages);
+  confirmClearMessagesRef.current = confirmClearMessages;
+  const hasConfirmOpen = confirmClearUploads || confirmClearMessages;
+
+  useEffect(() => {
+    if (!hasConfirmOpen) return;
+    return registerCatLinkBackHandler(() => {
+      if (confirmClearMessagesRef.current) {
+        setConfirmClearMessages(false);
+        return true;
+      }
+      if (confirmClearUploadsRef.current) {
+        setConfirmClearUploads(false);
+        return true;
+      }
+      return false;
+    }, 18);
+  }, [hasConfirmOpen]);
 
   const handleClearCache = async () => {
     setClearingCache(true);

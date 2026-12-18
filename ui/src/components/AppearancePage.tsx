@@ -20,7 +20,8 @@ import {
   Type,
   User,
 } from "lucide-react";
-import { useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { registerCatLinkBackHandler } from "../api/platform";
 import {
   DEFAULT_PERSONALIZATION,
   DEFAULT_THEME_SCHEDULE,
@@ -46,6 +47,7 @@ import { resolveEffectiveThemeSchedule } from "../utils/solarTheme";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { LivePreviewSandbox } from "./LivePreviewSandbox";
 import { WallpaperCropModal } from "./WallpaperCropModal";
+import { MOBILE_FLOATING_NAV_SAFE_PB_CLASS } from "../utils/navigationStack";
 import { computeWallpaperTargetAspect } from "../utils/wallpaperAspect";
 
 export interface AppearancePageProps {
@@ -250,6 +252,14 @@ export function AppearancePage({
 }: AppearancePageProps) {
   const [tip, setTip] = useState<string | null>(null);
   const [avatarSearch, setAvatarSearch] = useState("");
+  const hasAvatarSearch = avatarSearch.trim().length > 0;
+  useEffect(() => {
+    if (!hasAvatarSearch) return;
+    return registerCatLinkBackHandler(() => {
+      setAvatarSearch("");
+      return true;
+    }, 10);
+  }, [hasAvatarSearch]);
   const [pendingCrop, setPendingCrop] = useState<PendingAvatarCrop | null>(null);
   const [pendingWallpaperCrop, setPendingWallpaperCrop] = useState<PendingWallpaperCrop | null>(null);
   const [mobilePreviewOpen, setMobilePreviewOpen] = useState(true);
@@ -460,7 +470,7 @@ export function AppearancePage({
 
   return (
     <main
-      className="catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 pb-28 md:pb-8 min-w-0"
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-8 min-w-0`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       {/* Hidden File Inputs */}

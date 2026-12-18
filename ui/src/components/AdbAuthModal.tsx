@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type JSX } from "react";
-import { registerCatLinkBackHandler } from "../api/platform";
+import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import {
   formatAdbMachineLabel,
   formatAdbModeLabel,
@@ -67,6 +67,8 @@ export function AdbAuthModal({
   sessionIdRef.current = req?.session_id ?? "";
   const onDenyRef = useRef(onDeny);
   onDenyRef.current = onDeny;
+  const manualOpenRef = useRef(manualOpen);
+  manualOpenRef.current = manualOpen;
 
   useEffect(() => {
     setManualOpen(false);
@@ -77,16 +79,34 @@ export function AdbAuthModal({
 
   useEffect(() => {
     if (!isVisible) return;
-    return registerCatLinkBackHandler(() => {
+    const handleDismissStep = () => {
+      if (manualOpenRef.current) {
+        setManualOpen(false);
+        return;
+      }
       if (isSubmittingRef.current) {
-        return true;
+        return;
       }
       const sid = sessionIdRef.current;
       if (sid) {
         onDenyRef.current(sid);
       }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(90)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleDismissStep();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    const unregisterBack = registerCatLinkBackHandler(() => {
+      handleDismissStep();
       return true;
     }, 90);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+    };
   }, [isVisible]);
 
   if (!isVisible || !req) {
