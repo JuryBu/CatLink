@@ -126,6 +126,11 @@ import {
   normalizeQuoteExcerptText,
   updateQuoteExcerptComment,
 } from "../utils/quoteExcerpt";
+import {
+  findQuoteFallbackMessageId,
+  measureQuoteHighlightInBubble,
+  type ActiveQuoteHighlight,
+} from "../utils/quoteHighlight";
 import { formatBytes } from "../utils/themeSchedule";
 import { formatChatDateDivider, formatFullTimestamp, getLocalDayKey } from "../utils/dateFormat";
 import { AvatarCropModal } from "./AvatarCropModal";
@@ -884,9 +889,21 @@ export function ChatView({
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [burstCountdownMs, setBurstCountdownMs] = useState(0);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [highlightedExcerpt, setHighlightedExcerpt] = useState<ActiveQuoteHighlight | null>(null);
+  const [localJumpTarget, setLocalJumpTarget] = useState<{
+    entityId: string;
+    msgId: string;
+    highlightText?: string;
+    nonce: number;
+  } | null>(null);
   const [subscribingBoard, setSubscribingBoard] = useState(false);
   const jumpLoadAttemptsRef = useRef<{ nonce: number; count: number }>({ nonce: -1, count: 0 });
   const highlightClearTimerRef = useRef<number | null>(null);
+  const excerptHighlightClearTimerRef = useRef<number | null>(null);
+  const jumpRafRef = useRef<number | null>(null);
+  const jumpSettleTimerRef = useRef<number | null>(null);
+  const bubblePulseNonceRef = useRef<number>(0);
+  const localJumpSeqRef = useRef<number>(1);
 
   const chatMainRef = useRef<HTMLElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -1565,7 +1582,10 @@ export function ChatView({
     const initialHydrated = prev.msgCount === 0 && curCount > 0;
     const appendedNewMsg = Boolean(curLastId && curLastId !== prev.lastMsgId);
 
-    const hasPendingJump = Boolean(jumpTarget && curEntity && jumpTarget.entityId === curEntity);
+    const hasPendingJump = Boolean(
+      (localJumpTarget && curEntity && localJumpTarget.entityId === curEntity) ||
+        (jumpTarget && curEntity && jumpTarget.entityId === curEntity)
+    );
     if (switchedEntity || becameVisible || initialHydrated) {
       if (hasPendingJump) {
         userScrolledUpRef.current = true;
@@ -1608,7 +1628,7 @@ export function ChatView({
       msgCount: curCount,
       visibleKey: mobileVisibleKey,
     };
-  }, [entity?.entity_id, jumpTarget, messages, mobileVisibleKey, ownerPeerId, scrollToBottom, selfUid]);
+  }, [entity?.entity_id, jumpTarget, localJumpTarget, messages, mobileVisibleKey, ownerPeerId, scrollToBottom, selfUid]);
 
   // Keep latest message visible when Android IME keyboard opens (immune to transient layout height shrink race)
   useEffect(() => {
@@ -1695,61 +1715,225 @@ export function ChatView({
     []
   );
 
-  // Locate & highlight message when jumping from global/in-chat message search
+  // Clear in-conversation quote jump & text highlight overlays when switching entities
   useEffect(() => {
-    if (!jumpTarget || !activeEntityId || jumpTarget.entityId !== activeEntityId) return;
-    const found = messages.some((m) => m.msg_id === jumpTarget.msgId);
+    setLocalJumpTarget(null);
+    setHighlightedExcerpt(null);
+    setHighlightedMsgId(null);
+    if (jumpRafRef.current !== null) {
+      window.cancelAnimationFrame(jumpRafRef.current);
+      jumpRafRef.current = null;
+    }
+    if (jumpSettleTimerRef.current !== null) {
+      window.clearTimeout(jumpSettleTimerRef.current);
+      jumpSettleTimerRef.current = null;
+    }
+    if (highlightClearTimerRef.current !== null) {
+      window.clearTimeout(highlightClearTimerRef.current);
+      highlightClearTimerRef.current = null;
+    }
+    if (excerptHighlightClearTimerRef.current !== null) {
+      window.clearTimeout(excerptHighlightClearTimerRef.current);
+      excerptHighlightClearTimerRef.current = null;
+    }
+  }, [activeEntityId]);
+
+  const handleJumpToQuoteTarget = useCallback(
+    (req: { msgId?: string; quoteText?: string; sourceMsgId: string }) => {
+      if (!activeEntityId) return;
+      let targetMsgId = typeof req.msgId === "string" ? req.msgId.trim() : "";
+      const cleanQuoteText = typeof req.quoteText === "string" ? req.quoteText.trim() : "";
+      if (!targetMsgId && cleanQuoteText) {
+        targetMsgId = findQuoteFallbackMessageId(messages, req.sourceMsgId, cleanQuoteText) || "";
+      }
+      if (!targetMsgId) {
+        showFileToast("未在当前记录中找到对应原文", "info");
+        return;
+      }
+      localJumpSeqRef.current += 1;
+      setLocalJumpTarget({
+        entityId: activeEntityId,
+        msgId: targetMsgId,
+        ...(cleanQuoteText ? { highlightText: cleanQuoteText } : {}),
+        nonce: Date.now() * 1000 + (localJumpSeqRef.current % 1000),
+      });
+    },
+    [activeEntityId, messages, showFileToast]
+  );
+
+  // Locate & highlight message (or exact quoted text band) when jumping from search or quote cards
+  useEffect(() => {
+    const activeTarget: {
+      entityId: string;
+      msgId: string;
+      highlightText?: string;
+      nonce: number;
+      source: "local" | "external";
+    } | null =
+      localJumpTarget && activeEntityId && localJumpTarget.entityId === activeEntityId
+        ? { ...localJumpTarget, source: "local" }
+        : jumpTarget && activeEntityId && jumpTarget.entityId === activeEntityId
+          ? { ...jumpTarget, source: "external" }
+          : null;
+
+    if (!activeTarget) return;
+    const clearActiveTarget = () => {
+      if (activeTarget.source === "local") {
+        setLocalJumpTarget((cur) => (cur && cur.nonce === activeTarget.nonce ? null : cur));
+      } else {
+        onClearJumpTarget?.();
+      }
+    };
+
+    const found = messages.some((m) => m.msg_id === activeTarget.msgId);
     if (found) {
       userScrolledUpRef.current = true;
       isNearBottomRef.current = false;
       stickyBottomUntilRef.current = 0;
-      const scrollNow = () => {
+
+      const targetMsgId = activeTarget.msgId;
+      const targetNonce = activeTarget.nonce;
+      const targetQuoteText = activeTarget.highlightText?.trim() || "";
+
+      const findBubbleEl = (): HTMLElement | null => {
         const container = scrollContainerRef.current;
-        if (!container) return;
+        if (!container) return null;
         const nodes = container.querySelectorAll<HTMLElement>("[data-msg-id]");
         for (const el of nodes) {
-          if (el.getAttribute("data-msg-id") === jumpTarget.msgId) {
-            el.scrollIntoView({ behavior: "smooth", block: "center" });
-            break;
+          if (el.getAttribute("data-msg-id") === targetMsgId && el.hasAttribute("data-msg-quote-root") === false) {
+            return el;
           }
         }
+        for (const el of nodes) {
+          if (el.getAttribute("data-msg-id") === targetMsgId) {
+            return el;
+          }
+        }
+        return null;
       };
-      const raf = window.requestAnimationFrame(() => {
-        scrollNow();
-        window.setTimeout(scrollNow, 120);
-      });
-      setHighlightedMsgId(jumpTarget.msgId);
-      if (highlightClearTimerRef.current !== null) {
-        window.clearTimeout(highlightClearTimerRef.current);
+
+      const triggerBubblePulse = () => {
+        bubblePulseNonceRef.current += 1;
+        const pulseNonce = bubblePulseNonceRef.current;
+        setHighlightedExcerpt(null);
+        setHighlightedMsgId(null);
+        window.requestAnimationFrame(() => {
+          if (bubblePulseNonceRef.current !== pulseNonce) return;
+          setHighlightedMsgId(targetMsgId);
+        });
+        if (highlightClearTimerRef.current !== null) {
+          window.clearTimeout(highlightClearTimerRef.current);
+        }
+        highlightClearTimerRef.current = window.setTimeout(() => {
+          if (bubblePulseNonceRef.current === pulseNonce) {
+            setHighlightedMsgId((cur) => (cur === targetMsgId ? null : cur));
+          }
+          highlightClearTimerRef.current = null;
+        }, 2400);
+      };
+
+      if (jumpRafRef.current !== null) {
+        window.cancelAnimationFrame(jumpRafRef.current);
+        jumpRafRef.current = null;
       }
-      highlightClearTimerRef.current = window.setTimeout(() => {
-        setHighlightedMsgId((cur) => (cur === jumpTarget.msgId ? null : cur));
-      }, 2400);
-      onClearJumpTarget?.();
-      return () => window.cancelAnimationFrame(raf);
+      if (jumpSettleTimerRef.current !== null) {
+        window.clearTimeout(jumpSettleTimerRef.current);
+        jumpSettleTimerRef.current = null;
+      }
+
+      jumpRafRef.current = window.requestAnimationFrame(() => {
+        jumpRafRef.current = null;
+        const container = scrollContainerRef.current;
+        const bubbleEl = findBubbleEl();
+        if (!container || !bubbleEl) return;
+
+        if (targetQuoteText) {
+          const measured = measureQuoteHighlightInBubble(bubbleEl, targetQuoteText, container);
+          if (measured && measured.rects.length > 0) {
+            container.scrollTo({ top: measured.targetScrollTop, behavior: "smooth" });
+            setHighlightedMsgId(null);
+            setHighlightedExcerpt({
+              msgId: targetMsgId,
+              nonce: targetNonce,
+              rects: measured.rects,
+            });
+            if (excerptHighlightClearTimerRef.current !== null) {
+              window.clearTimeout(excerptHighlightClearTimerRef.current);
+            }
+            excerptHighlightClearTimerRef.current = window.setTimeout(() => {
+              setHighlightedExcerpt((cur) => (cur && cur.nonce === targetNonce ? null : cur));
+              excerptHighlightClearTimerRef.current = null;
+            }, 2300);
+
+            jumpSettleTimerRef.current = window.setTimeout(() => {
+              jumpSettleTimerRef.current = null;
+              const latestContainer = scrollContainerRef.current;
+              const latestBubble = findBubbleEl();
+              if (!latestContainer || !latestBubble) return;
+              const remeasured = measureQuoteHighlightInBubble(
+                latestBubble,
+                targetQuoteText,
+                latestContainer
+              );
+              if (remeasured && remeasured.rects.length > 0) {
+                setHighlightedExcerpt((cur) =>
+                  cur && cur.nonce === targetNonce
+                    ? { ...cur, rects: remeasured.rects }
+                    : cur
+                );
+              }
+            }, 150);
+            return;
+          }
+        }
+
+        // Whole-message jump (or fallback when quoted snippet is inside collapsed/non-text content)
+        bubbleEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        jumpSettleTimerRef.current = window.setTimeout(() => {
+          jumpSettleTimerRef.current = null;
+          const latestBubble = findBubbleEl();
+          latestBubble?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 120);
+        triggerBubblePulse();
+      });
+
+      clearActiveTarget();
+      return;
     }
 
     if (hasMoreHistory && !loadingMore) {
-      if (jumpLoadAttemptsRef.current.nonce !== jumpTarget.nonce) {
-        jumpLoadAttemptsRef.current = { nonce: jumpTarget.nonce, count: 0 };
+      if (jumpLoadAttemptsRef.current.nonce !== activeTarget.nonce) {
+        jumpLoadAttemptsRef.current = { nonce: activeTarget.nonce, count: 0 };
       }
       if (jumpLoadAttemptsRef.current.count < 4) {
         jumpLoadAttemptsRef.current.count += 1;
         onLoadMore();
       } else {
-        onClearJumpTarget?.();
+        clearActiveTarget();
         showFileToast("该条历史记录较早，可继续向上翻页查看", "info");
       }
     } else if (!hasMoreHistory && !loadingMore && messages.length > 0) {
-      // Target message not present even after loading available history: clear stale jumpTarget cleanly
-      onClearJumpTarget?.();
+      // Target message not present even after loading available history: clear stale target cleanly
+      clearActiveTarget();
+      if (activeTarget.source === "local") {
+        showFileToast("未在当前记录中找到对应原文", "info");
+      }
     }
-  }, [activeEntityId, hasMoreHistory, jumpTarget, loadingMore, messages, onClearJumpTarget, onLoadMore, showFileToast]);
+  }, [activeEntityId, hasMoreHistory, jumpTarget, loadingMore, localJumpTarget, messages, onClearJumpTarget, onLoadMore, showFileToast]);
 
   useEffect(() => {
     return () => {
+      if (jumpRafRef.current !== null) {
+        window.cancelAnimationFrame(jumpRafRef.current);
+      }
+      if (jumpSettleTimerRef.current !== null) {
+        window.clearTimeout(jumpSettleTimerRef.current);
+      }
       if (highlightClearTimerRef.current !== null) {
         window.clearTimeout(highlightClearTimerRef.current);
+      }
+      if (excerptHighlightClearTimerRef.current !== null) {
+        window.clearTimeout(excerptHighlightClearTimerRef.current);
       }
     };
   }, []);
@@ -4251,6 +4435,11 @@ export function ChatView({
                 allEntities={allEntities}
                 personalization={personalization}
                 isSearchHighlighted={highlightedMsgId === msg.msg_id}
+                activeQuoteHighlight={
+                  highlightedExcerpt && highlightedExcerpt.msgId === msg.msg_id
+                    ? highlightedExcerpt
+                    : null
+                }
                 repliedMessage={replied}
                 entityTitle={resolvedTitle}
                 entityConversationId={entity.conversation_id}
@@ -4291,6 +4480,7 @@ export function ChatView({
                 }
                 onSaveImageToDevice={(src) => void handleSaveImageToDevice(src)}
                 onImageActionToast={showFileToast}
+                onJumpToQuote={handleJumpToQuoteTarget}
                 onJumpToEntity={onJumpToEntity}
                 onOpenBoardMemberProfile={(actor) => setBoardMemberProfileActor(actor)}
                 onQuickMentionBoardMember={handleQuickMentionBoardMember}
@@ -4951,7 +5141,17 @@ export function ChatView({
           {/* Active reply quote banner */}
           {replyTarget && (
             <div className="anim-pop glass-nav-pill px-3.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]">
-              <div className="min-w-0 truncate">
+              <button
+                type="button"
+                onClick={() =>
+                  handleJumpToQuoteTarget({
+                    msgId: replyTarget.msg_id,
+                    sourceMsgId: replyTarget.msg_id,
+                  })
+                }
+                title="点击定位到该条原消息"
+                className="min-w-0 flex-1 truncate text-left cursor-pointer hover:opacity-90"
+              >
                 <span className="font-semibold mr-1.5" style={{ color: "var(--accent-strong)" }}>
                   回复{" "}
                   {isOwnerMessage(replyTarget, ownerPeerId, selfUid)
@@ -4960,7 +5160,7 @@ export function ChatView({
                   :
                 </span>
                 <span className="opacity-85">{replyTarget.body || "[附件]"}</span>
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -5007,7 +5207,18 @@ export function ChatView({
                       }}
                     >
                       <div className="flex items-center justify-between gap-1.5 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleJumpToQuoteTarget({
+                              msgId: item.msg_id,
+                              quoteText: item.text,
+                              sourceMsgId: item.msg_id,
+                            })
+                          }
+                          title="点击跳转到原文对应段落"
+                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer hover:opacity-90"
+                        >
                           <span
                             className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
                             style={{
@@ -5024,7 +5235,7 @@ export function ChatView({
                             {item.sender_title}
                           </span>
                           <span className="opacity-85 truncate min-w-0">{previewLine}</span>
-                        </div>
+                        </button>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"

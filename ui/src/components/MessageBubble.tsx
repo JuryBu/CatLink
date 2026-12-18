@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  CornerUpLeft,
   Download,
   FileCode2,
   FileText,
@@ -70,6 +71,7 @@ import {
   extractQuoteExcerptsFromMeta,
   stripMatchingQuotePrefixFromBody,
 } from "../utils/quoteExcerpt";
+import type { ActiveQuoteHighlight } from "../utils/quoteHighlight";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatFullTimestamp, formatMessageBubbleTime } from "../utils/dateFormat";
 import {
@@ -107,6 +109,7 @@ export interface MessageBubbleProps {
     "entity_aliases" | "resolved_titles" | "entity_avatars" | "owner_display_name" | "owner_avatar_data_url"
   >;
   isSearchHighlighted?: boolean;
+  activeQuoteHighlight?: ActiveQuoteHighlight | null;
   repliedMessage?: CleanMessageView;
   entityTitle: string;
   entityConversationId?: string;
@@ -135,6 +138,7 @@ export interface MessageBubbleProps {
   onSaveImageAsSticker?: (source: { url: string; rawUrl?: string; name?: string }) => void;
   onSaveImageToDevice?: (source: { url: string; rawUrl?: string; name?: string }) => void;
   onImageActionToast?: (text: string, tone?: "info" | "success" | "error") => void;
+  onJumpToQuote?: (target: { msgId?: string; quoteText?: string; sourceMsgId: string }) => void;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
   onOpenBoardMemberProfile?: (actor: ResolvedBoardActor) => void;
   onQuickMentionBoardMember?: (actor: ResolvedBoardActor) => void;
@@ -456,6 +460,7 @@ export function MessageBubble({
   allEntities = [],
   personalization,
   isSearchHighlighted = false,
+  activeQuoteHighlight = null,
   repliedMessage,
   entityTitle,
   entityConversationId,
@@ -484,6 +489,7 @@ export function MessageBubble({
   onSaveImageAsSticker,
   onSaveImageToDevice,
   onImageActionToast,
+  onJumpToQuote,
   onJumpToEntity,
   onOpenBoardMemberProfile,
   onQuickMentionBoardMember,
@@ -1091,6 +1097,15 @@ export function MessageBubble({
   const showWholeReplyCard = Boolean(
     repliedMessage && !quoteExcerpts.some((q) => q.msg_id === repliedMessage.msg_id)
   );
+  const triggerQuoteJump = useCallback(
+    (target: { msgId?: string; quoteText?: string }) => {
+      if (!onJumpToQuote) return;
+      const selected = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
+      if (selected) return;
+      onJumpToQuote({ ...target, sourceMsgId: message.msg_id });
+    },
+    [message.msg_id, onJumpToQuote]
+  );
 
   return (
     <div
@@ -1238,16 +1253,41 @@ export function MessageBubble({
           {/* Quote / Reply reference block (omitted when superseded by structured excerpt quote of the same message) */}
           {showWholeReplyCard && repliedMessage && (
             <div
-              className="mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
+              role={onJumpToQuote ? "button" : undefined}
+              tabIndex={onJumpToQuote ? 0 : undefined}
+              title={onJumpToQuote ? "点击定位到原消息" : undefined}
+              onClick={
+                onJumpToQuote
+                  ? () => triggerQuoteJump({ msgId: repliedMessage.msg_id })
+                  : undefined
+              }
+              onKeyDown={
+                onJumpToQuote
+                  ? (e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        triggerQuoteJump({ msgId: repliedMessage.msg_id });
+                      }
+                    }
+                  : undefined
+              }
+              className={`mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden ${
+                onJumpToQuote ? "cursor-pointer transition-all hover:brightness-110 active:scale-[0.99]" : ""
+              }`}
               style={{
                 background: "rgba(var(--surface-rgb), 0.36)",
                 borderColor: "var(--accent)",
               }}
             >
-              <div className="font-semibold text-[0.92em] truncate" style={{ color: "var(--accent-strong)" }}>
-                {isOwnerMessage(repliedMessage, ownerPeerId, selfUid)
-                  ? ownerDisplayName
-                  : resolveSafeMessageSenderTitle(repliedMessage, entityTitle, entityConversationId)}
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <div className="font-semibold text-[0.92em] truncate min-w-0" style={{ color: "var(--accent-strong)" }}>
+                  {isOwnerMessage(repliedMessage, ownerPeerId, selfUid)
+                    ? ownerDisplayName
+                    : resolveSafeMessageSenderTitle(repliedMessage, entityTitle, entityConversationId)}
+                </div>
+                {onJumpToQuote && (
+                  <CornerUpLeft className="w-3 h-3 opacity-55 shrink-0" aria-hidden="true" />
+                )}
               </div>
               <div className="truncate opacity-80">{repliedMessage.body || "[附件]"}</div>
             </div>
@@ -1270,10 +1310,40 @@ export function MessageBubble({
                           )
                       : excerpt.sender_title;
                 const excerptComment = excerpt.comment?.trim() || "";
+                const canJumpExcerpt = Boolean(onJumpToQuote && excerpt.msg_id);
                 return (
                   <div
                     key={excerpt.id}
-                    className="px-2.5 py-1.5 rounded-xl catlink-scaled-preview border-l-[3px] max-w-full min-w-0 overflow-hidden"
+                    role={canJumpExcerpt ? "button" : undefined}
+                    tabIndex={canJumpExcerpt ? 0 : undefined}
+                    title={canJumpExcerpt ? "点击跳转到原文对应段落" : undefined}
+                    data-quote-excerpt-card="1"
+                    data-quote-target-msg-id={excerpt.msg_id}
+                    onClick={
+                      canJumpExcerpt
+                        ? () =>
+                            triggerQuoteJump({
+                              msgId: excerpt.msg_id,
+                              quoteText: excerpt.text,
+                            })
+                        : undefined
+                    }
+                    onKeyDown={
+                      canJumpExcerpt
+                        ? (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              triggerQuoteJump({
+                                msgId: excerpt.msg_id,
+                                quoteText: excerpt.text,
+                              });
+                            }
+                          }
+                        : undefined
+                    }
+                    className={`px-2.5 py-1.5 rounded-xl catlink-scaled-preview border-l-[3px] max-w-full min-w-0 overflow-hidden ${
+                      canJumpExcerpt ? "cursor-pointer transition-all hover:brightness-110 active:scale-[0.99]" : ""
+                    }`}
                     style={{
                       background: "rgba(var(--surface-rgb), 0.44)",
                       borderColor: "var(--accent)",
@@ -1290,11 +1360,17 @@ export function MessageBubble({
                         {quoteExcerpts.length > 1 ? `片段 #${qIdx + 1}` : "片段"}
                       </span>
                       <span
-                        className="font-semibold text-[0.92em] truncate"
+                        className="font-semibold text-[0.92em] truncate min-w-0"
                         style={{ color: "var(--accent-strong)" }}
                       >
                         {resolvedExcerptSender}
                       </span>
+                      {canJumpExcerpt && (
+                        <CornerUpLeft
+                          className="w-3 h-3 opacity-55 shrink-0 ml-auto"
+                          aria-hidden="true"
+                        />
+                      )}
                     </div>
                     <div className="mt-0.5 whitespace-pre-wrap break-words line-clamp-4 opacity-80 leading-snug">
                       {excerpt.text}
@@ -1312,7 +1388,7 @@ export function MessageBubble({
                         >
                           批注
                         </span>
-                        <div className="text-[1.03em] font-medium whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed min-w-0 flex-1">
+                        <div className="text-[1.03em] font-medium whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed min-w-0 flex-1 select-text">
                           {excerptComment}
                         </div>
                       </div>
@@ -1929,38 +2005,67 @@ export function MessageBubble({
           {/* Structured Codex Response Annotations / AGY Quote cards */}
           {nativeParsed.annotations.length > 0 && (
             <div className="mb-2 space-y-1.5 max-w-full min-w-0">
-              {nativeParsed.annotations.map((ann) => (
-                <div
-                  key={ann.id}
-                  className="rounded-xl px-2.5 py-2 border-l-[3px] space-y-1.5 max-w-full min-w-0 overflow-hidden"
-                  style={{
-                    background: "rgba(var(--surface-rgb), 0.50)",
-                    borderColor: "var(--accent)",
-                  }}
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
-                    >
-                      {ann.sourceLabel || "片段批注"}
-                    </span>
+              {nativeParsed.annotations.map((ann) => {
+                const canJumpAnn = Boolean(onJumpToQuote && ann.quote && ann.quote.trim());
+                return (
+                  <div
+                    key={ann.id}
+                    role={canJumpAnn ? "button" : undefined}
+                    tabIndex={canJumpAnn ? 0 : undefined}
+                    title={canJumpAnn ? "点击跳转到原文对应段落" : undefined}
+                    onClick={
+                      canJumpAnn
+                        ? () => triggerQuoteJump({ quoteText: ann.quote })
+                        : undefined
+                    }
+                    onKeyDown={
+                      canJumpAnn
+                        ? (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              triggerQuoteJump({ quoteText: ann.quote });
+                            }
+                          }
+                        : undefined
+                    }
+                    className={`rounded-xl px-2.5 py-2 border-l-[3px] space-y-1.5 max-w-full min-w-0 overflow-hidden ${
+                      canJumpAnn ? "cursor-pointer transition-all hover:brightness-110 active:scale-[0.99]" : ""
+                    }`}
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.50)",
+                      borderColor: "var(--accent)",
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
+                      >
+                        {ann.sourceLabel || "片段批注"}
+                      </span>
+                      {canJumpAnn && (
+                        <CornerUpLeft
+                          className="w-3 h-3 opacity-55 shrink-0 ml-auto"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+                    {ann.quote && (
+                      <div
+                        className="text-[11.5px] leading-relaxed opacity-80 whitespace-pre-wrap [overflow-wrap:anywhere] pl-2 border-l border-[var(--border-subtle)]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {ann.quote}
+                      </div>
+                    )}
+                    {ann.comment && (
+                      <div className="text-[12.5px] font-medium leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] select-text">
+                        {ann.comment}
+                      </div>
+                    )}
                   </div>
-                  {ann.quote && (
-                    <div
-                      className="text-[11.5px] leading-relaxed opacity-80 whitespace-pre-wrap [overflow-wrap:anywhere] pl-2 border-l border-[var(--border-subtle)]"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      {ann.quote}
-                    </div>
-                  )}
-                  {ann.comment && (
-                    <div className="text-[12.5px] font-medium leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
-                      {ann.comment}
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1981,24 +2086,49 @@ export function MessageBubble({
 
           {/* Clean Safe Markdown body (annotated as single-message partial quote root) */}
           {hasEffectiveBody && (
-            <div
-              data-msg-quote-root="1"
-              data-msg-id={message.msg_id}
-              data-msg-sender={quoteSenderTitle}
-              data-msg-is-owner={isOut ? "1" : "0"}
-              className="selectable-text min-w-0 max-w-full"
-            >
-              <MarkdownMessage
-                content={displayMarkdownBody}
-                compact={compactBubbles}
-                disableRichCodeBlocks={isFriendMessage}
-                className="catlink-scaled-msg"
-                onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
-                onOpenLightbox={onOpenLightbox}
-                onOpenFile={onOpenFile}
-                resolveImageSrc={resolveMarkdownImageSrc}
-                loadCachedImageUrl={loadCachedImageUrl}
-              />
+            <div className="relative min-w-0 max-w-full">
+              <div
+                data-msg-quote-root="1"
+                data-msg-id={message.msg_id}
+                data-msg-sender={quoteSenderTitle}
+                data-msg-is-owner={isOut ? "1" : "0"}
+                className="selectable-text min-w-0 max-w-full"
+              >
+                <MarkdownMessage
+                  content={displayMarkdownBody}
+                  compact={compactBubbles}
+                  disableRichCodeBlocks={isFriendMessage}
+                  className="catlink-scaled-msg"
+                  onCopyCode={(code, blockIdx) => onCopyCode(`${message.msg_id}_${blockIdx}`, code)}
+                  onOpenLightbox={onOpenLightbox}
+                  onOpenFile={onOpenFile}
+                  resolveImageSrc={resolveMarkdownImageSrc}
+                  loadCachedImageUrl={loadCachedImageUrl}
+                />
+              </div>
+              {activeQuoteHighlight &&
+                activeQuoteHighlight.msgId === message.msg_id &&
+                activeQuoteHighlight.rects.length > 0 && (
+                  <div
+                    key={activeQuoteHighlight.nonce}
+                    aria-hidden="true"
+                    data-quote-highlight-overlay="1"
+                    className="pointer-events-none absolute inset-0 overflow-hidden z-[2]"
+                  >
+                    {activeQuoteHighlight.rects.map((rect, rIdx) => (
+                      <span
+                        key={rIdx}
+                        className="catlink-quote-text-highlight"
+                        style={{
+                          left: `${rect.left}px`,
+                          top: `${rect.top}px`,
+                          width: `${rect.width}px`,
+                          height: `${rect.height}px`,
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
             </div>
           )}
 
