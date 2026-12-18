@@ -99,6 +99,8 @@ object SocialManager {
 
     fun isConnected(): Boolean = wireRef?.isConnected() == true
 
+    fun isRunning(): Boolean = wireRef?.isRunning() == true
+
     fun connectedNodeIds(): List<String> = wireRef?.connectedNodeIds().orEmpty()
 
     fun ensureInitialized(context: Context): SocialDatabase {
@@ -2409,10 +2411,20 @@ object SocialManager {
             } catch (_: Throwable) {
             }
         }
-        if (fromCfg.isNotEmpty()) {
-            db.upsertRelays(fromCfg, replaceActiveSet = false)
+        val existing = db.listRelays()
+        val plan = SocialRelayDeduper.planMerge(existingRelays = existing, configRelays = fromCfg)
+        if (plan.staleNodeIdsToDelete.isNotEmpty()) {
+            CatLinkDiagLogger.log(
+                "INFO",
+                "SocialMgr",
+                "Purging shadowed synthetic relay rows: ${plan.staleNodeIdsToDelete.joinToString(",")}"
+            )
+            db.deleteRelays(plan.staleNodeIdsToDelete)
         }
-        return db.listRelays()
+        if (plan.toUpsert.isNotEmpty()) {
+            db.upsertRelays(plan.toUpsert, replaceActiveSet = false)
+        }
+        return plan.effectiveRelays
     }
 
     private fun buildIdentityProfileJson(db: SocialDatabase, acct: SocialAccountRow): JSONObject {

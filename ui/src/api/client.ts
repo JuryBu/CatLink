@@ -8,6 +8,10 @@ import {
   getAndroidLocalBridgeUrl,
 } from "./platform";
 import { appendDiagLog } from "../utils/diagLog";
+import {
+  shouldSuppressDuplicateConnEmit,
+  type ConnEmitSnapshot,
+} from "../utils/foregroundSync";
 import { resolveAndroidSocialInvokeResult } from "../social/socialClient";
 import {
   TRANSFER_ENTITY_ID,
@@ -281,7 +285,12 @@ function normalizeDirectoryItem(
       ? normalizeCapabilitiesMap(raw.capabilities)
       : undefined,
     channel_mode: typeof raw.channel_mode === "string" ? raw.channel_mode : undefined,
-    online: raw.online !== undefined && raw.online !== null ? Boolean(raw.online) : Boolean(raw.running),
+    online:
+      raw.online !== undefined && raw.online !== null
+        ? Boolean(raw.online)
+        : raw.running === true
+          ? true
+          : undefined,
     running: raw.running !== undefined && raw.running !== null ? Boolean(raw.running) : undefined,
     muted: Boolean(raw.muted),
     pinned: Boolean(raw.pinned),
@@ -338,6 +347,7 @@ export class CatLinkGatewayClient {
   private listeners = new Set<(ev: GatewayRealtimeEvent) => void>();
   private statusListeners = new Set<(connected: boolean, detail: string) => void>();
   private boundNativeHandler: ((rawJson: string) => void) | null = null;
+  private lastConnEmit: ConnEmitSnapshot | null = null;
   private bootstrapProbeCache: GatewayBootstrapPayload | null = null;
   private bootstrapUnsupported = false;
 
@@ -433,6 +443,7 @@ export class CatLinkGatewayClient {
   }
 
   private emitConn(connected: boolean, detail: string): void {
+    this.lastConnEmit = { connected, detail, atMs: Date.now() };
     for (const fn of this.statusListeners) {
       try {
         fn(connected, detail);
@@ -451,13 +462,23 @@ export class CatLinkGatewayClient {
           const parsed = JSON.parse(rawJson) as GatewayRealtimeEvent;
           if (parsed.type === "native_status") {
             const d = (parsed.data || {}) as { connected?: boolean; reason?: string; label?: string };
+            const nextConnected = Boolean(d.connected);
             const label = d.label || d.reason || "";
+            if (
+              shouldSuppressDuplicateConnEmit(this.lastConnEmit, {
+                connected: nextConnected,
+                detail: label,
+                atMs: Date.now(),
+              })
+            ) {
+              return;
+            }
             appendDiagLog(
-              d.connected ? "INFO" : "WARN",
+              nextConnected ? "INFO" : "WARN",
               "ANDROID_LINK",
-              `connected=${Boolean(d.connected)} detail=${label}`
+              `connected=${nextConnected} detail=${label}`
             );
-            this.emitConn(Boolean(d.connected), label);
+            this.emitConn(nextConnected, label);
           }
           if (parsed.type === "attachment_progress") {
             emitAndroidAttachmentProgressFromNative(parsed.data);
@@ -649,6 +670,7 @@ export class CatLinkGatewayClient {
       this.boundNativeHandler = null;
     }
     this.disconnectWs();
+    this.lastConnEmit = null;
     this.listeners.clear();
     this.statusListeners.clear();
   }
@@ -753,7 +775,7 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async checkHealth(): Promise<{
+  async checkHealth(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{
     ok: boolean;
     service?: string;
     version?: string;
@@ -761,14 +783,21 @@ export class CatLinkGatewayClient {
     epoch?: number;
     capabilities?: GatewayCapabilities;
   }> {
-    return this.requestJson("/api/v1/health", { skipAuth: true, timeoutMs: 5000 });
+    return this.requestJson("/api/v1/health", {
+      skipAuth: true,
+      timeoutMs: options?.timeoutMs ?? 5000,
+      signal: options?.signal,
+    });
   }
 
   /**
    * Probes optional open desktop-agent capabilities following the v0.6.0 fallback chain:
    * `GET /api/v1/bootstrap` (404/403/501 silently cached & ignored on legacy bridges) -> `GET /api/v1/health`.
    */
-  async fetchBootstrapCapabilities(forceRefresh = false): Promise<GatewayBootstrapPayload> {
+  async fetchBootstrapCapabilities(
+    forceRefresh = false,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<GatewayBootstrapPayload> {
     if (!forceRefresh && this.bootstrapProbeCache) {
       return this.bootstrapProbeCache;
     }
@@ -777,11 +806,15 @@ export class CatLinkGatewayClient {
     if (forceRefresh || !this.bootstrapUnsupported) {
       try {
         bootstrapData = await this.requestJson<Record<string, unknown>>("/api/v1/bootstrap", {
-          timeoutMs: 4500,
+          timeoutMs: options?.timeoutMs ?? 4500,
+          signal: options?.signal,
           silentStatusCodes: [403, 404, 405, 501],
         });
         this.bootstrapUnsupported = false;
       } catch (err) {
+        if (isAbortError(err) || options?.signal?.aborted) {
+          throw err;
+        }
         const status = err instanceof GatewayHttpError ? err.status : undefined;
         if (status === 403 || status === 404 || status === 405 || status === 501) {
           this.bootstrapUnsupported = true;
@@ -800,8 +833,14 @@ export class CatLinkGatewayClient {
     let healthData: Record<string, unknown> | null = null;
     if (!hasBootstrapCaps || !hasBootstrapIdentity) {
       try {
-        healthData = (await this.checkHealth()) as unknown as Record<string, unknown>;
-      } catch {
+        healthData = (await this.checkHealth({
+          signal: options?.signal,
+          timeoutMs: options?.timeoutMs,
+        })) as unknown as Record<string, unknown>;
+      } catch (err) {
+        if (isAbortError(err) || options?.signal?.aborted) {
+          throw err;
+        }
         healthData = null;
       }
     }
@@ -872,14 +911,27 @@ export class CatLinkGatewayClient {
     return result;
   }
 
-  async fetchStatus(): Promise<GatewayStatusSnapshot> {
-    return this.requestJson<GatewayStatusSnapshot>("/api/v1/status");
+  async fetchStatus(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<GatewayStatusSnapshot> {
+    return this.requestJson<GatewayStatusSnapshot>("/api/v1/status", {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
   }
 
-  async fetchDirectory(refresh = false): Promise<DirectoryEntity[]> {
+  async fetchDirectory(
+    refresh = false,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<DirectoryEntity[]> {
     try {
       const dir = await this.requestJson<RawDirectoryResponse>(
-        `/api/v1/directory${refresh ? "?refresh=1" : ""}`
+        `/api/v1/directory${refresh ? "?refresh=1" : ""}`,
+        {
+          signal: options?.signal,
+          timeoutMs: options?.timeoutMs,
+        }
       );
       if (dir.sections || Array.isArray(dir.ring_summaries)) {
         const byId = new Map<string, DirectoryEntity>();
@@ -920,6 +972,8 @@ export class CatLinkGatewayClient {
                   ? { ...(prev.capabilities || {}), ...(item.capabilities || {}) }
                   : undefined,
               channel_mode: item.channel_mode || prev.channel_mode,
+              online: item.online !== undefined ? item.online : prev.online,
+              running: item.running !== undefined ? item.running : prev.running,
               last_preview: item.last_preview || prev.last_preview,
               last_message_at_ms: Math.max(prev.last_message_at_ms ?? 0, item.last_message_at_ms ?? 0) || undefined,
               last_activity_ms: Math.max(prev.last_activity_ms ?? 0, item.last_activity_ms ?? 0) || undefined,
@@ -1121,14 +1175,29 @@ export class CatLinkGatewayClient {
         if (list.length > 0) return list;
       }
       if (Array.isArray(dir.entities)) return dir.entities;
-    } catch {
-      // fall through to contacts
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) {
+        throw err;
+      }
+      // Strictly fall back to legacy /api/v1/contacts ONLY when the gateway explicitly reports
+      // /api/v1/directory is unimplemented (404 / 405 / 501). Network blips, timeouts, 5xx,
+      // 401/403/429 must propagate so foreground retry logic self-heals instead of degrading
+      // to anemic contact stubs without unread counts or online/running badges.
+      const isLegacyUnsupported =
+        err instanceof GatewayHttpError &&
+        (err.status === 404 || err.status === 405 || err.status === 501);
+      if (!isLegacyUnsupported) {
+        throw err;
+      }
     }
 
     const contacts = await this.requestJson<{
       peers?: Array<{ peer_id: string; label?: string; machine_id?: string; host?: string }>;
       entities?: Array<{ entity_id: string; title?: string; kind?: string; machine_id?: string; host?: string }>;
-    }>("/api/v1/contacts");
+    }>("/api/v1/contacts", {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
 
     const merged: DirectoryEntity[] = [];
     for (const ent of contacts.entities || []) {
@@ -1200,16 +1269,31 @@ export class CatLinkGatewayClient {
    * Optional v1.2 encrypted cross-device owner profile sync (remarks, avatars, contacts, prefs).
    * Gracefully degrades on v1.1 gateways without throwing.
    */
-  async fetchOwnerProfileSync(): Promise<{ supported: boolean; profile: OwnerProfileSyncPayload | null }> {
+  async fetchOwnerProfileSync(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{ supported: boolean; profile: OwnerProfileSyncPayload | null; transientError?: boolean }> {
     try {
       const data = await this.requestJson<{ profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>>(
         "/api/v1/profile/sync",
-        { timeoutMs: 8000 }
+        {
+          timeoutMs: options?.timeoutMs ?? 8000,
+          signal: options?.signal,
+        }
       );
       const profile = data.profile || (data.version === 2 ? (data as OwnerProfileSyncPayload) : null);
       return { supported: true, profile };
-    } catch {
-      return { supported: false, profile: null };
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) {
+        throw err;
+      }
+      const isUnsupported =
+        err instanceof GatewayHttpError &&
+        (err.status === 404 || err.status === 405 || err.status === 501);
+      if (isUnsupported) {
+        return { supported: false, profile: null };
+      }
+      return { supported: true, profile: null, transientError: true };
     }
   }
 
@@ -1245,14 +1329,17 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async fetchMessages(params: {
-    target_entity?: string;
-    since_cursor?: number;
-    before_cursor?: number;
-    latest?: boolean;
-    limit?: number;
-    order?: "asc" | "desc";
-  }): Promise<{
+  async fetchMessages(
+    params: {
+      target_entity?: string;
+      since_cursor?: number;
+      before_cursor?: number;
+      latest?: boolean;
+      limit?: number;
+      order?: "asc" | "desc";
+    },
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<{
     messages: CleanMessageView[];
     next_cursor: number;
     oldest_cursor?: number | null;
@@ -1276,6 +1363,8 @@ export class CatLinkGatewayClient {
       has_more?: boolean;
       handled_by_machine?: string;
     }>(`/api/v1/messages?${qs.toString()}`, {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
       onResponseHeaders: (h) => {
         const hdr = sanitizeTargetMachineHeader(h.get("X-CatLink-Handled-Machine"));
         if (hdr) handledByMachine = hdr;
@@ -1867,10 +1956,19 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async fetchStorageStats(): Promise<BackendStorageStats | null> {
+  async fetchStorageStats(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<BackendStorageStats | null> {
     try {
-      return await this.requestJson<BackendStorageStats>("/api/v1/storage/stats");
-    } catch {
+      return await this.requestJson<BackendStorageStats>("/api/v1/storage/stats", {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      });
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) {
+        throw err;
+      }
       return null;
     }
   }

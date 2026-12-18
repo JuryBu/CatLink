@@ -81,6 +81,7 @@ export interface EnqueueOutboxMessageParams {
   attachments?: EnqueueOutboxAttachmentInput[];
   initialStatus?: "queued" | "uncertain";
   initialError?: string;
+  statusReason?: string;
   dedupeKey?: string;
   lastAttemptMachine?: string | null;
 }
@@ -642,9 +643,11 @@ export function useOutboxController({
         ...(params.meta ? { meta: { ...params.meta } } : {}),
         attachments: stagedAttachments,
         status: initialStatus,
-        ...(initialStatus === "uncertain"
-          ? { statusReason: params.initialError || "网络波动，恢复后自动确认" }
-          : {}),
+        ...(params.statusReason
+          ? { statusReason: params.statusReason }
+          : initialStatus === "uncertain"
+            ? { statusReason: params.initialError || "网络波动，恢复后自动确认" }
+            : {}),
         ...(params.initialError ? { lastError: params.initialError } : {}),
         lastAttemptMachine: params.lastAttemptMachine ?? null,
         attemptCount: initialStatus === "uncertain" ? 1 : 0,

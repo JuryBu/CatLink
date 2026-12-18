@@ -67,6 +67,7 @@ class RelayPushService : Service() {
         val wifiIpv4s: List<String> = emptyList(),
         val lanFailedCount: Int = 0,
         val lanAllFailedHandle: Long = 0L,
+        val lanEverConnectedHandle: Long = 0L,
     )
 
     private val netStateLock = Any()
@@ -135,6 +136,8 @@ class RelayPushService : Service() {
         CatLinkDiagLogger.log("INFO", "PushSvc", "onStartCommand action=${action ?: "<null>"}")
         when (action) {
             ACTION_RELOAD_CONFIG -> {
+                val nowMs = System.currentTimeMillis()
+                lastReconnectInitiatedAtMs = nowMs
                 mainHandler.removeCallbacks(pauseCloud5gRunnable)
                 resetLanFailureTracking()
                 clearClientCache()
@@ -157,6 +160,8 @@ class RelayPushService : Service() {
             ACTION_FORCE_RECONNECT -> {
                 val reason = intent?.getStringExtra(EXTRA_RECONNECT_REASON)?.ifBlank { "force_reconnect" }
                     ?: "force_reconnect"
+                val nowMs = System.currentTimeMillis()
+                lastReconnectInitiatedAtMs = nowMs
                 CatLinkDiagLogger.log("INFO", "PushSvc", "ACTION_FORCE_RECONNECT reason=$reason")
                 mainHandler.removeCallbacks(pauseCloud5gRunnable)
                 probeInitialNetworkState()
@@ -289,6 +294,7 @@ class RelayPushService : Service() {
         snapshotSocialConnected = false
         snapshotMode = "offline"
         snapshotLabel = "后台服务已停止"
+        backgroundEventBuffer.clear()
         stopSelf()
     }
 
@@ -320,6 +326,7 @@ class RelayPushService : Service() {
         snapshotSocialConnected = false
         snapshotMode = "offline"
         snapshotLabel = "后台服务已停止"
+        backgroundEventBuffer.clear()
         CatLinkDiagLogger.log("INFO", "PushSvc", "Service destroyed")
         super.onDestroy()
     }
@@ -345,6 +352,7 @@ class RelayPushService : Service() {
                         )
                     }
                     if (!lanWsConnected && !cloud5gConnected) {
+                        lastReconnectInitiatedAtMs = System.currentTimeMillis()
                         resetLanFailureTracking()
                         backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                         activeEndpointIndex = 0
@@ -442,6 +450,7 @@ class RelayPushService : Service() {
                 wifiIpv4s = wifiIpv4s,
                 lanFailedCount = if (clearFail) 0 else prev.lanFailedCount,
                 lanAllFailedHandle = if (clearFail) 0L else prev.lanAllFailedHandle,
+                lanEverConnectedHandle = if (clearFail) 0L else prev.lanEverConnectedHandle,
             )
             netSnapshot = next
             hasWifiTransport = next.hasWifi
@@ -454,6 +463,9 @@ class RelayPushService : Service() {
         if (!snap.hasWifi || lanWsConnected) return false
         val httpUrls = cfg.httpEndpoints().map { it.url }
         if (httpUrls.isEmpty()) return false
+        if (snap.handle != 0L && snap.lanEverConnectedHandle == snap.handle) {
+            return false
+        }
         if (snap.handle != 0L && snap.lanAllFailedHandle == snap.handle) {
             return true
         }
@@ -656,6 +668,8 @@ class RelayPushService : Service() {
             }
             lastTransitionKey = key
             lastTransitionAtMs = now
+            lastNetworkTransitionAtMs = now
+            lastReconnectInitiatedAtMs = now
             mainHandler.removeCallbacks(pauseCloud5gRunnable)
             CatLinkDiagLogger.log(
                 "INFO",
@@ -922,38 +936,54 @@ class RelayPushService : Service() {
         }
     }
 
-    private fun handleSocialConnectionChanged(connectedNodeIds: List<String>) {
+    private fun handleSocialConnectionChanged(@Suppress("UNUSED_PARAMETER") ignoredConnectedNodeIds: List<String>) {
         if (isDestroyedFlag) return
-        val isOk = connectedNodeIds.isNotEmpty()
-        socialConnected = isOk
-        if (isOk) {
-            lastSocialLabel = if (connectedNodeIds.size > 1) {
-                "社交加密直连（${connectedNodeIds.size}节点）"
-            } else {
-                "社交加密直连"
+        mainHandler.post {
+            if (isDestroyedFlag) return@post
+            val connectedNodeIds = io.github.jurybu.catlink.social.SocialManager.connectedNodeIds()
+            val prevConnected = snapshotConnected
+            val prevMode = snapshotMode
+            val prevLabel = snapshotLabel
+            val prevSocialConnected = socialConnected
+            val prevSocialLabel = lastSocialLabel
+            val isOk = connectedNodeIds.isNotEmpty()
+            socialConnected = isOk
+            if (isOk) {
+                lastSocialLabel = if (connectedNodeIds.size > 1) {
+                    "社交加密直连（${connectedNodeIds.size}节点）"
+                } else {
+                    "社交加密直连"
+                }
+            }
+            val cfg = store.loadConnectionConfig()
+            val hasOwnerTransport = cfg.endpoints.isNotEmpty() && cfg.authToken.isNotBlank()
+            val netOffline = CatLinkNativeHelpers.isNetworkCompletelyOffline(
+                hasWifiTransport,
+                hasCellularTransport,
+                activeNetworkHandle,
+            )
+            val offlineFallback = when {
+                isOk || hasOwnerTransport -> null
+                netOffline -> "当前无网络连接，恢复后自动重连"
+                else -> "社交云节点重连中..."
+            }
+            syncStatusSnapshot(offlineFallback)
+            if (!lanWsConnected && !cloud5gConnected) {
+                if (!hasOwnerTransport) {
+                    updateServiceStatus(if (isOk) "已连线 · $lastSocialLabel" else (offlineFallback ?: "社交云节点重连中..."))
+                } else if (isOk) {
+                    updateServiceStatus("已连线 · $lastSocialLabel（电脑重连中）")
+                }
+            }
+            val statusChanged = prevConnected != snapshotConnected ||
+                prevMode != snapshotMode ||
+                prevLabel != snapshotLabel ||
+                prevSocialConnected != socialConnected ||
+                prevSocialLabel != lastSocialLabel
+            if (statusChanged) {
+                dispatchEventToUi(buildNativeStatusEventJson())
             }
         }
-        val cfg = store.loadConnectionConfig()
-        val hasOwnerTransport = cfg.endpoints.isNotEmpty() && cfg.authToken.isNotBlank()
-        val netOffline = CatLinkNativeHelpers.isNetworkCompletelyOffline(
-            hasWifiTransport,
-            hasCellularTransport,
-            activeNetworkHandle,
-        )
-        val offlineFallback = when {
-            isOk || hasOwnerTransport -> null
-            netOffline -> "当前无网络连接，恢复后自动重连"
-            else -> "社交云节点重连中..."
-        }
-        syncStatusSnapshot(offlineFallback)
-        if (!lanWsConnected && !cloud5gConnected) {
-            if (!hasOwnerTransport) {
-                updateServiceStatus(if (isOk) "已连线 · $lastSocialLabel" else (offlineFallback ?: "社交云节点重连中..."))
-            } else if (isOk) {
-                updateServiceStatus("已连线 · $lastSocialLabel（电脑重连中）")
-            }
-        }
-        dispatchEventToUi(buildNativeStatusEventJson())
     }
 
     private fun closeActiveWs() {
@@ -1081,21 +1111,25 @@ class RelayPushService : Service() {
             }
         }
 
-        // Dispatch SocialManager SQLite/Socket startup off the main thread to prevent ANR
+        // Dispatch SocialManager SQLite/Socket startup off the main thread to prevent ANR.
+        // Skip redundant start triggers when SocialWire is already running & connected so foreign-Wi-Fi
+        // LAN WS retries never perturb healthy social sessions.
         val hasCachedSocial = io.github.jurybu.catlink.social.SocialManager.hasCachedSocialAccount()
-        io.github.jurybu.catlink.social.SocialManager.startIfConfiguredAsync(this, cfg) { started ->
-            if (isDestroyedFlag) return@startIfConfiguredAsync
-            if (!hasOwnerTransport && started) {
-                mainHandler.post {
-                    if (isDestroyedFlag) return@post
-                    val socialText = if (socialConnected) {
-                        lastSocialLabel.ifBlank { "社交加密直连" }
-                    } else {
-                        "正在连接社交云节点..."
+        if (!socialConnected || !io.github.jurybu.catlink.social.SocialManager.isRunning()) {
+            io.github.jurybu.catlink.social.SocialManager.startIfConfiguredAsync(this, cfg) { started ->
+                if (isDestroyedFlag) return@startIfConfiguredAsync
+                if (!hasOwnerTransport && started) {
+                    mainHandler.post {
+                        if (isDestroyedFlag) return@post
+                        val socialText = if (socialConnected) {
+                            lastSocialLabel.ifBlank { "社交加密直连" }
+                        } else {
+                            "正在连接社交云节点..."
+                        }
+                        syncStatusSnapshot(if (socialConnected) null else socialText)
+                        updateServiceStatus(if (socialConnected) "已连线 · $socialText" else socialText)
+                        dispatchEventToUi(buildNativeStatusEventJson())
                     }
-                    syncStatusSnapshot(if (socialConnected) null else socialText)
-                    updateServiceStatus(if (socialConnected) "已连线 · $socialText" else socialText)
-                    dispatchEventToUi(buildNativeStatusEventJson())
                 }
             }
         }
@@ -1174,7 +1208,14 @@ class RelayPushService : Service() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (activeWs !== webSocket) return
                     lanWsConnected = true
-                    resetLanFailureTracking()
+                    synchronized(netStateLock) {
+                        val cur = netSnapshot
+                        netSnapshot = cur.copy(
+                            lanFailedCount = 0,
+                            lanAllFailedHandle = 0L,
+                            lanEverConnectedHandle = cur.handle,
+                        )
+                    }
                     backoffMs = CatLinkNativeHelpers.RECONNECT_BACKOFF_MIN_MS
                     lastGoodLanUrl = ep.url
                     activeEndpointIndex = 0
@@ -1419,7 +1460,7 @@ class RelayPushService : Service() {
             val isKeyguardLocked = km?.isKeyguardLocked ?: false
             if (CatLinkNativeHelpers.shouldSuppressNativeNotificationInForeground(
                     isAppForeground = isAppForeground,
-                    hasRealtimeListeners = realtimeListeners.isNotEmpty(),
+                    hasRealtimeListeners = webRealtimeListeners.isNotEmpty(),
                     isScreenInteractive = isInteractive,
                     isKeyguardLocked = isKeyguardLocked,
                 )
@@ -1943,12 +1984,66 @@ class RelayPushService : Service() {
                 .toString()
         }
 
+        private val foregroundSyncLock = Any()
+        private val backgroundEventBuffer = BackgroundEventBuffer()
+
+        @Volatile
+        var lastNetworkTransitionAtMs: Long = 0L
+
+        @Volatile
+        private var lastReconnectInitiatedAtMs: Long = 0L
+
         @Volatile
         var isAppForeground: Boolean = false
 
+        @Volatile
+        var isWebReady: Boolean = false
+
         fun setAppForegroundState(@Suppress("UNUSED_PARAMETER") context: Context, foreground: Boolean) {
-            isAppForeground = foreground
+            synchronized(foregroundSyncLock) {
+                isAppForeground = foreground
+            }
             activeInstance?.onAppForegroundChanged(foreground)
+        }
+
+        fun setWebReadyState(ready: Boolean) {
+            synchronized(foregroundSyncLock) {
+                isWebReady = ready
+            }
+        }
+
+        /**
+         * Atomically transitions the service into foreground state and drains buffered WebView
+         * events if and only if the WebView document is already loaded ([isWebReady]).
+         */
+        fun enterForegroundAndDrain(
+            @Suppress("UNUSED_PARAMETER") context: Context,
+        ): BackgroundEventBuffer.DrainResult {
+            val drained = synchronized(foregroundSyncLock) {
+                isAppForeground = true
+                if (isWebReady) {
+                    backgroundEventBuffer.drain()
+                } else {
+                    BackgroundEventBuffer.DrainResult(emptyList(), overflowed = false, needsDirectoryRefresh = false)
+                }
+            }
+            activeInstance?.onAppForegroundChanged(true)
+            return drained
+        }
+
+        /**
+         * Atomically marks the WebView document loaded and drains any buffered events when
+         * currently in the foreground (eliminating cold-start / Web OTA reload race windows).
+         */
+        fun markWebReadyAndDrainIfForeground(): BackgroundEventBuffer.DrainResult {
+            return synchronized(foregroundSyncLock) {
+                isWebReady = true
+                if (isAppForeground) {
+                    backgroundEventBuffer.drain()
+                } else {
+                    BackgroundEventBuffer.DrainResult(emptyList(), overflowed = false, needsDirectoryRefresh = false)
+                }
+            }
         }
 
         @Volatile
@@ -1978,17 +2073,32 @@ class RelayPushService : Service() {
         @Volatile
         private var snapshotSocialConnected: Boolean = false
 
-        private val realtimeListeners = CopyOnWriteArraySet<(String) -> Unit>()
+        /** Native in-process listeners (e.g. RemoteSessionActivity privacy alerts) that always receive live events. */
+        private val nativeRealtimeListeners = CopyOnWriteArraySet<(String) -> Unit>()
+
+        /** WebView listeners (MainActivity) gated by `isAppForeground && isWebReady` + BackgroundEventBuffer. */
+        private val webRealtimeListeners = CopyOnWriteArraySet<(String) -> Unit>()
 
         fun registerRealtimeListener(listener: (String) -> Unit) {
-            realtimeListeners.add(listener)
+            nativeRealtimeListeners.add(listener)
         }
 
         fun unregisterRealtimeListener(listener: (String) -> Unit) {
-            realtimeListeners.remove(listener)
+            nativeRealtimeListeners.remove(listener)
+        }
+
+        fun registerWebRealtimeListener(listener: (String) -> Unit) {
+            webRealtimeListeners.add(listener)
+        }
+
+        fun unregisterWebRealtimeListener(listener: (String) -> Unit) {
+            webRealtimeListeners.remove(listener)
         }
 
         fun getConnectionStateJson(): String {
+            val nowMs = System.currentTimeMillis()
+            val lastReconn = lastReconnectInitiatedAtMs
+            val isReconnecting = !snapshotConnected && lastReconn > 0L && (nowMs - lastReconn) in 0L..5_000L
             return JSONObject()
                 .put("connected", snapshotConnected)
                 .put("mode", snapshotMode)
@@ -2000,6 +2110,8 @@ class RelayPushService : Service() {
                 .put("has_wifi", hasWifiTransport)
                 .put("has_cellular", hasCellularTransport)
                 .put("has_pending_crash", CatLinkDiagLogger.hasPendingCrash())
+                .put("last_net_transition_ms", lastNetworkTransitionAtMs)
+                .put("reconnecting", isReconnecting)
                 .toString()
         }
 
@@ -2070,11 +2182,28 @@ class RelayPushService : Service() {
         }
 
         private fun emitToListeners(rawJson: String) {
-            for (listener in realtimeListeners) {
+            // Native listeners (e.g. RemoteSessionActivity privacy alerts) always receive realtime frames
+            // immediately even when MainActivity is paused in the background.
+            for (listener in nativeRealtimeListeners) {
                 try {
                     listener.invoke(rawJson)
                 } catch (t: Throwable) {
-                    CatLinkDiagLogger.log("WARN", "PushSvc", "Realtime listener threw: ${t.javaClass.simpleName}")
+                    CatLinkDiagLogger.log("WARN", "PushSvc", "Native realtime listener threw: ${t.javaClass.simpleName}")
+                }
+            }
+            val shouldDeliverToWebNow = synchronized(foregroundSyncLock) {
+                if (isAppForeground && isWebReady) {
+                    true
+                } else {
+                    backgroundEventBuffer.record(rawJson) == BackgroundEventDisposition.PASSTHROUGH
+                }
+            }
+            if (!shouldDeliverToWebNow) return
+            for (listener in webRealtimeListeners) {
+                try {
+                    listener.invoke(rawJson)
+                } catch (t: Throwable) {
+                    CatLinkDiagLogger.log("WARN", "PushSvc", "Web realtime listener threw: ${t.javaClass.simpleName}")
                 }
             }
         }

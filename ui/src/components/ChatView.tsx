@@ -4313,6 +4313,7 @@ export function ChatView({
             items={visibleOutboxItems}
             deliveredDedupeKeys={suppressedOutboxDedupeKeys}
             machineNames={machineNames}
+            connected={connected}
             compactBubbles={compactBubbles}
             onRetryItem={onRetryOutboxItem}
             onCancelItem={onCancelOutboxItem}

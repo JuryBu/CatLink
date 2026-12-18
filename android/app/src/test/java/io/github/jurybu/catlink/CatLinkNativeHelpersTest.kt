@@ -386,11 +386,41 @@ class CatLinkNativeHelpersTest {
             ),
         )
 
-        // 6. Campus / external Wi-Fi (RFC5737 test ranges: 203.0.x.x vs home 198.51.x.x): detect foreign subnet and route straight to cloud 5G
+        // 6. Campus / external / hotspot Wi-Fi (RFC5737 test ranges): detect foreign /24 subnet and route straight to cloud 5G
         assertTrue(
             CatLinkNativeHelpers.isForeignWifiSubnet(
                 localWifiIpv4s = listOf("203.0.113.42"),
                 httpEndpointUrls = listOf("https://198.51.100.18:19843", "https://192.0.2.10:19843"),
+            )
+        )
+        // Same /16 but different /24 (e.g. external hotspot 198.51.101.11 vs home 198.51.100.18) must be foreign!
+        assertTrue(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("198.51.101.11"),
+                httpEndpointUrls = listOf(
+                    "https://198.51.100.18:19843",
+                    "https://192.0.2.10:19843",
+                    "https://203.0.113.10:19843",
+                ),
+            )
+        )
+        // Same /24 must remain local LAN
+        assertFalse(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("198.51.100.88"),
+                httpEndpointUrls = listOf("https://198.51.100.18:19843", "https://192.0.2.10:19843"),
+            )
+        )
+        assertTrue(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("203.0.114.5"),
+                httpEndpointUrls = listOf("https://203.0.113.8:19843"),
+            )
+        )
+        assertFalse(
+            CatLinkNativeHelpers.isForeignWifiSubnet(
+                localWifiIpv4s = listOf("203.0.113.5"),
+                httpEndpointUrls = listOf("https://203.0.113.8:19843"),
             )
         )
         assertFalse(
@@ -776,7 +806,9 @@ class CatLinkNativeHelpersTest {
         assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = true, rawJson = statusJson))
         assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = true, rawJson = msgJson))
         assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = diagJson))
-        assertFalse(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = readSyncJson))
+        // v0.9.2: read_sync is buffered by BackgroundEventBuffer and replayed synchronously in onResume
+        // so a paused WebView is never woken in background while zero read receipts are ever dropped.
+        assertTrue(CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(isAppForeground = false, rawJson = readSyncJson))
 
         // Control events remain independent of notification toggle
         assertTrue(CatLinkNativeHelpers.isControlRealtimeEvent("read_sync"))
@@ -949,19 +981,27 @@ class CatLinkNativeHelpersTest {
     }
 
     @Test
-    fun machinePresencePassesBackgroundJsFilterAndUnreachableSocketAllowsSafeFailover() {
-        // machine_presence must never be skipped in background so UI always gets authoritative presence updates
-        assertFalse(
+    fun machinePresenceBuffersInBackgroundAndUnreachableSocketAllowsSafeFailover() {
+        // v0.9.2: machine_presence is buffered (deduped to latest) in background and replayed
+        // immediately in MainActivity.onResume() before app_resumed so paused WebView never triggers
+        // zombie HTTP requests while UI always receives the latest authoritative online snapshot.
+        assertTrue(
             CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(
                 isAppForeground = false,
                 rawJson = """{"type":"machine_presence"}""",
             )
         )
-        assertFalse(
+        assertTrue(
             CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(
                 isAppForeground = false,
                 rawJson = """{"type":"machine_presence","data":{"authoritative":true,"online_machines":["training"]}}""",
             )
+        )
+        assertEquals(
+            BackgroundEventDisposition.MARK_REFRESH_ONLY,
+            BackgroundEventBuffer.classify(
+                """{"type":"machine_presence","data":{"authoritative":true,"online_machines":["training"]}}"""
+            ),
         )
 
         // Unreachable host/network socket errors before upstream write may safely failover to 5G

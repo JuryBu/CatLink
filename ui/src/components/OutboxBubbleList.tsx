@@ -25,6 +25,7 @@ export interface OutboxBubbleListProps {
   items: OutboxItem[];
   deliveredDedupeKeys?: Set<string>;
   machineNames?: Record<string, string>;
+  connected?: boolean;
   compactBubbles?: boolean;
   onRetryItem: (id: string) => void;
   onCancelItem: (id: string) => void;
@@ -68,11 +69,22 @@ function renderFileChipIcon(att: OutboxAttachmentRef) {
   return <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />;
 }
 
+const NETWORK_RETRY_REASON_RE = /网络|波动|中断|重连|超时|fetch|network|502|503|504/i;
+
 function formatQueuedStatusText(
   item: OutboxItem,
-  machineNames?: Record<string, string>
+  machineNames?: Record<string, string>,
+  connected = true
 ): string {
-  if (item.targetKind === "transfer" || item.targetEntityId === "owner:transfer") {
+  const isTransfer = item.targetKind === "transfer" || item.targetEntityId === "owner:transfer";
+  const reason = (item.statusReason || "").trim();
+  if (!connected || (reason && NETWORK_RETRY_REASON_RE.test(reason))) {
+    return isTransfer ? "等待网络恢复自动同步" : "等待网络恢复自动发送";
+  }
+  if (reason && !/[a-z]{4,}/i.test(reason)) {
+    return reason;
+  }
+  if (isTransfer) {
     return "等待电脑上线自动同步";
   }
   const machineId =
@@ -187,6 +199,7 @@ export function OutboxBubbleList({
   items,
   deliveredDedupeKeys,
   machineNames,
+  connected = true,
   compactBubbles = false,
   onRetryItem,
   onCancelItem,
@@ -233,7 +246,7 @@ export function OutboxBubbleList({
             ? item.lastError || "发送失败"
             : isUncertain
               ? "网络波动，恢复后自动确认"
-              : formatQueuedStatusText(item, machineNames);
+              : formatQueuedStatusText(item, machineNames, connected);
 
         const attachments = Array.isArray(item.attachments) ? item.attachments : [];
         const voiceAttachments = attachments.filter((att) => att.role === "voice");

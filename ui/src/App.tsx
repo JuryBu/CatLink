@@ -148,6 +148,21 @@ import {
   synthesizeOfflineRequiredEntities,
 } from "./utils/directoryCache";
 import {
+  TRANSIENT_DISCONNECT_GRACE_MS,
+  computeResumeRetryDelayMs,
+  formatDeferredAttachmentToast,
+  isPageHidden,
+  mergeDirectoryEntitiesPreservingFresherRealtime,
+  reconcilePresenceWithDirectory,
+  retainCustomPresenceOnDisconnect,
+  shouldAbortStaleInFlightRefresh,
+  shouldClearPresenceOnHistoryAgentTail,
+  shouldClearStaleActivePresenceFromHistory,
+  shouldDeferTransientDisconnect,
+  shouldTriggerAndroidOnlineFallback,
+  type DirectoryRefreshReason,
+} from "./utils/foregroundSync";
+import {
   computeTabSwitchCleanup,
   evaluateDoubleBackExit,
   resolveChatBackTarget,
@@ -166,6 +181,7 @@ import {
   applyStatusToMachinePresence,
   evaluateTargetAvailability,
   extractEntityMachineId,
+  formatMachineDisplayName,
   resetMachinePresenceOnDisconnect,
   type MachinePresenceState,
 } from "./utils/machinePresence";
@@ -420,6 +436,7 @@ export function App() {
   const [inArchivedView, setInArchivedView] = useState(false);
   const [rightDrawerMode, setRightDrawerMode] = useState<"session" | "cloud">("session");
   const [connected, setConnected] = useState(false);
+  const [transportConnected, setTransportConnected] = useState(false);
   const [connectionDetail, setConnectionDetail] = useState("初始化中...");
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusSnapshot | null>(null);
   const [machinePresence, setMachinePresence] = useState<MachinePresenceState>(
@@ -596,8 +613,28 @@ export function App() {
   const lastForegroundSyncRef = useRef(0);
   const lastRemoteDiagPushRef = useRef(0);
   const connectedRef = useRef(false);
+  const transportConnectedRef = useRef(false);
+  const disconnectGraceTimerRef = useRef<number | null>(null);
+  const pendingDisconnectDetailRef = useRef<string>("");
+  const lastCurrentEntityMsgSyncRef = useRef<{ eid: string; atMs: number }>({ eid: "", atMs: 0 });
   const connectionDetailRef = useRef(connectionDetail);
+  const isPageHiddenRef = useRef<boolean>(isPageHidden());
+  const pendingResumeSyncRef = useRef<boolean>(false);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const dirRefreshAbortRef = useRef<AbortController | null>(null);
+  const dirRefreshStartedAtRef = useRef<number>(0);
+  const dirRefreshStartedHiddenRef = useRef<boolean>(false);
+  const dirRefreshCrossedHiddenRef = useRef<boolean>(false);
+  const dirRefreshGenRef = useRef<number>(0);
+  const dirRetryTimerRef = useRef<number | null>(null);
+  const refreshDirectoryAndStatusRef = useRef<
+    | ((
+        client: CatLinkGatewayClient,
+        forceDirRefresh?: boolean,
+        options?: { reason?: DirectoryRefreshReason; retryAttempt?: number }
+      ) => Promise<void>)
+    | null
+  >(null);
   const autoCrashUploadedRef = useRef(false);
   const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
   const appMountedRef = useRef<boolean>(true);
@@ -662,6 +699,17 @@ export function App() {
     appendDiagLog("INFO", "BOOT", `platform=${detectPlatform()} version=${APP_FALLBACK_VERSION}`);
     return () => {
       appMountedRef.current = false;
+      if (dirRetryTimerRef.current !== null) {
+        window.clearTimeout(dirRetryTimerRef.current);
+        dirRetryTimerRef.current = null;
+      }
+      if (disconnectGraceTimerRef.current !== null) {
+        window.clearTimeout(disconnectGraceTimerRef.current);
+        disconnectGraceTimerRef.current = null;
+      }
+      dirRefreshAbortRef.current?.abort();
+      dirRefreshAbortRef.current = null;
+      refreshInFlightRef.current = null;
     };
   }, []);
 
@@ -1104,7 +1152,11 @@ export function App() {
         const next: Record<string, EntityPresenceState> = {};
         for (const [eid, st] of Object.entries(prev)) {
           const age = now - st.updated_at_ms;
-          const activeTimeoutMs = st.custom_note ? CUSTOM_NOTE_GUARD_MS : 95_000;
+          const activeTimeoutMs = st.custom_note
+            ? CUSTOM_NOTE_GUARD_MS
+            : st.phase === "typing"
+              ? 10 * 60_000
+              : 180_000;
           if (
             (st.phase === "queued" || st.phase === "thinking" || st.phase === "typing") &&
             age > activeTimeoutMs
@@ -2165,89 +2217,231 @@ export function App() {
     social.socialClient,
   ]);
 
+  const clearDirRetryTimer = useCallback(() => {
+    if (dirRetryTimerRef.current !== null) {
+      window.clearTimeout(dirRetryTimerRef.current);
+      dirRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const markEntityNotRunning = useCallback((eid: string) => {
+    if (!eid) return;
+    setEntities((prev) => {
+      if (!prev.some((e) => e.entity_id === eid && e.running === true)) return prev;
+      return prev.map((e) => (e.entity_id === eid ? { ...e, running: false } : e));
+    });
+  }, []);
+
   const refreshDirectoryAndStatus = useCallback(
-    async (client: CatLinkGatewayClient, forceDirRefresh = false) => {
+    async (
+      client: CatLinkGatewayClient,
+      forceDirRefresh = false,
+      options?: { reason?: DirectoryRefreshReason; retryAttempt?: number }
+    ): Promise<void> => {
       if (!client.hasCredentials()) return;
-      if (!forceDirRefresh && refreshInFlightRef.current) {
-        return refreshInFlightRef.current;
+      const rawReason: DirectoryRefreshReason =
+        options?.reason ?? (forceDirRefresh ? "force" : "normal");
+      const retryAttempt = options?.retryAttempt ?? 0;
+      const hadPendingRetry = dirRetryTimerRef.current !== null;
+      // If a normal refresh fires while a foreground self-heal retry chain is pending,
+      // inherit retry eligibility instead of silently cancelling the recovery chain.
+      const reason: DirectoryRefreshReason =
+        retryAttempt === 0 && rawReason === "normal" && hadPendingRetry
+          ? "reconnected"
+          : rawReason;
+      const currentlyHidden = isPageHiddenRef.current || isPageHidden();
+
+      if (currentlyHidden && reason !== "force" && !forceDirRefresh) {
+        pendingResumeSyncRef.current = true;
+        appendDiagLog("INFO", "SYNC", `deferred refreshDirectoryAndStatus(${reason}) while page hidden`);
+        return;
       }
-      let task: Promise<void> | null = null;
-      task = (async () => {
-        try {
-          const [st, dir, storage, syncRes, bootRes] = await Promise.all([
-            client.fetchStatus().catch(async (err) => {
-              if (
-                err instanceof GatewayHttpError &&
-                err.status === 503 &&
-                err.code === "NO_ONLINE_BRIDGE"
-              ) {
-                setMachinePresence({
-                  known: true,
-                  source: "cloud_5g",
-                  onlineMachines: [],
-                  onlinePeers: [],
-                  updatedAtMs: Date.now(),
-                });
-                return null;
-              }
-              if (
-                detectPlatform() === "tauri" &&
-                !bootstrapRetriedRef.current &&
-                err instanceof Error &&
-                /401|UNAUTH/i.test(err.message)
-              ) {
-                bootstrapRetriedRef.current = true;
-                const boot = await readLocalGatewayBootstrap();
-                if (
-                  boot.found &&
-                  boot.gateway_url &&
-                  boot.auth_token &&
-                  boot.auth_token !== connectionRef.current.auth_token
-                ) {
-                  const refreshedConn: ConnectionProfile = {
-                    ...connectionRef.current,
-                    endpoints: [{ url: boot.gateway_url, label: "本机网关" }],
-                    auth_token: boot.auth_token,
-                  };
-                  setConnection(refreshedConn);
-                  void saveStoredState({
-                    connection: refreshedConn,
-                    personalization: personalizationRef.current,
-                  });
-                }
-              }
-              return null;
-            }),
-            client.fetchDirectory(forceDirRefresh).catch(() => []),
-            client.fetchStorageStats().catch(() => null),
-            client.fetchOwnerProfileSync().catch(() => ({ supported: false, profile: null })),
-            client.fetchBootstrapCapabilities().catch(() => null),
-          ]);
-          if (st) {
+
+      const nowMs = Date.now();
+      const hasInFlight = Boolean(refreshInFlightRef.current);
+      if (hasInFlight) {
+        const shouldAbortOld =
+          forceDirRefresh ||
+          shouldAbortStaleInFlightRefresh({
+            hasInFlight: true,
+            startedAtMs: dirRefreshStartedAtRef.current,
+            nowMs,
+            reason,
+            startedWhileHidden: dirRefreshStartedHiddenRef.current,
+            crossedHidden: dirRefreshCrossedHiddenRef.current,
+          });
+        if (!shouldAbortOld) {
+          return refreshInFlightRef.current!;
+        }
+        appendDiagLog(
+          "WARN",
+          "SYNC",
+          `aborting stale directory refresh (reason=${reason}, age=${Math.max(0, nowMs - dirRefreshStartedAtRef.current)}ms, crossedHidden=${dirRefreshCrossedHiddenRef.current})`
+        );
+        dirRefreshAbortRef.current?.abort();
+        dirRefreshAbortRef.current = null;
+        refreshInFlightRef.current = null;
+      }
+
+      if (retryAttempt === 0) {
+        clearDirRetryTimer();
+      }
+
+      const abortController = new AbortController();
+      const gen = ++dirRefreshGenRef.current;
+      dirRefreshAbortRef.current = abortController;
+      dirRefreshStartedAtRef.current = nowMs;
+      dirRefreshStartedHiddenRef.current = currentlyHidden;
+      dirRefreshCrossedHiddenRef.current = false;
+
+      // Slow lane: secondary telemetry/sync endpoints run in parallel without blocking directory UI.
+      const runSlowLane = () => {
+        void client
+          .fetchStatus({ signal: abortController.signal, timeoutMs: 10_000 })
+          .then((st) => {
+            if (
+              !st ||
+              !appMountedRef.current ||
+              clientRef.current !== client ||
+              abortController.signal.aborted
+            ) {
+              return;
+            }
             setGatewayStatus(st);
             const statusSource =
               detectPlatform() === "android" && !getAndroidConnectionState()?.lan_connected
                 ? "cloud_5g"
                 : "lan_ws";
             setMachinePresence((prev) => applyStatusToMachinePresence(prev, st, statusSource));
-          }
-          if (bootRes) {
-            setGatewayBootstrap(bootRes);
-            setGatewayCapabilities(bootRes.capabilities || {});
-          }
-          if (storage) setBackendStorage(storage);
-          if (syncRes.supported) {
-            setProfileSyncStatus("synced");
-            if (syncRes.profile) {
-              applyRemoteProfile(syncRes.profile);
-              if (!lastProfileSyncedAtRef.current && syncRes.profile.updated_at_ms) {
-                setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
+          })
+          .catch(async (err) => {
+            if (isAbortError(err) || abortController.signal.aborted) return;
+            if (!appMountedRef.current || clientRef.current !== client) return;
+            if (
+              err instanceof GatewayHttpError &&
+              err.status === 503 &&
+              err.code === "NO_ONLINE_BRIDGE"
+            ) {
+              setMachinePresence({
+                known: true,
+                source: "cloud_5g",
+                onlineMachines: [],
+                onlinePeers: [],
+                updatedAtMs: Date.now(),
+              });
+              return;
+            }
+            if (
+              detectPlatform() === "tauri" &&
+              !bootstrapRetriedRef.current &&
+              err instanceof Error &&
+              /401|UNAUTH/i.test(err.message)
+            ) {
+              bootstrapRetriedRef.current = true;
+              const boot = await readLocalGatewayBootstrap();
+              if (
+                boot.found &&
+                boot.gateway_url &&
+                boot.auth_token &&
+                boot.auth_token !== connectionRef.current.auth_token
+              ) {
+                const refreshedConn: ConnectionProfile = {
+                  ...connectionRef.current,
+                  endpoints: [{ url: boot.gateway_url, label: "本机网关" }],
+                  auth_token: boot.auth_token,
+                };
+                setConnection(refreshedConn);
+                void saveStoredState({
+                  connection: refreshedConn,
+                  personalization: personalizationRef.current,
+                });
               }
             }
-          } else {
-            setProfileSyncStatus("local_only");
+          });
+
+        void client
+          .fetchStorageStats({ signal: abortController.signal })
+          .then((storage) => {
+            if (
+              storage &&
+              appMountedRef.current &&
+              clientRef.current === client &&
+              !abortController.signal.aborted
+            ) {
+              setBackendStorage(storage);
+            }
+          })
+          .catch(() => {});
+
+        void client
+          .fetchOwnerProfileSync({ signal: abortController.signal })
+          .then((syncRes) => {
+            if (
+              !appMountedRef.current ||
+              clientRef.current !== client ||
+              abortController.signal.aborted ||
+              syncRes.transientError
+            ) {
+              return;
+            }
+            if (syncRes.supported) {
+              setProfileSyncStatus("synced");
+              if (syncRes.profile) {
+                applyRemoteProfile(syncRes.profile);
+                if (!lastProfileSyncedAtRef.current && syncRes.profile.updated_at_ms) {
+                  setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
+                }
+              }
+            } else {
+              setProfileSyncStatus("local_only");
+            }
+          })
+          .catch(() => {});
+
+        void client
+          .fetchBootstrapCapabilities(false, { signal: abortController.signal })
+          .then((bootRes) => {
+            if (
+              bootRes &&
+              appMountedRef.current &&
+              clientRef.current === client &&
+              !abortController.signal.aborted
+            ) {
+              setGatewayBootstrap(bootRes);
+              setGatewayCapabilities(bootRes.capabilities || {});
+            }
+          })
+          .catch(() => {});
+      };
+
+      if (retryAttempt === 0) {
+        runSlowLane();
+      }
+
+      // Fast lane: directory list updates immediately without waiting for slow-lane endpoints.
+      let fastLaneTask: Promise<void> | null = null;
+      fastLaneTask = (async () => {
+        let dirSucceeded = false;
+        try {
+          const dir = await client.fetchDirectory(forceDirRefresh, {
+            signal: abortController.signal,
+            timeoutMs: 10_000,
+          });
+          if (
+            !appMountedRef.current ||
+            clientRef.current !== client ||
+            dirRefreshGenRef.current !== gen ||
+            abortController.signal.aborted
+          ) {
+            return;
           }
           if (dir.length > 0) {
+            dirSucceeded = true;
+            clearDirRetryTimer();
+            if (retryAttempt > 0) {
+              runSlowLane();
+            }
+
             const rawPrevResolved = personalizationRef.current.resolved_titles || {};
             const nextResolved = sanitizeResolvedTitles(rawPrevResolved);
             let resolvedChanged =
@@ -2268,9 +2462,17 @@ export function App() {
               }
             }
 
-            setEntities((prev) => {
-              const prevById = new Map(prev.map((e) => [e.entity_id, e]));
-              return dir.map((item) => {
+            const curSelected = selectedEntityRef.current;
+            const activelyViewedEntityId =
+              curSelected && isActivelyViewingEntity(curSelected) ? curSelected : null;
+            const prevEntitiesSnapshot = entitiesRef.current;
+
+            const applyResolvedTitles = (
+              prevList: DirectoryEntity[],
+              incomingList: DirectoryEntity[]
+            ): DirectoryEntity[] => {
+              const prevById = new Map(prevList.map((e) => [e.entity_id, e]));
+              return incomingList.map((item) => {
                 const prevItem = prevById.get(item.entity_id);
                 const convId =
                   item.conversation_id || parseEntityCoordinates(item).conversation_id;
@@ -2285,17 +2487,26 @@ export function App() {
                     finalTitle = cachedTitle;
                   }
                 }
-                return {
-                  ...item,
-                  title: finalTitle,
-                  unread_count:
-                    item.entity_id === TRANSFER_ENTITY_ID
-                      ? 0
-                      : item.unread_count ?? prevItem?.unread_count ?? 0,
-                };
+                return finalTitle === item.title ? item : { ...item, title: finalTitle };
               });
-            });
-            saveCachedDirectoryEntities(dir);
+            };
+
+            setEntities((prev) =>
+              mergeDirectoryEntitiesPreservingFresherRealtime(
+                prev,
+                applyResolvedTitles(prev, dir),
+                { activelyViewedEntityId }
+              )
+            );
+            const cachedMerged = mergeDirectoryEntitiesPreservingFresherRealtime(
+              prevEntitiesSnapshot,
+              applyResolvedTitles(prevEntitiesSnapshot, dir),
+              { activelyViewedEntityId }
+            );
+            saveCachedDirectoryEntities(cachedMerged);
+            setPresenceByEntity((pPrev) =>
+              reconcilePresenceWithDirectory(pPrev, prevEntitiesSnapshot, dir, activelyViewedEntityId)
+            );
 
             if (resolvedChanged) {
               updatePersonalization({ resolved_titles: nextResolved }, { skipCloudSync: true });
@@ -2304,21 +2515,71 @@ export function App() {
               setSelectedEntityId(dir[0].entity_id);
             }
           }
-        } catch {
-          // ignore transient error
+        } catch (err) {
+          if (isAbortError(err) || abortController.signal.aborted) {
+            return;
+          }
+          appendDiagLog(
+            "WARN",
+            "SYNC",
+            `fast-lane fetchDirectory failed (reason=${reason}, attempt=${retryAttempt}): ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
         } finally {
-          if (refreshInFlightRef.current === task) {
+          if (refreshInFlightRef.current === fastLaneTask) {
             refreshInFlightRef.current = null;
+          }
+          if (dirRefreshAbortRef.current === abortController) {
+            dirRefreshAbortRef.current = null;
+          }
+        }
+
+        if (
+          !dirSucceeded &&
+          !abortController.signal.aborted &&
+          (reason === "resume" || reason === "reconnected") &&
+          appMountedRef.current &&
+          clientRef.current === client &&
+          dirRefreshGenRef.current === gen &&
+          !isPageHiddenRef.current &&
+          !isPageHidden()
+        ) {
+          const delayMs = computeResumeRetryDelayMs(retryAttempt);
+          if (delayMs !== null) {
+            const nextAttempt = retryAttempt + 1;
+            clearDirRetryTimer();
+            appendDiagLog(
+              "INFO",
+              "SYNC",
+              `scheduling resume directory retry #${nextAttempt} in ${delayMs}ms (reason=${reason})`
+            );
+            dirRetryTimerRef.current = window.setTimeout(() => {
+              dirRetryTimerRef.current = null;
+              if (
+                !appMountedRef.current ||
+                clientRef.current !== client ||
+                isPageHiddenRef.current ||
+                isPageHidden()
+              ) {
+                pendingResumeSyncRef.current = true;
+                return;
+              }
+              void refreshDirectoryAndStatusRef.current?.(client, forceDirRefresh, {
+                reason,
+                retryAttempt: nextAttempt,
+              });
+            }, delayMs);
           }
         }
       })();
-      if (!forceDirRefresh) {
-        refreshInFlightRef.current = task;
-      }
-      return task;
+
+      refreshInFlightRef.current = fastLaneTask;
+      return fastLaneTask;
     },
-    [applyRemoteProfile, updatePersonalization]
+    [applyRemoteProfile, clearDirRetryTimer, isActivelyViewingEntity, updatePersonalization]
   );
+  refreshDirectoryAndStatusRef.current = refreshDirectoryAndStatus;
 
   const cacheResolvedTitleFromMessage = useCallback(
     (eid: string, msg: CleanMessageView) => {
@@ -2430,6 +2691,17 @@ export function App() {
 
   const loadMessagesForEntity = useCallback(
     async (entityId: string, beforeCursor?: number, jumpBoardSeq?: number) => {
+      if (
+        beforeCursor === undefined &&
+        jumpBoardSeq === undefined &&
+        (isPageHiddenRef.current || isPageHidden())
+      ) {
+        pendingResumeSyncRef.current = true;
+        return;
+      }
+      if (beforeCursor === undefined && jumpBoardSeq === undefined) {
+        lastCurrentEntityMsgSyncRef.current = { eid: entityId, atMs: Date.now() };
+      }
       const client = clientRef.current;
       if (isFriendEntityId(entityId)) {
         if (beforeCursor !== undefined) setLoadingMore(true);
@@ -2692,21 +2964,57 @@ export function App() {
               };
             });
           } else if (isLatestMessageFromAgent(sortedForHydrate, connectionRef.current.owner_peer_id)) {
-            setPresenceByEntity((pPrev) => {
-              const cur = pPrev[entityId];
-              if (!cur || cur.phase === "idle") return pPrev;
-              const copy = { ...pPrev };
-              delete copy[entityId];
-              return copy;
+            const curPresence = presenceRef.current[entityId];
+            const shouldClear = shouldClearPresenceOnHistoryAgentTail({
+              messages: sortedForHydrate,
+              ownerPeerId: connectionRef.current.owner_peer_id,
+              curPresence,
             });
-            setRunStateByEntity((rPrev) => {
-              const cur = rPrev[entityId];
-              if (!cur || !isRunStateActive(cur)) return rPrev;
-              return {
-                ...rPrev,
-                [entityId]: { ...cur, phase: "idle", can_stop: false, updated_at_ms: Date.now() },
-              };
-            });
+            if (shouldClear) {
+              setPresenceByEntity((pPrev) => {
+                const cur = pPrev[entityId];
+                if (!cur || cur.phase === "idle") return pPrev;
+                const copy = { ...pPrev };
+                delete copy[entityId];
+                return copy;
+              });
+              setRunStateByEntity((rPrev) => {
+                const cur = rPrev[entityId];
+                if (!cur || !isRunStateActive(cur)) return rPrev;
+                return {
+                  ...rPrev,
+                  [entityId]: { ...cur, phase: "idle", can_stop: false, updated_at_ms: Date.now() },
+                };
+              });
+              markEntityNotRunning(entityId);
+            } else if (!curPresence) {
+              markEntityNotRunning(entityId);
+            }
+          } else {
+            const curPresence = presenceRef.current[entityId];
+            if (
+              shouldClearStaleActivePresenceFromHistory({
+                messages: sortedForHydrate,
+                ownerPeerId: connectionRef.current.owner_peer_id,
+                curPresence,
+              })
+            ) {
+              setPresenceByEntity((pPrev) => {
+                if (!pPrev[entityId]) return pPrev;
+                const copy = { ...pPrev };
+                delete copy[entityId];
+                return copy;
+              });
+              setRunStateByEntity((rPrev) => {
+                const cur = rPrev[entityId];
+                if (!cur || !isRunStateActive(cur)) return rPrev;
+                return {
+                  ...rPrev,
+                  [entityId]: { ...cur, phase: "idle", can_stop: false, updated_at_ms: Date.now() },
+                };
+              });
+              markEntityNotRunning(entityId);
+            }
           }
         }
         const maxCursor = rawFetched.reduce(
@@ -2748,7 +3056,12 @@ export function App() {
         if (beforeCursor !== undefined) setLoadingMore(false);
       }
     },
-    [cacheResolvedTitleFromMessage, convertBoardPostsToCleanMessages, isActivelyViewingEntity]
+    [
+      cacheResolvedTitleFromMessage,
+      convertBoardPostsToCleanMessages,
+      isActivelyViewingEntity,
+      markEntityNotRunning,
+    ]
   );
 
   const machineDisplayNames = useMemo(() => {
@@ -2858,7 +3171,7 @@ export function App() {
   const outbox = useOutboxController({
     clientRef,
     authToken: connection.auth_token || "",
-    connected,
+    connected: transportConnected,
     socialConnected: social.socialConnected,
     machinePresence,
     entities,
@@ -2966,30 +3279,92 @@ export function App() {
     if (!booted) return;
     const client = new CatLinkGatewayClient(connection);
     clientRef.current = client;
+    connectedRef.current = false;
+    transportConnectedRef.current = false;
+    setTransportConnected(false);
+    pendingDisconnectDetailRef.current = "";
+    setConnected(false);
+
+    const clearDisconnectGraceTimer = () => {
+      if (disconnectGraceTimerRef.current !== null) {
+        window.clearTimeout(disconnectGraceTimerRef.current);
+        disconnectGraceTimerRef.current = null;
+      }
+      pendingDisconnectDetailRef.current = "";
+    };
+
+    const commitDisconnectedUiState = (detailText: string) => {
+      connectedRef.current = false;
+      setConnected(false);
+      setConnectionDetail(detailText);
+      connectedGatewayMachineRef.current = "";
+      setMachinePresence((prev) => resetMachinePresenceOnDisconnect(prev));
+      setPresenceByEntity((prev) => retainCustomPresenceOnDisconnect(prev));
+      setRunStateByEntity((prev) => {
+        const hasActive = Object.values(prev).some((r) => isRunStateActive(r));
+        return hasActive ? {} : prev;
+      });
+    };
 
     const offConn = client.onConnectionChange((isOk, detail) => {
-      setConnected(isOk);
-      setConnectionDetail(detail);
+      const wasTransportConnected = transportConnectedRef.current;
+      const wasUiConnected = connectedRef.current;
+      transportConnectedRef.current = isOk;
+      setTransportConnected(isOk);
+
       if (!isOk) {
-        connectedGatewayMachineRef.current = "";
-        setMachinePresence((prev) => resetMachinePresenceOnDisconnect(prev));
-        setPresenceByEntity((prev) => (Object.keys(prev).length > 0 ? {} : prev));
-        setRunStateByEntity((prev) => {
-          const hasActive = Object.values(prev).some((r) => isRunStateActive(r));
-          return hasActive ? {} : prev;
-        });
-      }
-      if (isOk) {
-        if (detectPlatform() === "android") {
-          const snap = getAndroidOnlineMachinesSnapshot();
-          if (snap) {
-            const lanActive = Boolean(getAndroidConnectionState()?.lan_connected);
-            setMachinePresence((prev) =>
-              applyAndroidSnapshotToMachinePresence(prev, snap, lanActive)
+        if (shouldDeferTransientDisconnect(detail, wasUiConnected)) {
+          // Smooth brief mobile Wi-Fi <-> 4G handovers (typically 300-500ms) so the UI header,
+          // online dots, and active processing bubble never flicker or vanish/re-pop.
+          pendingDisconnectDetailRef.current = detail;
+          if (disconnectGraceTimerRef.current === null) {
+            appendDiagLog(
+              "INFO",
+              "CONN",
+              `deferring transient disconnect UI for ${TRANSIENT_DISCONNECT_GRACE_MS}ms (${detail})`
             );
+            disconnectGraceTimerRef.current = window.setTimeout(() => {
+              disconnectGraceTimerRef.current = null;
+              const finalDetail = pendingDisconnectDetailRef.current || detail;
+              pendingDisconnectDetailRef.current = "";
+              if (!appMountedRef.current || clientRef.current !== client) return;
+              if (!transportConnectedRef.current) {
+                commitDisconnectedUiState(finalDetail);
+              }
+            }, TRANSIENT_DISCONNECT_GRACE_MS);
           }
+          return;
         }
-        void refreshDirectoryAndStatus(client);
+        clearDisconnectGraceTimer();
+        commitDisconnectedUiState(detail);
+        return;
+      }
+
+      const recoveredWithinGrace = disconnectGraceTimerRef.current !== null && wasUiConnected;
+      clearDisconnectGraceTimer();
+      connectedRef.current = true;
+      setConnected(true);
+      setConnectionDetail(detail);
+
+      if (!wasTransportConnected || recoveredWithinGrace) {
+        void outboxRef.current?.flushAll("transport_reconnected");
+      }
+
+      if (detectPlatform() === "android") {
+        const snap = getAndroidOnlineMachinesSnapshot();
+        if (snap) {
+          const lanActive = Boolean(getAndroidConnectionState()?.lan_connected);
+          setMachinePresence((prev) =>
+            applyAndroidSnapshotToMachinePresence(prev, snap, lanActive)
+          );
+        }
+      }
+      if (isPageHiddenRef.current || isPageHidden()) {
+        pendingResumeSyncRef.current = true;
+      } else {
+        const refreshReason: DirectoryRefreshReason =
+          !wasUiConnected || !wasTransportConnected ? "reconnected" : "normal";
+        void refreshDirectoryAndStatus(client, false, { reason: refreshReason });
         const curEid = selectedEntityRef.current;
         if (curEid) {
           void loadMessagesForEntity(curEid);
@@ -3286,6 +3661,7 @@ export function App() {
             e.entity_id === eid
               ? {
                   ...e,
+                  running: isSelf ? e.running : false,
                   last_preview: msg.body || "[附件]",
                   last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, msg.created_at_ms),
                   last_activity_ms: Math.max(e.last_activity_ms ?? 0, msg.created_at_ms),
@@ -3402,6 +3778,9 @@ export function App() {
               [targetEid]: nextState,
             };
           });
+          if (st.stage === 5 && (st.result === "done" || st.result === "failed")) {
+            markEntityNotRunning(targetEid);
+          }
         }
       } else if (ev.type === "presence_update" && ev.data) {
         const d = ev.data as {
@@ -3461,6 +3840,13 @@ export function App() {
               [eid]: nextState,
             };
           });
+          if (
+            effectivePhase === "idle" ||
+            effectivePhase === "done_no_reply" ||
+            effectivePhase === "offline"
+          ) {
+            markEntityNotRunning(eid);
+          }
         }
       } else if (ev.type === "message_delta" && ev.data) {
         const delta = normalizeMessageDeltaEvent(ev.data);
@@ -3519,6 +3905,7 @@ export function App() {
               delete copy[eid];
               return copy;
             });
+            markEntityNotRunning(eid);
           }
         }
       } else if (ev.type === "message_upsert" && ev.data) {
@@ -3575,11 +3962,15 @@ export function App() {
                 outboxRef.current?.suppressDeliveredByMessage(eid, uDedupeKey);
               }
             }
+            const streamSt = normalizedMsg.meta?.stream_status;
+            const isTerminalAgentUpsert =
+              normalizedMsg.origin_kind !== "human_owner" && streamSt !== "streaming";
             setEntities((prev) =>
               prev.map((e) =>
                 e.entity_id === eid
                   ? {
                       ...e,
+                      running: isTerminalAgentUpsert ? false : e.running,
                       last_preview: normalizedMsg.body || "[附件]",
                       last_message_at_ms: Math.max(
                         e.last_message_at_ms ?? 0,
@@ -3593,11 +3984,13 @@ export function App() {
                   : e
               )
             );
-            const streamSt = normalizedMsg.meta?.stream_status;
-            if (
-              normalizedMsg.origin_kind !== "human_owner" &&
-              streamSt !== "streaming"
-            ) {
+            if (isTerminalAgentUpsert) {
+              setPresenceByEntity((prev) => {
+                if (!prev[eid]) return prev;
+                const copy = { ...prev };
+                delete copy[eid];
+                return copy;
+              });
               setRunStateByEntity((prev) => {
                 const cur = prev[eid];
                 if (!cur || !isRunStateActive(cur)) return prev;
@@ -3619,6 +4012,9 @@ export function App() {
             ...prev,
             [eid]: runStateToPresence(normalizedRs),
           }));
+          if (!isRunStateActive(normalizedRs)) {
+            markEntityNotRunning(eid);
+          }
         }
       } else if (ev.type === "interactive_prompt" && ev.data) {
         const prompt = parseInteractivePrompt(ev.data);
@@ -3839,9 +4235,13 @@ export function App() {
             )
           );
         }
-        void client.fetchRemoteDevices(true).then((res) => {
-          if (res.supported && res.ok) setRemoteDevices(res.devices);
-        });
+        if (isPageHiddenRef.current || isPageHidden()) {
+          pendingResumeSyncRef.current = true;
+        } else {
+          void client.fetchRemoteDevices(true).then((res) => {
+            if (res.supported && res.ok) setRemoteDevices(res.devices);
+          });
+        }
       } else if (ev.type === "remote_privacy_state" && ev.data) {
         const p = ev.data as Partial<RemotePrivacyStateEvent> & {
           privacy_warning?: string | null;
@@ -3929,9 +4329,13 @@ export function App() {
       ) {
         void refreshDirectoryAndStatus(client);
         if (ev.type === "peer_presence" || ev.type === "bridge_ready") {
-          void client.fetchRemoteDevices().then((res) => {
-            if (res.supported && res.ok) setRemoteDevices(res.devices);
-          });
+          if (isPageHiddenRef.current || isPageHidden()) {
+            pendingResumeSyncRef.current = true;
+          } else {
+            void client.fetchRemoteDevices().then((res) => {
+              if (res.supported && res.ok) setRemoteDevices(res.devices);
+            });
+          }
         }
       } else if (
         ev.type === "social_read_receipt" ||
@@ -3978,13 +4382,34 @@ export function App() {
         const d = ev.data as { entity_id?: string };
         if (d.entity_id) {
           const nextEid = d.entity_id === "P_owner" ? "owner:inbox" : d.entity_id;
+          const nextTab = resolveDefaultTabForEntity(nextEid);
+          const wasSameEntity = selectedEntityRef.current === nextEid;
+          const existingEntity = entitiesRef.current.find((e) => e.entity_id === nextEid);
+          const needsDirRefresh = !existingEntity || (existingEntity.unread_count ?? 0) > 0;
           chatReturnOriginRef.current = null;
+          activeTabRef.current = nextTab;
+          selectedEntityRef.current = nextEid;
+          mobileInChatRef.current = true;
           setInAssistantView(false);
           setInArchivedView(false);
           setScopedSearchEntityId(null);
-          setActiveTab(resolveDefaultTabForEntity(nextEid));
+          setActiveTab(nextTab);
           setSelectedEntityId(nextEid);
           setMobileInChat(true);
+          setEntities((prev) =>
+            prev.map((e) => (e.entity_id === nextEid ? { ...e, unread_count: 0 } : e))
+          );
+          if (isPageHiddenRef.current || isPageHidden()) {
+            pendingResumeSyncRef.current = true;
+          } else {
+            if (!wasSameEntity) {
+              skipAutoLoadEntityRef.current = { entityId: nextEid, untilMs: Date.now() + 800 };
+            }
+            void loadMessagesForEntity(nextEid);
+            if (needsDirRefresh && clientRef.current?.hasCredentials()) {
+              void refreshDirectoryAndStatus(clientRef.current, false, { reason: "resume" });
+            }
+          }
         }
       } else if (ev.type === "open_pairing_uri" && ev.data) {
         const d = ev.data as { uri?: string };
@@ -4040,12 +4465,37 @@ export function App() {
           );
         }
       } else if (ev.type === "app_resumed") {
-        setClockTick(Date.now());
+        const nowMs = Date.now();
+        isPageHiddenRef.current = false;
+        setClockTick(nowMs);
         setAppResumeNonce((n) => n + 1);
+        const resumeData = (ev.data && typeof ev.data === "object" ? ev.data : {}) as {
+          has_missed_events?: boolean;
+          replayed_count?: number;
+          needs_directory_refresh?: boolean;
+        };
+        const hasResumeSignal =
+          Boolean(resumeData.has_missed_events) ||
+          Boolean(resumeData.needs_directory_refresh) ||
+          (typeof resumeData.replayed_count === "number" && resumeData.replayed_count > 0);
         if (detectPlatform() === "android") {
+          const nativeState = getAndroidConnectionState();
+          if (
+            !transportConnectedRef.current &&
+            nativeState &&
+            (nativeState.local_bridge_port === undefined || nativeState.local_bridge_port > 0) &&
+            (nativeState.connected || nativeState.lan_connected || nativeState.cloud_5g_connected)
+          ) {
+            clearDisconnectGraceTimer();
+            transportConnectedRef.current = true;
+            setTransportConnected(true);
+            connectedRef.current = true;
+            setConnected(true);
+            if (nativeState.label) setConnectionDetail(nativeState.label);
+          }
           const snap = getAndroidOnlineMachinesSnapshot();
           if (snap) {
-            const lanActive = Boolean(getAndroidConnectionState()?.lan_connected);
+            const lanActive = Boolean(nativeState?.lan_connected);
             setMachinePresence((prev) =>
               applyAndroidSnapshotToMachinePresence(prev, snap, lanActive)
             );
@@ -4066,28 +4516,47 @@ export function App() {
         triggerSilentUpdateCheckIfDue(120_000);
         void refreshSolarLocation();
         void social.refreshSocialState();
-        {
-          const curEid = selectedEntityRef.current;
-          if (curEid && isFriendEntityId(curEid)) {
-            void loadMessagesForEntity(curEid);
-          }
-        }
-        if (connectedRef.current) {
-          const nowMs = Date.now();
-          if (nowMs - lastForegroundSyncRef.current >= 2000) {
+
+        const hadPendingSync = pendingResumeSyncRef.current;
+        const hasFreshForegroundRequest =
+          Boolean(refreshInFlightRef.current) &&
+          !dirRefreshStartedHiddenRef.current &&
+          !dirRefreshCrossedHiddenRef.current &&
+          nowMs - dirRefreshStartedAtRef.current < 500;
+        const withinCoalesceWindow = nowMs - lastForegroundSyncRef.current < 500;
+        const curEid = selectedEntityRef.current;
+        let loadedCurrentEntity = false;
+
+        if (transportConnectedRef.current) {
+          pendingResumeSyncRef.current = false;
+          const shouldSyncDir =
+            !hasFreshForegroundRequest &&
+            !withinCoalesceWindow &&
+            (nowMs - lastForegroundSyncRef.current >= 2000 || hadPendingSync || hasResumeSignal);
+          if (shouldSyncDir) {
             lastForegroundSyncRef.current = nowMs;
             if (clientRef.current?.hasCredentials()) {
-              void refreshDirectoryAndStatus(clientRef.current);
+              void refreshDirectoryAndStatus(clientRef.current, false, { reason: "resume" });
             }
-            const curEid = selectedEntityRef.current;
-            if (curEid) {
-              if (isActivelyViewingEntity(curEid)) {
-                setEntities((prev) =>
-                  prev.map((e) => (e.entity_id === curEid ? { ...e, unread_count: 0 } : e))
-                );
-              }
-              void loadMessagesForEntity(curEid);
+          }
+          const lastCurMsgSync = lastCurrentEntityMsgSyncRef.current;
+          const curMsgRecentlySynced =
+            Boolean(curEid) &&
+            lastCurMsgSync.eid === curEid &&
+            nowMs - lastCurMsgSync.atMs < 500;
+          const shouldSyncCurMessages =
+            Boolean(curEid) &&
+            (shouldSyncDir ||
+              (!curMsgRecentlySynced &&
+                (hasResumeSignal || hadPendingSync || nowMs - lastCurMsgSync.atMs >= 500)));
+          if (curEid && shouldSyncCurMessages) {
+            if (isActivelyViewingEntity(curEid)) {
+              setEntities((prev) =>
+                prev.map((e) => (e.entity_id === curEid ? { ...e, unread_count: 0 } : e))
+              );
             }
+            loadedCurrentEntity = true;
+            void loadMessagesForEntity(curEid);
           }
           if (activeTabRef.current === "devices" && clientRef.current?.hasCredentials()) {
             void clientRef.current.fetchRemoteDevices().then((res) => {
@@ -4096,6 +4565,9 @@ export function App() {
               }
             });
           }
+        }
+        if (!loadedCurrentEntity && curEid && isFriendEntityId(curEid) && !withinCoalesceWindow) {
+          void loadMessagesForEntity(curEid);
         }
       } else if (ev.type === "request_client_logs") {
         const d = (ev.data || {}) as {
@@ -4142,6 +4614,11 @@ export function App() {
     }
 
     return () => {
+      clearDisconnectGraceTimer();
+      clearDirRetryTimer();
+      dirRefreshAbortRef.current?.abort();
+      dirRefreshAbortRef.current = null;
+      refreshInFlightRef.current = null;
       offConn();
       offEv();
       client.dispose();
@@ -4152,6 +4629,8 @@ export function App() {
     connection.endpoints,
     connection.auth_token,
     refreshDirectoryAndStatus,
+    clearDirRetryTimer,
+    markEntityNotRunning,
     loadMessagesForEntity,
     cacheResolvedTitleFromMessage,
     applyRemoteProfile,
@@ -4170,45 +4649,110 @@ export function App() {
     if (!booted) return;
     let onlineFallbackTimer: number | null = null;
     const handleResumeSync = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (isPageHidden()) {
+        isPageHiddenRef.current = true;
+        if (refreshInFlightRef.current || dirRefreshAbortRef.current) {
+          dirRefreshCrossedHiddenRef.current = true;
+        }
+        if (dirRetryTimerRef.current !== null) {
+          clearDirRetryTimer();
+          pendingResumeSyncRef.current = true;
+        }
+        return;
+      }
+      isPageHiddenRef.current = false;
       const now = Date.now();
       setClockTick(now);
       void refreshSolarLocation();
-      if (now - lastForegroundSyncRef.current < 2000) return;
-      lastForegroundSyncRef.current = now;
+
+      const hadPendingSync = pendingResumeSyncRef.current;
+      const hasFreshForegroundRequest =
+        Boolean(refreshInFlightRef.current) &&
+        !dirRefreshStartedHiddenRef.current &&
+        !dirRefreshCrossedHiddenRef.current &&
+        now - dirRefreshStartedAtRef.current < 500;
+      const withinCoalesceWindow = now - lastForegroundSyncRef.current < 500;
+      if (hasFreshForegroundRequest || withinCoalesceWindow) {
+        pendingResumeSyncRef.current = false;
+        const curEid = selectedEntityRef.current;
+        const lastCurMsgSync = lastCurrentEntityMsgSyncRef.current;
+        if (
+          curEid &&
+          transportConnectedRef.current &&
+          (lastCurMsgSync.eid !== curEid || now - lastCurMsgSync.atMs >= 500)
+        ) {
+          void loadMessagesForEntity(curEid);
+        }
+        return;
+      }
+      if (!hadPendingSync && now - lastForegroundSyncRef.current < 2000) return;
+
       void social.refreshSocialState();
       const activeSocialEid = selectedEntityRef.current;
+      let loadedCurrentEntity = false;
       if (activeSocialEid && isFriendEntityId(activeSocialEid)) {
+        loadedCurrentEntity = true;
         void loadMessagesForEntity(activeSocialEid);
       }
       const client = clientRef.current;
-      if (!client || !client.hasCredentials()) return;
-      if (!connectedRef.current) {
+      if (!client || !client.hasCredentials()) {
+        pendingResumeSyncRef.current = false;
+        lastForegroundSyncRef.current = now;
+        triggerSilentUpdateCheckIfDue(120_000);
+        return;
+      }
+      if (!transportConnectedRef.current) {
         if (detectPlatform() === "android") {
           const nativeState = getAndroidConnectionState();
           if (
             nativeState &&
-            (nativeState.local_bridge_port ?? 0) > 0 &&
+            (nativeState.local_bridge_port === undefined || nativeState.local_bridge_port > 0) &&
             (nativeState.connected || nativeState.lan_connected || nativeState.cloud_5g_connected)
           ) {
+            if (disconnectGraceTimerRef.current !== null) {
+              window.clearTimeout(disconnectGraceTimerRef.current);
+              disconnectGraceTimerRef.current = null;
+            }
+            pendingDisconnectDetailRef.current = "";
+            transportConnectedRef.current = true;
+            setTransportConnected(true);
             connectedRef.current = true;
             setConnected(true);
             if (nativeState.label) setConnectionDetail(nativeState.label);
             appendDiagLog("INFO", "RESUME", "foreground resumed: native transport already online, skipping redundant forceReconnect");
+          } else if (
+            !shouldTriggerAndroidOnlineFallback({
+              connected: false,
+              nativeState,
+              nowMs: now,
+            })
+          ) {
+            pendingResumeSyncRef.current = true;
+            appendDiagLog(
+              "INFO",
+              "RESUME",
+              "foreground resumed while native transport is recovering; skipping redundant forceReconnect"
+            );
+            triggerSilentUpdateCheckIfDue(120_000);
+            return;
           } else {
+            pendingResumeSyncRef.current = true;
             appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
             client.forceReconnect("foreground_resume");
             triggerSilentUpdateCheckIfDue(120_000);
             return;
           }
         } else {
+          pendingResumeSyncRef.current = true;
           appendDiagLog("INFO", "RESUME", "foreground resumed while disconnected -> forcing reconnect");
           client.forceReconnect("foreground_resume");
           triggerSilentUpdateCheckIfDue(120_000);
           return;
         }
       }
-      void refreshDirectoryAndStatus(client);
+      pendingResumeSyncRef.current = false;
+      lastForegroundSyncRef.current = now;
+      void refreshDirectoryAndStatus(client, false, { reason: "resume" });
       const curEid = selectedEntityRef.current;
       if (curEid) {
         if (isActivelyViewingEntity(curEid)) {
@@ -4216,7 +4760,9 @@ export function App() {
             prev.map((e) => (e.entity_id === curEid ? { ...e, unread_count: 0 } : e))
           );
         }
-        void loadMessagesForEntity(curEid);
+        if (!loadedCurrentEntity) {
+          void loadMessagesForEntity(curEid);
+        }
       }
       // Also re-check for updates on foreground resume if >= 2 min since last check
       triggerSilentUpdateCheckIfDue(120_000);
@@ -4226,20 +4772,59 @@ export function App() {
       if (!sanitizeSolarLocationSnapshot(personalizationRef.current.solar_location)) {
         lastSolarGeoAttemptRef.current = 0;
       }
-      void refreshSolarLocation();
+      if (!isPageHiddenRef.current && !isPageHidden()) {
+        void refreshSolarLocation();
+      }
       const client = clientRef.current;
       if (!client || !client.hasCredentials()) return;
       if (detectPlatform() === "android") {
         // On Android, native ConnectivityManager.NetworkCallback drives the primary instant transition;
-        // only fall back to JS forceReconnect if still disconnected after 1.5s to avoid double-resetting 5G.
+        // only fall back to JS forceReconnect if still disconnected and native is not already recovering.
         if (onlineFallbackTimer !== null) window.clearTimeout(onlineFallbackTimer);
         onlineFallbackTimer = window.setTimeout(() => {
           onlineFallbackTimer = null;
-          if (clientRef.current === client && !connectedRef.current) {
-            client.forceReconnect("android_online_fallback");
+          if (clientRef.current !== client) return;
+          const nowMs = Date.now();
+          const nativeState = getAndroidConnectionState();
+          if (
+            !transportConnectedRef.current &&
+            nativeState &&
+            (nativeState.local_bridge_port === undefined || nativeState.local_bridge_port > 0) &&
+            (nativeState.connected || nativeState.lan_connected || nativeState.cloud_5g_connected)
+          ) {
+            if (disconnectGraceTimerRef.current !== null) {
+              window.clearTimeout(disconnectGraceTimerRef.current);
+              disconnectGraceTimerRef.current = null;
+            }
+            pendingDisconnectDetailRef.current = "";
+            transportConnectedRef.current = true;
+            setTransportConnected(true);
+            connectedRef.current = true;
+            setConnected(true);
+            if (nativeState.label) setConnectionDetail(nativeState.label);
           }
-          if (clientRef.current === client) {
-            void refreshDirectoryAndStatus(client);
+          if (
+            shouldTriggerAndroidOnlineFallback({
+              connected: transportConnectedRef.current,
+              nativeState,
+              nowMs,
+            })
+          ) {
+            appendDiagLog("INFO", "NET", "android_online_fallback triggering forceReconnect");
+            client.forceReconnect("android_online_fallback");
+          } else if (!transportConnectedRef.current) {
+            appendDiagLog(
+              "INFO",
+              "NET",
+              `android_online_fallback skipped forceReconnect (reconnecting=${Boolean(nativeState?.reconnecting)})`
+            );
+          }
+          if (isPageHiddenRef.current || isPageHidden()) {
+            pendingResumeSyncRef.current = true;
+            return;
+          }
+          if (transportConnectedRef.current) {
+            void refreshDirectoryAndStatus(client, false, { reason: "normal" });
             const curEid = selectedEntityRef.current;
             if (curEid) void loadMessagesForEntity(curEid);
           }
@@ -4249,7 +4834,11 @@ export function App() {
       client.forceReconnect("system_online");
       window.setTimeout(() => {
         if (clientRef.current === client) {
-          void refreshDirectoryAndStatus(client);
+          if (isPageHiddenRef.current || isPageHidden()) {
+            pendingResumeSyncRef.current = true;
+            return;
+          }
+          void refreshDirectoryAndStatus(client, false, { reason: "normal" });
           const curEid = selectedEntityRef.current;
           if (curEid) void loadMessagesForEntity(curEid);
         }
@@ -4271,7 +4860,7 @@ export function App() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [booted, loadMessagesForEntity, refreshDirectoryAndStatus, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue, refreshSolarLocation]);
+  }, [booted, clearDirRetryTimer, loadMessagesForEntity, refreshDirectoryAndStatus, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue, refreshSolarLocation]);
 
   // Load messages and mark read ONLY when the user genuinely enters/views the conversation
   useEffect(() => {
@@ -6534,7 +7123,7 @@ export function App() {
       const availability = evaluateTargetAvailability({
         entityId: eid,
         entity: targetEntityObj,
-        connected: connectedRef.current,
+        connected: transportConnectedRef.current,
         socialConnected: social.socialConnected,
         isAndroidNativeSocial: detectPlatform() === "android",
         presence: machinePresenceRef.current,
@@ -6590,6 +7179,12 @@ export function App() {
             deliveryMode: [...batchItems].reverse().find((i) => i.delivery_mode)?.delivery_mode,
             meta: Object.keys(mergedMetaOffline).length > 0 ? mergedMetaOffline : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(allPendingUploads, mergedMetaOffline),
+            ...(availability.kind === "network_offline"
+              ? {
+                  statusReason:
+                    eid === TRANSFER_ENTITY_ID ? "等待网络恢复自动同步" : "等待网络恢复自动发送",
+                }
+              : {}),
           });
         } catch (enqueueErr) {
           if (queuedPrefix.length > 0) {
@@ -6734,7 +7329,8 @@ export function App() {
       delete copy[eid];
       return copy;
     });
-  }, []);
+    markEntityNotRunning(eid);
+  }, [markEntityNotRunning]);
 
   const handleSubmitInteractivePrompt = useCallback(
     async (payload: {
@@ -6966,6 +7562,10 @@ export function App() {
   );
 
   const handleRefreshCapabilities = useCallback(async () => {
+    if (isPageHiddenRef.current || isPageHidden()) {
+      pendingResumeSyncRef.current = true;
+      return;
+    }
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
     const [bootRes, remoteRes] = await Promise.all([
@@ -7750,7 +8350,7 @@ export function App() {
       const availability = evaluateTargetAvailability({
         entityId: targetEntityId,
         entity: targetEntityObj,
-        connected: connectedRef.current,
+        connected: transportConnectedRef.current,
         socialConnected: social.socialConnected,
         isAndroidNativeSocial: detectPlatform() === "android",
         presence: machinePresenceRef.current,
@@ -7780,7 +8380,21 @@ export function App() {
           [targetEntityId]: [...(prev[targetEntityId] || []), ...localItems],
         }));
         setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
-        showSocialToast("电脑暂离线，附件已暂存本地，点击发送将在上线后自动发出");
+        const targetMachineLabel = availability.targetMachine
+          ? formatMachineDisplayName(availability.targetMachine, machineDisplayNames)
+          : null;
+        const deferReason =
+          availability.kind === "network_offline"
+            ? "network_offline"
+            : availability.kind === "target_machine_offline"
+              ? "target_machine_offline"
+              : "all_machines_offline";
+        showSocialToast(
+          formatDeferredAttachmentToast({
+            reason: deferReason,
+            machineLabel: targetMachineLabel,
+          })
+        );
         return;
       }
 
@@ -7805,12 +8419,40 @@ export function App() {
             }));
             continue;
           }
+          let uploadRes: Awaited<ReturnType<typeof handleUploadFile>> | null = null;
+          let lastUploadErr: unknown = null;
+          for (let uploadTry = 0; uploadTry < 2; uploadTry += 1) {
+            try {
+              uploadRes = await handleUploadFile(file, file.name, {
+                ...options,
+                targetEntityId,
+                targetMachine: batchTargetMachine,
+              });
+              lastUploadErr = null;
+              break;
+            } catch (attemptErr) {
+              lastUploadErr = attemptErr;
+              const attemptKind = classifyOutboxError(attemptErr).kind;
+              if (
+                uploadTry === 0 &&
+                !isFriend &&
+                !isAbortError(attemptErr) &&
+                attemptKind === "transient_network_or_5xx" &&
+                appMountedRef.current
+              ) {
+                appendDiagLog("INFO", "UPLOAD", `retrying file upload once after transient handover error: ${file.name}`);
+                await new Promise((r) => window.setTimeout(r, 900));
+                if (!appMountedRef.current) return;
+                continue;
+              }
+              break;
+            }
+          }
           try {
-            const res = await handleUploadFile(file, file.name, {
-              ...options,
-              targetEntityId,
-              targetMachine: batchTargetMachine,
-            });
+            if (lastUploadErr !== null || !uploadRes) {
+              throw lastUploadErr ?? new Error("附件上传失败");
+            }
+            const res = uploadRes;
             if (!appMountedRef.current) return;
             const handledBy =
               ("handled_by_machine" in res && typeof res.handled_by_machine === "string"
@@ -7854,7 +8496,21 @@ export function App() {
                 [targetEntityId]: [...(prev[targetEntityId] || []), localItem],
               }));
               setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
-              showSocialToast("电脑暂离线，附件已暂存本地，点击发送将在上线后自动发出");
+              const targetMachineLabel = batchTargetMachine
+                ? formatMachineDisplayName(batchTargetMachine, machineDisplayNames)
+                : null;
+              const deferReason =
+                classified.kind === "transient_network_or_5xx"
+                  ? "transient_network"
+                  : classified.kind === "target_machine_offline"
+                    ? "target_machine_offline"
+                    : "all_machines_offline";
+              showSocialToast(
+                formatDeferredAttachmentToast({
+                  reason: deferReason,
+                  machineLabel: targetMachineLabel,
+                })
+              );
               continue;
             }
             throw uploadErr;
@@ -8500,7 +9156,7 @@ export function App() {
       const availability = evaluateTargetAvailability({
         entityId: targetEntityId,
         entity: targetEntityObj,
-        connected: connectedRef.current,
+        connected: transportConnectedRef.current,
         socialConnected: social.socialConnected,
         isAndroidNativeSocial: detectPlatform() === "android",
         presence: machinePresenceRef.current,

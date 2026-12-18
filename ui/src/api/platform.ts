@@ -720,6 +720,8 @@ export interface AndroidConnectionState {
   local_bridge_port?: number;
   lan_connected?: boolean;
   cloud_5g_connected?: boolean;
+  reconnecting?: boolean;
+  last_net_transition_ms?: number;
   has_wifi?: boolean;
   has_cellular?: boolean;
   has_pending_crash?: boolean;
@@ -760,6 +762,11 @@ export function getAndroidConnectionState(): AndroidConnectionState | null {
       local_bridge_port: typeof parsed.local_bridge_port === "number" ? parsed.local_bridge_port : undefined,
       lan_connected: typeof parsed.lan_connected === "boolean" ? parsed.lan_connected : undefined,
       cloud_5g_connected: typeof parsed.cloud_5g_connected === "boolean" ? parsed.cloud_5g_connected : undefined,
+      reconnecting: typeof parsed.reconnecting === "boolean" ? parsed.reconnecting : undefined,
+      last_net_transition_ms:
+        typeof parsed.last_net_transition_ms === "number" && Number.isFinite(parsed.last_net_transition_ms)
+          ? parsed.last_net_transition_ms
+          : undefined,
       has_wifi: typeof parsed.has_wifi === "boolean" ? parsed.has_wifi : undefined,
       has_cellular: typeof parsed.has_cellular === "boolean" ? parsed.has_cellular : undefined,
       has_pending_crash: typeof parsed.has_pending_crash === "boolean" ? parsed.has_pending_crash : undefined,

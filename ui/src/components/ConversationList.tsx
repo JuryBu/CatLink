@@ -87,6 +87,7 @@ import {
   isEntityMachineOffline,
   type MachinePresenceState,
 } from "../utils/machinePresence";
+import { resolveConversationListPresence } from "../utils/foregroundSync";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import {
   LIST_VIEW_MODE_META,
@@ -269,22 +270,6 @@ function getReadableEntityTitle(
     title: unified,
     isFallbackShortId: true,
   };
-}
-
-function getPresenceDisplay(
-  presence: EntityPresenceState | undefined
-): { active: boolean; text: string } | null {
-  if (!presence) return null;
-  if (presence.phase === "typing") {
-    return { active: true, text: presence.text || "正在输入回复..." };
-  }
-  if (presence.phase === "thinking") {
-    return { active: true, text: presence.text || "正在思考处理..." };
-  }
-  if (presence.phase === "queued") {
-    return { active: true, text: presence.text || "已入队等待处理..." };
-  }
-  return null;
 }
 
 function renderNotifyModeIcon(mode: NotifyMode, className = "w-3.5 h-3.5") {
@@ -1875,7 +1860,13 @@ export function ConversationList({
       ? isEntityMachineOffline(item.entity_id, item, machinePresence)
       : false;
     const outboxCount = outboxCountsByEntity?.[item.entity_id] ?? 0;
-    const presenceInfo = transfer ? null : getPresenceDisplay(presenceByEntity[item.entity_id]);
+    const presenceInfo = resolveConversationListPresence({
+      item,
+      rawPresence: presenceByEntity[item.entity_id],
+      cachedMessages: messagesByEntity[item.entity_id],
+      ownerPeerId: ownerPeerId || "",
+      isTransferOrFriend: transfer || friend,
+    });
     const compactRow = Boolean(rowOpts?.compactFolderRow);
     const canReorderItem =
       compactRow &&

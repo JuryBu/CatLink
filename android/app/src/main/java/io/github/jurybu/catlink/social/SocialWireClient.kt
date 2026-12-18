@@ -1010,6 +1010,8 @@ class SocialWireClient(
 
     fun isConnected(): Boolean = sessions.values.any { it.connected.get() }
 
+    fun isRunning(): Boolean = running.get()
+
     fun connectedNodeIds(): List<String> =
         sessions.values.filter { it.connected.get() }.map { it.serverNodeId }.sorted()
 
@@ -1079,8 +1081,9 @@ class SocialWireClient(
     }
 
     fun updateRelays(relays: List<SocialRelayEndpoint>) {
+        val deduped = SocialRelayDeduper.deduplicateForWire(relays)
         val desiredById = LinkedHashMap<String, SocialRelayEndpoint>()
-        for (r in relays) {
+        for (r in deduped) {
             desiredById[r.nodeId] = r
         }
         // Remove retired nodes if any

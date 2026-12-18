@@ -67,7 +67,10 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var activeWebOtaVersion: String = ""
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    @Volatile
     private var isActivityResumed: Boolean = false
+    @Volatile
+    private var isWebPageLoaded: Boolean = false
     private var isPickingExternalFile: Boolean = false
     private var hasPendingFileChooserResult: Boolean = false
     private var pendingFileChooserUris: Array<Uri>? = null
@@ -83,10 +86,10 @@ class MainActivity : ComponentActivity() {
     private var lastImeVisible: Boolean? = null
     private var lastImeBottomPx: Int = -1
     private var lastEnsureServiceAtMs: Long = 0L
+    // WebView foreground/background gating & buffering is enforced atomically inside
+    // RelayPushService.foregroundSyncLock, eliminating pause-window drop races.
     private val realtimeEventListener: (String) -> Unit = { rawJson ->
-        if (!CatLinkNativeHelpers.shouldSkipBackgroundJsEvent(RelayPushService.isAppForeground, rawJson)) {
-            emitToJs(rawJson)
-        }
+        emitToJs(rawJson)
     }
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -288,6 +291,8 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermissionIfNeeded()
 
         val initialEntryUrl = rebuildAssetLoader()
+        isWebPageLoaded = false
+        RelayPushService.setWebReadyState(false)
 
         webView = object : WebView(this) {
             override fun overScrollBy(
@@ -373,6 +378,7 @@ class MainActivity : ComponentActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    isWebPageLoaded = true
                     injectSafeAreaCss()
                     if (::rootLayout.isInitialized) {
                         ViewCompat.requestApplyInsets(rootLayout)
@@ -389,21 +395,26 @@ class MainActivity : ComponentActivity() {
                             .toString()
                         emitToJs(payload)
                     }
-                    pendingTargetEntity?.let { entity ->
-                        if (entity.isNotBlank()) {
-                            emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
-                        }
-                        pendingTargetEntity = null
-                    }
-                    pendingPairingUri?.let { uriStr ->
-                        emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
-                        pendingPairingUri = null
-                    }
                     if (RelayPushService.localBridgePort <= 0) {
                         ensureForegroundService()
                     }
+                    val drained = RelayPushService.markWebReadyAndDrainIfForeground()
                     RelayPushService.replayStatusToUi()
+                    if (drained.events.isNotEmpty()) {
+                        CatLinkDiagLogger.log(
+                            "INFO",
+                            "MainActivity",
+                            "onPageFinished replaying ${drained.events.size} buffered bg events (overflow=${drained.overflowed})"
+                        )
+                        for (ev in drained.events) {
+                            emitToJs(ev)
+                        }
+                    }
+                    deliverPendingIntentTargets()
                     io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
+                    if (isActivityResumed && (drained.events.isNotEmpty() || drained.overflowed || drained.needsDirectoryRefresh)) {
+                        emitAppResumedEvent(drained)
+                    }
                 }
             }
             setDownloadListener { url, _, contentDisposition, mimeType, _ ->
@@ -604,7 +615,7 @@ class MainActivity : ComponentActivity() {
         }
         ViewCompat.requestApplyInsets(rootLayout)
 
-        RelayPushService.registerRealtimeListener(realtimeEventListener)
+        RelayPushService.registerWebRealtimeListener(realtimeEventListener)
 
         var lastUnreadyBackPressAtMs = 0L
         val backUiHandler = Handler(Looper.getMainLooper())
@@ -780,21 +791,65 @@ class MainActivity : ComponentActivity() {
         return "https://appassets.androidplatform.net/assets/web/index.html"
     }
 
+    private fun deliverPendingIntentTargets() {
+        pendingTargetEntity?.let { entity ->
+            if (entity.isNotBlank()) {
+                emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
+            }
+            pendingTargetEntity = null
+        }
+        pendingPairingUri?.let { uriStr ->
+            if (uriStr.isNotBlank()) {
+                emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
+            }
+            pendingPairingUri = null
+        }
+    }
+
+    private fun emitAppResumedEvent(drained: BackgroundEventBuffer.DrainResult) {
+        val data = JSONObject()
+            .put("ts_ms", System.currentTimeMillis())
+            .put("replayed_count", drained.events.size)
+            .put("has_missed_events", drained.overflowed)
+            .put("needs_directory_refresh", drained.needsDirectoryRefresh)
+            .put("last_net_transition_ms", RelayPushService.lastNetworkTransitionAtMs)
+        emitToJs(
+            JSONObject()
+                .put("type", "app_resumed")
+                .put("data", data)
+                .toString()
+        )
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val canEmitNow = isActivityResumed && isWebPageLoaded && ::webView.isInitialized
         val entity = intent.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
         if (!entity.isNullOrBlank()) {
-            emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
+            if (canEmitNow) {
+                emitToJs("""{"type":"open_entity","data":{"entity_id":${JSONObject.quote(entity)}}}""")
+            } else {
+                // Defer until onResume()/onPageFinished() after webView.onResume() and buffered replay.
+                pendingTargetEntity = entity
+            }
         }
         intent.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let { uriStr ->
-            emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
+            if (canEmitNow) {
+                emitToJs("""{"type":"open_pairing_uri","data":{"uri":${JSONObject.quote(uriStr)}}}""")
+            } else {
+                pendingPairingUri = uriStr
+            }
         }
         if (intent.getBooleanExtra(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_OPEN_ADB_PROMPT, false)) {
-            RelayPushService.replayStatusToUi()
+            if (canEmitNow) {
+                RelayPushService.replayStatusToUi()
+            }
         }
         if (intent.getBooleanExtra(EXTRA_FROM_SHARE_INGRESS, false)) {
             intent.removeExtra(EXTRA_FROM_SHARE_INGRESS)
-            io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
+            if (canEmitNow) {
+                io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
+            }
         } else if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             io.github.jurybu.catlink.files.IncomingShareManager.handleIncomingIntent(this, intent)
         }
@@ -846,16 +901,33 @@ class MainActivity : ComponentActivity() {
                 }
             }, 150L)
         }
-        RelayPushService.setAppForegroundState(this, true)
+        val drained = RelayPushService.enterForegroundAndDrain(this)
         if (RelayPushService.localBridgePort <= 0) {
             ensureForegroundService()
         }
-        RelayPushService.replayStatusToUi()
-        io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
-        if (io.github.jurybu.catlink.adb.AdbAuthorizationManager.isPendingApproval()) {
-            io.github.jurybu.catlink.adb.AdbAuthorizationManager.refreshDiscoveryAsync(applicationContext)
+        if (isWebPageLoaded) {
+            RelayPushService.replayStatusToUi()
+            if (drained.events.isNotEmpty()) {
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "MainActivity",
+                    "onResume replaying ${drained.events.size} buffered bg events (overflow=${drained.overflowed} needsDir=${drained.needsDirectoryRefresh})"
+                )
+                for (ev in drained.events) {
+                    emitToJs(ev)
+                }
+            }
+            deliverPendingIntentTargets()
+            io.github.jurybu.catlink.files.IncomingShareManager.replayPendingToUi()
+            if (io.github.jurybu.catlink.adb.AdbAuthorizationManager.isPendingApproval()) {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.refreshDiscoveryAsync(applicationContext)
+            }
+            emitAppResumedEvent(drained)
+        } else {
+            if (io.github.jurybu.catlink.adb.AdbAuthorizationManager.isPendingApproval()) {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.refreshDiscoveryAsync(applicationContext)
+            }
         }
-        emitToJs("""{"type":"app_resumed","data":{"ts_ms":${System.currentTimeMillis()}}}""")
         try {
             val nativeGesturePrefs = io.github.jurybu.catlink.remote.RemoteGesturePrefs
                 .load(applicationContext)
@@ -878,11 +950,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        // Flip service foreground state BEFORE pausing WebView so incoming events buffer atomically.
+        RelayPushService.setAppForegroundState(this, false)
         isActivityResumed = false
         if (::webView.isInitialized && CatLinkNativeHelpers.shouldPauseWebViewOnPause(isPickingExternalFile)) {
             webView.onPause()
         }
-        RelayPushService.setAppForegroundState(this, false)
     }
 
     override fun onStop() {
@@ -901,7 +974,8 @@ class MainActivity : ComponentActivity() {
         pendingWebPermResources = emptyList()
         try { filePathCallback?.onReceiveValue(null) } catch (_: Exception) {}
         filePathCallback = null
-        RelayPushService.unregisterRealtimeListener(realtimeEventListener)
+        RelayPushService.setWebReadyState(false)
+        RelayPushService.unregisterWebRealtimeListener(realtimeEventListener)
         if (::rootLayout.isInitialized) {
             rootLayout.removeAllViews()
         }
@@ -1406,6 +1480,8 @@ class MainActivity : ComponentActivity() {
                             Runnable {
                                 if (isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
                                 val targetUrl = rebuildAssetLoader()
+                                isWebPageLoaded = false
+                                RelayPushService.setWebReadyState(false)
                                 webView.clearCache(true)
                                 webView.loadUrl(targetUrl)
                             },

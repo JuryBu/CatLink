@@ -208,18 +208,7 @@ object CatLinkNativeHelpers {
         rawJson: String,
     ): Boolean {
         if (isAppForeground || rawJson.isBlank()) return false
-        return try {
-            when (JSONObject(rawJson).optString("type", "")) {
-                "native_status",
-                "message",
-                "owner_notification",
-                "state_update",
-                "presence_update" -> true
-                else -> false
-            }
-        } catch (_: Exception) {
-            false
-        }
+        return BackgroundEventBuffer.classify(rawJson) != BackgroundEventDisposition.PASSTHROUGH
     }
 
     fun <T> prioritizePreferredEndpoint(
@@ -577,7 +566,7 @@ object CatLinkNativeHelpers {
 
     private val IPV4_LITERAL_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
 
-    private fun parseIpv4Slash16Prefix(rawIp: String?): String? {
+    private fun parseIpv4Slash24Prefix(rawIp: String?): String? {
         val clean = rawIp?.trim().orEmpty()
         val m = IPV4_LITERAL_REGEX.matchEntire(clean) ?: return null
         val a = m.groupValues[1].toIntOrNull() ?: return null
@@ -586,7 +575,7 @@ object CatLinkNativeHelpers {
         val d = m.groupValues[4].toIntOrNull() ?: return null
         if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return null
         if (a == 127 || (a == 169 && b == 254)) return null
-        return "$a.$b"
+        return "$a.$b.$c"
     }
 
     private fun extractIpv4HostFromUrl(rawUrl: String?): String? {
@@ -601,21 +590,22 @@ object CatLinkNativeHelpers {
     }
 
     /**
-     * Detects when the phone is connected to an external/campus/office Wi-Fi whose IPv4 `/16`
-     * prefix (e.g. `203.0.x.x`) shares zero overlap with any configured home LAN IPv4 endpoints
-     * (e.g. `198.51.x.x`). Returns false conservatively if local IPs are unavailable or any
-     * configured HTTP endpoint uses a domain name rather than a literal IPv4 address.
+     * Detects when the phone is connected to an external/hotspot/campus/office Wi-Fi whose IPv4 `/24`
+     * prefix (e.g. `203.0.114.x` or `198.51.101.x`) shares zero overlap with any configured home LAN
+     * IPv4 endpoints (e.g. `203.0.113.x` or `198.51.100.x`). Returns false conservatively if local
+     * IPs are unavailable or any configured HTTP endpoint uses a domain name rather than a literal
+     * IPv4 address.
      */
     fun isForeignWifiSubnet(
         localWifiIpv4s: Collection<String>,
         httpEndpointUrls: Collection<String>,
     ): Boolean {
-        val localPrefixes = localWifiIpv4s.mapNotNull { parseIpv4Slash16Prefix(it) }.toSet()
+        val localPrefixes = localWifiIpv4s.mapNotNull { parseIpv4Slash24Prefix(it) }.toSet()
         if (localPrefixes.isEmpty() || httpEndpointUrls.isEmpty()) return false
         var sawLiteralIpv4 = false
         for (url in httpEndpointUrls) {
             val hostIp = extractIpv4HostFromUrl(url) ?: return false
-            val prefix = parseIpv4Slash16Prefix(hostIp) ?: return false
+            val prefix = parseIpv4Slash24Prefix(hostIp) ?: return false
             sawLiteralIpv4 = true
             if (prefix in localPrefixes) return false
         }
