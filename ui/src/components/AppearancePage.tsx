@@ -470,7 +470,7 @@ export function AppearancePage({
 
   return (
     <main
-      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-8 min-w-0`}
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-8 min-w-0`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       {/* Hidden File Inputs */}

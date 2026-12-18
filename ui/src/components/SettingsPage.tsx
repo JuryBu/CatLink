@@ -878,7 +878,7 @@ export function SettingsPage({
 
   return (
     <main
-      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-8 min-w-0`}
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-8 min-w-0`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <input
@@ -953,7 +953,7 @@ export function SettingsPage({
               · {platform === "tauri" ? "桌面客户端" : platform === "android" ? "安卓手机端" : "网页预览端"}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
             <span
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium"
               style={{

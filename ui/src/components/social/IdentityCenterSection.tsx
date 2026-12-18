@@ -945,7 +945,7 @@ export function IdentityCenterSection({
                   支持拖拽缩放裁剪，自动压缩至 24 KB 内并多设备同步
                 </div>
               </div>
-              <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+              <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                 {ownerAvatarDataUrl && (
                   <button
                     type="button"

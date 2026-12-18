@@ -6,6 +6,7 @@ import {
   formatDeferredAttachmentToast,
   isPageHidden,
   mergeDirectoryEntitiesPreservingFresherRealtime,
+  preserveBoardsOnPartialDirectoryGlitch,
   reconcilePresenceWithDirectory,
   resolveConversationListPresence,
   retainCustomPresenceOnDisconnect,
@@ -729,6 +730,37 @@ describe("foregroundSync — foreground fast-lane & zombie request defense", () 
         }),
         false
       );
+    });
+  });
+
+  describe("preserveBoardsOnPartialDirectoryGlitch", () => {
+    it("retains prior boards for a machine whose conversations are still live when its board list transiently drops to 0", () => {
+      const prev: DirectoryEntity[] = [
+        makeEntity({ entity_id: "conv:development:ag:1", kind: "conversation", machine_id: "development" }),
+        makeEntity({ entity_id: "board:development:b1", kind: "board", machine_id: "development", title: "巡查协同板" }),
+        makeEntity({ entity_id: "board:development:b2", kind: "board", machine_id: "development", title: "维护交流板" }),
+        makeEntity({ entity_id: "board:training:b3", kind: "board", machine_id: "training", title: "训练机已归档板" }),
+      ];
+      // Simulated backend partial failure: development conversations present, only training board present
+      const incoming: DirectoryEntity[] = [
+        makeEntity({ entity_id: "conv:development:ag:1", kind: "conversation", machine_id: "development" }),
+        makeEntity({ entity_id: "board:training:b3", kind: "board", machine_id: "training", title: "训练机已归档板" }),
+      ];
+
+      const guarded = preserveBoardsOnPartialDirectoryGlitch(prev, incoming);
+      assert.deepEqual(guarded.preservedMachines, ["development"]);
+      assert.equal(guarded.entities.filter((e) => e.kind === "board").length, 3);
+
+      // Force refresh or consecutive confirmation (skipMachines) respects empty incoming honestly
+      const forced = preserveBoardsOnPartialDirectoryGlitch(prev, incoming, { forceRefresh: true });
+      assert.deepEqual(forced.preservedMachines, []);
+      assert.equal(forced.entities.filter((e) => e.kind === "board").length, 1);
+
+      const skipped = preserveBoardsOnPartialDirectoryGlitch(prev, incoming, {
+        skipMachines: new Set(["development"]),
+      });
+      assert.deepEqual(skipped.preservedMachines, []);
+      assert.equal(skipped.entities.filter((e) => e.kind === "board").length, 1);
     });
   });
 });

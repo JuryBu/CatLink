@@ -153,6 +153,7 @@ import {
   formatDeferredAttachmentToast,
   isPageHidden,
   mergeDirectoryEntitiesPreservingFresherRealtime,
+  preserveBoardsOnPartialDirectoryGlitch,
   reconcilePresenceWithDirectory,
   retainCustomPresenceOnDisconnect,
   shouldAbortStaleInFlightRefresh,
@@ -619,6 +620,8 @@ export function App() {
   const lastCurrentEntityMsgSyncRef = useRef<{ eid: string; atMs: number }>({ eid: "", atMs: 0 });
   const connectionDetailRef = useRef(connectionDetail);
   const isPageHiddenRef = useRef<boolean>(isPageHidden());
+  const lastNativeResumedAtRef = useRef<number>(0);
+  const boardGlitchGuardedMachinesRef = useRef<Set<string>>(new Set());
   const pendingResumeSyncRef = useRef<boolean>(false);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const dirRefreshAbortRef = useRef<AbortController | null>(null);
@@ -2217,6 +2220,14 @@ export function App() {
     social.socialClient,
   ]);
 
+  const isPageEffectivelyHidden = useCallback(() => {
+    if (isPageHiddenRef.current) return true;
+    // Android WebView updates document.visibilityState asynchronously one frame after MainActivity.onResume()
+    // delivers `app_resumed`; trust the native foreground signal briefly so resume sync is never self-deferred.
+    if (Date.now() - lastNativeResumedAtRef.current < 450) return false;
+    return isPageHidden();
+  }, []);
+
   const clearDirRetryTimer = useCallback(() => {
     if (dirRetryTimerRef.current !== null) {
       window.clearTimeout(dirRetryTimerRef.current);
@@ -2249,7 +2260,7 @@ export function App() {
         retryAttempt === 0 && rawReason === "normal" && hadPendingRetry
           ? "reconnected"
           : rawReason;
-      const currentlyHidden = isPageHiddenRef.current || isPageHidden();
+      const currentlyHidden = isPageEffectivelyHidden();
 
       if (currentlyHidden && reason !== "force" && !forceDirRefresh) {
         pendingResumeSyncRef.current = true;
@@ -2491,21 +2502,44 @@ export function App() {
               });
             };
 
+            const glitchRes = preserveBoardsOnPartialDirectoryGlitch(
+              prevEntitiesSnapshot,
+              dir,
+              {
+                forceRefresh: forceDirRefresh,
+                skipMachines: boardGlitchGuardedMachinesRef.current,
+              }
+            );
+            const effectiveDir = glitchRes.entities;
+            boardGlitchGuardedMachinesRef.current = new Set(glitchRes.preservedMachines);
+            if (glitchRes.preservedMachines.length > 0) {
+              appendDiagLog(
+                "WARN",
+                "SYNC",
+                `preserved cached boards for transient empty board slice (machines=${glitchRes.preservedMachines.join(",")})`
+              );
+            }
+
             setEntities((prev) =>
               mergeDirectoryEntitiesPreservingFresherRealtime(
                 prev,
-                applyResolvedTitles(prev, dir),
+                applyResolvedTitles(prev, effectiveDir),
                 { activelyViewedEntityId }
               )
             );
             const cachedMerged = mergeDirectoryEntitiesPreservingFresherRealtime(
               prevEntitiesSnapshot,
-              applyResolvedTitles(prevEntitiesSnapshot, dir),
+              applyResolvedTitles(prevEntitiesSnapshot, effectiveDir),
               { activelyViewedEntityId }
             );
             saveCachedDirectoryEntities(cachedMerged);
             setPresenceByEntity((pPrev) =>
-              reconcilePresenceWithDirectory(pPrev, prevEntitiesSnapshot, dir, activelyViewedEntityId)
+              reconcilePresenceWithDirectory(
+                pPrev,
+                prevEntitiesSnapshot,
+                effectiveDir,
+                activelyViewedEntityId
+              )
             );
 
             if (resolvedChanged) {
@@ -2542,8 +2576,7 @@ export function App() {
           appMountedRef.current &&
           clientRef.current === client &&
           dirRefreshGenRef.current === gen &&
-          !isPageHiddenRef.current &&
-          !isPageHidden()
+          !isPageEffectivelyHidden()
         ) {
           const delayMs = computeResumeRetryDelayMs(retryAttempt);
           if (delayMs !== null) {
@@ -2694,7 +2727,7 @@ export function App() {
       if (
         beforeCursor === undefined &&
         jumpBoardSeq === undefined &&
-        (isPageHiddenRef.current || isPageHidden())
+        isPageEffectivelyHidden()
       ) {
         pendingResumeSyncRef.current = true;
         return;
@@ -4467,6 +4500,7 @@ export function App() {
       } else if (ev.type === "app_resumed") {
         const nowMs = Date.now();
         isPageHiddenRef.current = false;
+        lastNativeResumedAtRef.current = nowMs;
         setClockTick(nowMs);
         setAppResumeNonce((n) => n + 1);
         const resumeData = (ev.data && typeof ev.data === "object" ? ev.data : {}) as {

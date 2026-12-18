@@ -3201,7 +3201,7 @@ export function ConversationList({
       ) : !scopedSearchEntityId ? (
       <div
         ref={listScrollRef}
-        className={`catlink-mobile-list-fade flex-1 overflow-y-auto px-2 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-3 space-y-1`}
+        className={`catlink-mobile-list-fade flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-2 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-3 space-y-1`}
       >
         {/* Folded Message Assistant capsule card at top of main list (including Board tab) */}
         {!inAssistantView &&

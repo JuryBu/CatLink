@@ -449,3 +449,69 @@ export function shouldClearStaleActivePresenceFromHistory(params: {
   }
   return false;
 }
+
+/**
+ * Guards against a transient partial-failure directory response from a gateway where a machine's
+ * regular conversations are still present (proving the machine is live), yet its entire board
+ * slice suddenly dropped from >= 1 boards to 0 boards due to a single-call `communication_board`
+ * timeout. Preserves the prior board entries for that machine on a single transient glitch;
+ * manual force refreshes or consecutive empty confirmations are always respected.
+ */
+export function preserveBoardsOnPartialDirectoryGlitch(
+  prev: DirectoryEntity[],
+  incoming: DirectoryEntity[],
+  options?: { forceRefresh?: boolean; skipMachines?: ReadonlySet<string> }
+): { entities: DirectoryEntity[]; preservedMachines: string[] } {
+  if (options?.forceRefresh || prev.length === 0 || incoming.length === 0) {
+    return { entities: incoming, preservedMachines: [] };
+  }
+  const prevBoardsByMachine = new Map<string, DirectoryEntity[]>();
+  for (const item of prev) {
+    if (item.kind !== "board" || !item.machine_id) continue;
+    const m = item.machine_id.trim().toLowerCase();
+    if (!m) continue;
+    const list = prevBoardsByMachine.get(m);
+    if (list) list.push(item);
+    else prevBoardsByMachine.set(m, [item]);
+  }
+  if (prevBoardsByMachine.size === 0) {
+    return { entities: incoming, preservedMachines: [] };
+  }
+
+  const incomingBoardMachines = new Set<string>();
+  const incomingConvMachines = new Set<string>();
+  const incomingIds = new Set<string>();
+  for (const item of incoming) {
+    incomingIds.add(item.entity_id);
+    const m = (item.machine_id || "").trim().toLowerCase();
+    if (!m) continue;
+    if (item.kind === "board") {
+      incomingBoardMachines.add(m);
+    } else if (item.kind === "conversation") {
+      incomingConvMachines.add(m);
+    }
+  }
+
+  const preservedMachines: string[] = [];
+  const toRestore: DirectoryEntity[] = [];
+  for (const [m, boards] of prevBoardsByMachine.entries()) {
+    if (options?.skipMachines?.has(m)) continue;
+    // Machine still reports live conversations in this exact response, yet all of its boards vanished
+    if (incomingConvMachines.has(m) && !incomingBoardMachines.has(m) && boards.length > 0) {
+      preservedMachines.push(m);
+      for (const b of boards) {
+        if (!incomingIds.has(b.entity_id)) {
+          toRestore.push(b);
+        }
+      }
+    }
+  }
+
+  if (toRestore.length === 0) {
+    return { entities: incoming, preservedMachines: [] };
+  }
+  return {
+    entities: [...incoming, ...toRestore],
+    preservedMachines,
+  };
+}

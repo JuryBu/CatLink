@@ -577,7 +577,7 @@ export function RightDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-3.5 text-[12px]">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden min-w-0 p-3 space-y-3.5 text-[12px]">
           {mode === "session" ? (
             !entity ? (
               <div className="py-8 px-2 text-center space-y-3">

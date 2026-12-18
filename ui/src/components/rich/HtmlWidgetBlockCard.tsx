@@ -609,7 +609,7 @@ export function HtmlWidgetBlockCard({
           )}
         </div>
 
-        <div className="flex items-center gap-1 flex-wrap shrink-0">
+        <div className="flex items-center gap-1 flex-wrap min-w-0 max-w-full">
           {isAndroidRuntime ? (
             <button
               type="button"

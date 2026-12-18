@@ -950,7 +950,7 @@ export function FileAttachmentModal({
 
         {preview.status === "html" && !showRichSource && preview.externalHosts.length > 0 && !allowExternalHtml && (
           <div
-            className="shrink-0 px-3.5 py-2 flex items-center justify-between gap-2 flex-wrap text-[11.5px] border-b border-[var(--border-subtle)]"
+            className="shrink-0 px-3.5 py-2 flex items-center justify-between gap-2 flex-wrap min-w-0 max-w-full text-[11.5px] border-b border-[var(--border-subtle)]"
             style={{ background: "rgba(245, 158, 11, 0.14)", color: "var(--warn)" }}
           >
             <span className="inline-flex items-center gap-1.5 min-w-0">
@@ -1296,7 +1296,7 @@ export function FileAttachmentModal({
         {preview.status === "code" && (
           <div className="flex-1 min-h-0 flex flex-col">
             <div
-              className="shrink-0 px-3 sm:px-5 py-2 flex items-center justify-between gap-2 flex-wrap text-[11.5px]"
+              className="shrink-0 px-3 sm:px-5 py-2 flex items-center justify-between gap-2 flex-wrap min-w-0 max-w-full text-[11.5px]"
               style={{
                 background: "rgba(var(--surface-elevated-rgb), 0.84)",
                 borderBottom: "1px solid var(--border-subtle)",
@@ -1614,7 +1614,7 @@ export function FileAttachmentModal({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                     {onForwardInApp && (
                       <button
                         type="button"

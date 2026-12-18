@@ -751,7 +751,7 @@ export function SettingsUpdatesSection({
                   border: mirrorDraftValid ? "1px solid transparent" : "1px solid var(--danger)",
                 }}
               />
-              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
                 <button
                   type="button"
                   disabled={!mirrorDraftValid || !mirrorDirty}

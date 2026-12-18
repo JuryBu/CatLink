@@ -1308,7 +1308,7 @@ export function ContactsView({
 
   return (
     <main
-      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-3 sm:px-5 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6 min-w-0`}
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-5 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6 min-w-0`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <div className="max-w-5xl mx-auto space-y-4">
@@ -1331,7 +1331,7 @@ export function ContactsView({
                 : "真人好友、常用伙伴与全机对话一目了然；扫码加好友或按机器/工作区秒找任意新老对话。"}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
             <span
               className="text-[11px] font-medium px-2.5 py-1 rounded-full tabular-nums"
               style={{

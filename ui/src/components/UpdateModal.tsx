@@ -184,7 +184,7 @@ export function UpdateModal({
         </div>
 
         {/* Mode & Integrity Badges */}
-        <div className="flex items-center gap-2 flex-wrap shrink-0">
+        <div className="flex items-center gap-2 flex-wrap shrink-0 min-w-0 max-w-full">
           {isWebOta ? (
             <span
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold"

@@ -191,7 +191,7 @@ export function DevicesPage({
       null;
     return (
       <main
-        className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6`}
+        className={`catlink-mobile-page-fade flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6`}
         style={{ paddingTop: "calc(14px + var(--safe-top))" }}
       >
         <DeviceDetailPanel
@@ -380,7 +380,7 @@ export function DevicesPage({
 
   return (
     <main
-      className={`catlink-mobile-page-fade flex-1 overflow-y-auto px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6`}
+      className={`catlink-mobile-page-fade flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6`}
       style={{ paddingTop: "calc(14px + var(--safe-top))" }}
     >
       <div className="max-w-3xl mx-auto space-y-4">
