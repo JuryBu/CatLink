@@ -342,6 +342,44 @@ describe("foregroundSync — foreground fast-lane & zombie request defense", () 
       assert.equal(merged[0].last_activity_ms, 18_000);
       assert.equal(merged[0].unread_count, 1);
     });
+    it("preserves adopted or actively viewed historical conversations absent from backend recent-20 directory without resurrecting deleted friends", () => {
+      const oldConv = makeEntity({
+        entity_id: "conv:development:antigravity:old-math-1114",
+        title: "讨论值得做的点子-数学",
+        workspace: "水桶理论聊天",
+        unread_count: 2,
+      });
+      const deletedFriend = makeEntity({
+        entity_id: "dm:u_owner:u_gone",
+        title: "已删好友",
+        kind: "friend",
+        source_kind: "social_friend",
+      });
+      const regularRecent = makeEntity({
+        entity_id: "conv:development:antigravity:recent-1",
+        title: "最近活跃会话",
+      });
+
+      const merged = mergeDirectoryEntitiesPreservingFresherRealtime(
+        [oldConv, deletedFriend, regularRecent],
+        [regularRecent],
+        {
+          activelyViewedEntityId: oldConv.entity_id,
+          preservedEntityIds: new Set([oldConv.entity_id, deletedFriend.entity_id]),
+        }
+      );
+
+      assert.equal(merged.length, 2);
+      const kept = merged.find((e) => e.entity_id === oldConv.entity_id);
+      assert.ok(kept, "actively viewed / adopted historical conversation must survive resume directory refresh");
+      assert.equal(kept.title, "讨论值得做的点子-数学");
+      assert.equal(kept.unread_count, 0, "actively viewed entity clears unread badge");
+      assert.equal(
+        merged.some((e) => e.entity_id === deletedFriend.entity_id),
+        false,
+        "social friends must never be resurrected via preservedEntityIds"
+      );
+    });
   });
 
   describe("computeResumeRetryDelayMs", () => {

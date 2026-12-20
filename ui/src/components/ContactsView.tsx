@@ -79,7 +79,7 @@ export interface ContactsViewProps {
   chattedEntityIds: Set<string>;
   mutedSet: Set<string>;
   onOpenConversation: (entityId: string, tempEntity?: DirectoryEntity) => void;
-  onAddToMyContacts: (entityId: string) => void;
+  onAddToMyContacts: (entityId: string, tempEntity?: DirectoryEntity) => void;
   onRemoveFromMyContacts: (entityId: string) => void;
   onRenameAlias: (entityId: string, alias: string) => void;
   onCreateBoard?: () => void;
@@ -783,13 +783,10 @@ export function ContactsView({
     await executeBoardPostSearch(query, effectiveMachineFilter);
   };
 
-  const handleOpenHit = (hit: ConversationSearchHit) => {
+  const buildEntityFromSearchHit = (hit: ConversationSearchHit): DirectoryEntity => {
     const existing = entities.find((e) => e.entity_id === hit.entity_id);
-    if (existing) {
-      onOpenConversation(existing.entity_id, existing);
-      return;
-    }
-    const tempEntity: DirectoryEntity = {
+    if (existing) return existing;
+    return {
       entity_id: hit.entity_id,
       conversation_id: hit.conversation_id,
       title: hit.title || hit.conversation_id,
@@ -802,7 +799,16 @@ export function ContactsView({
       source_kind: hit.source_kind || "recent_live",
       online: undefined,
     };
-    onOpenConversation(hit.entity_id, tempEntity);
+  };
+
+  const handleOpenHit = (hit: ConversationSearchHit) => {
+    const resolved = buildEntityFromSearchHit(hit);
+    onOpenConversation(resolved.entity_id, resolved);
+  };
+
+  const handleAddHitToContacts = (hit: ConversationSearchHit) => {
+    const resolved = buildEntityFromSearchHit(hit);
+    onAddToMyContacts(resolved.entity_id, resolved);
   };
 
   const toggleCollapse = (key: string) => {
@@ -2503,76 +2509,111 @@ export function ContactsView({
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {visibleRemoteHits.map((hit) => (
-                      <div
-                        key={`${hit.entity_id}:${hit.conversation_id}`}
-                        className="p-3 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                        style={{
-                          background: "rgba(var(--surface-rgb), 0.46)",
-                          border: "1px solid var(--border-color)",
-                        }}
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-semibold text-[13px] truncate">
-                              {hit.title || hit.conversation_id}
-                            </span>
-                            {hit.last_activity_ms ? (
-                              <span className="text-[10.5px] opacity-60 tabular-nums">
-                                {formatRelativeTimeShort(hit.last_activity_ms)}
+                    {visibleRemoteHits.map((hit) => {
+                      const existingHitEntity = entities.find((e) => e.entity_id === hit.entity_id);
+                      const hitInMyContacts = existingHitEntity
+                        ? isEntityInMyContacts(existingHitEntity, personalization, chattedEntityIds)
+                        : personalization.my_contact_ids.includes(hit.entity_id) &&
+                          !personalization.removed_contact_ids.includes(hit.entity_id);
+                      return (
+                        <div
+                          key={`${hit.entity_id}:${hit.conversation_id}`}
+                          className="p-3 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0 max-w-full"
+                          style={{
+                            background: "rgba(var(--surface-rgb), 0.46)",
+                            border: "1px solid var(--border-color)",
+                          }}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-semibold text-[13px] truncate max-w-full">
+                                {personalization.entity_aliases?.[hit.entity_id] || hit.title || hit.conversation_id}
                               </span>
-                            ) : null}
-                          </div>
-                          <div className="flex items-center gap-1 flex-wrap">
-                            <span
-                              className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                              style={{
-                                background: "var(--accent-soft)",
-                                color: "var(--accent-strong)",
-                              }}
-                            >
-                              {formatMachineName(hit.machine_id)}
-                            </span>
-                            {hit.host && (
+                              {hit.last_activity_ms ? (
+                                <span className="text-[10.5px] opacity-60 tabular-nums">
+                                  {formatRelativeTimeShort(hit.last_activity_ms)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="flex items-center gap-1 flex-wrap">
                               <span
                                 className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
-                                style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                                style={{
+                                  background: "var(--accent-soft)",
+                                  color: "var(--accent-strong)",
+                                }}
                               >
-                                {formatHostName(hit.host)}
+                                {formatMachineName(hit.machine_id)}
                               </span>
-                            )}
-                            {hit.workspace && (
-                              <span
-                                className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80 truncate max-w-[180px]"
-                                style={{ background: "rgba(var(--surface-rgb), 0.44)" }}
+                              {hit.host && (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] font-medium"
+                                  style={{ background: "rgba(var(--surface-rgb), 0.56)" }}
+                                >
+                                  {formatHostName(hit.host)}
+                                </span>
+                              )}
+                              {hit.workspace && (
+                                <span
+                                  className="px-1.5 py-[1px] rounded-md text-[10px] opacity-80 truncate max-w-[180px]"
+                                  style={{ background: "rgba(var(--surface-rgb), 0.44)" }}
+                                >
+                                  {hit.workspace}
+                                </span>
+                              )}
+                            </div>
+                            {hit.snippet && (
+                              <p
+                                className="text-[11.5px] leading-relaxed line-clamp-2 px-2.5 py-1.5 rounded-xl"
+                                style={{
+                                  background: "rgba(var(--surface-elevated-rgb), 0.48)",
+                                  color: "var(--text-secondary)",
+                                }}
                               >
-                                {hit.workspace}
-                              </span>
+                                {hit.snippet}
+                              </p>
                             )}
                           </div>
-                          {hit.snippet && (
-                            <p
-                              className="text-[11.5px] leading-relaxed line-clamp-2 px-2.5 py-1.5 rounded-xl"
-                              style={{
-                                background: "rgba(var(--surface-elevated-rgb), 0.48)",
-                                color: "var(--text-secondary)",
-                              }}
+                          <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full self-end sm:self-center">
+                            {hitInMyContacts ? (
+                              <span
+                                className="px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                                style={{
+                                  background: "rgba(16, 185, 129, 0.14)",
+                                  color: "var(--ok)",
+                                }}
+                              >
+                                <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                                <span>已在通讯录</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleAddHitToContacts(hit)}
+                                className="spring-btn px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                style={{
+                                  background: "rgba(var(--surface-elevated-rgb), 0.72)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                                <span>加通讯录</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenHit(hit)}
+                              className="spring-btn px-3.5 py-1.5 rounded-xl text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
                             >
-                              {hit.snippet}
-                            </p>
-                          )}
+                              <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                              <span>拉进聊天</span>
+                            </button>
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenHit(hit)}
-                          className="spring-btn px-3.5 py-1.5 rounded-xl text-[12px] font-medium flex items-center gap-1.5 cursor-pointer shrink-0 self-end sm:self-center"
-                          style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          <span>拉进聊天</span>
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>

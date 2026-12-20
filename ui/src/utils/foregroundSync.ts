@@ -1,5 +1,9 @@
 import type { CleanMessageView, DirectoryEntity, EntityPresenceState } from "../api/types.ts";
-import { TRANSFER_ENTITY_ID } from "./entityHelpers.ts";
+import {
+  TRANSFER_ENTITY_ID,
+  isFriendEntityId,
+  isRoomEntityId,
+} from "./entityHelpers.ts";
 import {
   CUSTOM_NOTE_GUARD_MS,
   deriveTrailingDoneBanner,
@@ -120,20 +124,27 @@ function toPositiveTs(val: number | undefined): number {
 /**
  * Merges incoming backend directory entities with existing in-memory entities while preserving
  * fresher realtime updates (e.g. 0ms native background-buffer replays where
- * `prev.last_message_at_ms > incoming.last_message_at_ms`).
+ * `prev.last_message_at_ms > incoming.last_message_at_ms`) and retaining protected entities
+ * (e.g. actively viewed or search-adopted historical conversations absent from the recent-20 window).
  */
 export function mergeDirectoryEntitiesPreservingFresherRealtime(
   prev: DirectoryEntity[],
   incoming: DirectoryEntity[],
-  options?: { activelyViewedEntityId?: string | null }
+  options?: {
+    activelyViewedEntityId?: string | null;
+    preservedEntityIds?: ReadonlySet<string> | null;
+  }
 ): DirectoryEntity[] {
   const prevById = new Map<string, DirectoryEntity>();
   for (const item of prev) {
     prevById.set(item.entity_id, item);
   }
   const activelyViewedEntityId = options?.activelyViewedEntityId ?? null;
+  const preservedEntityIds = options?.preservedEntityIds ?? null;
+  const incomingIds = new Set<string>();
 
-  return incoming.map((item) => {
+  const merged: DirectoryEntity[] = incoming.map((item) => {
+    incomingIds.add(item.entity_id);
     const prevItem = prevById.get(item.entity_id);
     const isTransfer = item.entity_id === TRANSFER_ENTITY_ID;
     const isActivelyViewed = Boolean(activelyViewedEntityId && item.entity_id === activelyViewedEntityId);
@@ -173,6 +184,28 @@ export function mergeDirectoryEntitiesPreservingFresherRealtime(
       unread_count: unreadCount,
     };
   });
+
+  if (prev.length > 0 && (activelyViewedEntityId || (preservedEntityIds && preservedEntityIds.size > 0))) {
+    for (const prevItem of prev) {
+      const eid = prevItem.entity_id;
+      if (incomingIds.has(eid) || isFriendEntityId(eid) || isRoomEntityId(eid)) {
+        continue;
+      }
+      const isActivelyViewed = Boolean(activelyViewedEntityId && eid === activelyViewedEntityId);
+      const isPreserved = Boolean(preservedEntityIds?.has(eid));
+      if (!isActivelyViewed && !isPreserved) {
+        continue;
+      }
+      incomingIds.add(eid);
+      merged.push(
+        isActivelyViewed && (prevItem.unread_count ?? 0) !== 0
+          ? { ...prevItem, unread_count: 0 }
+          : prevItem
+      );
+    }
+  }
+
+  return merged;
 }
 
 /**

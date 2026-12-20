@@ -143,9 +143,14 @@ import {
   type OutboxController,
 } from "./hooks/useOutboxController";
 import {
+  collectPreservedEntityIds,
+  isAdoptableDirectoryEntity,
+  loadAdoptedEntities,
   loadCachedDirectoryEntities,
+  removeAdoptedEntity,
   saveCachedDirectoryEntities,
   synthesizeOfflineRequiredEntities,
+  upsertAdoptedEntity,
 } from "./utils/directoryCache";
 import {
   TRANSIENT_DISCONNECT_GRACE_MS,
@@ -444,6 +449,7 @@ export function App() {
     INITIAL_MACHINE_PRESENCE_STATE
   );
   const [entities, setEntities] = useState<DirectoryEntity[]>(() => loadCachedDirectoryEntities());
+  const [adoptedEntities, setAdoptedEntities] = useState<DirectoryEntity[]>(() => loadAdoptedEntities());
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [mobileInChat, setMobileInChat] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
@@ -604,6 +610,8 @@ export function App() {
   const personalizationRef = useRef<UiPersonalization>(personalization);
   const presenceRef = useRef<Record<string, EntityPresenceState>>(presenceByEntity);
   const entitiesRef = useRef<DirectoryEntity[]>(entities);
+  const adoptedEntitiesRef = useRef<DirectoryEntity[]>(adoptedEntities);
+  adoptedEntitiesRef.current = adoptedEntities;
   const messagesByEntityRef = useRef<Record<string, CleanMessageView[]>>(messagesByEntity);
   const lastProfileSyncedAtRef = useRef<number | null>(lastProfileSyncedAtMs);
   const updateCheckResultRef = useRef<UpdateCheckResult | null>(updateCheckResult);
@@ -2520,17 +2528,22 @@ export function App() {
               );
             }
 
+            const preservedEntityIds = collectPreservedEntityIds({
+              selectedEntityId: selectedEntityRef.current,
+              adoptedEntities: adoptedEntitiesRef.current,
+              personalization: personalizationRef.current,
+            });
             setEntities((prev) =>
               mergeDirectoryEntitiesPreservingFresherRealtime(
                 prev,
                 applyResolvedTitles(prev, effectiveDir),
-                { activelyViewedEntityId }
+                { activelyViewedEntityId, preservedEntityIds }
               )
             );
             const cachedMerged = mergeDirectoryEntitiesPreservingFresherRealtime(
               prevEntitiesSnapshot,
               applyResolvedTitles(prevEntitiesSnapshot, effectiveDir),
-              { activelyViewedEntityId }
+              { activelyViewedEntityId, preservedEntityIds }
             );
             saveCachedDirectoryEntities(cachedMerged);
             setPresenceByEntity((pPrev) =>
@@ -3216,9 +3229,21 @@ export function App() {
   outboxRef.current = outbox;
 
   const effectiveEntities = useMemo(
-    () => synthesizeOfflineRequiredEntities(entities, outbox.items, pureSocialMode),
-    [entities, outbox.items, pureSocialMode]
+    () =>
+      synthesizeOfflineRequiredEntities(entities, outbox.items, pureSocialMode, {
+        adoptedEntities,
+        selectedEntityId,
+        personalization,
+      }),
+    [adoptedEntities, entities, outbox.items, personalization, pureSocialMode, selectedEntityId]
   );
+
+  // Never trap mobile users on a blank wallpaper if mobileInChat is active with no selected entity ID
+  useEffect(() => {
+    if (mobileInChat && !selectedEntityId) {
+      setMobileInChat(false);
+    }
+  }, [mobileInChat, selectedEntityId]);
 
   const handleForceReconnect = useCallback(
     async (reason = "manual") => {
@@ -6520,6 +6545,16 @@ export function App() {
     (eid: string) => {
       const cur = personalizationRef.current.pinned_entities;
       const exists = cur.includes(eid);
+      if (!exists) {
+        const currentEnt = entitiesRef.current.find((e) => e.entity_id === eid);
+        if (currentEnt && isAdoptableDirectoryEntity(currentEnt)) {
+          setAdoptedEntities((prev) => {
+            const next = upsertAdoptedEntity(prev, currentEnt);
+            adoptedEntitiesRef.current = next;
+            return next;
+          });
+        }
+      }
       const next = exists ? cur.filter((id) => id !== eid) : [eid, ...cur];
       updatePersonalization({ pinned_entities: next });
       if (isFriendEntityId(eid)) {
@@ -6539,6 +6574,16 @@ export function App() {
   const handleRenameAlias = useCallback(
     (eid: string, alias: string) => {
       const trimmed = alias.trim();
+      if (trimmed) {
+        const currentEnt = entitiesRef.current.find((e) => e.entity_id === eid);
+        if (currentEnt && isAdoptableDirectoryEntity(currentEnt)) {
+          setAdoptedEntities((prev) => {
+            const next = upsertAdoptedEntity(prev, currentEnt);
+            adoptedEntitiesRef.current = next;
+            return next;
+          });
+        }
+      }
       const nextMap = { ...personalizationRef.current.entity_aliases };
       if (trimmed) nextMap[eid] = trimmed;
       else delete nextMap[eid];
@@ -6555,23 +6600,83 @@ export function App() {
     [social.handleUpdateFriendAlias, social.selfUid, updatePersonalization]
   );
 
+  const persistAdoptedEntity = useCallback(
+    (
+      entity: DirectoryEntity,
+      opts?: { addToMyContacts?: boolean; unhideFromMessages?: boolean }
+    ) => {
+      if (!entity?.entity_id) return;
+      const eid = entity.entity_id;
+      if (isAdoptableDirectoryEntity(entity)) {
+        setAdoptedEntities((prev) => {
+          const next = upsertAdoptedEntity(prev, entity);
+          adoptedEntitiesRef.current = next;
+          return next;
+        });
+      }
+      setEntities((prev) => (prev.some((e) => e.entity_id === eid) ? prev : [entity, ...prev]));
+
+      const cur = personalizationRef.current;
+      const patch: Partial<UiPersonalization> = {};
+      let needsCloudSync = false;
+
+      if (opts?.unhideFromMessages && cur.hidden_from_messages.includes(eid)) {
+        patch.hidden_from_messages = cur.hidden_from_messages.filter((id) => id !== eid);
+        needsCloudSync = true;
+      }
+      if (opts?.addToMyContacts && isAdoptableDirectoryEntity(entity) && entity.kind === "conversation") {
+        if (!cur.my_contact_ids.includes(eid)) {
+          patch.my_contact_ids = Array.from(new Set([...cur.my_contact_ids, eid]));
+          needsCloudSync = true;
+        }
+        if (cur.removed_contact_ids.includes(eid)) {
+          patch.removed_contact_ids = cur.removed_contact_ids.filter((id) => id !== eid);
+          needsCloudSync = true;
+        }
+      }
+      const cleanTitle = typeof entity.title === "string" ? entity.title.trim() : "";
+      if (
+        cleanTitle &&
+        !isGenericOrRawTitle(cleanTitle, entity.conversation_id) &&
+        cur.resolved_titles?.[eid] !== cleanTitle
+      ) {
+        patch.resolved_titles = { ...(cur.resolved_titles || {}), [eid]: cleanTitle };
+      }
+
+      if (Object.keys(patch).length > 0) {
+        updatePersonalization(patch, needsCloudSync ? undefined : { skipCloudSync: true });
+      }
+    },
+    [updatePersonalization]
+  );
+
   const handleToggleMyContact = useCallback(
-    (eid: string, add: boolean) => {
+    (eid: string, add: boolean, tempEntity?: DirectoryEntity) => {
       const curMy = personalizationRef.current.my_contact_ids;
       const curRemoved = personalizationRef.current.removed_contact_ids;
       if (add) {
+        const candidate = tempEntity || entitiesRef.current.find((e) => e.entity_id === eid);
+        if (candidate && isAdoptableDirectoryEntity(candidate)) {
+          persistAdoptedEntity(candidate, { addToMyContacts: true });
+          return;
+        }
         updatePersonalization({
           my_contact_ids: Array.from(new Set([...curMy, eid])),
           removed_contact_ids: curRemoved.filter((id) => id !== eid),
         });
       } else {
+        setAdoptedEntities((prev) => {
+          const next = removeAdoptedEntity(prev, eid);
+          adoptedEntitiesRef.current = next;
+          return next;
+        });
         updatePersonalization({
           my_contact_ids: curMy.filter((id) => id !== eid),
           removed_contact_ids: Array.from(new Set([...curRemoved, eid])),
         });
       }
     },
-    [updatePersonalization]
+    [persistAdoptedEntity, updatePersonalization]
   );
 
   const handleHideFromMessages = useCallback(
@@ -8310,15 +8415,16 @@ export function App() {
           workspace: fallbackRef?.workspace,
           unread_count: 0,
         };
-        setEntities((prev) =>
-          prev.some((e) => e.entity_id === targetEid) ? prev : [fallbackEntity, ...prev]
-        );
+        persistAdoptedEntity(fallbackEntity, {
+          addToMyContacts: fallbackEntity.kind === "conversation",
+          unhideFromMessages: true,
+        });
       }
       setActiveTab(resolveDefaultTabForEntity(targetEid));
       setSelectedEntityId(targetEid);
       setMobileInChat(true);
     },
-    [updatePersonalization]
+    [persistAdoptedEntity, updatePersonalization]
   );
 
   const handleUploadFile = useCallback(
@@ -9720,7 +9826,20 @@ export function App() {
                   onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
                   onRenameAlias={handleRenameAlias}
                   onHideFromMessages={handleHideFromMessages}
-                  onUpdatePersonalization={updatePersonalization}
+                  onUpdatePersonalization={(patch) => {
+                    if (
+                      (patch.entity_avatars || patch.entity_wallpapers) &&
+                      selectedEntity &&
+                      isAdoptableDirectoryEntity(selectedEntity)
+                    ) {
+                      setAdoptedEntities((prev) => {
+                        const next = upsertAdoptedEntity(prev, selectedEntity);
+                        adoptedEntitiesRef.current = next;
+                        return next;
+                      });
+                    }
+                    updatePersonalization(patch);
+                  }}
                   onOpenFeedback={() => setFeedbackModalOpen(true)}
                   socialConnected={social.socialConnected}
                   pureSocialMode={pureSocialMode}
@@ -9827,6 +9946,14 @@ export function App() {
                   onJumpToEntity={handleJumpToEntity}
                   onOpenInAppForward={handleOpenInAppForward}
                   onUpdateEntityAvatar={(eid, dataUrl) => {
+                    const currentEnt = entitiesRef.current.find((e) => e.entity_id === eid);
+                    if (currentEnt && isAdoptableDirectoryEntity(currentEnt)) {
+                      setAdoptedEntities((prev) => {
+                        const next = upsertAdoptedEntity(prev, currentEnt);
+                        adoptedEntitiesRef.current = next;
+                        return next;
+                      });
+                    }
                     const nextMap = { ...(personalization.entity_avatars || {}) };
                     const safe = sanitizeRasterImageDataUrl(dataUrl);
                     if (safe) nextMap[eid] = safe;
@@ -9960,7 +10087,20 @@ export function App() {
                   imageCacheBytes={imageCacheBytes}
                   backendStorage={backendStorage}
                   onChangeMode={setRightDrawerMode}
-                  onUpdatePersonalization={updatePersonalization}
+                  onUpdatePersonalization={(patch) => {
+                    if (
+                      (patch.entity_avatars || patch.entity_wallpapers) &&
+                      selectedEntity &&
+                      isAdoptableDirectoryEntity(selectedEntity)
+                    ) {
+                      setAdoptedEntities((prev) => {
+                        const next = upsertAdoptedEntity(prev, selectedEntity);
+                        adoptedEntitiesRef.current = next;
+                        return next;
+                      });
+                    }
+                    updatePersonalization(patch);
+                  }}
                   onRenameAlias={handleRenameAlias}
                   onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
                   onTogglePin={handleTogglePin}
@@ -10035,12 +10175,13 @@ export function App() {
               chattedEntityIds={chattedEntityIds}
               mutedSet={mutedSet}
               onOpenConversation={(eid, tempEntity) => {
+                const alreadyInDirectory = entitiesRef.current.some((e) => e.entity_id === eid);
                 if (tempEntity) {
-                  setEntities((prev) =>
-                    prev.some((e) => e.entity_id === eid) ? prev : [tempEntity, ...prev]
-                  );
-                }
-                if (personalizationRef.current.hidden_from_messages.includes(eid)) {
+                  persistAdoptedEntity(tempEntity, {
+                    addToMyContacts: !alreadyInDirectory && tempEntity.kind === "conversation",
+                    unhideFromMessages: true,
+                  });
+                } else if (personalizationRef.current.hidden_from_messages.includes(eid)) {
                   updatePersonalization({
                     hidden_from_messages: personalizationRef.current.hidden_from_messages.filter(
                       (id) => id !== eid
@@ -10054,7 +10195,7 @@ export function App() {
                 setActiveTab(resolveDefaultTabForEntity(eid));
                 setMobileInChat(true);
               }}
-              onAddToMyContacts={(eid) => handleToggleMyContact(eid, true)}
+              onAddToMyContacts={(eid, tempEntity) => handleToggleMyContact(eid, true, tempEntity)}
               onRemoveFromMyContacts={(eid) => handleToggleMyContact(eid, false)}
               onRenameAlias={handleRenameAlias}
               onCreateBoard={() => {

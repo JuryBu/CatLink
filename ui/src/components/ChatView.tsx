@@ -3741,8 +3741,8 @@ export function ChatView({
 
   if (!entity) {
     return (
-      <main className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center">
-        <div className="glass-panel rounded-[26px] px-8 py-7 max-w-md space-y-3">
+      <main className="flex flex-1 flex-col items-center justify-center p-6 sm:p-8 text-center min-w-0">
+        <div className="glass-panel rounded-[26px] px-6 sm:px-8 py-6 sm:py-7 max-w-md w-full space-y-3">
           <Sparkles className="w-8 h-8 mx-auto" style={{ color: "var(--accent)" }} />
           <h2 className="text-[16px] font-semibold">欢迎来到猫猫连线 CatLink</h2>
           {pureSocialMode ? (
@@ -3778,6 +3778,17 @@ export function ChatView({
               在左侧挑选任意好友私聊、机器对话、交流板或提醒收件箱开始纯净沟通。通过右侧设置调整本会话备注、头像与提醒，或在左侧「外观」调全局透明度。
             </p>
           )}
+          <div className="md:hidden pt-1">
+            <button
+              type="button"
+              onClick={onBackMobile}
+              className="spring-btn inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full text-[12.5px] font-semibold cursor-pointer"
+              style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>返回列表</span>
+            </button>
+          </div>
         </div>
       </main>
     );

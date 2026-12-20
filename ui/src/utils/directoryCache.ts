@@ -1,14 +1,18 @@
-import type { DirectoryEntity, DirectorySourceKind, EntityKind } from "../api/types.ts";
+import type { DirectoryEntity, DirectorySourceKind, EntityKind, UiPersonalization } from "../api/types.ts";
 import {
   INBOX_ENTITY_ID,
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
+  isFriendEntityId,
+  isRoomEntityId,
   parseEntityCoordinates,
 } from "./entityHelpers.ts";
 
 export const DIRECTORY_CACHE_STORAGE_KEY = "catlink.directory_cache.v1";
 export const DIRECTORY_CACHE_MAX_BYTES = 256 * 1024;
+export const ADOPTED_ENTITIES_STORAGE_KEY = "catlink.adopted_entities.v1";
+export const ADOPTED_ENTITIES_MAX_ITEMS = 128;
 
 export interface OutboxEntitySynthesisInput {
   targetEntityId: string;
@@ -29,6 +33,7 @@ interface CompactDirectoryCacheRecord {
   workspace?: string;
   last_preview?: string;
   last_message_at_ms?: number;
+  last_activity_ms?: number;
   pinned?: boolean;
   muted?: boolean;
   archived?: boolean;
@@ -122,6 +127,12 @@ function toCompactRecord(
     entity.last_message_at_ms > 0
       ? Math.floor(entity.last_message_at_ms)
       : undefined;
+  const lastActTs =
+    typeof entity.last_activity_ms === "number" &&
+    Number.isFinite(entity.last_activity_ms) &&
+    entity.last_activity_ms > 0
+      ? Math.floor(entity.last_activity_ms)
+      : undefined;
 
   const rec: CompactDirectoryCacheRecord = {
     entity_id: entityId,
@@ -134,6 +145,7 @@ function toCompactRecord(
   if (workspace) rec.workspace = workspace;
   if (lastPreview) rec.last_preview = lastPreview;
   if (lastMsgTs !== undefined) rec.last_message_at_ms = lastMsgTs;
+  if (lastActTs !== undefined && lastActTs !== lastMsgTs) rec.last_activity_ms = lastActTs;
   if (entity.pinned === true) rec.pinned = true;
   if (entity.muted === true) rec.muted = true;
   if (entity.archived === true || entity.is_archived === true) rec.archived = true;
@@ -180,6 +192,13 @@ function fromCompactRecord(raw: unknown): DirectoryEntity | null {
   ) {
     entity.last_message_at_ms = Math.floor(rec.last_message_at_ms);
     entity.last_activity_ms = Math.floor(rec.last_message_at_ms);
+  }
+  if (
+    typeof rec.last_activity_ms === "number" &&
+    Number.isFinite(rec.last_activity_ms) &&
+    rec.last_activity_ms > 0
+  ) {
+    entity.last_activity_ms = Math.max(entity.last_activity_ms ?? 0, Math.floor(rec.last_activity_ms));
   }
   if (typeof rec.pinned === "boolean") entity.pinned = rec.pinned;
   if (typeof rec.muted === "boolean") entity.muted = rec.muted;
@@ -339,16 +358,195 @@ function buildSynthesizedTitle(
   return h ? `${m} ${h} · ${shortId}` : `${m} · ${shortId}`;
 }
 
+export function isAdoptableDirectoryEntity(entity: Pick<DirectoryEntity, "entity_id" | "kind"> | null | undefined): boolean {
+  if (!entity || typeof entity.entity_id !== "string") return false;
+  const eid = entity.entity_id.trim();
+  if (!eid) return false;
+  if (eid === TRANSFER_ENTITY_ID || eid === INBOX_ENTITY_ID) return false;
+  if (isFriendEntityId(eid) || isRoomEntityId(eid)) return false;
+  if (entity.kind === "friend" || entity.kind === "room" || entity.kind === "transfer" || entity.kind === "inbox") {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Guarantees essential offline entities are always present in the conversation directory:
+ * Loads user-adopted historical conversations/boards (e.g. pulled into chat from cross-machine
+ * fuzzy search) so directory refreshes and app restarts never evict them before a backend binding exists.
+ */
+export function loadAdoptedEntities(
+  storage: MinimalStorageLike | null = getDefaultStorage()
+): DirectoryEntity[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(ADOPTED_ENTITIES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Partial<DirectoryCacheEnvelope> | unknown[];
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray(parsed.entities)
+        ? parsed.entities
+        : [];
+    const seen = new Set<string>();
+    const out: DirectoryEntity[] = [];
+    for (const item of list) {
+      const entity = fromCompactRecord(item);
+      if (!entity || !isAdoptableDirectoryEntity(entity) || seen.has(entity.entity_id)) continue;
+      seen.add(entity.entity_id);
+      out.push(entity);
+      if (out.length >= ADOPTED_ENTITIES_MAX_ITEMS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveAdoptedEntities(
+  entities: DirectoryEntity[],
+  storage: MinimalStorageLike | null = getDefaultStorage()
+): void {
+  if (!storage || !Array.isArray(entities)) return;
+  try {
+    const records: CompactDirectoryCacheRecord[] = [];
+    const seen = new Set<string>();
+    for (const entity of entities) {
+      if (!isAdoptableDirectoryEntity(entity)) continue;
+      const compact = toCompactRecord(entity);
+      if (!compact || seen.has(compact.entity_id)) continue;
+      seen.add(compact.entity_id);
+      records.push(compact);
+      if (records.length >= ADOPTED_ENTITIES_MAX_ITEMS) break;
+    }
+    const envelope: DirectoryCacheEnvelope = {
+      version: 1,
+      saved_at_ms: Date.now(),
+      entities: records,
+    };
+    storage.setItem(ADOPTED_ENTITIES_STORAGE_KEY, JSON.stringify(envelope));
+  } catch {
+    // ignore storage quota/privacy failures
+  }
+}
+
+export function upsertAdoptedEntity(
+  current: DirectoryEntity[],
+  entity: DirectoryEntity,
+  storage: MinimalStorageLike | null = getDefaultStorage()
+): DirectoryEntity[] {
+  if (!isAdoptableDirectoryEntity(entity)) return current;
+  const compact = toCompactRecord(entity);
+  const normalized = compact ? fromCompactRecord(compact) : null;
+  if (!normalized) return current;
+  const existing = current.find((e) => e.entity_id === normalized.entity_id);
+  const merged: DirectoryEntity = existing
+    ? {
+        ...existing,
+        ...normalized,
+        title: normalized.title || existing.title,
+        workspace: normalized.workspace || existing.workspace,
+        last_preview: normalized.last_preview || existing.last_preview,
+        last_message_at_ms:
+          Math.max(existing.last_message_at_ms ?? 0, normalized.last_message_at_ms ?? 0) || undefined,
+        last_activity_ms:
+          Math.max(existing.last_activity_ms ?? 0, normalized.last_activity_ms ?? 0) || undefined,
+      }
+    : normalized;
+  const next = [merged, ...current.filter((e) => e.entity_id !== merged.entity_id)].slice(
+    0,
+    ADOPTED_ENTITIES_MAX_ITEMS
+  );
+  saveAdoptedEntities(next, storage);
+  return next;
+}
+
+export function removeAdoptedEntity(
+  current: DirectoryEntity[],
+  entityId: string,
+  storage: MinimalStorageLike | null = getDefaultStorage()
+): DirectoryEntity[] {
+  const cleanId = typeof entityId === "string" ? entityId.trim() : "";
+  if (!cleanId || !current.some((e) => e.entity_id === cleanId)) return current;
+  const next = current.filter((e) => e.entity_id !== cleanId);
+  saveAdoptedEntities(next, storage);
+  return next;
+}
+
+export type PreservedEntityPersonalizationSlice = Pick<
+  UiPersonalization,
+  | "my_contact_ids"
+  | "removed_contact_ids"
+  | "pinned_entities"
+  | "entity_avatars"
+  | "entity_aliases"
+  | "entity_wallpapers"
+  | "resolved_titles"
+>;
+
+/**
+ * Collects entity IDs that must survive backend `/api/v1/directory` refreshes even when the
+ * gateway's recent-20 window omits older conversations (e.g. opened from cross-machine fuzzy
+ * search, added to personal contacts, pinned, or customized with an avatar/alias).
+ * Social friends (`dm:*`) and rooms (`room:*`) are intentionally excluded because they are
+ * reconciled authoritatively by `socialFriendEntities`.
+ */
+export function collectPreservedEntityIds(params: {
+  selectedEntityId?: string | null;
+  adoptedEntities?: DirectoryEntity[];
+  personalization?: Partial<PreservedEntityPersonalizationSlice> | null;
+}): Set<string> {
+  const ids = new Set<string>();
+  const removedSet = new Set(params.personalization?.removed_contact_ids ?? []);
+  const addSafe = (rawId: string | null | undefined, allowRemoved = false) => {
+    const eid = typeof rawId === "string" ? rawId.trim() : "";
+    if (!eid || eid === TRANSFER_ENTITY_ID || eid === INBOX_ENTITY_ID) return;
+    if (isFriendEntityId(eid) || isRoomEntityId(eid)) return;
+    if (!allowRemoved && removedSet.has(eid)) return;
+    ids.add(eid);
+  };
+
+  addSafe(params.selectedEntityId, true);
+  for (const e of params.adoptedEntities ?? []) {
+    addSafe(e.entity_id);
+  }
+  for (const eid of params.personalization?.my_contact_ids ?? []) {
+    addSafe(eid);
+  }
+  for (const eid of params.personalization?.pinned_entities ?? []) {
+    addSafe(eid);
+  }
+  for (const map of [
+    params.personalization?.entity_avatars,
+    params.personalization?.entity_aliases,
+    params.personalization?.entity_wallpapers,
+  ]) {
+    if (!map || typeof map !== "object") continue;
+    for (const eid of Object.keys(map)) {
+      if (eid.startsWith("conv:")) {
+        addSafe(eid);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Guarantees essential offline and user-adopted entities are always present in the directory:
  * - Always synthesizes `owner:transfer` when `!pureSocialMode`.
+ * - Restores user-adopted historical conversations (and synced personal-contact `conv:*` IDs)
+ *   missing from backend directory windows.
  * - Always synthesizes a clickable placeholder entity for any `outboxItems` target missing from `entities`.
  * Never overwrites existing real entities.
  */
 export function synthesizeOfflineRequiredEntities(
   entities: DirectoryEntity[],
   outboxItems: OutboxEntitySynthesisInput[],
-  pureSocialMode: boolean
+  pureSocialMode: boolean,
+  options?: {
+    adoptedEntities?: DirectoryEntity[];
+    selectedEntityId?: string | null;
+    personalization?: Partial<PreservedEntityPersonalizationSlice> | null;
+  }
 ): DirectoryEntity[] {
   const result: DirectoryEntity[] = Array.isArray(entities) ? [...entities] : [];
   const existingIds = new Set<string>(result.map((e) => e.entity_id));
@@ -356,6 +554,38 @@ export function synthesizeOfflineRequiredEntities(
   if (!pureSocialMode && !existingIds.has(TRANSFER_ENTITY_ID)) {
     result.push(buildSynthesizedTransferEntity());
     existingIds.add(TRANSFER_ENTITY_ID);
+  }
+
+  if (!pureSocialMode) {
+    const removedSet = new Set(options?.personalization?.removed_contact_ids ?? []);
+    const selectedId = options?.selectedEntityId?.trim() || "";
+    const resolvedTitles = options?.personalization?.resolved_titles ?? {};
+
+    for (const adopted of options?.adoptedEntities ?? []) {
+      if (!isAdoptableDirectoryEntity(adopted) || existingIds.has(adopted.entity_id)) continue;
+      if (removedSet.has(adopted.entity_id) && adopted.entity_id !== selectedId) continue;
+      const savedTitle = resolvedTitles[adopted.entity_id]?.trim();
+      result.push(savedTitle ? { ...adopted, title: savedTitle } : adopted);
+      existingIds.add(adopted.entity_id);
+    }
+
+    for (const contactId of options?.personalization?.my_contact_ids ?? []) {
+      const eid = typeof contactId === "string" ? contactId.trim() : "";
+      if (!eid || !eid.startsWith("conv:") || existingIds.has(eid) || removedSet.has(eid)) continue;
+      const coords = parseEntityCoordinates({ entity_id: eid });
+      const title = buildSynthesizedTitle(eid, "conversation", resolvedTitles[eid], coords.machine_id);
+      result.push({
+        entity_id: eid,
+        title,
+        kind: "conversation",
+        source_kind: "recent_live",
+        unread_count: 0,
+        ...(coords.machine_id ? { machine_id: coords.machine_id } : {}),
+        ...(coords.host ? { host: coords.host } : {}),
+        ...(coords.conversation_id ? { conversation_id: coords.conversation_id } : {}),
+      });
+      existingIds.add(eid);
+    }
   }
 
   if (!Array.isArray(outboxItems) || outboxItems.length === 0) {

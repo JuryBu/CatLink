@@ -355,7 +355,7 @@ export function formatAdbCountdown(remainingMs: number): string {
 }
 
 export function formatAdbModeLabel(mode: string | null | undefined): string {
-  return cleanString(mode).toLowerCase() === "pair" ? "首次无线配对" : "无线调试连接";
+  return cleanString(mode).toLowerCase() === "pair" ? "无线配对授权" : "无线调试连接";
 }
 
 export function formatAdbMachineLabel(machineId: string | null | undefined): string {

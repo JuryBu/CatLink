@@ -172,8 +172,8 @@ test("formatAdbCountdown formats negative, zero, sub-hour, and over-hour duratio
 });
 
 test("formatAdbModeLabel translates pair and defaults everything else to connect label", () => {
-  assert.equal(formatAdbModeLabel("pair"), "首次无线配对");
-  assert.equal(formatAdbModeLabel("  PAIR "), "首次无线配对");
+  assert.equal(formatAdbModeLabel("pair"), "无线配对授权");
+  assert.equal(formatAdbModeLabel("  PAIR "), "无线配对授权");
   assert.equal(formatAdbModeLabel("connect"), "无线调试连接");
   assert.equal(formatAdbModeLabel(""), "无线调试连接");
   assert.equal(formatAdbModeLabel(null), "无线调试连接");

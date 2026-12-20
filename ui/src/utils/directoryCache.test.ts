@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DirectoryEntity } from "../api/types.ts";
 import {
+  ADOPTED_ENTITIES_STORAGE_KEY,
   DIRECTORY_CACHE_MAX_BYTES,
   DIRECTORY_CACHE_STORAGE_KEY,
+  collectPreservedEntityIds,
+  loadAdoptedEntities,
   loadCachedDirectoryEntities,
+  removeAdoptedEntity,
   saveCachedDirectoryEntities,
   synthesizeOfflineRequiredEntities,
+  upsertAdoptedEntity,
   type MinimalStorageLike,
 } from "./directoryCache.ts";
 
@@ -236,4 +241,75 @@ test("synthesizeOfflineRequiredEntities always guarantees owner:transfer and mis
   assert.equal(missingBoard.machine_id, "training");
   assert.equal(missingBoard.board_id, "b_nightly");
   assert.equal(missingBoard.last_preview, "[待发] 晚间构建汇总");
+});
+
+test("adopted historical entities persist across reloads, respect removal, and survive directory refresh", () => {
+  const storage = createMockStorage();
+  const oldConv: DirectoryEntity = {
+    entity_id: "conv:development:antigravity:old-math-1114",
+    conversation_id: "old-math-1114",
+    title: "讨论值得做的点子-数学",
+    kind: "conversation",
+    machine_id: "development",
+    host: "antigravity",
+    workspace: "水桶理论聊天",
+    last_activity_ms: 1_763_100_000_000,
+    source_kind: "recent_live",
+  };
+  const friendConv: DirectoryEntity = {
+    entity_id: "dm:u_a:u_b",
+    title: "真人好友",
+    kind: "friend",
+    source_kind: "social_friend",
+  };
+
+  let adopted = upsertAdoptedEntity([], oldConv, storage);
+  adopted = upsertAdoptedEntity(adopted, friendConv, storage);
+  assert.equal(adopted.length, 1, "friend entities must not be stored in adopted_entities");
+  assert.ok(storage.getItem(ADOPTED_ENTITIES_STORAGE_KEY));
+
+  const reloaded = loadAdoptedEntities(storage);
+  assert.equal(reloaded.length, 1);
+  assert.equal(reloaded[0].entity_id, oldConv.entity_id);
+  assert.equal(reloaded[0].title, "讨论值得做的点子-数学");
+  assert.equal(reloaded[0].workspace, "水桶理论聊天");
+  assert.equal(reloaded[0].last_activity_ms, 1_763_100_000_000);
+
+  const preserved = collectPreservedEntityIds({
+    selectedEntityId: oldConv.entity_id,
+    adoptedEntities: reloaded,
+    personalization: {
+      my_contact_ids: ["conv:development:codex:synced-contact"],
+      removed_contact_ids: ["conv:development:codex:removed-old"],
+      pinned_entities: ["dm:u_a:u_b"],
+      entity_avatars: { "conv:development:antigravity:custom-av": "data:image/webp;base64,AAA" },
+      entity_aliases: {},
+      entity_wallpapers: {},
+      resolved_titles: {},
+    },
+  });
+  assert.equal(preserved.has(oldConv.entity_id), true);
+  assert.equal(preserved.has("conv:development:codex:synced-contact"), true);
+  assert.equal(preserved.has("conv:development:antigravity:custom-av"), true);
+  assert.equal(preserved.has("conv:development:codex:removed-old"), false);
+  assert.equal(preserved.has("dm:u_a:u_b"), false, "friends are managed exclusively by social controller");
+
+  const synthesized = synthesizeOfflineRequiredEntities([], [], false, {
+    adoptedEntities: reloaded,
+    personalization: {
+      my_contact_ids: ["conv:development:codex:synced-contact"],
+      removed_contact_ids: [],
+      resolved_titles: { "conv:development:codex:synced-contact": "跨端同步的老对话" },
+    },
+  });
+  assert.ok(synthesized.some((e) => e.entity_id === oldConv.entity_id && e.title === "讨论值得做的点子-数学"));
+  assert.ok(
+    synthesized.some(
+      (e) => e.entity_id === "conv:development:codex:synced-contact" && e.title === "跨端同步的老对话"
+    )
+  );
+
+  const afterRemove = removeAdoptedEntity(reloaded, oldConv.entity_id, storage);
+  assert.equal(afterRemove.length, 0);
+  assert.equal(loadAdoptedEntities(storage).length, 0);
 });
