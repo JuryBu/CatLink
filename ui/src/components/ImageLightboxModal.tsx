@@ -225,6 +225,13 @@ export function ImageLightboxModal({
   useEffect(() => {
     if (hasOverlayAbove) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (e.defaultPrevented || hasCatLinkBackHandlerAbove(45)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -235,12 +242,7 @@ export function ImageLightboxModal({
       ) {
         return;
       }
-      if (e.key === "Escape") {
-        if (e.defaultPrevented || hasCatLinkBackHandlerAbove(45)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      } else if (e.key === "ArrowLeft") {
+      if (e.key === "ArrowLeft") {
         e.preventDefault();
         goPrev();
       } else if (e.key === "ArrowRight") {

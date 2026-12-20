@@ -10,12 +10,16 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Copy,
+  Eye,
   FileText,
   FolderSync,
+  Forward,
   Hash,
   Image as ImageIcon,
   Inbox,
   Layers,
+  ListChecks,
   Loader2,
   Lock,
   Mic,
@@ -105,6 +109,17 @@ import {
   type IncomingSharePayload,
 } from "../utils/incomingShare";
 import {
+  MAX_MULTI_SELECT_MESSAGES,
+  buildBatchCopyText,
+  buildCombinedForwardPayload,
+  buildIndividualForwardPayloads,
+  sortSelectedMessagesChronologically,
+} from "../utils/multiSelectForward";
+import {
+  resolveValidClientCreatedAtMs,
+  stripContextRefPreviewItems,
+} from "../utils/messagePreview";
+import {
   MAX_CUSTOM_STICKERS,
   compressStickerFileToDataUrl,
   sanitizeRasterImageDataUrl,
@@ -135,6 +150,10 @@ import { formatBytes } from "../utils/themeSchedule";
 import { formatChatDateDivider, formatFullTimestamp, getLocalDayKey } from "../utils/dateFormat";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { BoardMemberProfileModal } from "./BoardMemberProfileModal";
+import {
+  ContextRefPreviewModal,
+  type ContextRefPreviewTarget,
+} from "./ContextRefPreviewModal";
 import { FileActionSheet } from "./FileActionSheet";
 import { FileAttachmentModal } from "./FileAttachmentModal";
 import { ImageLightboxModal, type LightboxImageItem } from "./ImageLightboxModal";
@@ -236,8 +255,10 @@ export interface ChatViewProps {
   onToggleMyContact?: (entityId: string, add: boolean) => void;
   onRenameAlias?: (entityId: string, alias: string) => void;
   myContactEntityIds?: Set<string>;
-  buildFileUrl: (fileId: string, variant?: "original" | "thumb") => string;
+  buildFileUrl: (fileId: string, variant?: "original" | "thumb", sourceMachine?: string) => string;
   buildEntryUrl: (bundleId: string, entryName: string) => string;
+  resolveSocialMediaUrl?: (fileId: string) => string;
+  cacheEpoch?: number;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
   onFetchTransferItems?: () => Promise<TransferItem[]>;
@@ -645,6 +666,80 @@ function computeContextRefSignature(ref: ContextReference): string {
   });
 }
 
+function ComposerRefMiniThumb({
+  fileId,
+  rawThumbUrl,
+  alt,
+  extraCount = 0,
+  buildFileUrl,
+  resolveSocialMediaUrl,
+  loadCachedImageUrl,
+}: {
+  fileId?: string;
+  rawThumbUrl?: string;
+  alt: string;
+  extraCount?: number;
+  buildFileUrl: (fileId: string, variant?: "original" | "thumb", sourceMachine?: string) => string;
+  resolveSocialMediaUrl?: (fileId: string) => string;
+  loadCachedImageUrl: (rawUrl: string) => Promise<string>;
+}): JSX.Element | null {
+  const [src, setSrc] = useState("");
+  const reqUrl = useMemo(() => {
+    if (fileId) return buildFileUrl(fileId, "thumb");
+    if (rawThumbUrl) {
+      if (
+        rawThumbUrl.startsWith("blob:") ||
+        rawThumbUrl.startsWith("data:") ||
+        /^https?:\/\//i.test(rawThumbUrl)
+      ) {
+        return rawThumbUrl;
+      }
+      const sm = /^\/api\/v1\/social\/media\/([^/?#]+)/.exec(rawThumbUrl);
+      if (sm && sm[1] && resolveSocialMediaUrl) {
+        return resolveSocialMediaUrl(decodeURIComponent(sm[1]));
+      }
+      const m = /^\/api\/v1\/files\/([^/?#]+)/.exec(rawThumbUrl);
+      if (m && m[1]) return buildFileUrl(decodeURIComponent(m[1]), "thumb");
+      return rawThumbUrl;
+    }
+    return "";
+  }, [buildFileUrl, fileId, rawThumbUrl, resolveSocialMediaUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!reqUrl) {
+      setSrc("");
+      return;
+    }
+    if (reqUrl.startsWith("blob:") || reqUrl.startsWith("data:")) {
+      setSrc(reqUrl);
+      return;
+    }
+    void loadCachedImageUrl(reqUrl)
+      .then((res) => {
+        if (!cancelled && res && !res.startsWith("__CATLINK_")) {
+          setSrc(res);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [loadCachedImageUrl, reqUrl]);
+
+  if (!src) return null;
+  return (
+    <span className="relative w-6 h-6 rounded-md overflow-hidden shrink-0 ring-1 ring-black/15 bg-black/10">
+      <img src={src} alt={alt} className="w-full h-full object-cover" />
+      {extraCount > 0 && (
+        <span className="absolute inset-0 bg-black/50 text-white text-[9px] font-bold flex items-center justify-center">
+          +{extraCount}
+        </span>
+      )}
+    </span>
+  );
+}
+
 function formatContextChipCaption(ref: ContextReference): string {
   if (ref.kind === "transfer") {
     return ref.label || ref.title || "已选文件";
@@ -734,6 +829,8 @@ export function ChatView({
   myContactEntityIds,
   buildFileUrl,
   buildEntryUrl,
+  resolveSocialMediaUrl,
+  cacheEpoch = 0,
   loadCachedImageUrl,
   loadOriginalImageUrl,
   onFetchTransferItems,
@@ -841,6 +938,17 @@ export function ChatView({
     images: LightboxImageItem[];
     initialIndex: number;
   } | null>(null);
+  const [contextRefPreviewTarget, setContextRefPreviewTarget] =
+    useState<ContextRefPreviewTarget | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([]);
+  const multiSelectModeRef = useRef(multiSelectMode);
+  multiSelectModeRef.current = multiSelectMode;
+  const [recoveryEpoch, setRecoveryEpoch] = useState(0);
+  const prevRecoverySnapRef = useRef<{ connected: boolean; machines: Set<string> }>({
+    connected,
+    machines: new Set(machinePresence?.onlineMachines ?? []),
+  });
   const [activeFileMenu, setActiveFileMenu] = useState<FileAttachmentDescriptor | null>(null);
   const [previewFile, setPreviewFile] = useState<FileAttachmentDescriptor | null>(null);
   const [cachedFileKeys, setCachedFileKeys] = useState<Record<string, boolean>>({});
@@ -1406,6 +1514,71 @@ export function ChatView({
         )
     );
   }, []);
+
+  // Exit multi-select automatically when switching conversations
+  useEffect(() => {
+    setMultiSelectMode(false);
+    setSelectedMsgIds([]);
+    setContextRefPreviewTarget(null);
+  }, [activeEntityId]);
+
+  // Increment recoveryEpoch whenever network reconnects or ANY desktop machine transitions offline -> online
+  const onlineMachinesListKey = (machinePresence?.onlineMachines ?? []).join(",");
+  useEffect(() => {
+    const prev = prevRecoverySnapRef.current;
+    const curMachines = new Set(machinePresence?.onlineMachines ?? []);
+    let anyNewOnline = !prev.connected && connected;
+    if (!anyNewOnline) {
+      for (const m of curMachines) {
+        if (!prev.machines.has(m)) {
+          anyNewOnline = true;
+          break;
+        }
+      }
+    }
+    prevRecoverySnapRef.current = { connected, machines: curMachines };
+    if (anyNewOnline) {
+      setRecoveryEpoch((e) => e + 1);
+    }
+  }, [connected, onlineMachinesListKey, machinePresence?.onlineMachines]);
+
+  // Prune stale ghost msg_ids from multi-select when optimistic messages are replaced or evicted
+  useEffect(() => {
+    if (!multiSelectMode) return;
+    setSelectedMsgIds((prev) => {
+      if (prev.length === 0) return prev;
+      const validIds = new Set(messages.map((m) => m.msg_id));
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [multiSelectMode, messages]);
+
+  // Register Android back button & desktop Escape to exit multi-select before leaving chat
+  useEffect(() => {
+    return registerCatLinkBackHandler(
+      () => {
+        if (!isActiveChatVisibleRef.current || !multiSelectModeRef.current) return false;
+        setMultiSelectMode(false);
+        setSelectedMsgIds([]);
+        return true;
+      },
+      24,
+      () => Boolean(isActiveChatVisibleRef.current && multiSelectModeRef.current)
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!multiSelectMode || !isActiveChatVisible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(24)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setMultiSelectMode(false);
+      setSelectedMsgIds([]);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [multiSelectMode, isActiveChatVisible]);
 
   // Layered back handler for in-chat transient overlays & quote excerpt editor
   useEffect(() => {
@@ -2272,6 +2445,243 @@ export function ChatView({
     );
   };
 
+  const removeItemFromSelectedContextRef = useCallback(
+    (
+      targetEntityId: string,
+      refIdOrIdx: string,
+      itemId: string,
+      fallbackItemHint?: ContextRefPreviewTarget["items"][number]
+    ) => {
+      let nextModalTitle: string | null = null;
+      updateContextRefsForEntity(targetEntityId, (list) => {
+        const next: ContextReference[] = [];
+        list.forEach((r, idx) => {
+          const key = r.id || String(idx);
+          if (key !== refIdOrIdx) {
+            next.push(r);
+            return;
+          }
+          const curItems = Array.isArray(r.preview_items) ? r.preview_items : [];
+          const removed =
+            curItems.find((it) => it.id === itemId) ?? fallbackItemHint;
+          const removedFileId = removed?.file_id?.trim() || undefined;
+          const removedMsgId = removed?.msg_id?.trim() || undefined;
+
+          // Diff against existing protocol ID arrays first so hydrated/legacy refs without preview_items
+          // never wipe unrelated IDs when removing one item.
+          const nextFileIdsRaw = Array.isArray(r.file_ids)
+            ? removedFileId
+              ? r.file_ids.filter((fid) => fid !== removedFileId)
+              : [...r.file_ids]
+            : [];
+          const nextMsgIdsRaw = Array.isArray(r.message_ids)
+            ? removedMsgId
+              ? r.message_ids.filter((mid) => mid !== removedMsgId)
+              : [...r.message_ids]
+            : [];
+
+          // If removing a message card in conv/friend ref, atomically remove all preview items of that msg_id
+          const remainingPreviewItems = curItems.filter((it) => {
+            if (it.id === itemId) return false;
+            if (r.kind !== "transfer" && removedMsgId && it.msg_id === removedMsgId) {
+              return false;
+            }
+            return true;
+          });
+
+          const totalRemainingProtocolCount =
+            nextFileIdsRaw.length + nextMsgIdsRaw.length;
+          const hasAnyRemaining =
+            totalRemainingProtocolCount > 0 || remainingPreviewItems.length > 0;
+          if (!hasAnyRemaining) {
+            return; // drop the whole ref when last item is removed
+          }
+
+          const firstRem = remainingPreviewItems[0];
+          const remainingTransferCount = Math.max(
+            remainingPreviewItems.length,
+            totalRemainingProtocolCount
+          );
+          const updatedLabel =
+            r.kind === "transfer"
+              ? remainingTransferCount === 1
+                ? firstRem
+                  ? firstRem.kind === "text"
+                    ? firstRem.text?.slice(0, 28) || firstRem.name || "文本备忘"
+                    : firstRem.name || "传输助手条目"
+                  : "已选 1 项"
+                : firstRem
+                  ? `${firstRem.kind === "text" ? firstRem.text?.slice(0, 16) || "备忘" : firstRem.name || "文件"} 等 ${remainingTransferCount} 项`
+                  : `已选 ${remainingTransferCount} 项`
+              : nextMsgIdsRaw.length > 0
+                ? `${r.title || "对话"} · 指定 ${nextMsgIdsRaw.length} 条消息`
+                : r.label;
+          const updatedPreview = remainingPreviewItems
+            .map(
+              (it) =>
+                (it.kind === "text" || it.kind === "message"
+                  ? it.text?.slice(0, 24)
+                  : it.name) || "条目"
+            )
+            .slice(0, 4)
+            .join("、");
+
+          const updatedRef: ContextReference = {
+            ...r,
+            file_ids: nextFileIdsRaw.length > 0 ? nextFileIdsRaw : undefined,
+            message_ids: nextMsgIdsRaw.length > 0 ? nextMsgIdsRaw : undefined,
+            label: updatedLabel,
+            preview: updatedPreview || r.preview,
+            ...(remainingPreviewItems.length > 0
+              ? { preview_items: remainingPreviewItems }
+              : { preview_items: undefined }),
+          };
+          const newCaption = formatContextChipCaption(updatedRef);
+          nextModalTitle =
+            r.kind === "transfer" ? newCaption : updatedRef.title || newCaption;
+          next.push(updatedRef);
+        });
+        return next;
+      });
+
+      setContextRefPreviewTarget((prev) => {
+        if (!prev || prev.refId !== refIdOrIdx) return prev;
+        const removedInModal = prev.items.find((it) => it.id === itemId);
+        const remaining = prev.items.filter((it) => {
+          if (it.id === itemId) return false;
+          if (prev.kind !== "transfer" && removedInModal?.msg_id && it.msg_id === removedInModal.msg_id) {
+            return false;
+          }
+          return true;
+        });
+        if (remaining.length === 0) return null;
+        return {
+          ...prev,
+          ...(nextModalTitle ? { title: nextModalTitle } : {}),
+          items: remaining,
+        };
+      });
+    },
+    [updateContextRefsForEntity]
+  );
+
+  const openContextRefPreview = useCallback(
+    (ref: ContextReference, refKey: string) => {
+      const caption = formatContextChipCaption(ref);
+      const isRoundBasedRef =
+        typeof ref.recent_rounds === "number" &&
+        (!ref.file_ids || ref.file_ids.length === 0) &&
+        (!ref.message_ids || ref.message_ids.length === 0);
+      let items = Array.isArray(ref.preview_items) ? [...ref.preview_items] : [];
+      // Backfill preview items from live transferItems if an older/hydrated transfer ref lacks preview_items
+      if (items.length === 0 && ref.kind === "transfer" && transferItems.length > 0) {
+        const fidSet = new Set(ref.file_ids || []);
+        const midSet = new Set(ref.message_ids || []);
+        const matched = transferItems.filter(
+          (it) => (it.file_id && fidSet.has(it.file_id)) || (it.msg_id && midSet.has(it.msg_id))
+        );
+        items = matched.map((it) => ({
+          id: it.item_id,
+          kind: it.kind,
+          name: it.name || (it.kind === "text" ? "备忘文本" : "传输助手条目"),
+          text: it.body_preview?.trim() || undefined,
+          bytes: it.bytes,
+          file_id: it.file_id,
+          msg_id: it.msg_id,
+          thumb_url:
+            it.kind === "image"
+              ? it.thumb_url || (it.file_id ? `/api/v1/files/${encodeURIComponent(it.file_id)}?variant=thumb` : undefined)
+              : undefined,
+          full_url:
+            it.kind === "image" && it.file_id
+              ? `/api/v1/files/${encodeURIComponent(it.file_id)}`
+              : undefined,
+          created_at_ms: it.created_at_ms,
+        }));
+      }
+      // Never synthesize a removable fake summary card for round-based refs (recent_rounds)
+      // so the clean emptyHint explaining round count is shown instead of hijacking it with last_preview.
+      if (items.length === 0 && !isRoundBasedRef && ref.preview) {
+        items = [
+          {
+            id: `summary_${refKey}`,
+            kind: ref.kind === "transfer" ? "text" : "message",
+            name: ref.title || caption,
+            text: ref.preview,
+          },
+        ];
+      }
+      const badge =
+        ref.kind === "transfer"
+          ? "文件传输助手"
+          : ref.kind === "friend"
+            ? "仅 AI 只读参考"
+            : "跨窗口引用";
+      const emptyHint =
+        typeof ref.recent_rounds === "number"
+          ? ref.recent_rounds === 0
+            ? `仅附带「${ref.title || caption}」的坐标名片（不含聊天正文），便于对方跨机检索。`
+            : `发送时将自动附带「${ref.title || caption}」最近 ${ref.recent_rounds} 轮纯净对话上下文。`
+          : "已选中该引用条目，发送时将一并附带。";
+
+      setContextRefPreviewTarget({
+        refId: refKey,
+        kind: ref.kind,
+        title: ref.kind === "transfer" ? caption : ref.title || caption,
+        subtitle:
+          ref.kind === "conversation"
+            ? [
+                ref.machine_id ? formatMachineName(ref.machine_id) : "",
+                ref.host ? formatHostName(ref.host) : "",
+                ref.workspace || "",
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined
+            : undefined,
+        badge,
+        items,
+        emptyHint,
+      });
+    },
+    [transferItems]
+  );
+
+  const handleStartMultiSelect = useCallback((msg: CleanMessageView) => {
+    setStickerPanelOpen(false);
+    setComposerMoreOpen(false);
+    setNotifyMenuOpen(false);
+    setMentionTrigger(null);
+    setSlashTrigger(null);
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+    setMultiSelectMode(true);
+    setSelectedMsgIds([msg.msg_id]);
+  }, []);
+
+  const handleToggleMultiSelect = useCallback(
+    (msg: CleanMessageView) => {
+      setSelectedMsgIds((prev) => {
+        if (prev.includes(msg.msg_id)) {
+          return prev.filter((id) => id !== msg.msg_id);
+        }
+        if (prev.length >= MAX_MULTI_SELECT_MESSAGES) {
+          showFileToast(`单次最多选择 ${MAX_MULTI_SELECT_MESSAGES} 条消息`, "info");
+          return prev;
+        }
+        return [...prev, msg.msg_id];
+      });
+    },
+    [showFileToast]
+  );
+
+  const handleExitMultiSelect = useCallback(() => {
+    setMultiSelectMode(false);
+    setSelectedMsgIds([]);
+  }, []);
+
   const handleAvatarPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -2464,8 +2874,11 @@ export function ChatView({
       : text;
 
     const payloadMeta: Record<string, unknown> = {};
-    if (submittedContextRefs.length > 0) {
-      payloadMeta.context_refs = submittedContextRefs;
+    const sanitizedContextRefsForMeta = stripContextRefPreviewItems(
+      submittedContextRefs as unknown as Array<Record<string, unknown>>
+    );
+    if (sanitizedContextRefsForMeta && sanitizedContextRefsForMeta.length > 0) {
+      payloadMeta.context_refs = sanitizedContextRefsForMeta;
     }
     if (mentionAliases.length > 0) {
       payloadMeta.mentions = mentionAliases;
@@ -3280,6 +3693,8 @@ export function ChatView({
 
   const hasBlockingOverlay = Boolean(
     lightboxState ||
+      contextRefPreviewTarget ||
+      multiSelectMode ||
       previewFile ||
       activeFileMenu ||
       stickerSaveModalState ||
@@ -3739,6 +4154,16 @@ export function ChatView({
     [outboxItems, suppressedOutboxDedupeKeys]
   );
 
+  // MUST stay above `if (!entity) return` so React hook count stays strictly constant across renders!
+  const selectedMsgIdSet = useMemo(() => new Set(selectedMsgIds), [selectedMsgIds]);
+  const selectedMessagesChronological = useMemo(
+    () =>
+      multiSelectMode
+        ? sortSelectedMessagesChronologically(messages, selectedMsgIdSet)
+        : [],
+    [messages, multiSelectMode, selectedMsgIdSet]
+  );
+
   if (!entity) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center p-6 sm:p-8 text-center min-w-0">
@@ -3848,6 +4273,114 @@ export function ChatView({
     presence: effectiveMachinePresence,
     machineNames,
   });
+
+  // Explicit offline hint for image placeholders so offline desktop images show warm amber offline cards instead of misleading red errors
+  const bubbleSourceOfflineHint = (() => {
+    if (isFriendChat) return null;
+    if (isTransferEntity) {
+      if (targetAvailability.kind === "all_machines_offline") {
+        return "电脑均离线，上线后可查看";
+      }
+      if (targetAvailability.kind === "network_offline") {
+        return "当前未连接网络，恢复后可查看";
+      }
+      return null;
+    }
+    if (entityMachineOffline) {
+      const mName =
+        (entity.machine_id && (machineNames?.[entity.machine_id] || formatMachineName(entity.machine_id))) ||
+        "来源电脑";
+      return `${mName}离线，上线后可查看`;
+    }
+    if (targetAvailability.kind === "all_machines_offline") {
+      return "电脑均离线，上线后可查看";
+    }
+    if (targetAvailability.kind === "network_offline") {
+      return "当前未连接网络，恢复后可查看";
+    }
+    return null;
+  })();
+
+  const resolveMultiSelectSenderName = (msg: CleanMessageView): string => {
+    if (isOwnerMessage(msg, ownerPeerId, selfUid)) {
+      return ownerDisplayName || "主人";
+    }
+    return resolveSafeMessageSenderTitle(msg, resolvedTitle, entity.conversation_id);
+  };
+
+  const handleMultiForwardCombined = () => {
+    if (!onOpenInAppForward || selectedMessagesChronological.length === 0) return;
+    const payload = buildCombinedForwardPayload({
+      messages: selectedMessagesChronological,
+      sourceEntityId: entity.entity_id,
+      sourceTitle: resolvedTitle,
+      ownerPeerId,
+      selfUid,
+      ownerDisplayName,
+      resolveSenderName: resolveMultiSelectSenderName,
+    });
+    if (!payload) {
+      showFileToast("所选消息暂无可转发的文字或附件", "info");
+      return;
+    }
+    onOpenInAppForward({
+      ...payload,
+      forward_batch_mode: "combined",
+    });
+    handleExitMultiSelect();
+  };
+
+  const handleMultiForwardIndividual = () => {
+    if (!onOpenInAppForward || selectedMessagesChronological.length === 0) return;
+    const { payloads, skippedCount } = buildIndividualForwardPayloads({
+      messages: selectedMessagesChronological,
+      sourceEntityId: entity.entity_id,
+    });
+    if (payloads.length === 0) {
+      showFileToast("所选消息暂无可转发的文字或附件", "info");
+      return;
+    }
+    if (payloads.length === 1) {
+      onOpenInAppForward(payloads[0]);
+      handleExitMultiSelect();
+      return;
+    }
+    const now = Date.now();
+    const skippedReasons =
+      skippedCount > 0 ? [`已跳过 ${skippedCount} 条无文字且无附件的空消息`] : [];
+    onOpenInAppForward({
+      batch_id: `fw_batch_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      created_at_ms: now,
+      mode: "forward",
+      forward_batch_mode: "individual",
+      individual_payloads: payloads,
+      source_entity_id: entity.entity_id,
+      text: "",
+      subject: "",
+      files: [],
+      skipped_reasons: skippedReasons,
+    });
+    handleExitMultiSelect();
+  };
+
+  const handleMultiCopySelected = async () => {
+    if (selectedMessagesChronological.length === 0) return;
+    const text = buildBatchCopyText({
+      messages: selectedMessagesChronological,
+      sourceTitle: resolvedTitle,
+      resolveSenderName: resolveMultiSelectSenderName,
+    });
+    if (!text) {
+      showFileToast("所选消息暂无可复制的文字内容", "info");
+      return;
+    }
+    const ok = await copyTextToClipboard(text);
+    showFileToast(
+      ok ? `已复制 ${selectedMessagesChronological.length} 条消息` : "复制失败，请重试",
+      ok ? "success" : "error"
+    );
+    if (ok) handleExitMultiSelect();
+  };
 
   // Header subtitle prioritizes live presence state (strictly clean E2EE status for human friend DMs)
   const headerPresenceInfo = (() => {
@@ -4122,11 +4655,42 @@ export function ChatView({
         }}
       />
 
-      {/* Telegram-style Floating Frosted Glass Header Pill (strictly zero overflow on 360px/390px!) */}
+      {/* Telegram-style Floating Frosted Glass Header Pill OR Multi-Select Header Bar */}
       <div
         className="absolute top-0 left-0 right-0 w-full min-w-0 max-w-full z-20 flex items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-3 pb-2 pointer-events-none box-border"
         style={{ paddingTop: "calc(10px + var(--safe-top))" }}
       >
+        {multiSelectMode ? (
+          <div className="anim-pop glass-header-pill pointer-events-auto w-full min-w-0 max-w-full px-3 py-2 rounded-full flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={handleExitMultiSelect}
+              className="spring-btn px-2.5 py-1 rounded-full text-[12.5px] font-medium cursor-pointer shrink-0"
+              style={{
+                background: "rgba(var(--surface-muted-rgb), 0.78)",
+                color: "var(--text-primary)",
+              }}
+            >
+              取消
+            </button>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <ListChecks className="w-4 h-4 shrink-0" style={{ color: "var(--accent-strong)" }} />
+              <span className="text-[13px] font-semibold truncate tabular-nums">
+                已选择 {selectedMessagesChronological.length} 条消息
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={selectedMessagesChronological.length === 0}
+              onClick={() => setSelectedMsgIds([])}
+              className="spring-btn px-2.5 py-1 rounded-full text-[12px] font-medium cursor-pointer shrink-0 disabled:opacity-40"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              清空
+            </button>
+          </div>
+        ) : (
+        <>
         {/* Mobile circular floating back button */}
         <button
           type="button"
@@ -4347,6 +4911,8 @@ export function ChatView({
             <SlidersHorizontal className="w-4 h-4" />
           </button>
         </div>
+        </>
+        )}
       </div>
 
       {/* Scrollable full-bleed chat message flow with top/bottom feather mask */}
@@ -4413,10 +4979,23 @@ export function ChatView({
             const isOut = isOwnerMessage(msg, ownerPeerId, selfUid);
             const replied = msg.in_reply_to ? msgMap.get(msg.in_reply_to) : undefined;
             const expanded = expandedTrackMsgId === msg.msg_id;
-            const dayKey = getLocalDayKey(msg.created_at_ms);
-            const prevDayKey = idx > 0 ? getLocalDayKey(messages[idx - 1].created_at_ms) : "";
+            const effectiveMsgTs = resolveValidClientCreatedAtMs(
+              msg.meta,
+              msg.created_at_ms,
+              (msg as unknown as { client_created_at_ms?: unknown }).client_created_at_ms
+            );
+            const prevMsg = idx > 0 ? messages[idx - 1] : null;
+            const prevEffectiveTs = prevMsg
+              ? resolveValidClientCreatedAtMs(
+                  prevMsg.meta,
+                  prevMsg.created_at_ms,
+                  (prevMsg as unknown as { client_created_at_ms?: unknown }).client_created_at_ms
+                )
+              : 0;
+            const dayKey = getLocalDayKey(effectiveMsgTs);
+            const prevDayKey = idx > 0 ? getLocalDayKey(prevEffectiveTs) : "";
             const showDateDivider = Boolean(dayKey) && dayKey !== prevDayKey;
-            const dateDividerLabel = showDateDivider ? formatChatDateDivider(msg.created_at_ms) : "";
+            const dateDividerLabel = showDateDivider ? formatChatDateDivider(effectiveMsgTs) : "";
 
             return (
               <Fragment key={msg.msg_id}>
@@ -4429,7 +5008,7 @@ export function ChatView({
                     <span
                       className="glass-chrome px-3 py-0.5 rounded-full text-[11px] font-medium tracking-wide"
                       style={{ color: "var(--text-secondary)" }}
-                      title={formatFullTimestamp(msg.created_at_ms)}
+                      title={formatFullTimestamp(effectiveMsgTs)}
                     >
                       {dateDividerLabel}
                     </span>
@@ -4472,6 +5051,13 @@ export function ChatView({
                   if (activeEntityId) setReplyTargetForEntity(activeEntityId, target);
                 }}
                 onForwardMessage={onOpenInAppForward ? handleForwardMessageInApp : undefined}
+                multiSelectMode={multiSelectMode}
+                multiSelected={multiSelectMode && selectedMsgIdSet.has(msg.msg_id)}
+                onToggleMultiSelect={handleToggleMultiSelect}
+                onStartMultiSelect={onOpenInAppForward ? handleStartMultiSelect : undefined}
+                sourceOfflineHint={bubbleSourceOfflineHint}
+                recoveryEpoch={recoveryEpoch}
+                cacheEpoch={cacheEpoch}
                 onToggleExpandTrack={(id) =>
                   setExpandedTrackMsgId((prev) => (prev === id ? null : id))
                 }
@@ -4516,6 +5102,8 @@ export function ChatView({
             machineNames={machineNames}
             connected={connected}
             compactBubbles={compactBubbles}
+            ownerAvatarDataUrl={ownerAvatarDataUrl}
+            ownerDisplayName={ownerDisplayName}
             onRetryItem={onRetryOutboxItem}
             onCancelItem={onCancelOutboxItem}
             getBlobForPreview={getOutboxBlobForPreview}
@@ -4643,7 +5231,7 @@ export function ChatView({
 
           {/* @ / # Cross-window Context & Board Member Mention Picker (strictly disabled in friend chats & when hidden) */}
           <MentionContextPicker
-            open={mentionPickerOpen && !isFriendChat && isActiveChatVisible}
+            open={mentionPickerOpen && !isFriendChat && isActiveChatVisible && !multiSelectMode}
             triggerChar={mentionTrigger?.triggerChar || "@"}
             query={mentionTrigger?.query || ""}
             isBoard={isBoardEntity}
@@ -4656,6 +5244,14 @@ export function ChatView({
             personalization={personalization}
             transferItems={transferItems}
             loadingTransfer={loadingTransfer}
+            buildFileUrl={buildFileUrl}
+            buildEntryUrl={buildEntryUrl}
+            resolveSocialMediaUrl={resolveSocialMediaUrl}
+            loadCachedImageUrl={loadCachedImageUrl}
+            onOpenLightbox={(imgs, idx) =>
+              setLightboxState({ images: imgs, initialIndex: idx })
+            }
+            onPreviewContextTarget={(target) => setContextRefPreviewTarget(target)}
             onRefreshTransferItems={() => void refreshTransferItems()}
             onFetchConversationMessages={onFetchConversationMessages}
             onAddMention={handleAddMention}
@@ -5150,7 +5746,7 @@ export function ChatView({
           />
 
           {/* Active reply quote banner */}
-          {replyTarget && (
+          {!multiSelectMode && replyTarget && (
             <div className="anim-pop glass-nav-pill px-3.5 py-1.5 rounded-2xl flex items-center justify-between gap-2 text-[11.5px]">
               <button
                 type="button"
@@ -5185,7 +5781,7 @@ export function ChatView({
           )}
 
           {/* Selected partial text quote excerpt chips (up to 12 items, with inline per-item annotation) */}
-          {activeQuoteExcerpts.length > 0 && (
+          {!multiSelectMode && activeQuoteExcerpts.length > 0 && (
             <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl space-y-1.5 max-w-full min-w-0">
               <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px] opacity-80">
                 <span className="inline-flex items-center gap-1 font-medium min-w-0">
@@ -5336,8 +5932,8 @@ export function ChatView({
             </div>
           )}
 
-          {/* Selected @mentions & cross-window / transfer / friend context chips (per-entity isolated; hidden in friend chats) */}
-          {!isFriendChat && (activeMentions.length > 0 || activeContextRefs.length > 0) && (
+          {/* Selected @mentions & cross-window / transfer / friend context chips (per-entity isolated; hidden in friend chats & multi-select) */}
+          {!multiSelectMode && !isFriendChat && (activeMentions.length > 0 || activeContextRefs.length > 0) && (
             <div className="anim-pop glass-nav-pill px-2.5 py-1.5 rounded-2xl flex items-center gap-1.5 flex-wrap max-w-full min-w-0">
               {activeMentions.map((m) => (
                 <span
@@ -5368,17 +5964,34 @@ export function ChatView({
                 const isFriendRef = ref.kind === "friend";
                 const isRoomRef = ref.kind === "room";
                 const caption = formatContextChipCaption(ref);
-                return (
-                  <span
-                    key={`ref_${refKey}`}
-                    title={
-                      isFriendRef
-                        ? `仅 AI 查阅 · ${caption}${ref.preview ? `\n${ref.preview}` : ""}`
-                        : ref.preview
-                          ? `${caption}\n${ref.preview}`
-                          : caption
+                const previewItems = Array.isArray(ref.preview_items) ? ref.preview_items : [];
+                const previewImgItems: Array<{ file_id?: string; thumb_url?: string; name?: string }> = [];
+                for (const it of previewItems) {
+                  if (it.kind === "image" && (it.file_id || it.thumb_url)) {
+                    previewImgItems.push(it);
+                  } else if (Array.isArray(it.attached_items)) {
+                    for (const att of it.attached_items) {
+                      if (att.kind === "image" && (att.file_id || att.thumb_url)) {
+                        previewImgItems.push(att);
+                      }
                     }
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full"
+                  }
+                }
+                const firstImgItem = previewImgItems[0] || null;
+                const extraImgCount = Math.max(0, previewImgItems.length - 1);
+                const fallbackFirstTransferFileId =
+                  !firstImgItem && isTransferRef && ref.file_ids && ref.file_ids.length > 0
+                    ? transferItems.find((it) => it.file_id === ref.file_ids![0] && it.kind === "image")?.file_id
+                    : undefined;
+                const previewSubline =
+                  ref.preview?.trim() ||
+                  (previewItems.length > 0 && (previewItems[0].kind === "text" || previewItems[0].kind === "message")
+                    ? previewItems[0].text?.replace(/\s+/g, " ").trim().slice(0, 36)
+                    : "");
+                return (
+                  <div
+                    key={`ref_${refKey}`}
+                    className="inline-flex items-center gap-1.5 pl-1.5 pr-2 py-1 rounded-2xl text-[11px] font-medium max-w-full min-w-0"
                     style={
                       isTransferRef
                         ? {
@@ -5399,44 +6012,70 @@ export function ChatView({
                             }
                     }
                   >
-                    {isFriendRef ? (
-                      <User className="w-3 h-3 shrink-0" style={{ color: "var(--ok)" }} />
-                    ) : (
-                      <span className="shrink-0" aria-hidden="true">
-                        {isTransferRef ? "📎" : "💬"}
+                    <button
+                      type="button"
+                      onClick={() => openContextRefPreview(ref, refKey)}
+                      title={`点击预览引用内容：${caption}${previewSubline ? `\n${previewSubline}` : ""}`}
+                      aria-label={`预览引用 ${caption}`}
+                      className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer hover:opacity-90"
+                    >
+                      {firstImgItem || fallbackFirstTransferFileId ? (
+                        <ComposerRefMiniThumb
+                          fileId={isFriendRef ? undefined : firstImgItem?.file_id || fallbackFirstTransferFileId}
+                          rawThumbUrl={firstImgItem?.thumb_url}
+                          alt={firstImgItem?.name || caption}
+                          extraCount={extraImgCount}
+                          buildFileUrl={buildFileUrl}
+                          resolveSocialMediaUrl={resolveSocialMediaUrl}
+                          loadCachedImageUrl={loadCachedImageUrl}
+                        />
+                      ) : isFriendRef ? (
+                        <User className="w-3.5 h-3.5 shrink-0 ml-0.5" style={{ color: "var(--ok)" }} />
+                      ) : (
+                        <span className="shrink-0 ml-0.5" aria-hidden="true">
+                          {isTransferRef ? "📎" : "💬"}
+                        </span>
+                      )}
+                      <span className="min-w-0 flex flex-col leading-tight max-w-[172px] sm:max-w-[230px]">
+                        <span className="truncate font-semibold">
+                          {isTransferRef ? `传输助手 · ${caption}` : caption}
+                        </span>
+                        <span className="text-[9.5px] opacity-70 truncate flex items-center gap-1">
+                          <Eye className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">
+                            {previewSubline || (firstImgItem ? "点此看图预览" : "点此预览内容")}
+                          </span>
+                        </span>
                       </span>
-                    )}
-                    <span className="truncate max-w-[200px] sm:max-w-[260px]">
-                      {isTransferRef ? `传输助手 · ${caption}` : caption}
-                    </span>
-                    {isFriendRef && (
-                      <span
-                        className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
-                        style={{
-                          background: "rgba(16, 185, 129, 0.18)",
-                          color: "var(--ok)",
-                        }}
-                      >
-                        <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
-                        <span>仅 AI 查阅</span>
-                      </span>
-                    )}
+                      {isFriendRef && (
+                        <span
+                          className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                          style={{
+                            background: "rgba(16, 185, 129, 0.18)",
+                            color: "var(--ok)",
+                          }}
+                        >
+                          <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                          <span>仅 AI 查阅</span>
+                        </span>
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={() => removeSelectedContextRef(entity.entity_id, refKey)}
                       aria-label={`移除引用 ${caption}`}
-                      className="cursor-pointer opacity-70 hover:opacity-100 shrink-0"
+                      className="p-0.5 rounded-full cursor-pointer opacity-70 hover:opacity-100 hover:bg-black/10 shrink-0"
                     >
                       <X className="w-3 h-3" />
                     </button>
-                  </span>
+                  </div>
                 );
               })}
             </div>
           )}
 
           {/* Pending file uploads strip (pending images support tap-to-zoom lightbox preview) */}
-          {uploads.length > 0 && (
+          {!multiSelectMode && uploads.length > 0 && (
             <div className="anim-pop glass-header-pill px-3 py-2 rounded-2xl flex items-center gap-2 flex-wrap">
               {uploads.map((u) => {
                 const previewImages = uploads
@@ -5622,8 +6261,53 @@ export function ChatView({
             </div>
           )}
 
-          {/* Main floating composer bar OR live voice recording bar */}
-          {recording ? (
+          {/* Multi-select floating action bar OR live voice recording bar OR main composer */}
+          {multiSelectMode ? (
+            <div className="anim-pop glass-nav-pill relative z-40 w-full min-w-0 max-w-full rounded-[26px] px-2.5 py-2 flex items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                disabled={selectedMessagesChronological.length === 0 || !onOpenInAppForward}
+                onClick={handleMultiForwardCombined}
+                className="spring-btn flex-1 min-w-0 py-2 px-2.5 rounded-full text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+                title="将选中的消息和附件打包合并成一条转发"
+              >
+                <Forward className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">合并转发</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedMessagesChronological.length === 0 || !onOpenInAppForward}
+                onClick={handleMultiForwardIndividual}
+                className="spring-btn flex-1 min-w-0 py-2 px-2.5 rounded-full text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 border"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.72)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+                title="按原顺序逐条转发选中的消息"
+              >
+                <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                <span className="truncate">逐条转发</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedMessagesChronological.length === 0}
+                onClick={() => void handleMultiCopySelected()}
+                className="spring-btn py-2 px-3 rounded-full text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 border shrink-0"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.66)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                }}
+                title="复制所选消息文字到剪贴板"
+                aria-label="批量复制所选消息"
+              >
+                <Copy className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">复制</span>
+              </button>
+            </div>
+          ) : recording ? (
             <div className="anim-pop glass-nav-pill w-full min-w-0 max-w-full rounded-[26px] px-3 py-2 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
                 <span
@@ -6034,6 +6718,56 @@ export function ChatView({
           onCancel={() => setPendingAvatarCrop(null)}
         />
       )}
+
+      {/* @ Context Reference Rich Preview Modal (images, full text, specific messages, per-item removal) */}
+      <ContextRefPreviewModal
+        target={contextRefPreviewTarget}
+        buildFileUrl={(rawPath) => {
+          const sm = /^\/api\/v1\/social\/media\/([^/?#]+)/.exec(rawPath);
+          if (sm && sm[1] && resolveSocialMediaUrl) {
+            return resolveSocialMediaUrl(decodeURIComponent(sm[1]));
+          }
+          const m = /^\/api\/v1\/files\/([^/?#]+)(\?.*)?$/.exec(rawPath);
+          if (m && m[1]) {
+            const fid = decodeURIComponent(m[1]);
+            const isThumb = Boolean(m[2] && /variant=thumb/i.test(m[2]));
+            return buildFileUrl(fid, isThumb ? "thumb" : "original");
+          }
+          const bm = /^\/api\/v1\/bundles\/([^/?#]+)\/entries\/([^?#]+)/.exec(rawPath);
+          if (bm && bm[1] && bm[2]) {
+            return buildEntryUrl(decodeURIComponent(bm[1]), decodeURIComponent(bm[2]));
+          }
+          return rawPath;
+        }}
+        loadCachedImageUrl={loadCachedImageUrl}
+        onOpenLightbox={(imgs, idx) =>
+          setLightboxState({ images: imgs, initialIndex: idx })
+        }
+        onRemoveItem={
+          contextRefPreviewTarget?.refId &&
+          activeEntityId &&
+          contextRefPreviewTarget.items.some((it) => !it.id.startsWith("summary_"))
+            ? (itemId) => {
+                const hint = contextRefPreviewTarget.items.find((it) => it.id === itemId);
+                removeItemFromSelectedContextRef(
+                  activeEntityId,
+                  contextRefPreviewTarget.refId!,
+                  itemId,
+                  hint
+                );
+              }
+            : undefined
+        }
+        onRemoveWholeRef={
+          contextRefPreviewTarget?.refId && activeEntityId
+            ? () => {
+                removeSelectedContextRef(activeEntityId, contextRefPreviewTarget.refId!);
+                setContextRefPreviewTarget(null);
+              }
+            : undefined
+        }
+        onClose={() => setContextRefPreviewTarget(null)}
+      />
 
       {/* Multi-Image Lightbox Modal */}
       {lightboxState && (

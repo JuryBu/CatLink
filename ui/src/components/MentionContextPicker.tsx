@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Eye,
   FileText,
   FolderSync,
   Hash,
@@ -24,11 +25,13 @@ import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/p
 import type {
   BoardMemberInfo,
   CleanMessageView,
+  ContextRefPreviewItem,
   ContextReference,
   DirectoryEntity,
   TransferItem,
   UiPersonalization,
 } from "../api/types";
+import type { ContextRefPreviewTarget } from "./ContextRefPreviewModal";
 import {
   INBOX_ENTITY_ID,
   TRANSFER_ENTITY_ID,
@@ -67,6 +70,15 @@ export interface MentionContextPickerProps {
   personalization?: Pick<UiPersonalization, "entity_aliases" | "resolved_titles" | "entity_avatars">;
   transferItems?: TransferItem[];
   loadingTransfer?: boolean;
+  buildFileUrl?: (fileId: string, variant?: "original" | "thumb", sourceMachine?: string) => string;
+  buildEntryUrl?: (bundleId: string, entryName: string) => string;
+  resolveSocialMediaUrl?: (fileId: string) => string;
+  loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
+  onOpenLightbox?: (
+    images: Array<{ url: string; rawUrl?: string; name: string }>,
+    initialIndex: number
+  ) => void;
+  onPreviewContextTarget?: (target: ContextRefPreviewTarget) => void;
   onRefreshTransferItems?: () => void;
   onFetchConversationMessages?: (entityId: string) => Promise<CleanMessageView[]>;
   onAddMention: (alias: string, label: string) => void;
@@ -83,7 +95,288 @@ const EMPTY_PERSONALIZATION: Pick<
   entity_avatars: {},
 };
 
-const MAX_PICKED_MESSAGES = 3;
+const MAX_PICKED_MESSAGES = 10;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+
+function isImageAttachmentLike(att: Record<string, unknown>): boolean {
+  const kind = typeof att.kind === "string" ? att.kind.toLowerCase() : "";
+  const mime = typeof att.mime_type === "string" ? att.mime_type.toLowerCase() : "";
+  const name = typeof att.name === "string" ? att.name : "";
+  if (kind === "voice") return false;
+  if (kind === "image") return true;
+  if (mime.startsWith("image/") && !mime.includes("svg")) return true;
+  return IMAGE_EXT_RE.test(name);
+}
+
+interface ExtractedMessageMedia {
+  images: Array<{
+    fileId?: string;
+    name: string;
+    thumbPath: string;
+    fullPath: string;
+    bytes?: number;
+    sourceMachine?: string;
+  }>;
+  otherFiles: Array<{ kind: "file" | "voice"; name: string; bytes?: number }>;
+  stickerLabel?: string;
+}
+
+function isDirectSocialUrl(url: string): boolean {
+  return (
+    url.startsWith("https://appassets.androidplatform.net/social-media/") ||
+    url.startsWith("http://catlink-social-media.localhost/") ||
+    url.startsWith("/social-media/") ||
+    url.startsWith("blob:") ||
+    url.startsWith("data:")
+  );
+}
+
+function extractMessageMediaForPicker(
+  msg: CleanMessageView,
+  isFriend: boolean,
+  options?: {
+    resolveSocialMediaUrl?: (fileId: string) => string;
+    buildEntryUrl?: (bundleId: string, entryName: string) => string;
+  }
+): ExtractedMessageMedia {
+  const images: ExtractedMessageMedia["images"] = [];
+  const otherFiles: ExtractedMessageMedia["otherFiles"] = [];
+  let stickerLabel: string | undefined;
+  const meta = (msg.meta && typeof msg.meta === "object" ? msg.meta : null) as Record<string, unknown> | null;
+  const seenFileIds = new Set<string>();
+
+  if (meta?.sticker && typeof meta.sticker === "object") {
+    const st = meta.sticker as Record<string, unknown>;
+    stickerLabel = typeof st.label === "string" && st.label.trim() ? st.label.trim() : "表情包";
+    const dataUrl = typeof st.data_url === "string" ? st.data_url.trim() : "";
+    const fileId = typeof st.file_id === "string" ? st.file_id.trim() : "";
+    const directUrl =
+      dataUrl ||
+      (fileId && isFriend && options?.resolveSocialMediaUrl
+        ? options.resolveSocialMediaUrl(fileId)
+        : "");
+    if (directUrl || fileId) {
+      const thumbPath =
+        directUrl ||
+        (isFriend
+          ? `/api/v1/social/media/${encodeURIComponent(fileId)}`
+          : `/api/v1/files/${encodeURIComponent(fileId)}?variant=thumb`);
+      const fullPath =
+        directUrl ||
+        (isFriend
+          ? `/api/v1/social/media/${encodeURIComponent(fileId)}`
+          : `/api/v1/files/${encodeURIComponent(fileId)}`);
+      images.push({ fileId: fileId || undefined, name: `表情包：${stickerLabel}`, thumbPath, fullPath });
+      if (fileId) seenFileIds.add(fileId);
+    }
+  }
+
+  const rawAttachments = Array.isArray(meta?.attachments)
+    ? (meta.attachments as Array<Record<string, unknown>>)
+    : [];
+  for (const att of rawAttachments) {
+    if (!att || typeof att !== "object") continue;
+    const fid = typeof att.file_id === "string" ? att.file_id.trim() : "";
+    if (fid && seenFileIds.has(fid)) continue;
+    if (fid) seenFileIds.add(fid);
+    const name = typeof att.name === "string" && att.name.trim() ? att.name.trim() : "附件";
+    const bytes = typeof att.bytes === "number" && att.bytes > 0 ? att.bytes : undefined;
+    const kind = typeof att.kind === "string" ? att.kind.toLowerCase() : "";
+    const mime = typeof att.mime_type === "string" ? att.mime_type.toLowerCase() : "";
+    const sourceMachine =
+      (typeof att.source_machine === "string" && att.source_machine.trim()) ||
+      msg.from_machine ||
+      undefined;
+    if (kind === "voice" || mime.startsWith("audio/") || /\.(m4a|mp3|ogg|opus|wav|aac|flac|webm)$/i.test(name)) {
+      otherFiles.push({ kind: "voice", name, bytes });
+      continue;
+    }
+    if (isImageAttachmentLike(att)) {
+      const directUrl =
+        typeof att.url === "string" && att.url.trim()
+          ? att.url.trim()
+          : typeof att.preview_url === "string" && att.preview_url.trim()
+            ? att.preview_url.trim()
+            : "";
+      const resolvedSocial =
+        isFriend && fid && options?.resolveSocialMediaUrl ? options.resolveSocialMediaUrl(fid) : "";
+      const thumbPath = isFriend
+        ? (isDirectSocialUrl(directUrl) ? directUrl : resolvedSocial) ||
+          (typeof att.thumb_url === "string" && att.thumb_url.trim()) ||
+          (fid ? `/api/v1/social/media/${encodeURIComponent(fid)}` : directUrl)
+        : (typeof att.thumb_url === "string" && att.thumb_url.trim()) ||
+          (fid ? `/api/v1/files/${encodeURIComponent(fid)}?variant=thumb` : directUrl);
+      const fullPath = isFriend
+        ? (isDirectSocialUrl(directUrl) ? directUrl : resolvedSocial) ||
+          (fid ? `/api/v1/social/media/${encodeURIComponent(fid)}` : directUrl || thumbPath)
+        : fid
+          ? `/api/v1/files/${encodeURIComponent(fid)}`
+          : directUrl || thumbPath;
+      if (thumbPath || fullPath) {
+        images.push({ fileId: fid || undefined, name, thumbPath, fullPath, bytes, sourceMachine });
+      }
+    } else {
+      otherFiles.push({ kind: "file", name, bytes });
+    }
+  }
+
+  if (
+    msg.bundle_ref &&
+    Array.isArray(msg.bundle_ref.entries) &&
+    msg.bundle_ref.entries.length > 0 &&
+    rawAttachments.length === 0
+  ) {
+    const bid = msg.bundle_ref.bundle_id;
+    for (const entry of msg.bundle_ref.entries) {
+      const ename = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : "附件";
+      const emime = typeof entry.mime === "string" ? entry.mime.toLowerCase() : "";
+      const ebytes = typeof entry.raw_bytes === "number" && entry.raw_bytes > 0 ? entry.raw_bytes : undefined;
+      if (emime.startsWith("audio/") || /\.(m4a|mp3|ogg|opus|wav|aac|flac|webm)$/i.test(ename)) {
+        otherFiles.push({ kind: "voice", name: ename, bytes: ebytes });
+      } else if (emime.startsWith("image/") || IMAGE_EXT_RE.test(ename)) {
+        const entryUrl =
+          options?.buildEntryUrl && bid
+            ? options.buildEntryUrl(bid, ename)
+            : bid
+              ? `/api/v1/bundles/${encodeURIComponent(bid)}/entries/${encodeURIComponent(ename)}`
+              : "";
+        if (entryUrl) {
+          images.push({ name: ename, thumbPath: entryUrl, fullPath: entryUrl, bytes: ebytes });
+        }
+      } else {
+        otherFiles.push({ kind: "file", name: ename, bytes: ebytes });
+      }
+    }
+  }
+
+  if (meta?.voice && typeof meta.voice === "object" && !otherFiles.some((f) => f.kind === "voice")) {
+    const v = meta.voice as Record<string, unknown>;
+    const durSec =
+      typeof v.duration_ms === "number" && v.duration_ms > 0
+        ? Math.max(1, Math.round(v.duration_ms / 1000))
+        : 0;
+    otherFiles.push({ kind: "voice", name: durSec > 0 ? `语音消息 ${durSec}″` : "语音消息" });
+  }
+
+  return { images, otherFiles, stickerLabel };
+}
+
+function PickerThumb({
+  fileId,
+  sourceMachine,
+  rawThumbPath,
+  alt,
+  sizeClass = "w-10 h-10",
+  buildFileUrl,
+  resolveSocialMediaUrl,
+  loadCachedImageUrl,
+  onClick,
+  fallback,
+}: {
+  fileId?: string;
+  sourceMachine?: string;
+  rawThumbPath?: string;
+  alt: string;
+  sizeClass?: string;
+  buildFileUrl?: (fileId: string, variant?: "original" | "thumb", sourceMachine?: string) => string;
+  resolveSocialMediaUrl?: (fileId: string) => string;
+  loadCachedImageUrl?: (rawUrl: string) => Promise<string>;
+  onClick?: (e: React.MouseEvent) => void;
+  fallback: JSX.Element;
+}): JSX.Element {
+  const [src, setSrc] = useState<string>("");
+  const [broken, setBroken] = useState(false);
+
+  const resolvedRequestUrl = useMemo(() => {
+    if (fileId && buildFileUrl) {
+      return buildFileUrl(fileId, "thumb", sourceMachine);
+    }
+    if (rawThumbPath) {
+      if (rawThumbPath.startsWith("blob:") || rawThumbPath.startsWith("data:") || /^https?:\/\//i.test(rawThumbPath)) {
+        return rawThumbPath;
+      }
+      const sm = /^\/api\/v1\/social\/media\/([^/?#]+)/.exec(rawThumbPath);
+      if (sm && sm[1] && resolveSocialMediaUrl) {
+        return resolveSocialMediaUrl(decodeURIComponent(sm[1]));
+      }
+      const m = /^\/api\/v1\/files\/([^/?#]+)/.exec(rawThumbPath);
+      if (m && m[1] && buildFileUrl) {
+        return buildFileUrl(decodeURIComponent(m[1]), "thumb", sourceMachine);
+      }
+      return rawThumbPath;
+    }
+    return "";
+  }, [buildFileUrl, fileId, rawThumbPath, resolveSocialMediaUrl, sourceMachine]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setBroken(false);
+    if (!resolvedRequestUrl) {
+      setSrc("");
+      return;
+    }
+    if (resolvedRequestUrl.startsWith("blob:") || resolvedRequestUrl.startsWith("data:")) {
+      setSrc(resolvedRequestUrl);
+      return;
+    }
+    if (!loadCachedImageUrl) {
+      setSrc(resolvedRequestUrl);
+      return;
+    }
+    void loadCachedImageUrl(resolvedRequestUrl)
+      .then((res) => {
+        if (cancelled) return;
+        if (res && !res.startsWith("__CATLINK_")) {
+          setSrc(res);
+        } else {
+          setSrc("");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSrc("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadCachedImageUrl, resolvedRequestUrl]);
+
+  const content =
+    src && !broken ? (
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        onError={() => setBroken(true)}
+        className="w-full h-full object-cover"
+      />
+    ) : (
+      fallback
+    );
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        title={`点击查看大图：${alt}`}
+        aria-label={`查看大图 ${alt}`}
+        className={`${sizeClass} rounded-lg overflow-hidden shrink-0 flex items-center justify-center cursor-pointer ring-1 ring-black/10 transition-transform active:scale-95`}
+        style={{ background: "rgba(var(--surface-muted-rgb), 0.72)" }}
+      >
+        {content}
+      </button>
+    );
+  }
+  return (
+    <span
+      className={`${sizeClass} rounded-lg overflow-hidden shrink-0 flex items-center justify-center ring-1 ring-black/10`}
+      style={{ background: "rgba(var(--surface-muted-rgb), 0.72)" }}
+    >
+      {content}
+    </span>
+  );
+}
 
 function makeRefId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -117,6 +410,12 @@ export function MentionContextPicker({
   personalization,
   transferItems = [],
   loadingTransfer = false,
+  buildFileUrl,
+  buildEntryUrl,
+  resolveSocialMediaUrl,
+  loadCachedImageUrl,
+  onOpenLightbox,
+  onPreviewContextTarget,
   onRefreshTransferItems,
   onFetchConversationMessages,
   onAddMention,
@@ -486,12 +785,39 @@ export function MentionContextPicker({
     );
   };
 
+  const transferItemToPreviewItem = (item: TransferItem): ContextRefPreviewItem => {
+    const isImg = item.kind === "image";
+    const thumbPath = isImg
+      ? item.thumb_url || (item.file_id ? `/api/v1/files/${encodeURIComponent(item.file_id)}?variant=thumb` : undefined)
+      : undefined;
+    const fullPath = isImg && item.file_id
+      ? `/api/v1/files/${encodeURIComponent(item.file_id)}`
+      : thumbPath;
+    return {
+      id: item.item_id,
+      kind: item.kind,
+      name: item.name || (item.kind === "text" ? "备忘文本" : "传输助手条目"),
+      text: item.body_preview?.trim() || undefined,
+      bytes: item.bytes,
+      file_id: item.file_id,
+      msg_id: item.msg_id,
+      thumb_url: thumbPath,
+      full_url: fullPath,
+      created_at_ms: item.created_at_ms,
+      source_label: formatTransferSourceLabel(item) || undefined,
+    };
+  };
+
   const buildTransferRefFromItems = (items: TransferItem[]): ContextReference => {
     const fileIds = items.map((i) => i.file_id).filter((v): v is string => Boolean(v));
     const msgIds = items.map((i) => i.msg_id).filter((v): v is string => Boolean(v));
+    const previewItems = items.map(transferItemToPreviewItem);
     if (items.length === 1) {
       const only = items[0];
-      const title = only.name || only.body_preview?.slice(0, 28) || "传输助手条目";
+      const title =
+        only.kind === "text"
+          ? only.body_preview?.trim().slice(0, 28) || only.name || "文本备忘"
+          : only.name || only.body_preview?.slice(0, 28) || "传输助手条目";
       return {
         id: makeRefId("ref_tr"),
         kind: "transfer",
@@ -501,12 +827,16 @@ export function MentionContextPicker({
         title,
         label: title,
         preview:
-          only.body_preview?.trim().slice(0, 80) ||
+          only.body_preview?.trim().slice(0, 120) ||
           (only.bytes ? formatBytes(only.bytes) : undefined),
+        preview_items: previewItems,
       };
     }
     const first = items[0];
-    const firstName = first.name || first.body_preview?.slice(0, 18) || "文件";
+    const firstName =
+      first.kind === "text"
+        ? first.body_preview?.trim().slice(0, 16) || "备忘"
+        : first.name || first.body_preview?.slice(0, 18) || "文件";
     const summaryLabel = `${firstName} 等 ${items.length} 项`;
     return {
       id: makeRefId("ref_tr"),
@@ -517,10 +847,43 @@ export function MentionContextPicker({
       title: "文件传输助手",
       label: summaryLabel,
       preview: items
-        .map((i) => i.name || i.body_preview?.slice(0, 20) || "条目")
+        .map((i) => (i.kind === "text" ? i.body_preview?.trim().slice(0, 24) : i.name) || "条目")
         .slice(0, 4)
         .join("、"),
+      preview_items: previewItems,
     };
+  };
+
+  const handleOpenTransferImageLightbox = (targetItem: TransferItem) => {
+    if (!onOpenLightbox || !targetItem.file_id) return;
+    const imageItems = filteredTransferItems.filter((it) => it.kind === "image" && Boolean(it.file_id));
+    const list = (imageItems.length > 0 ? imageItems : [targetItem]).map((it) => {
+      const fid = it.file_id!;
+      const thumbUrl = buildFileUrl ? buildFileUrl(fid, "thumb") : it.thumb_url || `/api/v1/files/${encodeURIComponent(fid)}?variant=thumb`;
+      const rawUrl = buildFileUrl ? buildFileUrl(fid, "original") : `/api/v1/files/${encodeURIComponent(fid)}`;
+      return { url: thumbUrl, rawUrl, name: it.name || "图片" };
+    });
+    const idx = Math.max(0, imageItems.findIndex((it) => it.item_id === targetItem.item_id));
+    onOpenLightbox(list, idx);
+  };
+
+  const handlePreviewSingleTransferItem = (item: TransferItem) => {
+    if (item.kind === "image" && item.file_id && onOpenLightbox) {
+      handleOpenTransferImageLightbox(item);
+      return;
+    }
+    onPreviewContextTarget?.({
+      kind: "transfer",
+      title: item.kind === "text" ? "文件传输助手 · 文本备忘" : item.name || "传输助手条目",
+      subtitle: [
+        item.bytes ? formatBytes(item.bytes) : null,
+        formatTransferSourceLabel(item) || null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      badge: "文件传输助手",
+      items: [transferItemToPreviewItem(item)],
+    });
   };
 
   const handleConfirmSelectedTransferItems = () => {
@@ -636,14 +999,78 @@ export function MentionContextPicker({
   const handleConfirmPickedMessages = (ent: DirectoryEntity) => {
     if (selectedConvMsgIds.length === 0) return;
     const friendlyTitle = getFriendlyDisplayTitle(ent, safePersonalization);
+    const isFriend = isFriendEntity(ent);
     const allMsgs = convMessagesByEntity[ent.entity_id] || [];
     const chosenMsgs = allMsgs.filter((m) => selectedConvMsgIds.includes(m.msg_id));
     const snippet = chosenMsgs
-      .map((m) => (m.body || "[附件]").replace(/\s+/g, " ").trim().slice(0, 36))
+      .map((m) => {
+        const cleanBody = (m.body || "").replace(/\s+/g, " ").trim();
+        if (cleanBody) return cleanBody.slice(0, 40);
+        const media = extractMessageMediaForPicker(m, isFriend);
+        if (media.images.length > 0) return `[图片] ${media.images[0].name}`;
+        if (media.otherFiles.length > 0) return `[文件] ${media.otherFiles[0].name}`;
+        return "[附件]";
+      })
       .filter(Boolean)
       .join(" | ");
 
-    if (isFriendEntity(ent)) {
+    const previewItems: ContextRefPreviewItem[] = [];
+    for (const m of chosenMsgs) {
+      const who = isOwnerMessage(m, ownerPeerId, selfUid)
+        ? isFriend
+          ? "我"
+          : "主人"
+        : isFriend
+          ? friendlyTitle
+          : resolveSafeMessageSenderTitle(m, friendlyTitle, ent.conversation_id);
+      const media = extractMessageMediaForPicker(m, isFriend, {
+        resolveSocialMediaUrl,
+        buildEntryUrl,
+      });
+      const cleanBody = (m.body || "").trim();
+      const attachedItems = [
+        ...media.images.map((img, idx) => ({
+          id: `msg_${m.msg_id}_img_${idx}`,
+          kind: "image" as const,
+          name: img.name,
+          bytes: img.bytes,
+          file_id: isFriend ? undefined : img.fileId,
+          thumb_url: img.thumbPath,
+          full_url: img.fullPath,
+        })),
+        ...media.otherFiles.map((f, idx) => ({
+          id: `msg_${m.msg_id}_file_${idx}`,
+          kind: f.kind,
+          name: f.name,
+          bytes: f.bytes,
+        })),
+      ];
+      // Aggregate each referenced message into ONE atomic card bound 1:1 to `m.msg_id`
+      // so removing a card in preview always removes the exact underlying `msg_id`.
+      previewItems.push({
+        id: `msg_${m.msg_id}`,
+        kind: "message",
+        msg_id: m.msg_id,
+        sender: who,
+        text:
+          cleanBody ||
+          (media.stickerLabel
+            ? `[表情包: ${media.stickerLabel}]`
+            : media.images.length > 0
+              ? media.images.length === 1
+                ? `[图片] ${media.images[0].name}`
+                : `[${media.images.length} 张图片]`
+              : media.otherFiles.length > 0
+                ? media.otherFiles[0].kind === "voice"
+                  ? `[语音] ${media.otherFiles[0].name}`
+                  : `[文件] ${media.otherFiles[0].name}`
+                : "[附件消息]"),
+        ...(attachedItems.length > 0 ? { attached_items: attachedItems } : {}),
+        created_at_ms: m.created_at_ms,
+      });
+    }
+
+    if (isFriend) {
       const peerUid = ent.peer_uid?.trim() || parseDmPeerUid(ent.entity_id, selfUid);
       onAddContextRef({
         id: makeRefId("ref_friend_msg"),
@@ -654,6 +1081,7 @@ export function MentionContextPicker({
         message_ids: [...selectedConvMsgIds],
         label: `${friendlyTitle} · 指定 ${selectedConvMsgIds.length} 条消息`,
         preview: snippet || undefined,
+        preview_items: previewItems,
       });
       setSelectedConvMsgIds([]);
       setPickingMsgsEntityId(null);
@@ -676,6 +1104,7 @@ export function MentionContextPicker({
       message_ids: [...selectedConvMsgIds],
       label: `${friendlyTitle} · 指定 ${selectedConvMsgIds.length} 条消息`,
       preview: snippet || undefined,
+      preview_items: previewItems,
     });
     setSelectedConvMsgIds([]);
     setPickingMsgsEntityId(null);
@@ -753,7 +1182,7 @@ export function MentionContextPicker({
           </div>
         ) : (
           <>
-            <div className="max-h-[160px] overflow-y-auto space-y-1 pr-0.5">
+            <div className="max-h-[210px] overflow-y-auto space-y-1.5 pr-0.5">
               {convMsgs.map((m) => {
                 const picked = selectedConvMsgIds.includes(m.msg_id);
                 const disabled = !picked && selectedConvMsgIds.length >= MAX_PICKED_MESSAGES;
@@ -764,43 +1193,163 @@ export function MentionContextPicker({
                   : isGreen
                     ? friendlyTitle
                     : resolveSafeMessageSenderTitle(m, friendlyTitle, ent.conversation_id);
-                const snippet = (m.body || "").replace(/\s+/g, " ").trim() || "[附件消息]";
+                const media = extractMessageMediaForPicker(m, isGreen, {
+                  resolveSocialMediaUrl,
+                  buildEntryUrl,
+                });
+                const cleanBody = (m.body || "").replace(/\s+/g, " ").trim();
+                const fallbackMediaSummary = media.stickerLabel
+                  ? `[表情包: ${media.stickerLabel}]`
+                  : media.images.length > 0
+                    ? media.images.length === 1
+                      ? `[图片] ${media.images[0].name}`
+                      : `[${media.images.length} 张图片] ${media.images[0].name}`
+                    : media.otherFiles.length > 0
+                      ? media.otherFiles[0].kind === "voice"
+                        ? `[语音] ${media.otherFiles[0].name}`
+                        : `[文件] ${media.otherFiles[0].name}`
+                      : "[附件消息]";
+                const displaySnippet = cleanBody || fallbackMediaSummary;
                 return (
-                  <button
+                  <div
                     key={m.msg_id}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => togglePickedConvMsg(m.msg_id)}
-                    className="w-full px-2 py-1.5 rounded-lg flex items-start gap-2 text-left cursor-pointer disabled:opacity-45 min-w-0"
+                    className="w-full px-2 py-1.5 rounded-xl flex items-start gap-2 min-w-0"
                     style={{
                       background: picked ? pickedBg : "rgba(var(--surface-muted-rgb), 0.45)",
                       border: `1px solid ${picked ? pickedBorder : "transparent"}`,
                     }}
                   >
-                    <span
-                      className="w-3.5 h-3.5 mt-0.5 rounded flex items-center justify-center shrink-0 border"
-                      style={
-                        picked
-                          ? {
-                              background: accentHex,
-                              borderColor: accentHex,
-                              color: "#ffffff",
-                            }
-                          : { borderColor: "var(--border-subtle)" }
-                      }
-                    >
-                      {picked && <Check className="w-2.5 h-2.5" />}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1 text-[10px] opacity-70">
-                        <span className="font-semibold truncate">{who}</span>
-                        <span className="shrink-0">
-                          {formatRelativeTimeShort(m.created_at_ms)}
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => togglePickedConvMsg(m.msg_id)}
+                        className="w-full min-w-0 flex items-start gap-2 text-left cursor-pointer disabled:opacity-45"
+                      >
+                        <span
+                          className="w-3.5 h-3.5 mt-0.5 rounded flex items-center justify-center shrink-0 border"
+                          style={
+                            picked
+                              ? {
+                                  background: accentHex,
+                                  borderColor: accentHex,
+                                  color: "#ffffff",
+                                }
+                              : { borderColor: "var(--border-subtle)" }
+                          }
+                        >
+                          {picked && <Check className="w-2.5 h-2.5" />}
                         </span>
-                      </div>
-                      <div className="text-[11px] truncate mt-0.5">{snippet}</div>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center justify-between gap-1 text-[10px] opacity-70">
+                            <span className="font-semibold truncate">{who}</span>
+                            <span className="shrink-0">
+                              {formatRelativeTimeShort(m.created_at_ms)}
+                            </span>
+                          </div>
+                          <div className="text-[11px] leading-snug line-clamp-2 break-words">
+                            {displaySnippet}
+                          </div>
+                        </div>
+                      </button>
+                      {media.images.length > 0 && (
+                        <div className="flex items-center gap-1 pt-0.5 pl-5 flex-wrap">
+                          {media.images.slice(0, 3).map((img, iIdx) => (
+                            <PickerThumb
+                              key={`${m.msg_id}_t_${iIdx}`}
+                              fileId={isGreen ? undefined : img.fileId}
+                              sourceMachine={img.sourceMachine}
+                              rawThumbPath={img.thumbPath}
+                              alt={img.name}
+                              sizeClass="w-9 h-9"
+                              buildFileUrl={buildFileUrl}
+                              resolveSocialMediaUrl={resolveSocialMediaUrl}
+                              loadCachedImageUrl={loadCachedImageUrl}
+                              fallback={<ImageIcon className="w-3.5 h-3.5 opacity-60" />}
+                              onClick={
+                                onOpenLightbox
+                                  ? (e) => {
+                                      e.stopPropagation();
+                                      const lbItems = media.images.map((im) => ({
+                                        url:
+                                          !isGreen && im.fileId && buildFileUrl
+                                            ? buildFileUrl(im.fileId, "thumb", im.sourceMachine)
+                                            : isGreen && im.fileId && resolveSocialMediaUrl
+                                              ? resolveSocialMediaUrl(im.fileId)
+                                              : im.thumbPath,
+                                        rawUrl:
+                                          !isGreen && im.fileId && buildFileUrl
+                                            ? buildFileUrl(im.fileId, "original", im.sourceMachine)
+                                            : isGreen && im.fileId && resolveSocialMediaUrl
+                                              ? resolveSocialMediaUrl(im.fileId)
+                                              : im.fullPath,
+                                        name: im.name,
+                                      }));
+                                      onOpenLightbox(lbItems, iIdx);
+                                    }
+                                  : undefined
+                              }
+                            />
+                          ))}
+                          {media.images.length > 3 && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-md font-medium"
+                              style={{ background: "rgba(var(--surface-rgb), 0.72)" }}
+                            >
+                              +{media.images.length - 3}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  </button>
+                    {onPreviewContextTarget && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const attachedItems = [
+                            ...media.images.map((im, idx) => ({
+                              id: `pv_${m.msg_id}_img_${idx}`,
+                              kind: "image" as const,
+                              file_id: isGreen ? undefined : im.fileId,
+                              name: im.name,
+                              bytes: im.bytes,
+                              thumb_url: im.thumbPath,
+                              full_url: im.fullPath,
+                            })),
+                            ...media.otherFiles.map((f, idx) => ({
+                              id: `pv_${m.msg_id}_file_${idx}`,
+                              kind: f.kind,
+                              name: f.name,
+                              bytes: f.bytes,
+                            })),
+                          ];
+                          const previewItems: ContextRefPreviewItem[] = [
+                            {
+                              id: `pv_${m.msg_id}`,
+                              kind: "message",
+                              msg_id: m.msg_id,
+                              sender: who,
+                              text: m.body?.trim() || displaySnippet,
+                              ...(attachedItems.length > 0 ? { attached_items: attachedItems } : {}),
+                              created_at_ms: m.created_at_ms,
+                            },
+                          ];
+                          onPreviewContextTarget({
+                            kind: isGreen ? "friend" : "conversation",
+                            title: `${friendlyTitle} · 消息预览`,
+                            subtitle: `${who} · ${formatRelativeTimeShort(m.created_at_ms)}`,
+                            badge: isGreen ? "好友只读参考" : "对话消息",
+                            items: previewItems,
+                          });
+                        }}
+                        title="查看完整内容与图片"
+                        aria-label="预览消息内容"
+                        className="p-1 rounded-lg opacity-65 hover:opacity-100 hover:bg-black/10 cursor-pointer shrink-0"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -844,7 +1393,7 @@ export function MentionContextPicker({
         role="dialog"
         aria-label={showBoardMentionSection ? "唤醒成员与引用上下文" : "引用文件传输助手或其它对话"}
         onClick={(e) => e.stopPropagation()}
-        className="anim-pop glass-panel relative z-40 w-full max-w-[460px] rounded-[22px] p-2.5 sm:p-3 shadow-2xl flex flex-col gap-2 min-w-0 max-h-[min(64vh,460px)] overflow-hidden box-border"
+        className="anim-pop glass-panel relative z-40 w-full max-w-[480px] rounded-[22px] p-2.5 sm:p-3 shadow-2xl flex flex-col gap-2 min-w-0 max-h-[min(70vh,540px)] overflow-hidden box-border"
         style={{ background: "rgba(var(--surface-elevated-rgb), 0.985)" }}
       >
         {/* Top bar: mode badge + live search + close */}
@@ -1153,13 +1702,14 @@ export function MentionContextPicker({
                   </div>
                 ) : (
                   <>
-                    <div className="max-h-[168px] overflow-y-auto space-y-1 pr-0.5">
+                    <div className="max-h-[240px] overflow-y-auto space-y-1.5 pr-0.5">
                       {filteredTransferItems.map((item) => {
                         const checked = selectedTransferIds.includes(item.item_id);
-                        const primaryLabel =
-                          item.kind === "text"
-                            ? item.body_preview?.trim() || item.name || "文本片段"
-                            : item.name || "未命名文件";
+                        const isImg = item.kind === "image";
+                        const isText = item.kind === "text";
+                        const primaryLabel = isText
+                          ? item.body_preview?.trim() || item.name || "文本片段"
+                          : item.name || "未命名文件";
                         return (
                           <div
                             key={item.item_id}
@@ -1176,54 +1726,103 @@ export function MentionContextPicker({
                             <button
                               type="button"
                               onClick={() => toggleTransferSelection(item.item_id)}
-                              className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                              aria-label={checked ? `取消勾选 ${primaryLabel}` : `勾选 ${primaryLabel}`}
+                              className="w-5 h-5 rounded-md flex items-center justify-center shrink-0 border cursor-pointer"
+                              style={
+                                checked
+                                  ? {
+                                      background: "#06b6d4",
+                                      borderColor: "#06b6d4",
+                                      color: "#ffffff",
+                                    }
+                                  : {
+                                      borderColor: "var(--border-subtle)",
+                                      background: "rgba(var(--surface-rgb), 0.7)",
+                                    }
+                              }
                             >
-                              <span
-                                className="w-4 h-4 rounded-md flex items-center justify-center shrink-0 border"
-                                style={
-                                  checked
-                                    ? {
-                                        background: "#06b6d4",
-                                        borderColor: "#06b6d4",
-                                        color: "#ffffff",
+                              {checked && <Check className="w-3 h-3" />}
+                            </button>
+
+                            {isImg ? (
+                              <PickerThumb
+                                fileId={item.file_id}
+                                rawThumbPath={item.thumb_url}
+                                alt={item.name || "图片"}
+                                sizeClass="w-11 h-11"
+                                buildFileUrl={buildFileUrl}
+                                loadCachedImageUrl={loadCachedImageUrl}
+                                fallback={renderTransferKindIcon(item.kind)}
+                                onClick={
+                                  item.file_id && onOpenLightbox
+                                    ? (e) => {
+                                        e.stopPropagation();
+                                        handleOpenTransferImageLightbox(item);
                                       }
-                                    : {
-                                        borderColor: "var(--border-subtle)",
-                                        background: "rgba(var(--surface-rgb), 0.7)",
-                                      }
+                                    : undefined
                                 }
+                              />
+                            ) : (
+                              <span
+                                className="w-9 h-9 rounded-lg shrink-0 flex items-center justify-center"
+                                style={{ background: "rgba(var(--surface-muted-rgb), 0.65)" }}
                               >
-                                {checked && <Check className="w-3 h-3" />}
+                                {renderTransferKindIcon(item.kind)}
                               </span>
-                              {renderTransferKindIcon(item.kind)}
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[11.5px] font-medium truncate">
-                                  {primaryLabel}
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => toggleTransferSelection(item.item_id)}
+                              className="flex-1 min-w-0 text-left cursor-pointer"
+                            >
+                              <div
+                                className={`text-[11.5px] font-medium ${
+                                  isText ? "line-clamp-2 leading-snug break-words" : "truncate"
+                                }`}
+                              >
+                                {primaryLabel}
+                              </div>
+                              {!isText && item.body_preview?.trim() && (
+                                <div className="text-[10.5px] opacity-75 line-clamp-1 break-words mt-0.5">
+                                  {item.body_preview.trim()}
                                 </div>
-                                <div className="text-[10px] opacity-65 flex items-center gap-1 min-w-0">
-                                  <span className="truncate">
-                                    {[
-                                      item.bytes ? formatBytes(item.bytes) : null,
-                                      formatTransferSourceLabel(item) || null,
-                                      formatRelativeTimeShort(item.created_at_ms),
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ")}
+                              )}
+                              <div className="text-[10px] opacity-65 flex items-center gap-1 min-w-0 mt-0.5">
+                                <span className="truncate">
+                                  {[
+                                    item.bytes ? formatBytes(item.bytes) : null,
+                                    formatTransferSourceLabel(item) || null,
+                                    formatRelativeTimeShort(item.created_at_ms),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </span>
+                                {item.local_cached === false && (
+                                  <span
+                                    className="px-1 py-px rounded text-[9px] font-medium shrink-0"
+                                    style={{
+                                      background: "rgba(6, 182, 212, 0.14)",
+                                      color: "#0284c7",
+                                    }}
+                                  >
+                                    按需拉取
                                   </span>
-                                  {item.local_cached === false && (
-                                    <span
-                                      className="px-1 py-px rounded text-[9px] font-medium shrink-0"
-                                      style={{
-                                        background: "rgba(6, 182, 212, 0.14)",
-                                        color: "#0284c7",
-                                      }}
-                                    >
-                                      按需拉取
-                                    </span>
-                                  )}
-                                </div>
+                                )}
                               </div>
                             </button>
+
+                            {(onPreviewContextTarget || (isImg && item.file_id && onOpenLightbox)) && (
+                              <button
+                                type="button"
+                                onClick={() => handlePreviewSingleTransferItem(item)}
+                                title={isImg ? "查看大图" : "预览完整内容"}
+                                aria-label={isImg ? `查看大图 ${primaryLabel}` : `预览 ${primaryLabel}`}
+                                className="spring-btn p-1.5 rounded-full opacity-70 hover:opacity-100 hover:bg-black/10 cursor-pointer shrink-0"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                            )}
 
                             <button
                               type="button"

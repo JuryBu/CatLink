@@ -6,6 +6,10 @@ import {
   type TargetAvailability,
 } from "./machinePresence.ts";
 import {
+  resolveValidClientCreatedAtMs,
+  sanitizeOutgoingMetaContextRefs,
+} from "./messagePreview.ts";
+import {
   generateOutboxDedupeKey,
   type OutboxAttachmentRef,
   type OutboxItem,
@@ -407,10 +411,28 @@ function buildEffectiveMetaWithVoice(
   attachments: OutboxAttachmentRef[]
 ): Record<string, unknown> | undefined {
   const voiceAtt = attachments.find((a) => a.role === "voice" && a.uploadedFileId);
-  if (!voiceAtt) {
-    return item.meta ? { ...item.meta } : undefined;
+  const baseMeta: Record<string, unknown> =
+    sanitizeOutgoingMetaContextRefs(item.meta) ?? {};
+  // Preserve valid original offline send timestamp so Bridge v3.1.4+ and UI display true send time
+  const fallbackCreatedAt = Number.isFinite(item.createdAtMs)
+    ? Math.floor(item.createdAtMs)
+    : 0;
+  const validatedClientTs = resolveValidClientCreatedAtMs(
+    baseMeta,
+    fallbackCreatedAt,
+    undefined
+  );
+  if (
+    Number.isSafeInteger(validatedClientTs) &&
+    validatedClientTs >= 1_577_836_800_000
+  ) {
+    baseMeta.client_created_at_ms = validatedClientTs;
+  } else {
+    delete baseMeta.client_created_at_ms;
   }
-  const baseMeta: Record<string, unknown> = item.meta ? { ...item.meta } : {};
+  if (!voiceAtt) {
+    return Object.keys(baseMeta).length > 0 ? baseMeta : undefined;
+  }
   const prevVoice =
     baseMeta.voice && typeof baseMeta.voice === "object" && !Array.isArray(baseMeta.voice)
       ? (baseMeta.voice as Record<string, unknown>)

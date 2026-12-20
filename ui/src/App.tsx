@@ -282,6 +282,21 @@ import {
   sanitizeRasterImageDataUrl,
 } from "./utils/storageBudget";
 import {
+  clearThumbDiskCache,
+  deleteThumbFromDiskCache,
+  getThumbDiskCacheGeneration,
+  normalizeThumbCacheKey,
+  normalizeThumbCacheScope,
+  readThumbFromDiskCache,
+  writeThumbToDiskCache,
+} from "./utils/thumbDiskCache";
+import {
+  deriveLastMessagePreview,
+  resolveValidClientCreatedAtMs,
+  sanitizeOutgoingMetaContextRefs,
+  stripContextRefPreviewItems,
+} from "./utils/messagePreview";
+import {
   DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
   addQuoteExcerptItem,
   extractQuoteExcerptsFromMeta,
@@ -648,6 +663,15 @@ export function App() {
   >(null);
   const autoCrashUploadedRef = useRef(false);
   const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
+  const prefetchedThumbStateRef = useRef<Map<string, { status: "ok" | "permanent_err" | "offline"; atMs: number }>>(new Map());
+  const prefetchInFlightRef = useRef<Set<string>>(new Set());
+  const prevPrefetchOnlineMachinesRef = useRef<Set<string>>(new Set());
+  const [cacheEpoch, setCacheEpoch] = useState(0);
+  const cacheEpochRef = useRef(0);
+  cacheEpochRef.current = cacheEpoch;
+  const gatewayBootstrapRef = useRef<GatewayBootstrapPayload | null>(gatewayBootstrap);
+  gatewayBootstrapRef.current = gatewayBootstrap;
+  const socialSelfUidRef = useRef<string | null>(null);
   const appMountedRef = useRef<boolean>(true);
   const remotePrefsRef = useRef<RemoteSessionPrefs>(remotePrefs);
   remotePrefsRef.current = remotePrefs;
@@ -1392,7 +1416,51 @@ export function App() {
     };
   }, []);
 
-  const clearAllCaches = useCallback(async (options?: { clearUploads?: boolean }) => {
+  const getThumbCacheScope = useCallback((): string | null => {
+    const boot = gatewayBootstrapRef.current;
+    const domId = boot?.array_summary?.domain_id?.trim() || "";
+    const accUid = boot?.account?.uid?.trim() || socialSelfUidRef.current?.trim() || "";
+    if (domId && accUid) {
+      const scoped = normalizeThumbCacheScope(`dom:${domId}:${accUid}`);
+      if (scoped) {
+        try {
+          localStorage.setItem("catlink.thumb_scope.v1", scoped);
+        } catch {
+          // ignore storage restrictions
+        }
+        return scoped;
+      }
+    }
+    if (domId) {
+      const scoped = normalizeThumbCacheScope(`dom:${domId}`);
+      if (scoped) {
+        try {
+          localStorage.setItem("catlink.thumb_scope.v1", scoped);
+        } catch {
+          // ignore
+        }
+        return scoped;
+      }
+    }
+    try {
+      const persisted = normalizeThumbCacheScope(localStorage.getItem("catlink.thumb_scope.v1"));
+      if (persisted) return persisted;
+    } catch {
+      // ignore
+    }
+    if (accUid) {
+      return normalizeThumbCacheScope(`uid:${accUid}`);
+    }
+    const ownerPeer = connectionRef.current.owner_peer_id?.trim() || "";
+    if (ownerPeer) {
+      return normalizeThumbCacheScope(`peer:${ownerPeer}`);
+    }
+    return null;
+  }, []);
+
+  const invalidateLocalMediaCaches = useCallback(async (clearScopeHint = false) => {
+    cacheEpochRef.current += 1;
+    setCacheEpoch((e) => e + 1);
     for (const ctrl of imageAbortControllersRef.current) {
       try {
         ctrl.abort();
@@ -1406,13 +1474,27 @@ export function App() {
     unscaledImageUrlsRef.current.clear();
     inFlightImagesRef.current.clear();
     inFlightOrigImagesRef.current.clear();
+    prefetchedThumbStateRef.current.clear();
+    prefetchInFlightRef.current.clear();
     setImageCacheBytes(0);
+    if (clearScopeHint) {
+      try {
+        localStorage.removeItem("catlink.thumb_scope.v1");
+      } catch {
+        // ignore
+      }
+    }
+    await clearThumbDiskCache().catch(() => {});
+  }, []);
+
+  const clearAllCaches = useCallback(async (options?: { clearUploads?: boolean }) => {
+    await invalidateLocalMediaCaches(false);
     if (clientRef.current?.hasCredentials()) {
       await clientRef.current.clearBackendCache(options);
       const nextStats = await clientRef.current.fetchStorageStats();
       if (nextStats) setBackendStorage(nextStats);
     }
-  }, []);
+  }, [invalidateLocalMediaCaches]);
 
   // Resolve runtime app version & platform info once on startup
   useEffect(() => {
@@ -1667,10 +1749,35 @@ export function App() {
     if (!bubbleUrl) return "";
     const existing = imageCacheRef.current.get(bubbleUrl);
     if (existing) return existing;
-    const inflight = inFlightImagesRef.current.get(bubbleUrl);
+    const scope = getThumbCacheScope();
+    const dedupeKey = normalizeThumbCacheKey(bubbleUrl, scope ?? undefined) || bubbleUrl;
+    const inflight = inFlightImagesRef.current.get(dedupeKey);
     if (inflight) return inflight;
 
+    const startCacheEpoch = cacheEpochRef.current;
+    const startDiskGen = getThumbDiskCacheGeneration();
     const promise = (async () => {
+      // Layer 2: Scoped persistent IndexedDB thumbnail disk cache (instant hit even offline)
+      if (scope) {
+        try {
+          const diskBlob = await readThumbFromDiskCache(bubbleUrl, scope);
+          if (
+            diskBlob &&
+            diskBlob.size > 0 &&
+            startCacheEpoch === cacheEpochRef.current &&
+            startDiskGen === getThumbDiskCacheGeneration()
+          ) {
+            const objUrl = imageCacheRef.current.put(bubbleUrl, diskBlob);
+            setImageCacheBytes(
+              imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
+            );
+            return objUrl;
+          }
+        } catch {
+          // Disk cache read failure must never block network fetch
+        }
+      }
+
       const controller = new AbortController();
       imageAbortControllersRef.current.add(controller);
       const timer = window.setTimeout(() => controller.abort(), 60_000);
@@ -1698,11 +1805,28 @@ export function App() {
             .replace(/[?&]$/, "");
           if (fallbackUrl && fallbackUrl !== bubbleUrl) {
             resp = await fetch(fallbackUrl, { signal: controller.signal });
+            if (resp.status === 503) {
+              try {
+                const errText = await resp.text();
+                if (/SOURCE_MACHINE_OFFLINE|TARGET_MACHINE_OFFLINE|NO_ONLINE_BRIDGE/i.test(errText)) {
+                  return `${SOURCE_OFFLINE_SENTINEL_PREFIX}${parseFileFetchErrorHint(resp.status, errText)}`;
+                }
+              } catch {
+                // ignore
+              }
+              return `${SOURCE_OFFLINE_SENTINEL_PREFIX}来源电脑离线，上线后可查看`;
+            }
             usedFallbackOriginal = resp.ok;
           }
         }
         if (!resp.ok) return "";
         const fetchedBlob = await resp.blob();
+        if (
+          startCacheEpoch !== cacheEpochRef.current ||
+          startDiskGen !== getThumbDiskCacheGeneration()
+        ) {
+          return "";
+        }
 
         // If server already returned a compact persistent thumbnail, store directly to avoid double re-encoding
         const serverVariant = resp.headers.get("x-catlink-variant") || "";
@@ -1714,9 +1838,27 @@ export function App() {
         if (alreadyCompactThumb) {
           objUrl = imageCacheRef.current.put(bubbleUrl, fetchedBlob);
           unscaledImageUrlsRef.current.delete(bubbleUrl);
+          if (scope) {
+            void writeThumbToDiskCache(bubbleUrl, fetchedBlob, scope).catch(() => {});
+          }
         } else {
           const { blob: thumbBlob, downscaled } = await createBubbleThumbnailBlob(fetchedBlob, 960, 0.88);
+          if (
+            startCacheEpoch !== cacheEpochRef.current ||
+            startDiskGen !== getThumbDiskCacheGeneration()
+          ) {
+            return "";
+          }
           objUrl = imageCacheRef.current.put(bubbleUrl, thumbBlob);
+          if (scope) {
+            if (thumbBlob.size <= 512 * 1024) {
+              void writeThumbToDiskCache(bubbleUrl, thumbBlob, scope).catch(() => {});
+            } else {
+              void createPersistentThumbBlob(fetchedBlob)
+                .then((compact) => (compact ? writeThumbToDiskCache(bubbleUrl, compact, scope) : false))
+                .catch(() => {});
+            }
+          }
           const strippedBaseUrl = bubbleUrl
             .replace(/([?&])variant=thumb(&?)/i, (_m, sep: string, tail: string) =>
               sep === "?" && tail ? "?" : tail ? sep : ""
@@ -1753,12 +1895,12 @@ export function App() {
       } finally {
         window.clearTimeout(timer);
         imageAbortControllersRef.current.delete(controller);
-        inFlightImagesRef.current.delete(bubbleUrl);
+        inFlightImagesRef.current.delete(dedupeKey);
       }
     })();
-    inFlightImagesRef.current.set(bubbleUrl, promise);
+    inFlightImagesRef.current.set(dedupeKey, promise);
     return promise;
-  }, []);
+  }, [getThumbCacheScope]);
 
   const loadOriginalImageUrl = useCallback(async (rawUrl: string): Promise<string> => {
     if (!rawUrl) return "";
@@ -1789,8 +1931,14 @@ export function App() {
             if (/ORIGINAL_EVICTED/i.test(errText)) {
               return ORIGINAL_EVICTED_SENTINEL;
             }
-            if (resp.status === 503 && /SOURCE_MACHINE_OFFLINE/i.test(errText)) {
+            if (
+              resp.status === 503 &&
+              /SOURCE_MACHINE_OFFLINE|TARGET_MACHINE_OFFLINE|NO_ONLINE_BRIDGE/i.test(errText)
+            ) {
               return `${SOURCE_OFFLINE_SENTINEL_PREFIX}${parseFileFetchErrorHint(resp.status, errText)}`;
+            }
+            if (resp.status === 503) {
+              return `${SOURCE_OFFLINE_SENTINEL_PREFIX}来源电脑离线，上线后可查看`;
             }
           } catch {
             // ignore
@@ -1827,6 +1975,7 @@ export function App() {
         setGatewayCapabilities({});
         setRunStateByEntity({});
         setSlashCommandsByEntity({});
+        void invalidateLocalMediaCaches(true);
       }
       setConnection(next);
       await saveStoredState(
@@ -2184,6 +2333,7 @@ export function App() {
               void handleRefreshCapabilities();
             } else if (evType === "tenant_kicked") {
               showSocialToast("你已被当前逻辑阵列管理员移出，本地历史记录已完整保留");
+              void invalidateLocalMediaCaches(true);
               bumpArrayRefresh();
             } else if (evType === "delegation_revoked") {
               showSocialToast("本设备的逻辑阵列日常运维证已被主力电脑挂失吊销");
@@ -2956,6 +3106,25 @@ export function App() {
           return { ...prev, [entityId]: sorted };
         });
 
+        // Backfill media-only sidebar preview (e.g. `[图片]`) when directory summary omitted meta
+        if (beforeCursor === undefined && fetched.length > 0) {
+          const latestMsg = fetched[fetched.length - 1];
+          const derivedLatestPreview = deriveLastMessagePreview(latestMsg);
+          if (derivedLatestPreview) {
+            setEntities((prev) =>
+              prev.map((e) => {
+                if (e.entity_id !== entityId) return e;
+                if (e.last_preview && e.last_preview.trim()) return e;
+                return {
+                  ...e,
+                  last_preview: derivedLatestPreview,
+                  last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, latestMsg.created_at_ms),
+                };
+              })
+            );
+          }
+        }
+
         // Hydrate persisted custom progress note OUTSIDE state updater when reopening app while peer is still processing
         if (beforeCursor === undefined && entityId !== TRANSFER_ENTITY_ID) {
           const existingList = messagesByEntityRef.current[entityId] || [];
@@ -3133,6 +3302,17 @@ export function App() {
           ...itemMeta,
           ...serverMeta,
         };
+        // Fallback for older Bridges that don't echo `client_created_at_ms` back from POST /messages
+        const validatedDeliveredClientTs = resolveValidClientCreatedAtMs(
+          mergedDeliveredMeta,
+          Number.isFinite(ev.item.createdAtMs) ? Math.floor(ev.item.createdAtMs) : 0
+        );
+        if (
+          Number.isSafeInteger(validatedDeliveredClientTs) &&
+          validatedDeliveredClientTs >= 1_577_836_800_000
+        ) {
+          mergedDeliveredMeta.client_created_at_ms = validatedDeliveredClientTs;
+        }
         const itemVoice =
           itemMeta.voice && typeof itemMeta.voice === "object"
             ? (itemMeta.voice as Record<string, unknown>)
@@ -3173,7 +3353,7 @@ export function App() {
             e.entity_id === eid
               ? {
                   ...e,
-                  last_preview: finalMsg.body || "[附件]",
+                  last_preview: deriveLastMessagePreview(finalMsg) || "[附件]",
                   last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, finalMsg.created_at_ms),
                   last_activity_ms: Math.max(e.last_activity_ms ?? 0, finalMsg.created_at_ms),
                 }
@@ -3222,6 +3402,7 @@ export function App() {
     machinePresence,
     entities,
     machineNames: machineDisplayNames,
+    getThumbCacheScope,
     createThumbnailBlob: (blob) => createPersistentThumbBlob(blob),
     onItemDelivered: handleOutboxItemDelivered,
     onToast: showSocialToast,
@@ -3708,7 +3889,7 @@ export function App() {
                 board_id: coords.board_id,
                 online: true,
                 unread_count: shouldCountUnread ? 1 : 0,
-                last_preview: msg.body || "[附件]",
+                last_preview: deriveLastMessagePreview(msg) || "[附件]",
                 last_message_at_ms: msg.created_at_ms,
                 last_activity_ms: msg.created_at_ms,
               },
@@ -3720,7 +3901,7 @@ export function App() {
               ? {
                   ...e,
                   running: isSelf ? e.running : false,
-                  last_preview: msg.body || "[附件]",
+                  last_preview: deriveLastMessagePreview(msg) || "[附件]",
                   last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, msg.created_at_ms),
                   last_activity_ms: Math.max(e.last_activity_ms ?? 0, msg.created_at_ms),
                   unread_count:
@@ -4029,7 +4210,7 @@ export function App() {
                   ? {
                       ...e,
                       running: isTerminalAgentUpsert ? false : e.running,
-                      last_preview: normalizedMsg.body || "[附件]",
+                      last_preview: deriveLastMessagePreview(normalizedMsg) || "[附件]",
                       last_message_at_ms: Math.max(
                         e.last_message_at_ms ?? 0,
                         normalizedMsg.created_at_ms
@@ -4218,6 +4399,12 @@ export function App() {
             deletedIds.some((fid) => urlKey.includes(`/api/v1/files/${encodeURIComponent(fid)}`));
           const evictedA = imageCacheRef.current.deleteByPredicate(matchesDeletedFile);
           const evictedB = origImageCacheRef.current.deleteByPredicate(matchesDeletedFile);
+          const activeScope = getThumbCacheScope();
+          if (activeScope) {
+            for (const fid of deletedIds) {
+              void deleteThumbFromDiskCache(fid, activeScope).catch(() => {});
+            }
+          }
           if (evictedA > 0 || evictedB > 0) {
             setImageCacheBytes(
               imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
@@ -4430,6 +4617,7 @@ export function App() {
         void handleRefreshCapabilities();
       } else if (ev.type === "tenant_kicked") {
         showSocialToast("你已被当前逻辑阵列管理员移出，本地历史记录已完整保留");
+        void invalidateLocalMediaCaches(true);
         bumpArrayRefresh();
         void social.refreshSocialState();
       } else if (ev.type === "delegation_revoked") {
@@ -6772,6 +6960,12 @@ export function App() {
         mergedMeta.logical_entity = TRANSFER_ENTITY_ID;
         mergedMeta.conversation_entity = TRANSFER_ENTITY_ID;
       }
+      // Enforce protocol cleanliness: never let client-only `preview_items` enter meta.context_refs,
+      // and never attach internal context_refs onto external friend DMs.
+      const sanitizedMeta =
+        sanitizeOutgoingMetaContextRefs(mergedMeta, {
+          dropContextRefs: isFriendEntityId(entityId),
+        }) ?? {};
       let mergedBody: string;
       if (items.length > 1 && mergedQuoteExcerpts.length > 0) {
         const plainParts = items
@@ -6791,7 +6985,7 @@ export function App() {
           .filter(Boolean)
           .join("\n");
       }
-      return { mergedMeta, mergedBody };
+      return { mergedMeta: sanitizedMeta, mergedBody };
     },
     []
   );
@@ -6821,7 +7015,9 @@ export function App() {
             body: mergedBody,
             inReplyTo: items.find((i) => i.in_reply_to)?.in_reply_to ?? null,
             mentions: Array.from(new Set(items.flatMap((i) => i.mentions || []))),
-            contextRefs: items.flatMap((i) => i.context_refs || []),
+            contextRefs: stripContextRefPreviewItems(
+              items.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
+            ) as ContextReference[] | undefined,
             deliveryMode: [...items].reverse().find((i) => i.delivery_mode)?.delivery_mode,
             meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(allUploads, mergedMeta),
@@ -6848,10 +7044,15 @@ export function App() {
       try {
         const boardMatch = /^board:([^:]+):(.+)$/.exec(entityId);
         const mergedFileIds = items.flatMap((i) => i.file_ids).filter(Boolean);
-        // Security redline: never leak internal context_refs to external human friends
+        // Security redline: never leak internal context_refs to external human friends;
+        // also strip client-only preview_items before putting context_refs on the wire.
         const mergedContextRefs = isFriendTarget
           ? []
-          : items.flatMap((i) => i.context_refs || []);
+          : items.flatMap((i) => i.context_refs || []).map((ref) => {
+              if (!ref.preview_items) return ref;
+              const { preview_items: _uiOnly, ...wireRef } = ref;
+              return wireRef;
+            });
         const mergedMentions = isFriendTarget
           ? []
           : Array.from(new Set(items.flatMap((i) => i.mentions || [])));
@@ -6907,7 +7108,7 @@ export function App() {
               e.entity_id === entityId
                 ? {
                     ...e,
-                    last_preview: mergedBody || "[附件]",
+                    last_preview: deriveLastMessagePreview(optimisticMsg, mergedBody) || "[附件]",
                     last_message_at_ms: optimisticMsg.created_at_ms,
                     last_activity_ms: optimisticMsg.created_at_ms,
                   }
@@ -7062,7 +7263,7 @@ export function App() {
               e.entity_id === entityId
                 ? {
                     ...e,
-                    last_preview: finalMsg.body || "[附件]",
+                    last_preview: deriveLastMessagePreview(finalMsg) || "[附件]",
                     last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, finalMsg.created_at_ms),
                     last_activity_ms: Math.max(e.last_activity_ms ?? 0, finalMsg.created_at_ms),
                   }
@@ -7140,7 +7341,9 @@ export function App() {
             body: mergedBody,
             inReplyTo: items.find((i) => i.in_reply_to)?.in_reply_to ?? null,
             mentions: Array.from(new Set(items.flatMap((i) => i.mentions || []))),
-            contextRefs: items.flatMap((i) => i.context_refs || []),
+            contextRefs: stripContextRefPreviewItems(
+              items.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
+            ) as ContextReference[] | undefined,
             deliveryMode: [...items].reverse().find((i) => i.delivery_mode)?.delivery_mode,
             meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(fallbackUploads, mergedMeta),
@@ -7314,7 +7517,9 @@ export function App() {
             body: mergedBodyOffline,
             inReplyTo: batchItems.find((i) => i.in_reply_to)?.in_reply_to ?? null,
             mentions: Array.from(new Set(batchItems.flatMap((i) => i.mentions || []))),
-            contextRefs: batchItems.flatMap((i) => i.context_refs || []),
+            contextRefs: stripContextRefPreviewItems(
+              batchItems.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
+            ) as ContextReference[] | undefined,
             deliveryMode: [...batchItems].reverse().find((i) => i.delivery_mode)?.delivery_mode,
             meta: Object.keys(mergedMetaOffline).length > 0 ? mergedMetaOffline : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(allPendingUploads, mergedMetaOffline),
@@ -7787,14 +7992,185 @@ export function App() {
   );
 
   const buildFileUrl = useCallback(
-    (fid: string, variant?: "original" | "thumb") => {
+    (fid: string, variant?: "original" | "thumb", sourceMachine?: string) => {
       if (isFriendEntityId(selectedEntityRef.current)) {
         return social.socialClient.resolveSocialMediaUrl(fid);
       }
-      return clientRef.current ? clientRef.current.buildFileUrl(fid, variant) : "";
+      return clientRef.current ? clientRef.current.buildFileUrl(fid, variant, sourceMachine) : "";
     },
     [social.socialClient]
   );
+
+  socialSelfUidRef.current = social.selfUid;
+
+  // Compute stable recent image candidate list (avoids re-running effect on unrelated streaming deltas)
+  const prefetchCandidates = useMemo(() => {
+    const targetEntityIds = new Set<string>([TRANSFER_ENTITY_ID]);
+    if (selectedEntityId && !isFriendEntityId(selectedEntityId)) {
+      targetEntityIds.add(selectedEntityId);
+    }
+    const list: Array<{ fid: string; sourceMachine?: string }> = [];
+    const seen = new Set<string>();
+    for (const eid of targetEntityIds) {
+      const msgs = messagesByEntity[eid];
+      if (!Array.isArray(msgs) || msgs.length === 0) continue;
+      const recent = msgs.slice(-12);
+      for (let i = recent.length - 1; i >= 0; i -= 1) {
+        const m = recent[i];
+        const atts = Array.isArray((m.meta as { attachments?: SafeAttachmentMeta[] } | undefined)?.attachments)
+          ? (m.meta as { attachments: SafeAttachmentMeta[] }).attachments
+          : [];
+        for (const a of atts) {
+          const fid = typeof a?.file_id === "string" ? a.file_id.trim() : "";
+          if (!fid || seen.has(fid)) continue;
+          const mime = (a.mime_type || "").toLowerCase();
+          const name = a.name || "";
+          const isImg =
+            a.kind === "image" ||
+            (mime.startsWith("image/") && !mime.includes("svg")) ||
+            /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(name);
+          if (!isImg) continue;
+          seen.add(fid);
+          const sm =
+            (typeof (a as unknown as { source_machine?: unknown }).source_machine === "string" &&
+              String((a as unknown as { source_machine?: string }).source_machine).trim()) ||
+            m.from_machine ||
+            undefined;
+          list.push({ fid, sourceMachine: sm });
+          if (list.length >= 16) break;
+        }
+        if (list.length >= 16) break;
+      }
+      if (list.length >= 16) break;
+    }
+    return list;
+  }, [messagesByEntity, selectedEntityId]);
+
+  const prefetchCandidatesKey = useMemo(
+    () => prefetchCandidates.map((c) => `${c.fid}@${c.sourceMachine || ""}`).join("|"),
+    [prefetchCandidates]
+  );
+  const prefetchOnlineMachinesKey = machinePresence.onlineMachines.slice().sort().join(",");
+
+  // Silent low-concurrency disk-only background thumbnail prefetch:
+  // - Writes directly to IndexedDB WITHOUT creating ObjectURLs or evicting on-screen LRU images
+  // - Pauses when app is backgrounded/hidden
+  // - Never storms on 404 or single-offline-machine 503 (retries 503 only when a new machine comes online)
+  useEffect(() => {
+    // Release offline-marked entries only when a new machine comes online
+    const curSet = new Set(machinePresence.onlineMachines);
+    let hasNewlyOnlineMachine = false;
+    for (const m of curSet) {
+      if (!prevPrefetchOnlineMachinesRef.current.has(m)) {
+        hasNewlyOnlineMachine = true;
+        break;
+      }
+    }
+    prevPrefetchOnlineMachinesRef.current = curSet;
+    if (hasNewlyOnlineMachine) {
+      for (const [fid, st] of prefetchedThumbStateRef.current.entries()) {
+        if (st.status === "offline") {
+          prefetchedThumbStateRef.current.delete(fid);
+        }
+      }
+    }
+
+    if (!connected || !personalization.auto_download_media || isPageHiddenRef.current) return;
+    if (machinePresence.known && machinePresence.onlineMachines.length === 0) return;
+    const client = clientRef.current;
+    const scope = getThumbCacheScope();
+    if (!client || !client.hasCredentials() || !scope) return;
+
+    const nowMs = Date.now();
+    const queue = prefetchCandidates.filter((item) => {
+      if (prefetchInFlightRef.current.has(item.fid)) return false;
+      const st = prefetchedThumbStateRef.current.get(item.fid);
+      if (!st) return true;
+      if (st.status === "ok" || st.status === "permanent_err") return false;
+      // Offline entries cool down for at least 90s unless a new machine comes online
+      return nowMs - st.atMs > 90_000;
+    });
+    if (queue.length === 0) return;
+
+    let cancelled = false;
+    let cursor = 0;
+    const startDiskGen = getThumbDiskCacheGeneration();
+    const controller = new AbortController();
+
+    const prefetchOneToDiskOnly = async (item: { fid: string; sourceMachine?: string }) => {
+      const thumbUrl = client.buildFileUrl(item.fid, "thumb", item.sourceMachine);
+      if (!thumbUrl) return;
+      prefetchInFlightRef.current.add(item.fid);
+      try {
+        const alreadyOnDisk = await readThumbFromDiskCache(thumbUrl, scope);
+        if (alreadyOnDisk && alreadyOnDisk.size > 0) {
+          prefetchedThumbStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+          return;
+        }
+        if (cancelled || isPageHiddenRef.current) return;
+        const resp = await fetch(thumbUrl, { signal: controller.signal });
+        if (resp.status === 503) {
+          prefetchedThumbStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
+          return;
+        }
+        if (resp.status === 404 || resp.status === 410) {
+          prefetchedThumbStateRef.current.set(item.fid, { status: "permanent_err", atMs: Date.now() });
+          return;
+        }
+        if (!resp.ok) {
+          prefetchedThumbStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
+          return;
+        }
+        const blob = await resp.blob();
+        if (cancelled || startDiskGen !== getThumbDiskCacheGeneration()) return;
+        if (blob.size > 0) {
+          const toStore =
+            blob.size <= 512 * 1024 ? blob : await createPersistentThumbBlob(blob);
+          if (toStore && toStore.size > 0 && startDiskGen === getThumbDiskCacheGeneration()) {
+            await writeThumbToDiskCache(thumbUrl, toStore, scope);
+            prefetchedThumbStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+          }
+        }
+      } catch {
+        // Abort or transient network error: do not mark ok so next reconnect can retry cleanly
+      } finally {
+        prefetchInFlightRef.current.delete(item.fid);
+        if (prefetchedThumbStateRef.current.size > 800) {
+          // Bound state map size
+          const keys = Array.from(prefetchedThumbStateRef.current.keys()).slice(0, 200);
+          for (const k of keys) prefetchedThumbStateRef.current.delete(k);
+        }
+      }
+    };
+
+    const runWorker = async () => {
+      while (!cancelled && !isPageHiddenRef.current && cursor < queue.length) {
+        const idx = cursor++;
+        await prefetchOneToDiskOnly(queue[idx]);
+      }
+    };
+    const concurrency = Math.min(2, queue.length);
+    for (let w = 0; w < concurrency; w += 1) {
+      void runWorker();
+    }
+    return () => {
+      cancelled = true;
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    };
+  }, [
+    connected,
+    getThumbCacheScope,
+    machinePresence.known,
+    machinePresence.onlineMachines,
+    personalization.auto_download_media,
+    prefetchCandidates,
+    prefetchCandidatesKey,
+    prefetchOnlineMachinesKey,
+  ]);
 
   const buildEntryUrl = useCallback(
     (bid: string, name: string) =>
@@ -8460,14 +8836,17 @@ export function App() {
       if (isRasterImg && uploaded.file_id && clientRef.current) {
         const client = clientRef.current;
         const thumbTargetMachine = uploaded.handled_by_machine || resolvedTargetMachine;
+        const activeScope = getThumbCacheScope();
         void createPersistentThumbBlob(file)
-          .then((thumbBlob) =>
-            thumbBlob
-              ? client.uploadFileThumbnail(uploaded.file_id, thumbBlob, {
-                  targetMachine: thumbTargetMachine,
-                })
-              : false
-          )
+          .then((thumbBlob) => {
+            if (!thumbBlob) return false;
+            if (activeScope) {
+              void writeThumbToDiskCache(`/api/v1/files/${uploaded.file_id}?variant=thumb`, thumbBlob, activeScope).catch(() => {});
+            }
+            return client.uploadFileThumbnail(uploaded.file_id, thumbBlob, {
+              targetMachine: thumbTargetMachine,
+            });
+          })
           .catch(() => {
             // best-effort persistent thumbnail upload never blocks message send
           });
@@ -8934,147 +9313,82 @@ export function App() {
       targetEntityId: string;
       text: string;
       files: IncomingShareFileItem[];
+      individualPayloads?: IncomingSharePayload[];
+      onUnitSettled?: (unitBatchId: string) => void;
       onProgress?: (label: string) => void;
       signal?: AbortSignal;
       onStageChange?: (stage: "upload" | "dispatch") => void;
     }) => {
-      const { batchId, targetEntityId, text, files, onProgress, signal, onStageChange } = params;
+      const {
+        batchId,
+        targetEntityId,
+        text,
+        files,
+        individualPayloads,
+        onUnitSettled,
+        onProgress,
+        signal,
+        onStageChange,
+      } = params;
       const targetIsFriend = isFriendEntityId(targetEntityId);
       if (!targetIsFriend && !clientRef.current) throw new Error("网关尚未连接，请稍后重试");
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
-      const fileIds: string[] = [];
-      const reusedIndices: number[] = [];
-      const pendingUploadsForSend: PendingUpload[] = [];
-      let batchTargetMachine: string | undefined = extractEntityMachineId(targetEntityId) || undefined;
 
-      onStageChange?.("upload");
-      for (let idx = 0; idx < files.length; idx += 1) {
-        if (signal?.aborted) {
-          const abortErr = new Error("操作已取消");
-          abortErr.name = "AbortError";
-          throw abortErr;
-        }
-        const item = files[idx];
-        const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
-        const cached = shareUploadedCacheRef.current.get(cacheKey);
-        if (cached) {
-          if (!batchTargetMachine && cached.uploadedByMachine) {
-            batchTargetMachine = cached.uploadedByMachine;
-          }
-          fileIds.push(cached.file_id);
-          pendingUploadsForSend.push({
-            id: `share_${item.id}`,
-            name: cached.name,
-            bytes: cached.bytes,
-            file_id: cached.file_id,
-            mime_type: cached.mime_type,
-            localFile: cached.localFile,
-            uploadedByMachine: cached.uploadedByMachine,
-          });
-          continue;
-        }
-        // Never reuse file_id across transfer domain OR external social friend domain
-        const canReuseFileId = Boolean(
-          !targetIsFriend && item.file_id && scope !== "transfer" && item.source_scope !== "transfer"
-        );
-        if (canReuseFileId && item.file_id) {
-          fileIds.push(item.file_id);
-          reusedIndices.push(idx);
-          continue;
-        }
-        onProgress?.(`正在读取并上传 (${idx + 1}/${files.length})...`);
-        const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-        const uploaded = await handleUploadFile(browserFile, browserFile.name, {
-          scope,
-          targetEntityId,
-          targetMachine: batchTargetMachine,
-          signal,
-        });
-        const handledBy =
-          ("handled_by_machine" in uploaded && typeof uploaded.handled_by_machine === "string"
-            ? uploaded.handled_by_machine
-            : undefined) || batchTargetMachine;
-        if (!batchTargetMachine && handledBy) {
-          batchTargetMachine = handledBy;
-        }
-        const entry = {
-          file_id: uploaded.file_id,
-          name: uploaded.name || browserFile.name,
-          bytes: uploaded.bytes || browserFile.size,
-          mime_type: uploaded.mime_type || browserFile.type,
-          uploadedByMachine: handledBy,
-          localFile: browserFile,
-        };
-        shareUploadedCacheRef.current.set(cacheKey, entry);
-        fileIds.push(uploaded.file_id);
-        pendingUploadsForSend.push({
-          id: `share_${item.id}`,
-          name: entry.name,
-          bytes: entry.bytes,
-          file_id: entry.file_id,
-          mime_type: entry.mime_type,
-          localFile: browserFile,
-          uploadedByMachine: handledBy,
-        });
-      }
+      const sendSingleForwardUnit = async (unit: {
+        unitKey: string;
+        bodyText: string;
+        unitFiles: IncomingShareFileItem[];
+        voiceMeta?: IncomingSharePayload["voice_meta"];
+        progressPrefix?: string;
+      }) => {
+        const fileIds: string[] = [];
+        const reusedIndices: number[] = [];
+        const pendingUploadsForSend: PendingUpload[] = [];
+        let batchTargetMachine: string | undefined = extractEntityMachineId(targetEntityId) || undefined;
+        const prefix = unit.progressPrefix ? `${unit.progressPrefix} ` : "";
 
-      if (signal?.aborted) {
-        const abortErr = new Error("操作已取消");
-        abortErr.name = "AbortError";
-        throw abortErr;
-      }
-
-      const activePayload = pendingIncomingShareRef.current;
-      const buildForwardMeta = (ids: string[]): Record<string, unknown> | undefined => {
-        if (activePayload?.batch_id === batchId && activePayload.voice_meta && ids.length === 1) {
-          return {
-            voice: {
-              ...activePayload.voice_meta,
-              file_id: ids[0],
-            },
-          };
-        }
-        return undefined;
-      };
-
-      onStageChange?.("dispatch");
-      onProgress?.("正在发送...");
-      try {
-        await handleSendMessage(
-          {
-            target_entity_id: targetEntityId,
-            body: text,
-            in_reply_to: null,
-            file_ids: fileIds,
-            pending_uploads: pendingUploadsForSend.length > 0 ? pendingUploadsForSend : undefined,
-            bundle_ref: null,
-            meta: buildForwardMeta(fileIds),
-          },
-          { immediate: true, skipBurstFlush: true, suppressEntityError: true, signal }
-        );
-      } catch (err) {
-        const errText = err instanceof Error ? err.message : String(err || "");
-        const isMissingUploadedFile =
-          reusedIndices.length > 0 &&
-          ((err instanceof GatewayHttpError && err.code === "UPLOADED_FILE_NOT_FOUND") ||
-            /UPLOADED_FILE_NOT_FOUND|Unknown(?: or evicted)? file_id/i.test(errText));
-        if (!isMissingUploadedFile) {
-          throw err;
-        }
-        // Fallback: re-fetch (from local viewer cache or gateway) & re-upload reused files if gateway LRU evicted file_id
         onStageChange?.("upload");
-        const rebuiltIds = [...fileIds];
-        const rebuiltPendingUploadsByIdx = new Map<number, PendingUpload>();
-        for (let i = 0; i < files.length; i += 1) {
-          const existingPu = pendingUploadsForSend.find((u) => u.id === `share_${files[i].id}`);
-          if (existingPu) rebuiltPendingUploadsByIdx.set(i, existingPu);
-        }
-        for (let r = 0; r < reusedIndices.length; r += 1) {
-          const idx = reusedIndices[r];
-          const item = files[idx];
-          const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
-          onProgress?.(`重新上传缓存文件 (${r + 1}/${reusedIndices.length})...`);
+        for (let idx = 0; idx < unit.unitFiles.length; idx += 1) {
+          if (signal?.aborted) {
+            const abortErr = new Error("操作已取消");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          const item = unit.unitFiles[idx];
+          const cacheKey = `${batchId}:${unit.unitKey}:${targetEntityId}:${scope}:${item.id}`;
+          const cached = shareUploadedCacheRef.current.get(cacheKey);
+          if (cached) {
+            if (!batchTargetMachine && cached.uploadedByMachine) {
+              batchTargetMachine = cached.uploadedByMachine;
+            }
+            fileIds.push(cached.file_id);
+            reusedIndices.push(idx);
+            pendingUploadsForSend.push({
+              id: `share_${item.id}`,
+              name: cached.name,
+              bytes: cached.bytes,
+              file_id: cached.file_id,
+              mime_type: cached.mime_type,
+              localFile: cached.localFile,
+              uploadedByMachine: cached.uploadedByMachine,
+            });
+            continue;
+          }
+          // Never reuse file_id across transfer domain OR external social friend domain
+          const canReuseFileId = Boolean(
+            !targetIsFriend &&
+              item.file_id &&
+              scope !== "transfer" &&
+              item.source_scope !== "transfer" &&
+              item.source_scope !== "social"
+          );
+          if (canReuseFileId && item.file_id) {
+            fileIds.push(item.file_id);
+            reusedIndices.push(idx);
+            continue;
+          }
+          onProgress?.(`${prefix}正在读取并上传 (${idx + 1}/${unit.unitFiles.length})...`);
           const browserFile = await fetchShareItemAsBrowserFile(item, signal);
           const uploaded = await handleUploadFile(browserFile, browserFile.name, {
             scope,
@@ -9089,7 +9403,7 @@ export function App() {
           if (!batchTargetMachine && handledBy) {
             batchTargetMachine = handledBy;
           }
-          const rebuiltEntry = {
+          const entry = {
             file_id: uploaded.file_id,
             name: uploaded.name || browserFile.name,
             bytes: uploaded.bytes || browserFile.size,
@@ -9097,36 +9411,155 @@ export function App() {
             uploadedByMachine: handledBy,
             localFile: browserFile,
           };
-          shareUploadedCacheRef.current.set(cacheKey, rebuiltEntry);
-          rebuiltIds[idx] = uploaded.file_id;
-          rebuiltPendingUploadsByIdx.set(idx, {
+          shareUploadedCacheRef.current.set(cacheKey, entry);
+          fileIds.push(uploaded.file_id);
+          pendingUploadsForSend.push({
             id: `share_${item.id}`,
-            name: rebuiltEntry.name,
-            bytes: rebuiltEntry.bytes,
-            file_id: rebuiltEntry.file_id,
-            mime_type: rebuiltEntry.mime_type,
+            name: entry.name,
+            bytes: entry.bytes,
+            file_id: entry.file_id,
+            mime_type: entry.mime_type,
             localFile: browserFile,
             uploadedByMachine: handledBy,
           });
         }
-        const rebuiltPendingUploads = Array.from(rebuiltPendingUploadsByIdx.entries())
-          .sort((a, b) => a[0] - b[0])
-          .map(([, v]) => v);
+
+        if (signal?.aborted) {
+          const abortErr = new Error("操作已取消");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+
+        const buildForwardMeta = (ids: string[]): Record<string, unknown> | undefined => {
+          if (unit.voiceMeta && ids.length === 1) {
+            return {
+              voice: {
+                ...unit.voiceMeta,
+                file_id: ids[0],
+              },
+            };
+          }
+          return undefined;
+        };
+
         onStageChange?.("dispatch");
-        onProgress?.("正在发送...");
-        await handleSendMessage(
-          {
-            target_entity_id: targetEntityId,
-            body: text,
-            in_reply_to: null,
-            file_ids: rebuiltIds,
-            pending_uploads: rebuiltPendingUploads.length > 0 ? rebuiltPendingUploads : undefined,
-            bundle_ref: null,
-            meta: buildForwardMeta(rebuiltIds),
-          },
-          { immediate: true, skipBurstFlush: true, suppressEntityError: true, signal }
-        );
+        onProgress?.(`${prefix}正在发送...`);
+        try {
+          await handleSendMessage(
+            {
+              target_entity_id: targetEntityId,
+              body: unit.bodyText,
+              in_reply_to: null,
+              file_ids: fileIds,
+              pending_uploads: pendingUploadsForSend.length > 0 ? pendingUploadsForSend : undefined,
+              bundle_ref: null,
+              meta: buildForwardMeta(fileIds),
+            },
+            { immediate: true, skipBurstFlush: true, suppressEntityError: true, signal }
+          );
+        } catch (err) {
+          const errText = err instanceof Error ? err.message : String(err || "");
+          const isMissingUploadedFile =
+            reusedIndices.length > 0 &&
+            ((err instanceof GatewayHttpError && err.code === "UPLOADED_FILE_NOT_FOUND") ||
+              /UPLOADED_FILE_NOT_FOUND|Unknown(?: or evicted)? file_id/i.test(errText));
+          if (!isMissingUploadedFile) {
+            throw err;
+          }
+          onStageChange?.("upload");
+          const rebuiltIds = [...fileIds];
+          const rebuiltPendingUploadsByIdx = new Map<number, PendingUpload>();
+          for (let i = 0; i < unit.unitFiles.length; i += 1) {
+            const existingPu = pendingUploadsForSend.find((u) => u.id === `share_${unit.unitFiles[i].id}`);
+            if (existingPu) rebuiltPendingUploadsByIdx.set(i, existingPu);
+          }
+          for (let r = 0; r < reusedIndices.length; r += 1) {
+            const idx = reusedIndices[r];
+            const item = unit.unitFiles[idx];
+            const cacheKey = `${batchId}:${unit.unitKey}:${targetEntityId}:${scope}:${item.id}`;
+            shareUploadedCacheRef.current.delete(cacheKey);
+            onProgress?.(`${prefix}重新上传缓存文件 (${r + 1}/${reusedIndices.length})...`);
+            const browserFile = await fetchShareItemAsBrowserFile(item, signal);
+            const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+              scope,
+              targetEntityId,
+              targetMachine: batchTargetMachine,
+              signal,
+            });
+            const handledBy =
+              ("handled_by_machine" in uploaded && typeof uploaded.handled_by_machine === "string"
+                ? uploaded.handled_by_machine
+                : undefined) || batchTargetMachine;
+            if (!batchTargetMachine && handledBy) {
+              batchTargetMachine = handledBy;
+            }
+            const rebuiltEntry = {
+              file_id: uploaded.file_id,
+              name: uploaded.name || browserFile.name,
+              bytes: uploaded.bytes || browserFile.size,
+              mime_type: uploaded.mime_type || browserFile.type,
+              uploadedByMachine: handledBy,
+              localFile: browserFile,
+            };
+            shareUploadedCacheRef.current.set(cacheKey, rebuiltEntry);
+            rebuiltIds[idx] = uploaded.file_id;
+            rebuiltPendingUploadsByIdx.set(idx, {
+              id: `share_${item.id}`,
+              name: rebuiltEntry.name,
+              bytes: rebuiltEntry.bytes,
+              file_id: rebuiltEntry.file_id,
+              mime_type: rebuiltEntry.mime_type,
+              localFile: browserFile,
+              uploadedByMachine: handledBy,
+            });
+          }
+          const rebuiltPendingUploads = Array.from(rebuiltPendingUploadsByIdx.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([, v]) => v);
+          onStageChange?.("dispatch");
+          onProgress?.(`${prefix}正在发送...`);
+          await handleSendMessage(
+            {
+              target_entity_id: targetEntityId,
+              body: unit.bodyText,
+              in_reply_to: null,
+              file_ids: rebuiltIds,
+              pending_uploads: rebuiltPendingUploads.length > 0 ? rebuiltPendingUploads : undefined,
+              bundle_ref: null,
+              meta: buildForwardMeta(rebuiltIds),
+            },
+            { immediate: true, skipBurstFlush: true, suppressEntityError: true, signal }
+          );
+        }
+      };
+
+      if (Array.isArray(individualPayloads) && individualPayloads.length > 0) {
+        for (let i = 0; i < individualPayloads.length; i += 1) {
+          if (signal?.aborted) {
+            const abortErr = new Error("操作已取消");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          const sub = individualPayloads[i];
+          await sendSingleForwardUnit({
+            unitKey: sub.batch_id || `sub_${i}`,
+            bodyText: sub.text.trim(),
+            unitFiles: sub.files,
+            voiceMeta: sub.voice_meta,
+            progressPrefix: `第 ${i + 1}/${individualPayloads.length} 条`,
+          });
+          onUnitSettled?.(sub.batch_id);
+        }
+      } else {
+        const activePayload = pendingIncomingShareRef.current;
+        await sendSingleForwardUnit({
+          unitKey: "single",
+          bodyText: text,
+          unitFiles: files,
+          voiceMeta: activePayload?.batch_id === batchId ? activePayload.voice_meta : undefined,
+        });
       }
+
       const stillActiveBatch = pendingIncomingShareRef.current?.batch_id === batchId;
       consumeAndroidPendingShare(batchId);
       clearShareUploadedCacheForBatch(batchId);
@@ -9151,9 +9584,22 @@ export function App() {
       text: string;
       files: IncomingShareFileItem[];
       isForward: boolean;
+      individualPayloads?: IncomingSharePayload[];
+      onUnitSettled?: (unitBatchId: string) => void;
+      onProgress?: (label: string) => void;
       signal?: AbortSignal;
     }) => {
-      const { batchId, targetEntityId, text, files, isForward, signal } = params;
+      const {
+        batchId,
+        targetEntityId,
+        text,
+        files,
+        isForward,
+        individualPayloads,
+        onUnitSettled,
+        onProgress,
+        signal,
+      } = params;
       if (signal?.aborted) {
         const abortErr = new Error("操作已取消");
         abortErr.name = "AbortError";
@@ -9167,40 +9613,76 @@ export function App() {
       }
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
-      const activePayload = pendingIncomingShareRef.current;
-      const isVoiceForward = Boolean(
-        activePayload?.batch_id === batchId && activePayload.voice_meta && files.length === 1
-      );
-      const attachments: EnqueueOutboxAttachmentInput[] = [];
+      const ent = effectiveEntities.find((e) => e.entity_id === targetEntityId) || null;
+      const targetTitleSnapshot = ent ? getFriendlyDisplayTitle(ent, personalizationRef.current) : undefined;
 
-      if (files.length > 0) {
-        let adoptedAll = false;
-        if (!isForward && supportsAndroidNativeOutboxVault()) {
-          const adoptRes = adoptAndroidShareToOutboxVault(
-            batchId,
-            files.map((f) => f.id)
-          );
-          if (adoptRes.ok && adoptRes.files.length === files.length) {
-            adoptedAll = true;
-            for (let i = 0; i < adoptRes.files.length; i += 1) {
-              const vf = adoptRes.files[i];
-              const orig = files[i];
+      const enqueueSingleUnit = async (unit: {
+        bodyText: string;
+        unitFiles: IncomingShareFileItem[];
+        voiceMeta?: IncomingSharePayload["voice_meta"];
+        allowNativeVaultAdopt: boolean;
+      }) => {
+        const isVoiceForward = Boolean(unit.voiceMeta && unit.unitFiles.length === 1);
+        const attachments: EnqueueOutboxAttachmentInput[] = [];
+        if (unit.unitFiles.length > 0) {
+          let adoptedAll = false;
+          if (unit.allowNativeVaultAdopt && supportsAndroidNativeOutboxVault()) {
+            const adoptRes = adoptAndroidShareToOutboxVault(
+              batchId,
+              unit.unitFiles.map((f) => f.id)
+            );
+            if (adoptRes.ok && adoptRes.files.length === unit.unitFiles.length) {
+              adoptedAll = true;
+              for (let i = 0; i < adoptRes.files.length; i += 1) {
+                const vf = adoptRes.files[i];
+                const orig = unit.unitFiles[i];
+                attachments.push({
+                  role: isVoiceForward ? "voice" : "attachment",
+                  name: vf.name || orig.name,
+                  mimeType: vf.mime_type || orig.mime_type || "application/octet-stream",
+                  sizeBytes: vf.size_bytes || orig.size_bytes,
+                  vaultId: vf.vault_id,
+                  ...(isVoiceForward && unit.voiceMeta
+                    ? {
+                        voiceMeta: {
+                          duration_ms: unit.voiceMeta.duration_ms ?? 0,
+                          mime_type:
+                            unit.voiceMeta.mime_type ||
+                            vf.mime_type ||
+                            orig.mime_type ||
+                            "audio/mp4",
+                          name: vf.name || orig.name,
+                        },
+                      }
+                    : {}),
+                });
+              }
+            }
+          }
+          if (!adoptedAll) {
+            for (const item of unit.unitFiles) {
+              if (signal?.aborted) {
+                const abortErr = new Error("操作已取消");
+                abortErr.name = "AbortError";
+                throw abortErr;
+              }
+              const browserFile = await fetchShareItemAsBrowserFile(item, signal);
               attachments.push({
                 role: isVoiceForward ? "voice" : "attachment",
-                name: vf.name || orig.name,
-                mimeType: vf.mime_type || orig.mime_type || "application/octet-stream",
-                sizeBytes: vf.size_bytes || orig.size_bytes,
-                vaultId: vf.vault_id,
-                ...(isVoiceForward && activePayload?.voice_meta
+                name: browserFile.name || item.name,
+                mimeType: browserFile.type || item.mime_type || "application/octet-stream",
+                sizeBytes: browserFile.size || item.size_bytes,
+                blob: browserFile,
+                ...(isVoiceForward && unit.voiceMeta
                   ? {
                       voiceMeta: {
-                        duration_ms: activePayload.voice_meta.duration_ms ?? 0,
+                        duration_ms: unit.voiceMeta.duration_ms ?? 0,
                         mime_type:
-                          activePayload.voice_meta.mime_type ||
-                          vf.mime_type ||
-                          orig.mime_type ||
+                          unit.voiceMeta.mime_type ||
+                          browserFile.type ||
+                          item.mime_type ||
                           "audio/mp4",
-                        name: vf.name || orig.name,
+                        name: browserFile.name || item.name,
                       },
                     }
                   : {}),
@@ -9208,63 +9690,66 @@ export function App() {
             }
           }
         }
-        if (!adoptedAll) {
-          for (const item of files) {
-            if (signal?.aborted) {
-              const abortErr = new Error("操作已取消");
-              abortErr.name = "AbortError";
-              throw abortErr;
-            }
-            const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-            attachments.push({
-              role: isVoiceForward ? "voice" : "attachment",
-              name: browserFile.name || item.name,
-              mimeType: browserFile.type || item.mime_type || "application/octet-stream",
-              sizeBytes: browserFile.size || item.size_bytes,
-              blob: browserFile,
-              ...(isVoiceForward && activePayload?.voice_meta
-                ? {
-                    voiceMeta: {
-                      duration_ms: activePayload.voice_meta.duration_ms ?? 0,
-                      mime_type:
-                        activePayload.voice_meta.mime_type ||
-                        browserFile.type ||
-                        item.mime_type ||
-                        "audio/mp4",
-                      name: browserFile.name || item.name,
-                    },
-                  }
-                : {}),
-            });
-          }
+        const meta: Record<string, unknown> = {};
+        if (targetEntityId === TRANSFER_ENTITY_ID) {
+          meta.logical_entity = TRANSFER_ENTITY_ID;
+          meta.conversation_entity = TRANSFER_ENTITY_ID;
         }
-      }
+        if (isVoiceForward && unit.voiceMeta) {
+          meta.voice = { ...unit.voiceMeta };
+        }
+        if (signal?.aborted) {
+          const abortErr = new Error("操作已取消");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        await outboxRef.current!.enqueueMessage({
+          targetEntityId,
+          targetKind: resolveOutboxTargetKind(targetEntityId),
+          targetTitleSnapshot,
+          scope,
+          body: unit.bodyText,
+          meta: Object.keys(meta).length > 0 ? meta : undefined,
+          attachments,
+        });
+      };
 
-      const meta: Record<string, unknown> = {};
-      if (targetEntityId === TRANSFER_ENTITY_ID) {
-        meta.logical_entity = TRANSFER_ENTITY_ID;
-        meta.conversation_entity = TRANSFER_ENTITY_ID;
+      if (Array.isArray(individualPayloads) && individualPayloads.length > 0) {
+        for (let i = 0; i < individualPayloads.length; i += 1) {
+          if (signal?.aborted) {
+            const abortErr = new Error("操作已取消");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          const sub = individualPayloads[i];
+          onProgress?.(`正在逐条暂存 (${i + 1}/${individualPayloads.length})...`);
+          await enqueueSingleUnit({
+            bodyText: sub.text.trim(),
+            unitFiles: sub.files,
+            voiceMeta: sub.voice_meta,
+            allowNativeVaultAdopt: false,
+          });
+          onUnitSettled?.(sub.batch_id);
+        }
+      } else {
+        const activePayload = pendingIncomingShareRef.current;
+        await enqueueSingleUnit({
+          bodyText: text,
+          unitFiles: files,
+          voiceMeta: activePayload?.batch_id === batchId ? activePayload.voice_meta : undefined,
+          allowNativeVaultAdopt: !isForward,
+        });
       }
-      if (isVoiceForward && activePayload?.voice_meta) {
-        meta.voice = { ...activePayload.voice_meta };
-      }
-
-      const ent = effectiveEntities.find((e) => e.entity_id === targetEntityId) || null;
-      await outboxRef.current.enqueueMessage({
-        targetEntityId,
-        targetKind: resolveOutboxTargetKind(targetEntityId),
-        targetTitleSnapshot: ent ? getFriendlyDisplayTitle(ent, personalizationRef.current) : undefined,
-        scope,
-        body: text,
-        meta: Object.keys(meta).length > 0 ? meta : undefined,
-        attachments,
-      });
 
       const stillActiveBatch = pendingIncomingShareRef.current?.batch_id === batchId;
       consumeAndroidPendingShare(batchId);
       clearShareUploadedCacheForBatch(batchId);
       setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
-      showSocialToast("已暂存待发，电脑上线后自动发送");
+      showSocialToast(
+        Array.isArray(individualPayloads) && individualPayloads.length > 1
+          ? `已将 ${individualPayloads.length} 条消息暂存待发，电脑上线后自动按序发送`
+          : "已暂存待发，电脑上线后自动发送"
+      );
       if (stillActiveBatch) {
         navigateToShareTarget(targetEntityId);
       }
@@ -9925,6 +10410,8 @@ export function App() {
                   ownerAvatarDataUrl={sanitizeRasterImageDataUrl(personalization.owner_avatar_data_url)}
                   buildFileUrl={buildFileUrl}
                   buildEntryUrl={buildEntryUrl}
+                  resolveSocialMediaUrl={(fid) => social.socialClient.resolveSocialMediaUrl(fid)}
+                  cacheEpoch={cacheEpoch}
                   loadCachedImageUrl={loadCachedImageUrl}
                   loadOriginalImageUrl={loadOriginalImageUrl}
                   allEntities={effectiveEntities}

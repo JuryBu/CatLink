@@ -375,19 +375,23 @@ export async function createBubbleThumbnailBlob(
 }
 
 /**
- * Generates a compact persistent WebP/JPEG thumbnail (<= 112 KiB) to store in the gateway's
- * permanent `chat-thumbs/` tier so chat history never breaks even if old originals roll off LRU.
+ * Generates a compact persistent WebP/JPEG thumbnail (<= 48 KiB default, preferring <= 30 KiB)
+ * to store in the gateway's permanent `chat-thumbs/` tier and local IndexedDB disk cache.
+ * Preserves readability of tall/long screenshots by applying pixel-area sizing instead of
+ * collapsing short edges down to illegible strips.
  */
 export async function createPersistentThumbBlob(
   blob: Blob,
-  maxBytes = 112 * 1024
+  maxBytes = 48 * 1024
 ): Promise<Blob | null> {
   if (typeof document === "undefined" || !blob.type.startsWith("image/")) {
     return null;
   }
   const lower = blob.type.toLowerCase();
   if (lower.includes("svg")) return null;
-  if (blob.size > 0 && blob.size <= 48 * 1024 && (lower.includes("webp") || lower.includes("jpeg") || lower.includes("png"))) {
+  // Aim under 30 KiB first so thumbnails survive even legacy 32 KiB cross-machine sync caps
+  const preferredSyncBytes = Math.min(maxBytes, 30 * 1024);
+  if (blob.size > 0 && blob.size <= preferredSyncBytes && (lower.includes("webp") || lower.includes("jpeg") || lower.includes("png"))) {
     return blob;
   }
 
@@ -403,13 +407,29 @@ export async function createPersistentThumbBlob(
     const nh = img.naturalHeight || 0;
     if (nw <= 0 || nh <= 0) return null;
 
-    const attempts: Array<{ maxEdge: number; quality: number }> = [
-      { maxEdge: 720, quality: 0.8 },
-      { maxEdge: 560, quality: 0.72 },
-      { maxEdge: 420, quality: 0.64 },
+    const aspect = Math.max(nw / nh, nh / nw);
+    const isLongScreenshot = aspect > 2.2;
+
+    const attempts: Array<{ maxEdge: number; longShortEdge: number; quality: number }> = [
+      { maxEdge: 640, longShortEdge: 360, quality: 0.76 },
+      { maxEdge: 520, longShortEdge: 300, quality: 0.68 },
+      { maxEdge: 420, longShortEdge: 260, quality: 0.60 },
+      { maxEdge: 340, longShortEdge: 220, quality: 0.52 },
+      { maxEdge: 260, longShortEdge: 180, quality: 0.42 },
     ];
+    let bestWithinMax: Blob | null = null;
     for (const att of attempts) {
-      const scale = Math.min(1, att.maxEdge / Math.max(nw, nh));
+      let scale: number;
+      if (isLongScreenshot) {
+        // Protect short edge readability on tall/wide screenshots while capping total pixel area
+        const shortSide = Math.min(nw, nh);
+        const shortScale = Math.min(1, att.longShortEdge / shortSide);
+        const maxPixels = att.maxEdge * att.maxEdge * 1.4;
+        const areaScale = Math.min(1, Math.sqrt(maxPixels / (nw * nh)));
+        scale = Math.min(shortScale, areaScale);
+      } else {
+        scale = Math.min(1, att.maxEdge / Math.max(nw, nh));
+      }
       const w = Math.max(1, Math.round(nw * scale));
       const h = Math.max(1, Math.round(nh * scale));
       const canvas = document.createElement("canvas");
@@ -424,18 +444,33 @@ export async function createPersistentThumbBlob(
       const out = await new Promise<Blob | null>((resolve) => {
         canvas.toBlob(
           (res) => {
-            if (res && res.size > 0) resolve(res);
-            else canvas.toBlob((fb) => resolve(fb), "image/jpeg", att.quality);
+            if (res && res.size > 0) {
+              resolve(res);
+              return;
+            }
+            // Paint white backdrop before opaque JPEG fallback so transparent PNGs never turn black
+            ctx.save();
+            ctx.globalCompositeOperation = "destination-over";
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, w, h);
+            ctx.restore();
+            canvas.toBlob((fb) => resolve(fb), "image/jpeg", att.quality);
           },
           "image/webp",
           att.quality
         );
       });
-      if (out && out.size > 0 && out.size <= maxBytes) {
-        return out;
+      if (out && out.size > 0) {
+        if (out.size <= preferredSyncBytes) {
+          return out;
+        }
+        // Prefer the smallest candidate still within maxBytes so legacy sync caps are most likely to pass
+        if (out.size <= maxBytes && (!bestWithinMax || out.size < bestWithinMax.size)) {
+          bestWithinMax = out;
+        }
       }
     }
-    return null;
+    return bestWithinMax;
   } catch {
     return null;
   } finally {

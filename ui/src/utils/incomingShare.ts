@@ -28,6 +28,10 @@ export interface IncomingSharePayload {
   batch_id: string;
   created_at_ms: number;
   mode?: "share" | "forward";
+  /** Multi-select forwarding mode: combined single message vs sequential individual messages */
+  forward_batch_mode?: "combined" | "individual";
+  /** When `forward_batch_mode === "individual"`, each selected message as an independent payload */
+  individual_payloads?: IncomingSharePayload[];
   source_entity_id?: string;
   text: string;
   subject: string;

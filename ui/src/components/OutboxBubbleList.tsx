@@ -27,6 +27,8 @@ export interface OutboxBubbleListProps {
   machineNames?: Record<string, string>;
   connected?: boolean;
   compactBubbles?: boolean;
+  ownerAvatarDataUrl?: string | null;
+  ownerDisplayName?: string;
   onRetryItem: (id: string) => void;
   onCancelItem: (id: string) => void;
   getBlobForPreview?: (blobKey: string) => Promise<Blob | null>;
@@ -201,6 +203,8 @@ export function OutboxBubbleList({
   machineNames,
   connected = true,
   compactBubbles = false,
+  ownerAvatarDataUrl = null,
+  ownerDisplayName = "主人",
   onRetryItem,
   onCancelItem,
   getBlobForPreview,
@@ -238,7 +242,13 @@ export function OutboxBubbleList({
           ? "var(--danger)"
           : isSending
             ? "var(--accent-strong)"
-            : "var(--warn)";
+            : "var(--text-primary)";
+
+        const statusBadgeBg = isFailed
+          ? "rgba(229, 72, 77, 0.16)"
+          : isSending
+            ? "rgba(47, 155, 244, 0.16)"
+            : "rgba(var(--surface-rgb), 0.72)";
 
         const statusText = isSending
           ? "正在发送..."
@@ -409,16 +419,22 @@ export function OutboxBubbleList({
                   style={{ borderColor: "var(--border-subtle)" }}
                 >
                   <div
-                    className="flex items-center gap-1 text-[11px] font-medium min-w-0 flex-1"
-                    style={{ color: statusColor }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium min-w-0 max-w-full"
+                    style={{
+                      color: statusColor,
+                      background: statusBadgeBg,
+                    }}
                     title={statusText}
                   >
                     {isSending ? (
                       <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                     ) : isFailed || isUncertain ? (
-                      <AlertCircle className="w-3 h-3 shrink-0" />
+                      <AlertCircle
+                        className="w-3 h-3 shrink-0"
+                        style={{ color: isFailed ? "var(--danger)" : "var(--warn)" }}
+                      />
                     ) : (
-                      <Clock className="w-3 h-3 shrink-0" />
+                      <Clock className="w-3 h-3 shrink-0" style={{ color: "var(--warn)" }} />
                     )}
                     <span className="truncate">{statusText}</span>
                   </div>
@@ -430,7 +446,7 @@ export function OutboxBubbleList({
                       onClick={() => onRetryItem(item.id)}
                       className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                       style={{
-                        background: "rgba(var(--surface-rgb), 0.56)",
+                        background: "rgba(var(--surface-rgb), 0.72)",
                         borderColor: "var(--border-subtle)",
                         color: "var(--text-primary)",
                       }}
@@ -442,11 +458,11 @@ export function OutboxBubbleList({
                     <button
                       type="button"
                       onClick={() => onCancelItem(item.id)}
-                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border cursor-pointer whitespace-nowrap"
+                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border cursor-pointer whitespace-nowrap shadow-sm"
                       style={{
-                        background: "rgba(239, 68, 68, 0.22)",
-                        borderColor: "rgba(248, 113, 113, 0.52)",
-                        color: "#fecaca",
+                        background: "var(--danger)",
+                        borderColor: "var(--danger)",
+                        color: "#ffffff",
                       }}
                       title="取消待发并释放本地暂存附件"
                     >
@@ -461,6 +477,26 @@ export function OutboxBubbleList({
                   {formatMessageBubbleTime(item.createdAtMs)} · 本地暂存
                 </div>
               </div>
+            </div>
+
+            {/* Right-aligned owner avatar matching MessageBubble geometry so outbox bubbles stay cleanly aligned */}
+            <div
+              className="w-8 h-8 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[12px] font-semibold mt-0.5 shadow-sm ring-1 ring-white/25 select-none"
+              style={{
+                background: ownerAvatarDataUrl ? "transparent" : "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+              aria-hidden="true"
+            >
+              {ownerAvatarDataUrl ? (
+                <img
+                  src={ownerAvatarDataUrl}
+                  alt={ownerDisplayName}
+                  className="w-8 h-8 object-cover"
+                />
+              ) : (
+                ((ownerDisplayName || "").trim() || "我").slice(0, 1).toUpperCase()
+              )}
             </div>
           </div>
         );

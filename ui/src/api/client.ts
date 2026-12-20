@@ -73,6 +73,10 @@ import type {
   RemoteTerminalPollResponse,
   RemoteWarmupResult,
 } from "./remoteTypes";
+import {
+  sanitizeOutgoingMetaContextRefs,
+  stripContextRefPreviewItems,
+} from "../utils/messagePreview";
 
 const SAFE_TARGET_MACHINE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
@@ -201,15 +205,18 @@ function inferSourceKind(
   return "binding";
 }
 
+import {
+  deriveLastMessagePreview,
+  type RawLastMessageSummary,
+} from "../utils/messagePreview";
+
+export { deriveLastMessagePreview };
+
 function normalizeDirectoryItem(
   raw: Record<string, unknown>,
   fallbackKind: DirectoryEntity["kind"]
 ): DirectoryEntity {
-  const lastMsg = raw.last_message as {
-    body?: string;
-    created_at_ms?: number;
-    sender_display?: { title?: string; host?: string; machine_id?: string };
-  } | null | undefined;
+  const lastMsg = raw.last_message as RawLastMessageSummary | null | undefined;
   const entityId = String(
     raw.entity_id ??
       (raw.board_id ? `board:${raw.machine_id ?? "development"}:${raw.board_id}` : raw.conversation_id ?? "")
@@ -311,12 +318,7 @@ function normalizeDirectoryItem(
           ? raw.subscription_state
           : undefined,
     status: typeof raw.status === "string" ? raw.status : undefined,
-    last_preview:
-      typeof raw.last_preview === "string"
-        ? raw.last_preview
-        : typeof lastMsg?.body === "string"
-          ? lastMsg.body
-          : undefined,
+    last_preview: deriveLastMessagePreview(lastMsg, raw.last_preview),
     last_message_at_ms:
       typeof lastMsg?.created_at_ms === "number" && Number.isFinite(lastMsg.created_at_ms) && lastMsg.created_at_ms > 0
         ? lastMsg.created_at_ms
@@ -1096,13 +1098,8 @@ export class CatLinkGatewayClient {
         for (const sum of dir.ring_summaries || []) {
           const rawEid = String(sum.entity_id ?? "");
           if (!rawEid) continue;
-          const lastMsg = sum.last_message as {
-            body?: string;
-            created_at_ms?: number;
-            from_machine?: string;
-            meta?: Record<string, unknown>;
-            sender_display?: { title?: string; host?: string; machine_id?: string };
-          } | null | undefined;
+          const lastMsg = sum.last_message as RawLastMessageSummary | null | undefined;
+          const derivedPreview = deriveLastMessagePreview(lastMsg);
 
           if (rawEid === TRANSFER_ENTITY_ID) {
             upsert({
@@ -1111,7 +1108,7 @@ export class CatLinkGatewayClient {
               kind: "transfer",
               source_kind: "transfer",
               unread_count: 0,
-              last_preview: typeof lastMsg?.body === "string" ? lastMsg.body : undefined,
+              last_preview: derivedPreview,
               last_message_at_ms:
                 typeof lastMsg?.created_at_ms === "number"
                   ? lastMsg.created_at_ms
@@ -1140,7 +1137,7 @@ export class CatLinkGatewayClient {
                 title: "主人通知收件箱",
                 kind: "inbox",
                 source_kind: "inbox",
-                last_preview: typeof lastMsg?.body === "string" ? lastMsg.body : undefined,
+                last_preview: derivedPreview,
                 last_message_at_ms:
                   typeof lastMsg?.created_at_ms === "number"
                     ? lastMsg.created_at_ms
@@ -1457,11 +1454,19 @@ export class CatLinkGatewayClient {
     options?: { targetMachine?: string; signal?: AbortSignal }
   ): Promise<unknown> {
     const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
+    const cleanedContextRefs = stripContextRefPreviewItems(
+      payload.context_refs as unknown as Array<Record<string, unknown>> | undefined
+    ) as ContextReference[] | undefined;
+    const cleanedMeta = sanitizeOutgoingMetaContextRefs(payload.meta);
     return this.requestJson(
       `/api/v1/boards/${encodeURIComponent(machineId)}/${encodeURIComponent(boardId)}/posts`,
       {
         method: "POST",
-        body: payload,
+        body: {
+          ...payload,
+          ...(cleanedContextRefs ? { context_refs: cleanedContextRefs } : { context_refs: undefined }),
+          ...(cleanedMeta ? { meta: cleanedMeta } : { meta: undefined }),
+        },
         signal: options?.signal,
         extraHeaders: cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : undefined,
       }
@@ -1718,11 +1723,13 @@ export class CatLinkGatewayClient {
     }
   }
 
-  buildFileUrl(fileId: string, variant?: "original" | "thumb"): string {
+  buildFileUrl(fileId: string, variant?: "original" | "thumb", sourceMachine?: string): string {
     const base = this.getEffectiveBaseUrl();
     const tok = encodeURIComponent(this.profile.auth_token.trim());
     const variantParam = variant === "thumb" ? "&variant=thumb" : "";
-    return `${base}/api/v1/files/${encodeURIComponent(fileId)}?token=${tok}${variantParam}`;
+    const cleanSource = sanitizeTargetMachineHeader(sourceMachine);
+    const sourceParam = cleanSource ? `&source_machine=${encodeURIComponent(cleanSource)}` : "";
+    return `${base}/api/v1/files/${encodeURIComponent(fileId)}?token=${tok}${variantParam}${sourceParam}`;
   }
 
   buildBundleEntryUrl(bundleId: string, entryName: string): string {
@@ -1761,6 +1768,10 @@ export class CatLinkGatewayClient {
     options?: { targetMachine?: string; signal?: AbortSignal }
   ): Promise<{ message: CleanMessageView; node_id?: string; handled_by_machine?: string }> {
     const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
+    const cleanedContextRefs = stripContextRefPreviewItems(
+      payload.context_refs as unknown as Array<Record<string, unknown>> | undefined
+    ) as ContextReference[] | undefined;
+    const cleanedMeta = sanitizeOutgoingMetaContextRefs(payload.meta);
     let handledByMachine: string | undefined;
     const data = await this.requestJson<{
       message: CleanMessageView;
@@ -1770,6 +1781,8 @@ export class CatLinkGatewayClient {
       method: "POST",
       body: {
         ...payload,
+        ...(cleanedContextRefs ? { context_refs: cleanedContextRefs } : { context_refs: undefined }),
+        ...(cleanedMeta ? { meta: cleanedMeta } : { meta: undefined }),
         origin_kind: "human_owner",
       },
       signal: options?.signal,

@@ -136,6 +136,9 @@ export interface ShareTargetModalProps {
     text: string;
     files: IncomingShareFileItem[];
     isForward: boolean;
+    individualPayloads?: IncomingSharePayload[];
+    onUnitSettled?: (unitBatchId: string) => void;
+    onProgress?: (label: string) => void;
     signal?: AbortSignal;
   }) => Promise<void>;
   onToast?: (msg: string) => void;
@@ -145,6 +148,8 @@ export interface ShareTargetModalProps {
     targetEntityId: string;
     text: string;
     files: IncomingShareFileItem[];
+    individualPayloads?: IncomingSharePayload[];
+    onUnitSettled?: (unitBatchId: string) => void;
     onProgress?: (label: string) => void;
     signal?: AbortSignal;
     onStageChange?: (stage: "upload" | "dispatch") => void;
@@ -201,6 +206,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   onFillToComposer,
 }) => {
   const isForward = payload.mode === "forward";
+  const isIndividualBatch = Boolean(
+    isForward &&
+      payload.forward_batch_mode === "individual" &&
+      Array.isArray(payload.individual_payloads) &&
+      payload.individual_payloads.length > 0
+  );
   const sourceEntityId = payload.source_entity_id || null;
   const platform = detectPlatform();
   const isDesktop = platform === "tauri";
@@ -208,6 +219,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
   const [noteText, setNoteText] = useState(() => buildInitialShareComposerText(payload));
   const [keptFiles, setKeptFiles] = useState<IncomingShareFileItem[]>(() => payload.files);
+  const [keptIndividualPayloads, setKeptIndividualPayloads] = useState<IncomingSharePayload[]>(
+    () => (Array.isArray(payload.individual_payloads) ? payload.individual_payloads : [])
+  );
   const [searchQuery, setSearchQuery] = useState("");
   const [brokenThumbIds, setBrokenThumbIds] = useState<Record<string, boolean>>({});
   const allCandidates = useMemo(
@@ -238,6 +252,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
   const activeBatchIdRef = useRef(payload.batch_id);
   activeBatchIdRef.current = payload.batch_id;
+  const isIndividualBatchRef = useRef(isIndividualBatch);
+  isIndividualBatchRef.current = isIndividualBatch;
   const userPickedTargetRef = useRef(false);
   const busyModeRef = useRef(busyMode);
   busyModeRef.current = busyMode;
@@ -268,6 +284,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     userPickedTargetRef.current = false;
     setNoteText(buildInitialShareComposerText(payload));
     setKeptFiles(payload.files);
+    setKeptIndividualPayloads(
+      Array.isArray(payload.individual_payloads) ? payload.individual_payloads : []
+    );
     setSearchQuery("");
     setBrokenThumbIds({});
     setErrorMsg(null);
@@ -306,7 +325,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       return;
     }
 
-    if (sendStageRef.current === "dispatch") {
+    if (sendStageRef.current === "dispatch" && !isIndividualBatchRef.current) {
       const dispatchNotice = selectedTargetIsFriendRef.current
         ? "好友消息正在后台发出，可在聊天页查看结果"
         : "消息可能已发出，已交由待发箱跟踪";
@@ -331,7 +350,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       return;
     }
 
-    // Upload or composer-fill stage: abort in-flight work and keep batchId so the user can re-pick or retry
+    // Upload, composer-fill, or multi-item individual batch: abort in-flight work immediately
+    // so subsequent items are never silently sent in the background.
     userCancelledRef.current = true;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
@@ -339,7 +359,11 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     setBusyMode(null);
     setProgressLabel("");
     setErrorMsg(null);
-    setInfoTip("已取消当前上传，可改选目标或重新提交");
+    setInfoTip(
+      isIndividualBatchRef.current
+        ? "已中止剩余逐条操作，已完成的条目已自动移除"
+        : "已取消当前上传，可改选目标或重新提交"
+    );
   }, [clearDispatchDismissTimer]);
 
   // If cold-start directory loaded asynchronously after modal opened, auto-skip sourceEntityId once other targets arrive
@@ -391,9 +415,19 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     }
   }, [candidates, selectedEntityId]);
 
-  const totalBytes = useMemo(
-    () => keptFiles.reduce((acc, f) => acc + (f.size_bytes || 0), 0),
-    [keptFiles]
+  const totalBytes = useMemo(() => {
+    if (isIndividualBatch) {
+      return keptIndividualPayloads.reduce(
+        (sum, p) => sum + p.files.reduce((acc, f) => acc + (f.size_bytes || 0), 0),
+        0
+      );
+    }
+    return keptFiles.reduce((acc, f) => acc + (f.size_bytes || 0), 0);
+  }, [isIndividualBatch, keptFiles, keptIndividualPayloads]);
+
+  const totalIndividualFiles = useMemo(
+    () => keptIndividualPayloads.reduce((sum, p) => sum + p.files.length, 0),
+    [keptIndividualPayloads]
   );
 
   const selectedCandidate = useMemo(
@@ -420,11 +454,17 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   selectedTargetIsFriendRef.current = selectedTargetIsFriend;
   const allDesktopsOfflineOrDisconnected =
     !connected || (effectivePresence.known && effectivePresence.onlineMachines.length === 0);
+  const effectiveFilesForRemoteCheck = useMemo(
+    () =>
+      isIndividualBatch
+        ? keptIndividualPayloads.flatMap((p) => p.files)
+        : keptFiles,
+    [isIndividualBatch, keptFiles, keptIndividualPayloads]
+  );
   const remoteForwardUnavailable = Boolean(
     isForward &&
-      !selectedTargetIsFriend &&
-      keptFiles.length > 0 &&
-      keptFiles.some(isRemoteOnlyForwardFile) &&
+      effectiveFilesForRemoteCheck.length > 0 &&
+      effectiveFilesForRemoteCheck.some(isRemoteOnlyForwardFile) &&
       allDesktopsOfflineOrDisconnected
   );
   const willQueueOfflineOutbox = Boolean(
@@ -433,9 +473,11 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       !remoteForwardUnavailable
   );
 
-  const hasContentToSend = keptFiles.length > 0 || noteText.trim().length > 0;
+  const hasContentToSend = isIndividualBatch
+    ? keptIndividualPayloads.length > 0
+    : keptFiles.length > 0 || noteText.trim().length > 0;
   const canSubmit = Boolean(selectedCandidate && hasContentToSend && !busyMode);
-  const textExceedsDraftLimit = noteText.trim().length > MAX_COMPOSER_DRAFT_CHARS;
+  const textExceedsDraftLimit = !isIndividualBatch && noteText.trim().length > MAX_COMPOSER_DRAFT_CHARS;
 
   const handleAction = async (mode: "send" | "fill") => {
     if (!canSubmit || !selectedCandidate) return;
@@ -451,16 +493,25 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       return;
     }
 
-    if (mode === "send" && !targetIsFriend && remoteForwardUnavailable) {
+    if (mode === "send" && remoteForwardUnavailable) {
       setErrorMsg("电脑均离线，无法转发未缓存的远端文件");
       return;
     }
+
+    let settledUnitsInRun = 0;
+    const handleUnitSettled = (unitBatchId: string) => {
+      if (activeBatchIdRef.current !== batchId) return;
+      settledUnitsInRun += 1;
+      setKeptIndividualPayloads((prev) =>
+        prev.filter((item) => item.batch_id !== unitBatchId)
+      );
+    };
 
     if (mode === "send" && !targetIsFriend && selectedAvailability?.shouldQueueOutbox) {
       if (!onEnqueueOfflineShare) {
         if (!connected) {
           setErrorMsg(
-            keptFiles.length > 0
+            effectiveFilesForRemoteCheck.length > 0
               ? "当前尚未连接到猫猫连线网关，请稍候连线恢复后重试"
               : "当前尚未连接到猫猫连线网关，请稍候恢复后重试，或点「填入输入框」暂存文字草稿"
           );
@@ -482,6 +533,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             text: trimmedText,
             files: keptFiles,
             isForward,
+            ...(isIndividualBatch
+              ? { individualPayloads: keptIndividualPayloads, onUnitSettled: handleUnitSettled }
+              : {}),
+            onProgress: (lbl) => {
+              if (activeBatchIdRef.current === batchId) setProgressLabel(lbl);
+            },
             signal: offlineController.signal,
           });
         } catch (err) {
@@ -489,7 +546,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           if (isAbortLikeError(err) || userCancelledRef.current) {
             return;
           }
-          setErrorMsg(err instanceof Error ? err.message : "暂存待发失败，请重试");
+          const rawMsg = err instanceof Error ? err.message : "暂存待发失败，请重试";
+          setErrorMsg(
+            isIndividualBatch && settledUnitsInRun > 0
+              ? `已成功暂存前 ${settledUnitsInRun} 条，第 ${settledUnitsInRun + 1} 条失败：${rawMsg}（点击按钮将仅重试剩余项）`
+              : rawMsg
+          );
         } finally {
           if (abortControllerRef.current === offlineController) {
             abortControllerRef.current = null;
@@ -521,7 +583,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
     userCancelledRef.current = false;
-    sendStageRef.current = mode === "send" ? (keptFiles.length > 0 ? "upload" : "dispatch") : "upload";
+    sendStageRef.current =
+      mode === "send"
+        ? effectiveFilesForRemoteCheck.length > 0
+          ? "upload"
+          : "dispatch"
+        : "upload";
 
     setBusyMode(mode);
     setErrorMsg(null);
@@ -556,6 +623,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           targetEntityId,
           text: trimmedText,
           files: keptFiles,
+          ...(isIndividualBatch
+            ? { individualPayloads: keptIndividualPayloads, onUnitSettled: handleUnitSettled }
+            : {}),
           onProgress: guardedProgress,
           signal: controller.signal,
           onStageChange: guardedStageChange,
@@ -581,7 +651,11 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           : isForward
             ? "转发失败，请重试"
             : "分享发送失败，请重试";
-      setErrorMsg(msg);
+      setErrorMsg(
+        isIndividualBatch && settledUnitsInRun > 0
+          ? `已成功发出前 ${settledUnitsInRun} 条，第 ${settledUnitsInRun + 1} 条失败：${msg}（点击按钮将仅重试剩余项）`
+          : msg
+      );
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
@@ -645,14 +719,22 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             </div>
             <div className="min-w-0">
               <div className="text-[15px] font-semibold truncate">
-                {isForward ? "转发到其他对话" : "分享到猫猫连线"}
+                {isIndividualBatch
+                  ? "逐条转发到其他对话"
+                  : isForward
+                    ? "转发到其他对话"
+                    : "分享到猫猫连线"}
               </div>
               <div className="text-[11px] truncate" style={{ color: "var(--text-secondary)" }}>
-                {keptFiles.length > 0
-                  ? `${keptFiles.length} 个文件${totalBytes > 0 ? ` · 共 ${formatBytes(totalBytes)}` : ""}`
-                  : isForward
-                    ? "转发消息文字"
-                    : "分享文本与链接"}
+                {isIndividualBatch
+                  ? `共 ${keptIndividualPayloads.length} 条消息${
+                      totalIndividualFiles > 0 ? ` · 含 ${totalIndividualFiles} 个文件` : ""
+                    }${totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}`
+                  : keptFiles.length > 0
+                    ? `${keptFiles.length} 个文件${totalBytes > 0 ? ` · 共 ${formatBytes(totalBytes)}` : ""}`
+                    : isForward
+                      ? "转发消息文字"
+                      : "分享文本与链接"}
               </div>
             </div>
           </div>
@@ -693,8 +775,83 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             </div>
           )}
 
+          {/* Individual multi-message forward preview list */}
+          {isIndividualBatch && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                将按时间顺序逐条转发以下 {keptIndividualPayloads.length} 条消息（点 × 可剔除单条）
+              </div>
+              {keptIndividualPayloads.length === 0 ? (
+                <div
+                  className="rounded-xl px-3 py-3 text-[12px] text-center border"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.65)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  已剔除全部待转发消息，可关闭弹窗后重新多选
+                </div>
+              ) : (
+              <div className="flex flex-col gap-1.5 max-h-[190px] overflow-y-auto pr-0.5">
+                {keptIndividualPayloads.map((sub, idx) => {
+                  const previewLine =
+                    sub.text.trim().replace(/\s+/g, " ") ||
+                    (sub.files.length > 0
+                      ? sub.files.length === 1
+                        ? `[附件] ${sub.files[0].name}`
+                        : `[${sub.files.length} 个附件] ${sub.files[0].name}`
+                      : "[消息]");
+                  return (
+                    <div
+                      key={sub.batch_id}
+                      className="flex items-center gap-2 rounded-xl px-2.5 py-2 border min-w-0"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.72)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <span
+                        className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0 tabular-nums"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-strong)",
+                        }}
+                      >
+                        #{idx + 1}
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[12.5px] font-medium truncate">{previewLine}</div>
+                        {sub.files.length > 0 && sub.text.trim() && (
+                          <div className="text-[10.5px] truncate" style={{ color: "var(--text-muted)" }}>
+                            附带 {sub.files.length} 个文件：{sub.files.map((f) => f.name).slice(0, 2).join("、")}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(busyMode)}
+                        onClick={() =>
+                          setKeptIndividualPayloads((prev) =>
+                            prev.filter((item) => item.batch_id !== sub.batch_id)
+                          )
+                        }
+                        className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 opacity-70 hover:opacity-100 disabled:opacity-35 cursor-pointer"
+                        style={{ color: "var(--text-secondary)" }}
+                        aria-label={`移除第 ${idx + 1} 条消息`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              )}
+            </div>
+          )}
+
           {/* Shared / forwarded files preview */}
-          {keptFiles.length > 0 && (
+          {!isIndividualBatch && keptFiles.length > 0 && (
             <div className="space-y-1.5">
               <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
                 {isForward
@@ -828,35 +985,37 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             </div>
           )}
 
-          {/* Optional note / shared text editor */}
-          <div className="space-y-1">
-            <textarea
-              value={noteText}
-              disabled={Boolean(busyMode)}
-              onChange={(e) => setNoteText(e.target.value)}
-              rows={keptFiles.length > 0 ? 2 : 3}
-              placeholder={
-                keptFiles.length > 0
-                  ? isForward
-                    ? "附带一句转发说明（可选，留空直接转发文件）..."
-                    : "附带一句说明（可选，留空也可直接发送文件）..."
-                  : isForward
-                    ? "编辑要转发的消息文字..."
-                    : "编辑要发送的分享文字或链接..."
-              }
-              className="w-full rounded-xl px-3 py-2 text-[13px] resize-none outline-none border"
-              style={{
-                background: "rgba(var(--surface-rgb), 0.78)",
-                borderColor: "var(--border-subtle)",
-                color: "var(--text-primary)",
-              }}
-            />
-            {textExceedsDraftLimit && (
-              <div className="text-[11px] px-1" style={{ color: "var(--warn)" }}>
-                文本较长（{noteText.trim().length} 字）：点「立即发送」可完整发出，点「填入输入框」草稿仅保留前 {MAX_COMPOSER_DRAFT_CHARS} 字。
-              </div>
-            )}
-          </div>
+          {/* Optional note / shared text editor (omitted in sequential individual-message mode) */}
+          {!isIndividualBatch && (
+            <div className="space-y-1">
+              <textarea
+                value={noteText}
+                disabled={Boolean(busyMode)}
+                onChange={(e) => setNoteText(e.target.value)}
+                rows={keptFiles.length > 0 ? 2 : 3}
+                placeholder={
+                  keptFiles.length > 0
+                    ? isForward
+                      ? "附带一句转发说明（可选，留空直接转发文件）..."
+                      : "附带一句说明（可选，留空也可直接发送文件）..."
+                    : isForward
+                      ? "编辑要转发的消息文字..."
+                      : "编辑要发送的分享文字或链接..."
+                }
+                className="w-full rounded-xl px-3 py-2 text-[13px] resize-none outline-none border"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.78)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              />
+              {textExceedsDraftLimit && (
+                <div className="text-[11px] px-1" style={{ color: "var(--warn)" }}>
+                  文本较长（{noteText.trim().length} 字）：点「立即发送」可完整发出，点「填入输入框」草稿仅保留前 {MAX_COMPOSER_DRAFT_CHARS} 字。
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Target search & list */}
           <div className="space-y-2">
@@ -1090,6 +1249,20 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
               <X className="w-4 h-4 shrink-0" />
               <span className="truncate">取消</span>
             </button>
+          ) : isIndividualBatch ? (
+            <button
+              type="button"
+              onClick={handleCancelOrDismiss}
+              className="flex-1 min-w-0 h-10 rounded-xl px-3 text-[13px] font-medium flex items-center justify-center gap-1.5 border transition-opacity cursor-pointer"
+              style={{
+                background: "rgba(var(--surface-muted-rgb), 0.82)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <X className="w-4 h-4 shrink-0" />
+              <span className="truncate">取消</span>
+            </button>
           ) : (
             <button
               type="button"
@@ -1138,12 +1311,20 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             ) : willQueueOfflineOutbox ? (
               <>
                 <Clock className="w-4 h-4 shrink-0" />
-                <span className="truncate">暂存待发</span>
+                <span className="truncate">
+                  {isIndividualBatch ? `逐条暂存 (${keptIndividualPayloads.length})` : "暂存待发"}
+                </span>
               </>
             ) : (
               <>
                 {isForward ? <Forward className="w-4 h-4 shrink-0" /> : <Send className="w-4 h-4 shrink-0" />}
-                <span className="truncate">{isForward ? "立即转发" : "立即发送"}</span>
+                <span className="truncate">
+                  {isIndividualBatch
+                    ? `逐条转发 (${keptIndividualPayloads.length})`
+                    : isForward
+                      ? "立即转发"
+                      : "立即发送"}
+                </span>
               </>
             )}
           </button>

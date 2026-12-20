@@ -113,6 +113,35 @@ export type DirectorySourceKind =
   | "social_friend"
   | "social_room";
 
+export interface ContextRefPreviewAttachment {
+  id: string;
+  kind: "image" | "file" | "voice";
+  name: string;
+  bytes?: number;
+  file_id?: string;
+  thumb_url?: string;
+  full_url?: string;
+}
+
+export interface ContextRefPreviewItem {
+  id: string;
+  kind: "image" | "file" | "voice" | "text" | "message";
+  name?: string;
+  text?: string;
+  bytes?: number;
+  file_id?: string;
+  msg_id?: string;
+  /** Gateway relative path or direct preview URL for thumbnail */
+  thumb_url?: string;
+  /** Gateway relative path or direct URL for full-resolution image lightbox */
+  full_url?: string;
+  /** Attached media belonging to a single referenced message so removing the card removes the whole msg_id atomically */
+  attached_items?: ContextRefPreviewAttachment[];
+  sender?: string;
+  created_at_ms?: number;
+  source_label?: string;
+}
+
 export interface ContextReference {
   id?: string;
   kind: "transfer" | "conversation" | "friend" | "room";
@@ -136,6 +165,8 @@ export interface ContextReference {
   label?: string;
   /** Optional preview snippet shown in UI bubble */
   preview?: string;
+  /** Client-only rich preview metadata for composer chips & preview modal (stripped before wire send) */
+  preview_items?: ContextRefPreviewItem[];
 }
 
 export interface TransferItem {

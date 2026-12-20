@@ -179,8 +179,19 @@ export function mergeDirectoryEntitiesPreservingFresherRealtime(
           ? item.unread_count
           : prevItem?.unread_count ?? 0;
 
+    // Preserve a richer client-derived preview (e.g. `[图片]` / `[3 张图片]`) when directory
+    // refreshes return the same latest timestamp without a text body (media-only messages).
+    const sameLatestTs =
+      prevLastMsgMs > 0 &&
+      (incomingLastMsgMs === 0 || prevLastMsgMs === incomingLastMsgMs);
+    const preservedPreview =
+      !item.last_preview && sameLatestTs && prevItem?.last_preview
+        ? prevItem.last_preview
+        : item.last_preview;
+
     return {
       ...item,
+      last_preview: preservedPreview,
       unread_count: unreadCount,
     };
   });

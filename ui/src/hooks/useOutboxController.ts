@@ -1,5 +1,10 @@
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { writeThumbToDiskCache } from "../utils/thumbDiskCache";
+import {
+  sanitizeOutgoingMetaContextRefs,
+  stripContextRefPreviewItems,
+} from "../utils/messagePreview";
 import type { CatLinkGatewayClient } from "../api/client";
 import {
   deleteAndroidOutboxVaultFile,
@@ -42,6 +47,7 @@ export interface UseOutboxControllerParams {
   machinePresence: MachinePresenceState;
   entities: DirectoryEntity[];
   machineNames?: Record<string, string>;
+  getThumbCacheScope?: () => string | null;
   createThumbnailBlob?: (blob: Blob, mimeType: string) => Promise<Blob | null>;
   onItemDelivered: (ev: OutboxDeliveredEvent) => void;
   onToast?: (msg: string) => void;
@@ -146,6 +152,7 @@ export function useOutboxController({
   machinePresence,
   entities,
   machineNames,
+  getThumbCacheScope,
   createThumbnailBlob,
   onItemDelivered,
   onToast,
@@ -167,6 +174,8 @@ export function useOutboxController({
   entitiesRef.current = entities;
   const machineNamesRef = useRef(machineNames);
   machineNamesRef.current = machineNames;
+  const getThumbCacheScopeRef = useRef(getThumbCacheScope);
+  getThumbCacheScopeRef.current = getThumbCacheScope;
   const createThumbnailBlobRef = useRef(createThumbnailBlob);
   createThumbnailBlobRef.current = createThumbnailBlob;
   const onItemDeliveredRef = useRef(onItemDelivered);
@@ -267,6 +276,10 @@ export function useOutboxController({
       async uploadThumbnail({ fileId, blob, targetMachine }) {
         const client = clientRef.current;
         if (!client) return false;
+        const scope = getThumbCacheScopeRef.current?.() ?? null;
+        if (scope) {
+          void writeThumbToDiskCache(`/api/v1/files/${fileId}?variant=thumb`, blob, scope).catch(() => {});
+        }
         return client.uploadFileThumbnail(fileId, blob, { targetMachine });
       },
 
@@ -625,6 +638,10 @@ export function useOutboxController({
         throw stageErr;
       }
 
+      const sanitizedContextRefs = stripContextRefPreviewItems(
+        params.contextRefs as unknown as Array<Record<string, unknown>> | undefined
+      ) as ContextReference[] | undefined;
+      const sanitizedMeta = sanitizeOutgoingMetaContextRefs(params.meta);
       const initialStatus = params.initialStatus === "uncertain" ? "uncertain" : "queued";
       const item: OutboxItem = {
         id: itemId,
@@ -638,9 +655,9 @@ export function useOutboxController({
         ...(params.recipients ? { recipients: [...params.recipients] } : {}),
         ...(params.inReplyTo !== undefined ? { inReplyTo: params.inReplyTo } : {}),
         ...(params.mentions ? { mentions: [...params.mentions] } : {}),
-        ...(params.contextRefs ? { contextRefs: params.contextRefs.map((r) => ({ ...r })) } : {}),
+        ...(sanitizedContextRefs ? { contextRefs: sanitizedContextRefs } : {}),
         ...(params.deliveryMode ? { deliveryMode: params.deliveryMode } : {}),
-        ...(params.meta ? { meta: { ...params.meta } } : {}),
+        ...(sanitizedMeta ? { meta: sanitizedMeta } : {}),
         attachments: stagedAttachments,
         status: initialStatus,
         ...(params.statusReason

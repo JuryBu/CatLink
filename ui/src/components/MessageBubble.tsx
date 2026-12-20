@@ -6,6 +6,7 @@ import {
   Box,
   Check,
   CheckCheck,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -74,6 +75,7 @@ import {
 import type { ActiveQuoteHighlight } from "../utils/quoteHighlight";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatFullTimestamp, formatMessageBubbleTime } from "../utils/dateFormat";
+import { resolveValidClientCreatedAtMs } from "../utils/messagePreview";
 import {
   STAGE_LABELS,
   formatBytes,
@@ -124,12 +126,19 @@ export interface MessageBubbleProps {
   ownerAvatarDataUrl: string | null;
   expandedTrack: boolean;
   copiedKey: string | null;
-  buildFileUrl: (fileId: string, variant?: "original" | "thumb") => string;
+  buildFileUrl: (fileId: string, variant?: "original" | "thumb", sourceMachine?: string) => string;
   buildEntryUrl: (bundleId: string, entryName: string) => string;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   onClickEntityAvatar: () => void;
   onReply: (msg: CleanMessageView) => void;
   onForwardMessage?: (msg: CleanMessageView) => void;
+  multiSelectMode?: boolean;
+  multiSelected?: boolean;
+  onToggleMultiSelect?: (msg: CleanMessageView) => void;
+  onStartMultiSelect?: (msg: CleanMessageView) => void;
+  sourceOfflineHint?: string | null;
+  recoveryEpoch?: number;
+  cacheEpoch?: number;
   onToggleExpandTrack: (msgId: string) => void;
   onCopyCode: (key: string, text: string) => void;
   onOpenLightbox: (images: LightboxImageItem[], initialIndex: number) => void;
@@ -481,6 +490,13 @@ export function MessageBubble({
   onClickEntityAvatar,
   onReply,
   onForwardMessage,
+  multiSelectMode = false,
+  multiSelected = false,
+  onToggleMultiSelect,
+  onStartMultiSelect,
+  sourceOfflineHint = null,
+  recoveryEpoch = 0,
+  cacheEpoch = 0,
   onToggleExpandTrack,
   onCopyCode,
   onOpenLightbox,
@@ -714,7 +730,12 @@ export function MessageBubble({
                 rawAttObj.preview_url.includes("/api/v1/social/media/"))
             ? rawAttObj.preview_url
             : "";
-      const rawUrl = directSocialUrl || buildFileUrl(att.file_id, "original");
+      const attSourceMachine =
+        (typeof (att as unknown as { source_machine?: unknown }).source_machine === "string" &&
+          String((att as unknown as { source_machine?: string }).source_machine).trim()) ||
+        message.from_machine ||
+        undefined;
+      const rawUrl = directSocialUrl || buildFileUrl(att.file_id, "original", attSourceMachine);
       const isLikelyImage =
         att.kind === "image" ||
         (typeof att.mime_type === "string" &&
@@ -724,7 +745,7 @@ export function MessageBubble({
       const thumbUrl = directSocialUrl
         ? directSocialUrl
         : isLikelyImage && !matchesVoiceMeta
-          ? buildFileUrl(att.file_id, "thumb")
+          ? buildFileUrl(att.file_id, "thumb", attSourceMachine)
           : rawUrl;
       unified.push({
         key: `f_${att.file_id}`,
@@ -1093,7 +1114,20 @@ export function MessageBubble({
   );
 
   const quoteSenderTitle = isOut ? ownerDisplayName || "主人" : senderTitle;
-  const ownerInitial = (ownerDisplayName || "我").trim().slice(0, 1).toUpperCase();
+  const ownerInitial = ((ownerDisplayName || "").trim() || "我").slice(0, 1).toUpperCase();
+  const validatedClientCreatedAt = resolveValidClientCreatedAtMs(
+    message.meta,
+    message.created_at_ms,
+    (message as unknown as { client_created_at_ms?: unknown }).client_created_at_ms
+  );
+  const hasPreservedClientTime =
+    validatedClientCreatedAt !== message.created_at_ms &&
+    validatedClientCreatedAt < message.created_at_ms &&
+    message.created_at_ms - validatedClientCreatedAt <= 7 * 24 * 60 * 60 * 1000;
+  const displayCreatedAtMs = hasPreservedClientTime ? validatedClientCreatedAt : message.created_at_ms;
+  const displayTimestampTitle = hasPreservedClientTime
+    ? `发送于 ${formatFullTimestamp(validatedClientCreatedAt)} · 同步于 ${formatFullTimestamp(message.created_at_ms)}`
+    : formatFullTimestamp(message.created_at_ms);
   const showWholeReplyCard = Boolean(
     repliedMessage && !quoteExcerpts.some((q) => q.msg_id === repliedMessage.msg_id)
   );
@@ -1110,10 +1144,63 @@ export function MessageBubble({
   return (
     <div
       data-msg-id={message.msg_id}
+      data-multi-selected={multiSelectMode && multiSelected ? "1" : undefined}
+      onClickCapture={
+        multiSelectMode && onToggleMultiSelect
+          ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleMultiSelect(message);
+            }
+          : undefined
+      }
+      onContextMenuCapture={
+        multiSelectMode
+          ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          : undefined
+      }
       className={`anim-bubble flex items-start gap-2 max-w-full min-w-0 ${
-        isOut ? "justify-end" : "justify-start"
-      } ${isSearchHighlighted ? "catlink-msg-search-flash" : ""}`}
+        multiSelectMode ? "cursor-pointer rounded-2xl px-1.5 py-1 select-none transition-colors" : ""
+      } ${isOut ? "justify-end" : "justify-start"} ${isSearchHighlighted ? "catlink-msg-search-flash" : ""}`}
+      style={
+        multiSelectMode && multiSelected
+          ? { background: "rgba(47, 155, 244, 0.12)" }
+          : undefined
+      }
     >
+      {/* Left multi-select checkbox column (stays pinned to left edge for both incoming and outgoing rows) */}
+      {multiSelectMode && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onToggleMultiSelect?.(message);
+          }}
+          aria-label={multiSelected ? "取消勾选此消息" : "勾选此消息"}
+          aria-pressed={multiSelected}
+          className={`w-5 h-5 mt-2 rounded-full border-2 flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+            isOut ? "mr-auto" : ""
+          }`}
+          style={
+            multiSelected
+              ? {
+                  background: "var(--accent)",
+                  borderColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }
+              : {
+                  background: "rgba(var(--surface-rgb), 0.72)",
+                  borderColor: "var(--border-color)",
+                }
+          }
+        >
+          {multiSelected && <Check className="w-3 h-3 stroke-[3]" />}
+        </button>
+      )}
       {/* Incoming peer avatar — strictly top-aligned (items-start); long-press/right-click @ in boards */}
       {!isOut && (
         <button
@@ -1150,7 +1237,9 @@ export function MessageBubble({
                 ? `点击进入与「${senderTitle}」的单聊`
                 : "点击更换该对话头像"
           }
-          className="w-8 h-8 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[12px] font-semibold cursor-pointer mt-0.5 shadow-sm ring-1 ring-white/25 select-none"
+          className={`w-8 h-8 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-[12px] font-semibold cursor-pointer mt-0.5 shadow-sm ring-1 ring-white/25 select-none ${
+            multiSelectMode ? "pointer-events-none" : ""
+          }`}
           style={{
             background: incomingAvatarUrl ? "transparent" : "var(--accent-soft)",
             color: "var(--accent-strong)",
@@ -1172,7 +1261,7 @@ export function MessageBubble({
       <div
         className={`flex flex-col min-w-0 max-w-[82%] md:max-w-[74%] ${
           isOut ? "items-end" : "items-start"
-        }`}
+        } ${multiSelectMode ? "pointer-events-none select-none" : ""}`}
       >
         {/* Sender header row right beside the top-aligned avatar with frosted chip backing */}
         {!isOut && (
@@ -2194,6 +2283,9 @@ export function MessageBubble({
               images={images}
               hasTopGap={hasEffectiveBody || Boolean(sticker) || agentBlocks.length > 0}
               autoDownloadMedia={autoDownloadMedia}
+              sourceOfflineHint={sourceOfflineHint}
+              recoveryEpoch={recoveryEpoch}
+              cacheEpoch={cacheEpoch}
               loadCachedImageUrl={loadCachedImageUrl}
               onOpenLightbox={onOpenLightbox}
               onOpenImageMenu={setImageMenu}
@@ -2290,17 +2382,19 @@ export function MessageBubble({
               </span>
             )}
 
-            <button
-              type="button"
-              onClick={() => onReply(message)}
-              className="opacity-65 md:opacity-0 md:group-hover:opacity-95 focus:opacity-95 flex items-center gap-0.5 cursor-pointer text-[0.92em] whitespace-nowrap shrink-0"
-              title="引用回复"
-            >
-              <Reply className="w-3 h-3 shrink-0" />
-              <span>回复</span>
-            </button>
+            {!multiSelectMode && (
+              <button
+                type="button"
+                onClick={() => onReply(message)}
+                className="opacity-65 md:opacity-0 md:group-hover:opacity-95 focus:opacity-95 flex items-center gap-0.5 cursor-pointer text-[0.92em] whitespace-nowrap shrink-0"
+                title="引用回复"
+              >
+                <Reply className="w-3 h-3 shrink-0" />
+                <span>回复</span>
+              </button>
+            )}
 
-            {onForwardMessage && (
+            {onForwardMessage && !multiSelectMode && (
               <button
                 type="button"
                 onClick={() => onForwardMessage(message)}
@@ -2312,11 +2406,23 @@ export function MessageBubble({
               </button>
             )}
 
+            {onStartMultiSelect && !multiSelectMode && (
+              <button
+                type="button"
+                onClick={() => onStartMultiSelect(message)}
+                className="opacity-65 md:opacity-0 md:group-hover:opacity-95 focus:opacity-95 flex items-center gap-0.5 cursor-pointer text-[0.92em] whitespace-nowrap shrink-0"
+                title="多选多条消息合并或逐条转发"
+              >
+                <CheckSquare className="w-3 h-3 shrink-0" />
+                <span>多选</span>
+              </button>
+            )}
+
             <span
               className="opacity-80 text-[0.92em] whitespace-nowrap"
-              title={formatFullTimestamp(message.created_at_ms)}
+              title={displayTimestampTitle}
             >
-              {formatMessageBubbleTime(message.created_at_ms)}
+              {formatMessageBubbleTime(displayCreatedAtMs)}
             </span>
 
             {isOut &&
@@ -2842,6 +2948,9 @@ function AdaptiveImageGrid({
   images,
   hasTopGap,
   autoDownloadMedia,
+  sourceOfflineHint = null,
+  recoveryEpoch = 0,
+  cacheEpoch = 0,
   loadCachedImageUrl,
   onOpenLightbox,
   onOpenImageMenu,
@@ -2849,6 +2958,9 @@ function AdaptiveImageGrid({
   images: UnifiedAttachment[];
   hasTopGap: boolean;
   autoDownloadMedia: boolean;
+  sourceOfflineHint?: string | null;
+  recoveryEpoch?: number;
+  cacheEpoch?: number;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   onOpenLightbox: (items: LightboxImageItem[], initialIndex: number) => void;
   onOpenImageMenu: (menu: ImageContextMenuState) => void;
@@ -2858,12 +2970,72 @@ function AdaptiveImageGrid({
   const [fallbackRawMap, setFallbackRawMap] = useState<Record<string, boolean>>({});
   const [loadFailedMap, setLoadFailedMap] = useState<Record<string, boolean>>({});
   const [offlineHintMap, setOfflineHintMap] = useState<Record<string, string>>({});
+  const [retryEpoch, setRetryEpoch] = useState(0);
   const mountedRef = useRef<boolean>(true);
   const requestedKeysRef = useRef<Set<string>>(new Set());
   const thumbRetryCountRef = useRef<Record<string, number>>({});
+  const prevOfflineHintRef = useRef<string | null>(sourceOfflineHint);
+  const prevRecoveryEpochRef = useRef<number>(recoveryEpoch);
+  const prevCacheEpochRef = useRef<number>(cacheEpoch);
+  const offlineHintMapRef = useRef(offlineHintMap);
+  offlineHintMapRef.current = offlineHintMap;
+  const loadFailedMapRef = useRef(loadFailedMap);
+  loadFailedMapRef.current = loadFailedMap;
+  const fallbackRawMapRef = useRef(fallbackRawMap);
+  fallbackRawMapRef.current = fallbackRawMap;
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTriggeredRef = useRef<boolean>(false);
+
+  // Auto-retry offline/failed images once the source machine comes back online
+  useEffect(() => {
+    const wasOffline = Boolean(prevOfflineHintRef.current);
+    prevOfflineHintRef.current = sourceOfflineHint;
+    if (wasOffline && !sourceOfflineHint) {
+      requestedKeysRef.current.clear();
+      thumbRetryCountRef.current = {};
+      setOfflineHintMap({});
+      setLoadFailedMap({});
+      setFallbackRawMap({});
+      setRetryEpoch((e) => e + 1);
+    }
+  }, [sourceOfflineHint]);
+
+  // Targeted auto-recovery when ANY single machine comes online or network reconnects
+  // (covers multi-machine owner:transfer where sourceOfflineHint stayed null while 1 of 2 PCs was offline)
+  useEffect(() => {
+    if (recoveryEpoch === prevRecoveryEpochRef.current) return;
+    prevRecoveryEpochRef.current = recoveryEpoch;
+    const staleKeys = new Set<string>([
+      ...Object.keys(offlineHintMapRef.current),
+      ...Object.keys(loadFailedMapRef.current),
+      ...Object.keys(fallbackRawMapRef.current),
+    ]);
+    if (staleKeys.size === 0) return;
+    for (const img of images) {
+      if (!staleKeys.has(img.key)) continue;
+      const bubbleUrl = (img.url || img.rawUrl || "").trim();
+      requestedKeysRef.current.delete(`${img.key}|${bubbleUrl}`);
+      delete thumbRetryCountRef.current[img.key];
+    }
+    setOfflineHintMap({});
+    setLoadFailedMap({});
+    setFallbackRawMap({});
+    setRetryEpoch((e) => e + 1);
+  }, [images, recoveryEpoch]);
+
+  // Reload visible thumbnails after explicit "Clear All Caches" revoked old ObjectURLs
+  useEffect(() => {
+    if (cacheEpoch === prevCacheEpochRef.current) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    requestedKeysRef.current.clear();
+    thumbRetryCountRef.current = {};
+    setResolvedMap({});
+    setOfflineHintMap({});
+    setLoadFailedMap({});
+    setFallbackRawMap({});
+    setRetryEpoch((e) => e + 1);
+  }, [cacheEpoch]);
 
   const clearLongPress = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -2924,7 +3096,7 @@ function AdaptiveImageGrid({
           }
         });
     }
-  }, [autoDownloadMedia, images, loadCachedImageUrl, manualLoadedMap]);
+  }, [autoDownloadMedia, images, loadCachedImageUrl, manualLoadedMap, retryEpoch]);
 
   const handleRequestLoad = (img: UnifiedAttachment) => {
     setManualLoadedMap((prev) => (prev[img.key] ? prev : { ...prev, [img.key]: true }));
@@ -3006,6 +3178,13 @@ function AdaptiveImageGrid({
       void loadCachedImageUrl(bubbleUrl)
         .then((refreshed) => {
           if (!mountedRef.current) return;
+          if (refreshed && refreshed.startsWith("__CATLINK_SOURCE_OFFLINE__:")) {
+            const hint =
+              refreshed.slice("__CATLINK_SOURCE_OFFLINE__:".length).trim() ||
+              "来源电脑离线，上线后可查看";
+            setOfflineHintMap((prev) => ({ ...prev, [item.key]: hint }));
+            return;
+          }
           if (refreshed && refreshed !== prevCachedUrl) {
             setResolvedMap((prev) => ({ ...prev, [item.key]: refreshed }));
           } else {
@@ -3163,19 +3342,21 @@ function AdaptiveImageGrid({
       );
     }
 
-    if (offlineHintMap[item.key]) {
+    const singleOfflineReason =
+      offlineHintMap[item.key] || (loadFailedMap[item.key] && sourceOfflineHint ? sourceOfflineHint : "");
+    if (singleOfflineReason) {
       return (
         <div className={hasTopGap ? "mt-2" : ""}>
           <button
             type="button"
             onClick={() => handleRetryFailedImg(item)}
-            className="spring-btn flex items-center gap-2.5 px-3.5 py-3 rounded-2xl cursor-pointer max-w-[260px] text-left"
+            className="spring-btn flex items-center gap-2.5 px-3.5 py-3 rounded-2xl cursor-pointer max-w-[260px] w-full min-w-0 text-left"
             style={{
               background: "rgba(var(--surface-rgb), 0.44)",
               border: "1px dashed rgba(229, 153, 24, 0.46)",
               color: "var(--text-secondary)",
             }}
-            title={`${offlineHintMap[item.key]}，点击重新尝试`}
+            title={`${singleOfflineReason}，点击重新尝试`}
           >
             <span
               className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
@@ -3185,7 +3366,7 @@ function AdaptiveImageGrid({
             </span>
             <div className="min-w-0 flex-1 catlink-scaled-preview">
               <div className="font-medium truncate" style={{ color: "var(--warn)" }}>
-                {offlineHintMap[item.key]}
+                {singleOfflineReason}
               </div>
               <div className="text-[0.86em] opacity-70 truncate">
                 {item.name} · 点击重试
@@ -3337,47 +3518,60 @@ function AdaptiveImageGrid({
           );
         }
 
-        if (offlineHintMap[item.key]) {
-      return (
-        <div className={hasTopGap ? "mt-2" : ""}>
-          <button
-            type="button"
-            onClick={() => handleRetryFailedImg(item)}
-            className="spring-btn flex items-center gap-2.5 px-3.5 py-3 rounded-2xl cursor-pointer max-w-[260px] text-left"
-            style={{
-              background: "rgba(var(--surface-rgb), 0.44)",
-              border: "1px dashed rgba(229, 153, 24, 0.46)",
-              color: "var(--text-secondary)",
-            }}
-            title={`${offlineHintMap[item.key]}，点击重新尝试`}
-          >
-            <span
-              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
-              style={{ background: "rgba(229, 153, 24, 0.16)", color: "var(--warn)" }}
+        const gridOfflineReason =
+          offlineHintMap[item.key] || (loadFailedMap[item.key] && sourceOfflineHint ? sourceOfflineHint : "");
+        if (gridOfflineReason) {
+          const compactOfflineLabel = (() => {
+            if (gridOfflineReason.includes("电脑均离线")) return "电脑均离线";
+            if (gridOfflineReason.includes("没有在线电脑")) return "无在线电脑";
+            if (gridOfflineReason.includes("未连接网络")) return "网络离线";
+            if (gridOfflineReason.includes("开发机") || /development/i.test(gridOfflineReason)) return "开发机离线";
+            if (gridOfflineReason.includes("训练机") || /training/i.test(gridOfflineReason)) return "训练机离线";
+            return "来源机离线";
+          })();
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => handleRetryFailedImg(item)}
+              title={`${gridOfflineReason}（${item.name}），点击重试`}
+              className="spring-btn relative aspect-square w-full min-w-0 rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center box-border"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.56)",
+                border: "1px dashed rgba(229, 153, 24, 0.58)",
+                color: "var(--text-primary)",
+              }}
             >
-              <ImageIcon className="w-4 h-4" />
-            </span>
-            <div className="min-w-0 flex-1 catlink-scaled-preview">
-              <div className="font-medium truncate" style={{ color: "var(--warn)" }}>
-                {offlineHintMap[item.key]}
-              </div>
-              <div className="text-[0.86em] opacity-70 truncate">
-                {item.name} · 点击重试
-              </div>
-            </div>
-          </button>
-        </div>
-      );
-    }
+              <span
+                className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                style={{ background: "rgba(229, 153, 24, 0.18)", color: "var(--warn)" }}
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+              </span>
+              <span
+                className="text-[10.5px] font-semibold leading-tight max-w-full line-clamp-2 break-words px-0.5"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {compactOfflineLabel}
+              </span>
+              <span
+                className="text-[9px] opacity-75 leading-tight max-w-full truncate px-0.5"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {item.name}
+              </span>
+            </button>
+          );
+        }
 
-    if (loadFailedMap[item.key]) {
+        if (loadFailedMap[item.key]) {
           return (
             <button
               key={item.key}
               type="button"
               onClick={() => handleRetryFailedImg(item)}
               title={`图片加载失败，点击重试：${item.name}`}
-              className="spring-btn relative aspect-square rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center"
+              className="spring-btn relative aspect-square w-full min-w-0 rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center box-border"
               style={{
                 background: "rgba(var(--surface-rgb), 0.42)",
                 border: "1px dashed var(--border-color)",
@@ -3386,6 +3580,7 @@ function AdaptiveImageGrid({
             >
               <ImageIcon className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
               <span className="text-[10px] leading-tight">点此重试</span>
+              <span className="text-[9px] opacity-65 max-w-full truncate px-0.5">{item.name}</span>
             </button>
           );
         }
