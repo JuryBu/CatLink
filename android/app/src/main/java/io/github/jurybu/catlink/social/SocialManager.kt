@@ -91,6 +91,11 @@ object SocialManager {
         Thread(r, "catlink-social-lifecycle").apply { isDaemon = true }
     }
 
+    /** Dedicated single-thread executor serializing all inbound topology updates to prevent epoch races. */
+    private val topologyExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "catlink-topology-sync").apply { isDaemon = true }
+    }
+
     fun currentDeviceId(): String = cachedDeviceId
 
     fun currentUid(): String = cachedUid
@@ -139,6 +144,116 @@ object SocialManager {
                 ensureInitialized(appCtx)
             } catch (t: Throwable) {
                 CatLinkDiagLogger.log("WARN", "SocialMgr", "Async ensureInitialized failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
+    fun onCloudManifestEndpointsUpdatedAsync(context: Context, activeRelays: List<SocialRelayEndpoint>) {
+        if (activeRelays.isEmpty()) return
+        val appCtx = context.applicationContext
+        topologyExecutor.execute {
+            try {
+                val connCfg = RelayConfigStore(appCtx).loadConnectionConfig()
+                if (connCfg.clusterSecret.isBlank()) return@execute
+                val db = ensureInitialized(appCtx)
+                val valid = activeRelays.filter {
+                    SocialCrypto.isHexExact(it.certSha256, 32) &&
+                        it.nodeId.isNotBlank() &&
+                        it.host.isNotBlank() &&
+                        it.port in 1..65535
+                }
+                if (valid.isNotEmpty()) {
+                    db.upsertRelays(valid, replaceActiveSet = true, source = "home")
+                    wireRef?.updateRelays(valid)
+                }
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "SocialMgr", "onCloudManifestEndpointsUpdatedAsync error: ${t.message}")
+            }
+        }
+    }
+
+    fun onDomainTopologyFrom5gAsync(context: Context, topology: JSONObject) {
+        val appCtx = context.applicationContext
+        topologyExecutor.execute {
+            try {
+                val db = ensureInitialized(appCtx)
+                LogicalArrayManager.onDomainTopologyUpdated(appCtx, db, wireRef, topology)
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "SocialMgr", "onDomainTopologyFrom5gAsync error: ${t.message}")
+            }
+        }
+    }
+
+    fun onPublicTopologyFrom5gAsync(context: Context, pubTopo: JSONObject) {
+        val appCtx = context.applicationContext
+        topologyExecutor.execute {
+            try {
+                val db = ensureInitialized(appCtx)
+                val connCfg = RelayConfigStore(appCtx).loadConnectionConfig()
+                // In logical-array v3 mode, root-signed DomainTopology is authoritative (enforces compromised_node_pks)
+                if (connCfg.protocolVersion == 3 ||
+                    connCfg.domainId.isNotBlank() ||
+                    LogicalArrayManager.loadDomainTopology(db) != null
+                ) {
+                    return@execute
+                }
+                val pkHex = if (connCfg.clusterSecret.isNotBlank()) {
+                    SocialCrypto.deriveClusterAuthorityKeys(connCfg.clusterSecret).topologyEdPkHex
+                } else {
+                    db.getPinnedTopologyPkHex().orEmpty().trim().lowercase(Locale.ROOT)
+                }
+                if (!SocialCrypto.isHexExact(pkHex, 32)) return@execute
+                if (!SocialCrypto.verifyPublicTopology(pubTopo, pkHex)) {
+                    CatLinkDiagLogger.log("WARN", "SocialMgr", "Rejected 5G public_topology with invalid Ed25519 signature")
+                    return@execute
+                }
+                val epoch = pubTopo.optLong("epoch", 0L)
+                val minPubEpoch = db.getMinPublicTopologyEpoch()
+                if (epoch <= 0L || epoch < minPubEpoch) {
+                    return@execute
+                }
+                val nodesArr = pubTopo.optJSONArray("nodes") ?: return@execute
+                val activeRelays = ArrayList<SocialRelayEndpoint>()
+                val drainingIds = LinkedHashSet<String>()
+                for (i in 0 until nodesArr.length()) {
+                    val n = nodesArr.optJSONObject(i) ?: continue
+                    val nodeId = LogicalArrayCodec.optCleanString(n, "node_id")
+                    val state = LogicalArrayCodec.optCleanString(n, "state").ifBlank { "ACTIVE" }.uppercase(Locale.ROOT)
+                    if (state == "DRAINING") {
+                        if (nodeId.isNotEmpty()) drainingIds.add(nodeId)
+                        continue
+                    }
+                    if (state != "ACTIVE") continue
+                    val cert = ConnectionConfig.normalizeSha256(LogicalArrayCodec.optCleanString(n, "cert_sha256"))
+                    val eps = n.optJSONArray("endpoints") ?: continue
+                    if (nodeId.isEmpty() || !SocialCrypto.isHexExact(cert, 32) || eps.length() == 0) continue
+                    val ep0 = LogicalArrayCodec.selectPreferredEndpointJson(eps) ?: continue
+                    val host = LogicalArrayCodec.optCleanString(ep0, "host")
+                    val port = ep0.optInt("port", 443)
+                    val sni = LogicalArrayCodec.optCleanString(ep0, "servername")
+                        .ifBlank { LogicalArrayCodec.optCleanString(ep0, "sni") }
+                        .ifBlank { SocialCrypto.DEFAULT_RELAY_SNI }
+                    if (host.isNotEmpty() && port in 1..65535) {
+                        activeRelays.add(SocialRelayEndpoint(nodeId, host, port, cert, sni))
+                    }
+                }
+                if (activeRelays.isEmpty()) return@execute
+                // In cluster_secret Owner mode, never let an older public_topology bypass manifestEpoch
+                if (connCfg.clusterSecret.isNotBlank() && connCfg.manifestEpoch > 0L && epoch < connCfg.manifestEpoch) {
+                    return@execute
+                }
+                db.updateMinPublicTopologyEpoch(epoch)
+                db.upsertRelays(activeRelays, replaceActiveSet = true, source = "home")
+                wireRef?.updateRelays(activeRelays)
+                RelayPushService.onExternalCloudTopologySynced(
+                    context = appCtx,
+                    activeRelays = activeRelays,
+                    drainingNodeIds = drainingIds,
+                    source = "public_topology_5g",
+                    manifestEpoch = epoch,
+                )
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "SocialMgr", "onPublicTopologyFrom5gAsync error: ${t.message}")
             }
         }
     }
@@ -705,8 +820,8 @@ object SocialManager {
             throw IllegalArgumentException("不能添加自己为好友")
         }
 
-        // 3. Persist card relays & ensure CRLY\x02 connection is live
-        db.upsertRelays(decoded.homeRelays, replaceActiveSet = false)
+        // 3. Persist card relays tagged as friend_card so authoritative home topology pruning never drops them
+        db.upsertRelays(decoded.homeRelays, replaceActiveSet = false, source = "friend_card")
         val relays = resolveEffectiveRelays(db, connCfg)
         val wire = wireRef ?: throw IllegalStateException("社交网络引擎未初始化")
         cachedHasConfiguredAccount = true
@@ -1613,15 +1728,62 @@ object SocialManager {
                 RelayPushService.onSocialConnectionChanged(connectedNodeIds)
             }
 
-            override fun onPublicTopologyUpdated(relays: List<SocialRelayEndpoint>) {
-                val valid = relays.filter {
-                    SocialCrypto.isHexExact(it.certSha256, 32) &&
-                        it.nodeId.isNotBlank() &&
-                        it.host.isNotBlank() &&
-                        it.port in 1..65535
+            override fun onClusterManifestReceived(nodeId: String, manifest: JSONObject) {
+                topologyExecutor.execute {
+                    try {
+                        RelayPushService.applyClusterManifestFromAnyTransport(
+                            context = appCtx,
+                            manifest = manifest,
+                            source = "social_wire_0x04",
+                        )
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialMgr", "onClusterManifestReceived($nodeId) error: ${t.message}")
+                    }
                 }
-                if (valid.isNotEmpty()) {
-                    db.upsertRelays(valid, replaceActiveSet = false)
+            }
+
+            override fun onPublicTopologyUpdated(
+                relays: List<SocialRelayEndpoint>,
+                epoch: Long,
+                drainingNodeIds: Set<String>,
+            ) {
+                topologyExecutor.execute {
+                    try {
+                        val valid = relays.filter {
+                            SocialCrypto.isHexExact(it.certSha256, 32) &&
+                                it.nodeId.isNotBlank() &&
+                                it.host.isNotBlank() &&
+                                it.port in 1..65535
+                        }
+                        if (valid.isEmpty()) return@execute
+                        val connCfg = RelayConfigStore(appCtx).loadConnectionConfig()
+                        if (connCfg.protocolVersion == 3 ||
+                            connCfg.domainId.isNotBlank() ||
+                            LogicalArrayManager.loadDomainTopology(db) != null
+                        ) {
+                            return@execute
+                        }
+                        val minPubEpoch = db.getMinPublicTopologyEpoch()
+                        if (epoch > 0L && epoch < minPubEpoch) {
+                            return@execute
+                        }
+                        if (connCfg.clusterSecret.isNotBlank() && connCfg.manifestEpoch > 0L && epoch > 0L && epoch < connCfg.manifestEpoch) {
+                            return@execute
+                        }
+                        if (epoch > 0L) {
+                            db.updateMinPublicTopologyEpoch(epoch)
+                        }
+                        db.upsertRelays(valid, replaceActiveSet = true, source = "home")
+                        RelayPushService.onExternalCloudTopologySynced(
+                            context = appCtx,
+                            activeRelays = valid,
+                            drainingNodeIds = drainingNodeIds,
+                            source = "public_topology",
+                            manifestEpoch = epoch.takeIf { it > 0L },
+                        )
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "SocialMgr", "onPublicTopologyUpdated error: ${t.message}")
+                    }
                 }
             }
 
@@ -1692,7 +1854,7 @@ object SocialManager {
             }
 
             override fun onDomainTopologyUpdated(nodeId: String, topology: JSONObject) {
-                bgExecutor.execute {
+                topologyExecutor.execute {
                     try {
                         LogicalArrayManager.onDomainTopologyUpdated(appCtx, db, wireRef, topology)
                     } catch (t: Throwable) {
@@ -2002,7 +2164,7 @@ object SocialManager {
                 }
             }
             "sync_domain_operator_cert" -> {
-                LogicalArrayManager.handleAccountSyncOperatorCert(appCtx, db, acct, plain)
+                LogicalArrayManager.handleAccountSyncOperatorCert(appCtx, db, acct, plain, wireRef)
             }
             "revoke_domain_operator_cert" -> {
                 LogicalArrayManager.handleAccountSyncOperatorRevoke(db, acct, plain)

@@ -1918,12 +1918,14 @@ export function RightDrawer({
 
               {/* Multi-Cloud 443 Nodes + Hot-Swap Drain */}
               <div className="space-y-2">
-                {(status?.nodes || []).length === 0 ? (
+                {(status?.nodes || []).filter((n) => n.state !== "RETIRED" && n.state !== "IDLE").length === 0 ? (
                   <div className="text-[11.5px] opacity-65 py-4 text-center">
                     连接网关后自动呈现云阵列 443 实时延迟与热插拔状态
                   </div>
                 ) : (
-                  (status?.nodes || []).map((node) => {
+                  (status?.nodes || [])
+                    .filter((n) => n.state !== "RETIRED" && n.state !== "IDLE")
+                    .map((node) => {
                     const rtt = node.ewma_rtt_ms ?? node.last_rtt_ms;
                     const pct = rtt != null ? Math.max(12, Math.min(100, 100 - rtt / 2)) : 50;
                     return (

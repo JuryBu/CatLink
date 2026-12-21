@@ -180,7 +180,7 @@ export function detectPlatform(): RuntimePlatform {
   return "web";
 }
 
-function hydrateConnection(raw: Partial<ConnectionProfile> | null | undefined): ConnectionProfile {
+export function hydrateConnection(raw: Partial<ConnectionProfile> | null | undefined): ConnectionProfile {
   const base: ConnectionProfile = {
     ...DEFAULT_CONNECTION_PROFILE,
     endpoints: [],
@@ -207,6 +207,14 @@ function hydrateConnection(raw: Partial<ConnectionProfile> | null | undefined): 
     tenant_uid: typeof raw.tenant_uid === "string" && raw.tenant_uid.trim() ? raw.tenant_uid.trim() : undefined,
     bridge_peer_id:
       typeof raw.bridge_peer_id === "string" && raw.bridge_peer_id.trim() ? raw.bridge_peer_id.trim() : undefined,
+    manifest_epoch:
+      typeof raw.manifest_epoch === "number" && Number.isFinite(raw.manifest_epoch) && raw.manifest_epoch > 0
+        ? Math.floor(raw.manifest_epoch)
+        : undefined,
+    manifest_signature_hmac:
+      typeof raw.manifest_signature_hmac === "string" && raw.manifest_signature_hmac.trim()
+        ? raw.manifest_signature_hmac.trim().toLowerCase()
+        : undefined,
   };
 }
 
@@ -661,6 +669,26 @@ export function getAndroidLocalBridgeUrl(): string {
 }
 
 let lastSavedAndroidConnJson: string | null = null;
+
+/**
+ * Re-reads the authoritative native Android `RelayConfigStore` snapshot after a native-driven
+ * cloud topology hot-drift update (`connection_config_updated`), syncing `lastSavedAndroidConnJson`
+ * so subsequent UI preference saves never overwrite newer cloud_rpc endpoints with stale state.
+ */
+export function reloadAndroidConnectionConfig(): ConnectionProfile | null {
+  if (detectPlatform() !== "android" || !window.CatLinkAndroid) {
+    return null;
+  }
+  try {
+    const connRaw = window.CatLinkAndroid.getConnectionConfig();
+    if (!connRaw) return null;
+    const hydrated = hydrateConnection(JSON.parse(connRaw));
+    lastSavedAndroidConnJson = JSON.stringify(hydrated);
+    return hydrated;
+  } catch {
+    return null;
+  }
+}
 
 export async function loadStoredState(): Promise<StoredAppState> {
   const platform = detectPlatform();

@@ -476,13 +476,15 @@ export function mergePairingIntoConnection(
       ...prev,
       endpoints: parsed.endpoints,
       auth_token: parsed.auth_token,
-      // Explicitly strip any stale cluster_secret when switching to a v3 zero-cluster-secret tenant pairing
+      // Explicitly strip any stale cluster_secret and old ClusterManifest epoch on fresh pairing
       cluster_secret: undefined,
       owner_peer_id: parsed.owner_peer_id || prev.owner_peer_id,
       protocol_version: 3,
       domain_id: parsed.domain_id,
       tenant_uid: parsed.tenant_uid,
       bridge_peer_id: parsed.bridge_peer_id,
+      manifest_epoch: undefined,
+      manifest_signature_hmac: undefined,
     };
   }
   return {
@@ -495,5 +497,7 @@ export function mergePairingIntoConnection(
     domain_id: undefined,
     tenant_uid: undefined,
     bridge_peer_id: undefined,
+    manifest_epoch: undefined,
+    manifest_signature_hmac: undefined,
   };
 }

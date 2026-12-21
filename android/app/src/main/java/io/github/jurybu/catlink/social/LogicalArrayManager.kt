@@ -2,6 +2,7 @@ package io.github.jurybu.catlink.social
 
 import android.content.Context
 import io.github.jurybu.catlink.CatLinkDiagLogger
+import io.github.jurybu.catlink.CloudTopologyReconciler
 import io.github.jurybu.catlink.ConnectionConfig
 import io.github.jurybu.catlink.RelayConfigStore
 import io.github.jurybu.catlink.RelayPushService
@@ -265,24 +266,62 @@ object LogicalArrayManager {
         db: SocialDatabase,
         incoming: JSONObject,
         wire: SocialWireClient? = null,
+        appCtx: Context? = null,
+        allowUnanchoredTofu: Boolean = false,
     ): Boolean {
         var acceptedRelays: List<SocialRelayEndpoint> = emptyList()
+        var drainingNodeIds: Set<String> = emptySet()
+        var acceptedDomainId = ""
         var revokedLocalDelegation = false
         var revokedDelegationId = ""
         var kickedLocalTenant = false
         val acct = db.loadAccount()
+        val connCfg = appCtx?.let {
+            try {
+                RelayConfigStore(it.applicationContext).loadConnectionConfig()
+            } catch (_: Throwable) {
+                null
+            }
+        }
 
         synchronized(stateLock) {
             val current = loadDomainTopology(db)
             val pinnedRootPk = current?.let { LogicalArrayCodec.optCleanString(it, "domain_root_pk") }
                 ?.takeIf { it.length == 64 }
                 ?: db.getMetaValue(META_DOMAIN_ROOT_PK)?.takeIf { it.length == 64 }
+
+            val domainId = LogicalArrayCodec.optCleanString(incoming, "domain_id")
+            if (domainId.isEmpty()) {
+                CatLinkDiagLogger.log("WARN", "LogicalArray", "Rejected DomainTopology with empty domain_id")
+                return false
+            }
+
+            // Hard anti-TOFU anchor check: unpinned network 0x62 frames MUST match an already-anchored
+            // expected domain_id (whose SHA-256 prefix cryptographically pins domain_root_pk), unless
+            // delivered over an E2EE account_sync channel (allowUnanchoredTofu=true).
+            if (pinnedRootPk == null && !allowUnanchoredTofu) {
+                val anchoredDomainId = db.getMetaValue(META_DOMAIN_ID)?.trim().orEmpty()
+                    .ifBlank { connCfg?.domainId?.trim().orEmpty() }
+                if (anchoredDomainId.isEmpty() || anchoredDomainId != domainId) {
+                    CatLinkDiagLogger.log(
+                        "WARN",
+                        "LogicalArray",
+                        "Rejected unanchored DomainTopology (incoming=$domainId expected=${anchoredDomainId.ifBlank { "<none>" }})"
+                    )
+                    return false
+                }
+            }
+
             if (!LogicalArrayCodec.verifyDomainTopology(incoming, pinnedRootPk)) {
                 CatLinkDiagLogger.log("WARN", "LogicalArray", "Rejected DomainTopology with invalid signature or mismatched root pk")
                 return false
             }
-            val domainId = LogicalArrayCodec.optCleanString(incoming, "domain_id")
-            val incomingEpoch = incoming.optLong("epoch", 0L)
+            acceptedDomainId = domainId
+            val incomingEpoch = CloudTopologyReconciler.parseValidManifestEpoch(incoming) ?: 0L
+            if (incomingEpoch <= 0L) {
+                CatLinkDiagLogger.log("WARN", "LogicalArray", "Rejected DomainTopology with invalid epoch=$incomingEpoch")
+                return false
+            }
             val minSeen = getMinSeenEpoch(db, domainId)
             if (incomingEpoch < minSeen) {
                 CatLinkDiagLogger.log("WARN", "LogicalArray", "Rejected rollback DomainTopology epoch=$incomingEpoch < min_seen=$minSeen")
@@ -290,8 +329,10 @@ object LogicalArrayManager {
             }
             if (current != null &&
                 LogicalArrayCodec.optCleanString(current, "domain_id") == domainId &&
-                LogicalArrayCodec.compareDomainTopologyVersion(incoming, current) < 0
+                LogicalArrayCodec.compareDomainTopologyVersion(incoming, current) <= 0
             ) {
+                // Identical or older version: idempotent no-op (prevents stale DomainTopology from
+                // overwriting newer HMAC ClusterManifest endpoints on reconnect/status refresh).
                 return false
             }
 
@@ -324,11 +365,24 @@ object LogicalArrayManager {
             }
 
             acceptedRelays = LogicalArrayCodec.extractActiveRelaysFromTopology(incoming)
+            drainingNodeIds = CloudTopologyReconciler.extractDrainingNodeIdsFromDomainTopology(incoming)
         }
 
-        if (acceptedRelays.isNotEmpty()) {
-            db.upsertRelays(acceptedRelays, replaceActiveSet = false)
+        // In cluster_secret Owner mode, HMAC-verified ClusterManifest is authoritative for physical
+        // cloud endpoints so an older root-signed DomainTopology can never roll back a hot-swapped cloud.
+        val isOwnerClusterSecretMode = connCfg != null && connCfg.clusterSecret.isNotBlank()
+        if (acceptedRelays.isNotEmpty() && !isOwnerClusterSecretMode) {
+            db.upsertRelays(acceptedRelays, replaceActiveSet = true, source = "home")
             wire?.updateRelays(acceptedRelays)
+            if (appCtx != null) {
+                RelayPushService.onExternalCloudTopologySynced(
+                    context = appCtx,
+                    activeRelays = acceptedRelays,
+                    drainingNodeIds = drainingNodeIds,
+                    source = "domain_topology",
+                    domainId = acceptedDomainId.takeIf { it.isNotEmpty() },
+                )
+            }
         }
         if (revokedLocalDelegation) {
             SocialManager.emitLogicalArrayEventToUi(
@@ -469,6 +523,7 @@ object LogicalArrayManager {
         db: SocialDatabase,
         acct: SocialAccountRow,
         plain: JSONObject,
+        wire: SocialWireClient? = null,
     ): Boolean {
         val targetDeviceId = LogicalArrayCodec.optCleanString(plain, "target_device_id")
         if (targetDeviceId.isNotEmpty() && targetDeviceId != acct.deviceId) {
@@ -510,7 +565,13 @@ object LogicalArrayManager {
 
         plain.optJSONObject("domain_topology")?.let { syncedTopo ->
             try {
-                acceptDomainTopology(db, LogicalArrayCodec.parseStrictJsonObject(syncedTopo.toString()))
+                acceptDomainTopology(
+                    db = db,
+                    incoming = LogicalArrayCodec.parseStrictJsonObject(syncedTopo.toString()),
+                    wire = wire,
+                    appCtx = appCtx,
+                    allowUnanchoredTofu = true,
+                )
             } catch (_: Throwable) {
                 CatLinkDiagLogger.log("WARN", "LogicalArray", "Rejected non-strict synced domain_topology JSON")
             }
@@ -600,7 +661,7 @@ object LogicalArrayManager {
         val acct = db.loadAccount() ?: return
 
         domainCtx.optJSONObject("domain_topology")?.let { topo ->
-            acceptDomainTopology(db, topo, wire)
+            acceptDomainTopology(db, topo, wire, appCtx)
         }
 
         domainCtx.optJSONObject("tenant_grant_cert")?.let { grant ->
@@ -635,7 +696,7 @@ object LogicalArrayManager {
         wire: SocialWireClient?,
         topology: JSONObject,
     ) {
-        if (acceptDomainTopology(db, topology, wire)) {
+        if (acceptDomainTopology(db, topology, wire, appCtx)) {
             SocialManager.emitLogicalArrayEventToUi(
                 "domain_topology_updated",
                 JSONObject()
@@ -924,7 +985,7 @@ object LogicalArrayManager {
         if (wire != null && wire.isConnected()) {
             try {
                 val (_, remote) = wire.sendDomainControl("get_array_status", JSONObject(), timeoutMs = 8_000L)
-                remote.optJSONObject("domain_topology")?.let { acceptDomainTopology(db, it, wire) }
+                remote.optJSONObject("domain_topology")?.let { acceptDomainTopology(db, it, wire, appCtx) }
                 remote.optJSONObject("quota_usage")?.let { q ->
                     synchronized(stateLock) { saveCachedQuotaLocked(db, q) }
                 }
@@ -1122,8 +1183,15 @@ object LogicalArrayManager {
                 domainId = "",
                 tenantUid = "",
                 bridgePeerId = "",
+                manifestEpoch = 0L,
+                manifestSignatureHmac = "",
             )
             configStore.saveConnectionConfig(cleanedCfg.toJsonString())
+            RelayPushService.notifyConnectionConfigChangedFromNative(
+                context = appCtx,
+                source = "array_leave",
+                reloadService = true,
+            )
         }
 
         SocialManager.onLogicalArrayLeft(appCtx, domainId)
@@ -1196,7 +1264,7 @@ object LogicalArrayManager {
             preferredNodeId = nodeId,
             timeoutMs = 15_000L,
         )
-        remote.optJSONObject("domain_topology")?.let { acceptDomainTopology(db, it, w) }
+        remote.optJSONObject("domain_topology")?.let { acceptDomainTopology(db, it, w, appCtx) }
         val topo = loadDomainTopology(db)
         return projectAdminOverview(remote, topo, opCert, buildNodesHealthArray(topo, w))
     }
@@ -1574,13 +1642,15 @@ object LogicalArrayManager {
             for (i in 0 until nodes.length()) {
                 val n = nodes.optJSONObject(i) ?: continue
                 val id = LogicalArrayCodec.optCleanString(n, "node_id")
+                val state = LogicalArrayCodec.optCleanString(n, "state").ifBlank { "ACTIVE" }.uppercase(Locale.ROOT)
+                if (state == "RETIRED" || state == "IDLE") continue
                 if (id.isEmpty() || !seen.add(id)) continue
                 val live = liveByNodeId[id]
                 val eps = n.optJSONArray("endpoints")
                 out.put(
                     JSONObject()
                         .put("node_id", id)
-                        .put("state", LogicalArrayCodec.optCleanString(n, "state").ifBlank { "ACTIVE" })
+                        .put("state", state)
                         .put("connected", live?.first ?: false)
                         .put("rtt_ms", if (live?.first == true) live.second else JSONObject.NULL)
                         .put("priority", n.optInt("priority", 100))

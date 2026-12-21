@@ -34,6 +34,7 @@ import {
   readNativeRemoteGesturePrefs,
   refreshAndroidWirelessAdbDiscovery,
   registerCatLinkBackHandler,
+  reloadAndroidConnectionConfig,
   resumePendingAndroidInstall,
   revokeAndroidWirelessAdb,
   handleAndroidPhoneDiagResultEvent,
@@ -4363,11 +4364,14 @@ export function App() {
             )
           );
           if (typeof d.muted === "boolean") {
-            const cur = connectionRef.current;
+            const cur =
+              (detectPlatform() === "android" ? reloadAndroidConnectionConfig() : null) ??
+              connectionRef.current;
             const nextMuted = d.muted
               ? Array.from(new Set([...cur.muted_entities, eid]))
               : cur.muted_entities.filter((id) => id !== eid);
             const nextConn = { ...cur, muted_entities: nextMuted };
+            connectionRef.current = nextConn;
             setConnection(nextConn);
             void saveStoredState({ connection: nextConn, personalization: personalizationRef.current });
             const curMode = personalizationRef.current.entity_notify_modes?.[eid];
@@ -4611,7 +4615,23 @@ export function App() {
         ev.type === "social_room_updated"
       ) {
         void social.refreshSocialState();
+      } else if (ev.type === "connection_config_updated") {
+        const refreshedConn = reloadAndroidConnectionConfig();
+        if (refreshedConn) {
+          connectionRef.current = refreshedConn;
+          setConnection(refreshedConn);
+          clientRef.current?.updateProfile(refreshedConn);
+        }
+        bumpArrayRefresh();
       } else if (ev.type === "array_status_updated" || ev.type === "domain_topology_updated" || ev.type === "tenant_grant_updated") {
+        if (ev.type === "domain_topology_updated") {
+          const refreshedConn = reloadAndroidConnectionConfig();
+          if (refreshedConn) {
+            connectionRef.current = refreshedConn;
+            setConnection(refreshedConn);
+            clientRef.current?.updateProfile(refreshedConn);
+          }
+        }
         bumpArrayRefresh();
         void social.refreshSocialState();
         void handleRefreshCapabilities();
@@ -4726,6 +4746,12 @@ export function App() {
           Boolean(resumeData.needs_directory_refresh) ||
           (typeof resumeData.replayed_count === "number" && resumeData.replayed_count > 0);
         if (detectPlatform() === "android") {
+          const refreshedConn = reloadAndroidConnectionConfig();
+          if (refreshedConn) {
+            connectionRef.current = refreshedConn;
+            setConnection(refreshedConn);
+            clientRef.current?.updateProfile(refreshedConn);
+          }
           const nativeState = getAndroidConnectionState();
           if (
             !transportConnectedRef.current &&
@@ -4950,6 +4976,12 @@ export function App() {
       }
       if (!transportConnectedRef.current) {
         if (detectPlatform() === "android") {
+          const refreshedConn = reloadAndroidConnectionConfig();
+          if (refreshedConn) {
+            connectionRef.current = refreshedConn;
+            setConnection(refreshedConn);
+            clientRef.current?.updateProfile(refreshedConn);
+          }
           const nativeState = getAndroidConnectionState();
           if (
             nativeState &&

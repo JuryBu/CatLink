@@ -1,5 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import {
   deriveLastMessagePreview,
   resolveValidClientCreatedAtMs,
@@ -150,5 +152,57 @@ describe("deriveLastMessagePreview & wire sanitization", () => {
       resolveValidClientCreatedAtMs({}, fallback, now - 120_000, now),
       now - 120_000
     );
+  });
+
+  it("v0.9.7 cloud topology hot-drift contract spans Android 5G, Desktop SQLite, and UI connection sync", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../..");
+    const read = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+    const platformSrc = read("ui/src/api/platform.ts");
+    assert.match(platformSrc, /manifest_epoch/);
+    assert.match(platformSrc, /manifest_signature_hmac/);
+    assert.match(platformSrc, /export function reloadAndroidConnectionConfig/);
+
+    const appSrc = read("ui/src/App.tsx");
+    assert.match(appSrc, /ev\.type === "connection_config_updated"/);
+    assert.match(appSrc, /reloadAndroidConnectionConfig\(\)/);
+
+    const transportSrc = read("android/app/src/main/java/io/github/jurybu/catlink/CloudRelay5gTransport.kt");
+    assert.match(transportSrc, /FRAME_TOPOLOGY_UPDATE\s*=\s*0x04/);
+    assert.match(transportSrc, /FRAME_DRAIN_NOTICE\s*=\s*0x05/);
+    assert.match(transportSrc, /FRAME_PUBLIC_TOPOLOGY_UPDATE\s*=\s*0x54/);
+    assert.match(transportSrc, /FRAME_DOMAIN_TOPOLOGY_UPDATE\s*=\s*0x62/);
+    assert.match(transportSrc, /fun updateEndpoints\(/);
+    assert.doesNotMatch(transportSrc, /WakeLock|PARTIAL_WAKE_LOCK/);
+
+    const reconcilerSrc = read("android/app/src/main/java/io/github/jurybu/catlink/CloudTopologyReconciler.kt");
+    assert.match(reconcilerSrc, /CAT-MANIFEST-V1\|/);
+    assert.match(reconcilerSrc, /fun computeEndpointDriftDecision\(/);
+    assert.match(reconcilerSrc, /private data class RankedActive/);
+    assert.doesNotMatch(reconcilerSrc, /WakeLock|PARTIAL_WAKE_LOCK/);
+
+    const wireSrc = read("android/app/src/main/java/io/github/jurybu/catlink/social/SocialWireClient.kt");
+    assert.match(wireSrc, /FRAME_TOPOLOGY_UPDATE\s*=\s*0x04/);
+    assert.match(wireSrc, /onClusterManifestReceived\(/);
+
+    const socialDbSrc = read("android/app/src/main/java/io/github/jurybu/catlink/social/SocialDatabase.kt");
+    assert.match(socialDbSrc, /source != 'friend_card'/);
+    assert.match(socialDbSrc, /getMinPublicTopologyEpoch/);
+
+    const configStoreSrc = read("android/app/src/main/java/io/github/jurybu/catlink/RelayConfigStore.kt");
+    assert.match(configStoreSrc, /owner_cluster_manifest_authoritative/);
+    assert.match(configStoreSrc, /pure_friend_mode_skip/);
+
+    const logicalMgrSrc = read("android/app/src/main/java/io/github/jurybu/catlink/social/LogicalArrayManager.kt");
+    assert.match(logicalMgrSrc, /allowUnanchoredTofu:\s*Boolean\s*=\s*false/);
+    assert.match(logicalMgrSrc, /db\.upsertRelays\(acceptedRelays,\s*replaceActiveSet\s*=\s*true,\s*source\s*=\s*"home"\)/);
+    assert.match(logicalMgrSrc, /RelayPushService\.onExternalCloudTopologySynced\(/);
+
+    const settingsSrc = read("ui/src/components/SettingsPage.tsx");
+    assert.match(settingsSrc, /reloadAndroidConnectionConfig/);
+
+    const rustStoreSrc = read("src-tauri/src/social/store.rs");
+    assert.match(rustStoreSrc, /pub fn replace_relays\(/);
+    assert.match(rustStoreSrc, /DELETE FROM social_relays WHERE source != 'friend_card' AND node_id NOT IN/);
   });
 });

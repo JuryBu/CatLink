@@ -638,9 +638,11 @@ export function DevicesPage({
                 </div>
               </div>
 
-              {(status?.nodes || []).length > 0 ? (
+              {(status?.nodes || []).filter((n) => n.state !== "RETIRED" && n.state !== "IDLE").length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {(status?.nodes || []).map((n) => (
+                  {(status?.nodes || [])
+                    .filter((n) => n.state !== "RETIRED" && n.state !== "IDLE")
+                    .map((n) => (
                     <div
                       key={n.node_id}
                       className="p-3 rounded-2xl flex items-center justify-between"

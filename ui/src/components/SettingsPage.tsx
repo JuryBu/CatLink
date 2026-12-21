@@ -53,6 +53,7 @@ import {
   playSoftNotificationChime,
   readLocalGatewayBootstrap,
   readNativeClipboardText,
+  reloadAndroidConnectionConfig,
   setAndroidBackgroundKeepAlive,
   syncAndroidNotificationSound,
   type AndroidNotificationAudioStatus,
@@ -478,11 +479,26 @@ export function SettingsPage({
     }
   }, [activeSection]);
 
+  const endpointsExpandedRef = useRef(endpointsExpanded);
+  endpointsExpandedRef.current = endpointsExpanded;
+
   useEffect(() => {
     if (connection.endpoints.length > 0) {
-      setEndpoints(connection.endpoints);
+      if (!endpointsExpandedRef.current) {
+        setEndpoints(connection.endpoints);
+      } else {
+        const incomingCloud = connection.endpoints.filter((e) => e.mode === "cloud_rpc");
+        if (incomingCloud.length > 0) {
+          setEndpoints((prev) => {
+            const localNonCloud = prev.filter((e) => e.mode !== "cloud_rpc");
+            return [...localNonCloud, ...incomingCloud];
+          });
+        }
+      }
     }
-    setAuthToken(connection.auth_token);
+    if (!endpointsExpandedRef.current) {
+      setAuthToken(connection.auth_token);
+    }
   }, [connection]);
 
   useEffect(() => {
@@ -512,9 +528,11 @@ export function SettingsPage({
           label: (e.label || "").trim(),
         }))
         .filter((e) => e.url.length > 0);
+      const baseConn =
+        (platform === "android" ? reloadAndroidConnectionConfig() : null) ?? connection;
       await onSaveConnection(
         {
-          ...connection,
+          ...baseConn,
           endpoints: cleaned,
           auth_token: authToken.trim(),
         },
@@ -527,8 +545,10 @@ export function SettingsPage({
   };
 
   const handleToggleGlobalNotifications = async (enabled: boolean) => {
+    const latestConn =
+      (platform === "android" ? reloadAndroidConnectionConfig() : null) ?? connection;
     await onSaveConnection({
-      ...connection,
+      ...latestConn,
       notifications_enabled: enabled,
     });
     setTip(enabled ? "已开启全局新消息通知提醒" : "已关闭全局新消息通知提醒");

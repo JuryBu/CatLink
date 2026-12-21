@@ -497,6 +497,9 @@ export interface ConnectionProfile {
   domain_id?: string;
   tenant_uid?: string;
   bridge_peer_id?: string;
+  /** Optional signed ClusterManifest monotonic anchor preserved across UI pref saves */
+  manifest_epoch?: number;
+  manifest_signature_hmac?: string;
 }
 
 export type ThemeMode = "auto" | "light" | "warm_dark" | "midnight_blue";

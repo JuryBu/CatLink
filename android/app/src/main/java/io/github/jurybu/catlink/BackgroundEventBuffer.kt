@@ -165,6 +165,7 @@ class BackgroundEventBuffer(
             "quota_warning",
             "array_status_updated",
             "domain_topology_updated",
+            "connection_config_updated",
             "tenant_grant_updated",
             "tenant_kicked",
             "delegation_revoked",
@@ -206,6 +207,7 @@ class BackgroundEventBuffer(
             "social_room_updated",
             "array_status_updated",
             "domain_topology_updated",
+            "connection_config_updated",
             "tenant_grant_updated",
             "tenant_kicked",
         )
@@ -262,6 +264,7 @@ class BackgroundEventBuffer(
                 "social_profile_updated",
                 "array_status_updated",
                 "domain_topology_updated",
+                "connection_config_updated",
                 "tenant_grant_updated",
                 "tenant_kicked",
                 "quota_warning" -> evType

@@ -412,7 +412,8 @@ impl SocialStore {
                 priority INTEGER NOT NULL DEFAULT 100,
                 topology_epoch INTEGER NOT NULL DEFAULT 0,
                 topology_ed25519_pk TEXT,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'home'
             );
 
             CREATE TABLE IF NOT EXISTS social_tombstones (
@@ -459,6 +460,12 @@ impl SocialStore {
             "#,
         )
         .map_err(|e| format!("failed to initialize social sqlite schema: {e}"))?;
+        // Idempotent migration: tag home vs external friend_card relays so authoritative home
+        // topology pruning never deletes external federated friend relays.
+        let _ = conn.execute(
+            "ALTER TABLE social_relays ADD COLUMN source TEXT NOT NULL DEFAULT 'home'",
+            [],
+        );
         Ok(())
     }
 
@@ -1906,6 +1913,155 @@ impl SocialStore {
         })
     }
 
+    pub fn upsert_friend_card_relays(&self, relays: &[StoredRelay]) -> Result<(), String> {
+        self.with_conn(|conn| {
+            for r in relays {
+                if r.node_id.trim().is_empty()
+                    || r.host.trim().is_empty()
+                    || r.port == 0
+                    || hex_to_array::<32>(&r.cert_sha256, "relay.cert_sha256").is_err()
+                {
+                    continue;
+                }
+                conn.execute(
+                    r#"
+                    INSERT INTO social_relays (
+                        node_id, host, port, cert_sha256, sni, state, priority,
+                        topology_epoch, topology_ed25519_pk, updated_at_ms, source
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'friend_card')
+                    ON CONFLICT(node_id) DO UPDATE SET
+                        host = CASE WHEN social_relays.source = 'home' THEN social_relays.host ELSE excluded.host END,
+                        port = CASE WHEN social_relays.source = 'home' THEN social_relays.port ELSE excluded.port END,
+                        cert_sha256 = CASE WHEN social_relays.source = 'home' THEN social_relays.cert_sha256 ELSE excluded.cert_sha256 END,
+                        sni = CASE WHEN social_relays.source = 'home' THEN social_relays.sni ELSE excluded.sni END,
+                        updated_at_ms = excluded.updated_at_ms
+                    "#,
+                    params![
+                        r.node_id,
+                        r.host,
+                        r.port as i64,
+                        r.cert_sha256.to_ascii_lowercase(),
+                        r.sni,
+                        r.state,
+                        r.priority as i64,
+                        r.topology_epoch as i64,
+                        r.topology_ed25519_pk,
+                        r.updated_at_ms,
+                    ],
+                )
+                .map_err(|e| format!("upsert_friend_card_relays failed: {e}"))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically replaces the authoritative home relay set in `social_relays` when a verified
+    /// full topology (`DomainTopology` or `PublicTopology`) arrives, pruning home nodes removed
+    /// from the topology while preserving external `friend_card` relays and skipping single bad entries.
+    pub fn replace_relays(&self, relays: &[StoredRelay]) -> Result<(), String> {
+        let mut valid: Vec<&StoredRelay> = Vec::with_capacity(relays.len());
+        let mut kept_ids: Vec<String> = Vec::with_capacity(relays.len());
+        let mut seen_ids = BTreeSet::new();
+        for r in relays {
+            let nid = r.node_id.trim();
+            if nid.is_empty()
+                || r.host.trim().is_empty()
+                || r.port == 0
+                || hex_to_array::<32>(&r.cert_sha256, "relay.cert_sha256").is_err()
+            {
+                continue;
+            }
+            if seen_ids.insert(nid.to_string()) {
+                kept_ids.push(nid.to_string());
+                valid.push(r);
+            }
+        }
+        let has_usable = valid.iter().any(|r| {
+            r.state.eq_ignore_ascii_case("ACTIVE") || r.state.eq_ignore_ascii_case("DRAINING")
+        });
+        if !has_usable || kept_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("replace_relays begin tx failed: {e}"))?;
+            for r in &valid {
+                tx.execute(
+                    r#"
+                    INSERT INTO social_relays (
+                        node_id, host, port, cert_sha256, sni, state, priority,
+                        topology_epoch, topology_ed25519_pk, updated_at_ms, source
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'home')
+                    ON CONFLICT(node_id) DO UPDATE SET
+                        host = excluded.host,
+                        port = excluded.port,
+                        cert_sha256 = excluded.cert_sha256,
+                        sni = excluded.sni,
+                        state = excluded.state,
+                        priority = excluded.priority,
+                        topology_epoch = MAX(social_relays.topology_epoch, excluded.topology_epoch),
+                        topology_ed25519_pk = COALESCE(excluded.topology_ed25519_pk, social_relays.topology_ed25519_pk),
+                        updated_at_ms = excluded.updated_at_ms,
+                        source = 'home'
+                    "#,
+                    params![
+                        r.node_id,
+                        r.host,
+                        r.port as i64,
+                        r.cert_sha256.to_ascii_lowercase(),
+                        r.sni,
+                        r.state,
+                        r.priority as i64,
+                        r.topology_epoch as i64,
+                        r.topology_ed25519_pk,
+                        r.updated_at_ms,
+                    ],
+                )
+                .map_err(|e| format!("replace_relays upsert failed: {e}"))?;
+            }
+            let placeholders = (1..=kept_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let del_sql = format!(
+                "DELETE FROM social_relays WHERE source != 'friend_card' AND node_id NOT IN ({placeholders})"
+            );
+            let mut stmt = tx
+                .prepare(&del_sql)
+                .map_err(|e| format!("replace_relays prepare prune failed: {e}"))?;
+            stmt.execute(rusqlite::params_from_iter(kept_ids.iter()))
+                .map_err(|e| format!("replace_relays prune failed: {e}"))?;
+            drop(stmt);
+            tx.commit()
+                .map_err(|e| format!("replace_relays commit failed: {e}"))?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_relays(&self, node_ids: &[String]) -> Result<(), String> {
+        let cleaned: Vec<String> = node_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("delete_relays begin tx failed: {e}"))?;
+            for nid in &cleaned {
+                tx.execute("DELETE FROM social_relays WHERE node_id = ?1", params![nid])
+                    .map_err(|e| format!("delete_relays failed: {e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("delete_relays commit failed: {e}"))?;
+            Ok(())
+        })
+    }
+
     pub fn list_relays(&self) -> Result<Vec<StoredRelay>, String> {
         self.with_conn(|conn| {
             let mut stmt = conn
@@ -2663,6 +2819,74 @@ mod tests {
         assert!(summary_after.existing_msg_ids.contains("rr_ctrl_1"));
 
         store.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_relays_prunes_retired_and_removed_nodes_atomically() {
+        let path = temp_db_path("replace_relays_prune");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        let store = SocialStore::open(&path).expect("open sqlite store");
+
+        let mk = |node_id: &str, host: &str, cert_ch: &str, state: &str, epoch: u64| StoredRelay {
+            node_id: node_id.to_string(),
+            host: host.to_string(),
+            port: 443,
+            cert_sha256: cert_ch.repeat(64),
+            sni: "catrelay-v1.internal".to_string(),
+            state: state.to_string(),
+            priority: 100,
+            topology_epoch: epoch,
+            topology_ed25519_pk: None,
+            updated_at_ms: 1_797_300_000_000 + epoch as i64 * 1000,
+        };
+
+        // Initial 2 nodes: sh-1 + hz-1
+        store
+            .replace_relays(&[
+                mk("node-sh-1", "198.51.100.1", "a", "ACTIVE", 1),
+                mk("node-hz-1", "198.51.100.2", "b", "ACTIVE", 1),
+            ])
+            .unwrap();
+        assert_eq!(store.list_relays().unwrap().len(), 2);
+
+        // Hot-add hz-2 while draining hz-1
+        store
+            .replace_relays(&[
+                mk("node-sh-1", "198.51.100.1", "a", "ACTIVE", 2),
+                mk("node-hz-1", "198.51.100.2", "b", "DRAINING", 2),
+                mk("node-hz-2", "198.51.100.3", "c", "ACTIVE", 2),
+            ])
+            .unwrap();
+        assert_eq!(store.list_relays().unwrap().len(), 3);
+
+        // Also add an external federated friend_card relay; authoritative home replace_relays
+        // must prune removed home nodes (hz-1) while keeping friend_card relays intact and
+        // tolerating a malformed retired entry without rolling back the whole transaction.
+        store
+            .upsert_friend_card_relays(&[mk("ext-friend-1", "203.0.113.5", "d", "ACTIVE", 0)])
+            .unwrap();
+
+        let mut malformed_retired = mk("broken-retired", "198.51.100.99", "z", "RETIRED", 3);
+        malformed_retired.cert_sha256 = "not-valid-hex".to_string();
+
+        // Retire & remove hz-1 completely from authoritative topology
+        store
+            .replace_relays(&[
+                mk("node-sh-1", "198.51.100.1", "a", "ACTIVE", 3),
+                mk("node-hz-2", "198.51.100.3", "c", "ACTIVE", 3),
+                malformed_retired,
+            ])
+            .unwrap();
+
+        // Reopen DB to verify hz-1 never resurrects after restart and ext-friend-1 survives
+        store.close();
+        let reopened = SocialStore::open(&path).expect("reopen sqlite store");
+        let after = reopened.list_relays().unwrap();
+        let ids: Vec<&str> = after.iter().map(|r| r.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["ext-friend-1", "node-hz-2", "node-sh-1"]);
+        reopened.close();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -72,7 +72,7 @@ data class DownloadedFileResult(
  * and streaming CBIN-V1 binary attachment upload/download up to 64 MiB.
  */
 class CloudRelay5gTransport(
-    private val endpoints: List<RelayEndpoint>,
+    endpoints: List<RelayEndpoint>,
     private val clusterSecret: String,
     private val authToken: String,
     private val ownerEntity: String = "P_owner",
@@ -83,6 +83,9 @@ class CloudRelay5gTransport(
     private val onConnectionState: (Boolean, String) -> Unit,
     private val initialGatewayPeerId: String = DEFAULT_GATEWAY_PEER_ID,
     private val tenantAuthProvider: (() -> io.github.jurybu.catlink.social.TenantV3TransportAuth?)? = null,
+    private val onClusterManifestReceived: ((JSONObject) -> Unit)? = null,
+    private val onDomainTopologyReceived: ((JSONObject) -> Unit)? = null,
+    private val onPublicTopologyReceived: ((JSONObject) -> Unit)? = null,
 ) {
     private sealed class DownloadChunkEvent {
         class Chunk(val header: JSONObject, val data: ByteArray) : DownloadChunkEvent()
@@ -167,7 +170,33 @@ class CloudRelay5gTransport(
     private val offlineDebounceLock = Any()
     private val offlineDebounceFuture = AtomicReference<ScheduledFuture<*>?>(null)
     private val cursorLock = Any()
+    @Volatile
+    private var activeEndpoints: List<RelayEndpoint> = endpoints.toList()
     private var endpointCursor = 0
+    @Volatile
+    private var pendingReconnectJitterMs: Long = 0L
+    @Volatile
+    private var forcedWindowStartMs: Long = 0L
+    @Volatile
+    private var forcedBurstCount: Int = 0
+
+    private fun computeForcedSleepMs(fallbackBackoffMs: Long, jitterMs: Long): Long {
+        val now = System.currentTimeMillis()
+        val burstSleep = if (now - forcedWindowStartMs > 15_000L) {
+            forcedWindowStartMs = now
+            forcedBurstCount = 1
+            150L
+        } else {
+            forcedBurstCount += 1
+            // Storm-breaker matching SocialWireClient: >=3 forced reconnects within 15s -> exponential backoff
+            if (forcedBurstCount >= 3) {
+                fallbackBackoffMs.coerceAtLeast(2_000L)
+            } else {
+                150L
+            }
+        }
+        return burstSleep + jitterMs.coerceIn(0L, 5_000L)
+    }
 
     @Volatile
     var backgroundPowerSave: Boolean = false
@@ -274,7 +303,7 @@ class CloudRelay5gTransport(
         CatLinkDiagLogger.log(
             "INFO",
             "Relay5G",
-            "Starting 5G transport (endpoints=${endpoints.size} background=$backgroundPowerSave ping=${initialTiming.pingIntervalMs}ms)"
+            "Starting 5G transport (endpoints=${activeEndpoints.size} background=$backgroundPowerSave ping=${initialTiming.pingIntervalMs}ms)"
         )
         ioExecutor.execute { connectAndReadLoop() }
         rescheduleHeartbeat(initialTiming.pingIntervalMs)
@@ -340,24 +369,92 @@ class CloudRelay5gTransport(
         rescheduleHeartbeat(nextDelayMs)
     }
 
-    private fun currentEndpointIndex(): Int {
-        if (endpoints.isEmpty()) return 0
+    private fun snapshotEndpointsAndCurrent(): Pair<List<RelayEndpoint>, Int> {
         synchronized(cursorLock) {
-            return ((endpointCursor % endpoints.size) + endpoints.size) % endpoints.size
+            val eps = activeEndpoints
+            if (eps.isEmpty()) return eps to 0
+            val idx = ((endpointCursor % eps.size) + eps.size) % eps.size
+            endpointCursor = idx
+            return eps to idx
+        }
+    }
+
+    private fun currentEndpointIndex(): Int {
+        synchronized(cursorLock) {
+            val eps = activeEndpoints
+            if (eps.isEmpty()) return 0
+            return ((endpointCursor % eps.size) + eps.size) % eps.size
         }
     }
 
     private fun advanceEndpointCursor() {
-        if (endpoints.size <= 1) return
         synchronized(cursorLock) {
-            endpointCursor = (endpointCursor + 1) % endpoints.size
+            val eps = activeEndpoints
+            if (eps.size <= 1) return
+            endpointCursor = (endpointCursor + 1) % eps.size
         }
+    }
+
+    /**
+     * Hot-updates the candidate cloud_rpc endpoint set without tearing down a healthy active
+     * connection unless the currently connected node is draining, retired, removed, or rotated.
+     */
+    fun updateEndpoints(
+        newEndpoints: List<RelayEndpoint>,
+        drainingNodeIds: Set<String> = emptySet(),
+        reason: String = "topology_update",
+    ): Boolean {
+        val sanitized = newEndpoints.filter { it.url.isNotBlank() && it.mode == "cloud_rpc" }
+        if (sanitized.isEmpty()) return false
+        val decision: EndpointDriftDecision
+        val nextUrls: Set<String>
+        synchronized(cursorLock) {
+            decision = CloudTopologyReconciler.computeEndpointDriftDecision(
+                currentEndpoints = activeEndpoints,
+                newEndpoints = sanitized,
+                isConnected = connected.get(),
+                activeNodeId = currentNodeId,
+                activeEndpointUrl = currentEndpointUrl,
+                drainingNodeIds = drainingNodeIds,
+            )
+            activeEndpoints = sanitized
+            endpointCursor = decision.preferredIndex.coerceIn(0, sanitized.lastIndex)
+            nextUrls = sanitized.map { it.url }.toSet()
+        }
+        val staleUrls = endpointNodeIds.keys.filter { it !in nextUrls }
+        for (u in staleUrls) {
+            endpointNodeIds.remove(u)
+        }
+        if (decision.endpointsChanged || decision.shouldReconnectNow) {
+            CatLinkDiagLogger.log(
+                "INFO",
+                "Relay5G",
+                "Hot-updated 5G endpoints (reason=$reason, count=${sanitized.size}, changed=${decision.endpointsChanged}, reconnectNow=${decision.shouldReconnectNow}, decision=${decision.reason})"
+            )
+        }
+        if (decision.shouldReconnectNow && running.get()) {
+            triggerHotSwitchReconnect("drift:${decision.reason}")
+        }
+        return decision.endpointsChanged || decision.shouldReconnectNow
+    }
+
+    private fun triggerHotSwitchReconnect(reason: String) {
+        if (!running.get()) return
+        val cleanReason = reason.trim().ifBlank { "hot_switch" }
+        CatLinkDiagLogger.log(
+            "INFO",
+            "Relay5G",
+            "Hot-switching 5G socket: $cleanReason (targetCursor=${currentEndpointIndex()})"
+        )
+        reconnectRequested.set(true)
+        closeActiveSocket("hot_switch:$cleanReason")
+        ioThreadRef.get()?.interrupt()
     }
 
     fun forceReconnect(reason: String) {
         if (!running.get()) return
         val cleanReason = reason.trim().ifBlank { "manual" }
-        if (endpoints.size > 1) {
+        if (activeEndpoints.size > 1) {
             advanceEndpointCursor()
         }
         CatLinkDiagLogger.log(
@@ -1407,7 +1504,7 @@ class CloudRelay5gTransport(
             RegexOption.IGNORE_CASE,
         )
 
-        for (ep in endpoints) {
+        for (ep in activeEndpoints) {
             val cachedId = endpointNodeIds[ep.url]
             if (cachedId != null) {
                 if (cachedId == targetNodeId) {
@@ -1788,6 +1885,9 @@ class CloudRelay5gTransport(
     private data class HandshakeOutcome(
         val negotiatedNodeId: String,
         val presenceResult: PresenceApplyResult? = null,
+        val authManifest: JSONObject? = null,
+        val authDomainTopology: JSONObject? = null,
+        val authPublicTopology: JSONObject? = null,
     )
 
     private fun performClientAuthHandshake(
@@ -1884,7 +1984,12 @@ class CloudRelay5gTransport(
             .ifBlank { helloNodeId }
             .ifBlank { ep.label.trim() }
             .ifBlank { "$host:$port" }
-        return HandshakeOutcome(resolvedNodeId, presenceResult)
+        val authManifest = if (isPrimaryConnection) authOk.optJSONObject("manifest") else null
+        return HandshakeOutcome(
+            negotiatedNodeId = resolvedNodeId,
+            presenceResult = presenceResult,
+            authManifest = authManifest,
+        )
     }
 
     private fun performTenantV3AuthHandshake(
@@ -1990,7 +2095,15 @@ class CloudRelay5gTransport(
         if (okType != FRAME_AUTH_OK) {
             throw SecurityException("Tenant v3 auth rejected (frame=$okType): ${String(okBytes, Charsets.UTF_8)}")
         }
-        val authOk = JSONObject(String(okBytes, Charsets.UTF_8))
+        val rawAuthOk = String(okBytes, Charsets.UTF_8)
+        val authOk = if (rawAuthOk.contains("\"domain_context\"")) {
+            io.github.jurybu.catlink.social.LogicalArrayCodec.parseStrictJsonObject(
+                rawAuthOk,
+                io.github.jurybu.catlink.social.LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 3,
+            )
+        } else {
+            JSONObject(rawAuthOk)
+        }
         if (!authOk.optBoolean("ok", true)) {
             throw SecurityException("Tenant v3 auth rejected: $authOk")
         }
@@ -2007,7 +2120,18 @@ class CloudRelay5gTransport(
             .ifBlank { helloNodeId }
             .ifBlank { ep.label.trim() }
             .ifBlank { "$host:$port" }
-        return HandshakeOutcome(resolvedNodeId, presenceResult)
+        val authDomainTopo = if (isPrimaryConnection) {
+            authOk.optJSONObject("domain_context")?.optJSONObject("domain_topology")
+        } else {
+            null
+        }
+        val authPubTopo = if (isPrimaryConnection) authOk.optJSONObject("public_topology") else null
+        return HandshakeOutcome(
+            negotiatedNodeId = resolvedNodeId,
+            presenceResult = presenceResult,
+            authDomainTopology = authDomainTopo,
+            authPublicTopology = authPubTopo,
+        )
     }
 
     private fun refreshGatewayPeerIdAsync() {
@@ -2028,7 +2152,6 @@ class CloudRelay5gTransport(
     }
 
     private fun connectAndReadLoop() {
-        if (endpoints.isEmpty()) return
         ioThreadRef.set(Thread.currentThread())
         var backoffMs = INITIAL_BACKOFF_MS
         try {
@@ -2040,8 +2163,16 @@ class CloudRelay5gTransport(
                 if (running.get()) {
                     Thread.interrupted()
                 }
-                val epIdx = currentEndpointIndex()
-                val currentEp = endpoints[epIdx]
+                val (epsSnapshot, epIdx) = snapshotEndpointsAndCurrent()
+                if (epsSnapshot.isEmpty()) {
+                    try {
+                        Thread.sleep(2_000L)
+                    } catch (_: InterruptedException) {
+                        if (!running.get()) break
+                    }
+                    continue
+                }
+                val currentEp = epsSnapshot[epIdx]
                 val epLabel = currentEp.label.ifBlank { currentEp.nodeId.ifBlank { "cloud_node_$epIdx" } }
                 var currentSock: SSLSocket? = null
                 try {
@@ -2061,6 +2192,9 @@ class CloudRelay5gTransport(
                     if (!running.get()) {
                         throw IOException("transport stopped")
                     }
+                    if (reconnectRequested.get()) {
+                        throw IOException("hot_switch_pending")
+                    }
                     val input = DataInputStream(BufferedInputStream(sslSock.inputStream, BUNDLE_WIRE_CHUNK_BYTES))
                     val output = sslSock.outputStream
                     outStream = output
@@ -2079,6 +2213,9 @@ class CloudRelay5gTransport(
                     val negotiatedNodeId = handshakeOutcome.negotiatedNodeId
                     if (!running.get()) {
                         throw IOException("transport stopped")
+                    }
+                    if (reconnectRequested.get()) {
+                        throw IOException("hot_switch_pending")
                     }
                     endpointNodeIds[currentEp.url] = negotiatedNodeId
                     currentEndpointUrl = currentEp.url
@@ -2116,8 +2253,34 @@ class CloudRelay5gTransport(
 
                     refreshGatewayPeerIdAsync()
 
+                    // Apply signed topology snapshots delivered in AUTH_OK (v1 manifest / v3 domain_topology)
+                    handshakeOutcome.authManifest?.let { mf ->
+                        try {
+                            onClusterManifestReceived?.invoke(mf)
+                        } catch (t: Throwable) {
+                            CatLinkDiagLogger.log("WARN", "Relay5G", "AUTH_OK manifest handler error: ${t.message}")
+                        }
+                    }
+                    handshakeOutcome.authDomainTopology?.let { topo ->
+                        try {
+                            onDomainTopologyReceived?.invoke(topo)
+                        } catch (t: Throwable) {
+                            CatLinkDiagLogger.log("WARN", "Relay5G", "AUTH_OK domain_topology handler error: ${t.message}")
+                        }
+                    }
+                    handshakeOutcome.authPublicTopology?.let { pubTopo ->
+                        try {
+                            onPublicTopologyReceived?.invoke(pubTopo)
+                        } catch (t: Throwable) {
+                            CatLinkDiagLogger.log("WARN", "Relay5G", "AUTH_OK public_topology handler error: ${t.message}")
+                        }
+                    }
+
                     // 5. Frame dispatch loop
                     while (running.get()) {
+                        if (reconnectRequested.get()) {
+                            throw IOException("hot_switch_pending")
+                        }
                         val (fType, fPayload) = try {
                             readFrame(input)
                         } catch (ste: SocketTimeoutException) {
@@ -2160,10 +2323,17 @@ class CloudRelay5gTransport(
                     )
 
                     if (forced) {
-                        backoffMs = INITIAL_BACKOFF_MS
+                        val jitter = pendingReconnectJitterMs.coerceIn(0L, 5_000L)
+                        pendingReconnectJitterMs = 0L
+                        val sleepMs = computeForcedSleepMs(backoffMs, jitter)
+                        if (sleepMs <= 150L + jitter) {
+                            backoffMs = INITIAL_BACKOFF_MS
+                        } else {
+                            backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(backoffMs, backgroundPowerSave)
+                        }
                         onConnectionState(false, "网络切换，正在重连云阵列...")
                         try {
-                            Thread.sleep(150L)
+                            Thread.sleep(sleepMs)
                         } catch (_: InterruptedException) {
                             if (!running.get()) break
                             reconnectRequested.set(false)
@@ -2171,7 +2341,7 @@ class CloudRelay5gTransport(
                         continue
                     }
 
-                    if (endpoints.size > 1) {
+                    if (activeEndpoints.size > 1) {
                         advanceEndpointCursor()
                     }
                     onConnectionState(false, "云阵列切换重连中 (${t.message ?: "网络波动"})")
@@ -2212,6 +2382,104 @@ class CloudRelay5gTransport(
 
             FRAME_PONG -> {
                 lastPongAtMs.set(System.currentTimeMillis())
+            }
+
+            FRAME_TOPOLOGY_UPDATE -> {
+                if (clusterSecret.isNotBlank()) {
+                    try {
+                        val raw = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                        val manifest = raw.optJSONObject("manifest") ?: raw
+                        onClusterManifestReceived?.invoke(manifest)
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "Relay5G", "0x04 TOPOLOGY_UPDATE handling failed: ${t.message}")
+                    }
+                }
+            }
+
+            FRAME_DRAIN_NOTICE -> {
+                try {
+                    val notice = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    val rawJitter = notice.optLong("reconnect_jitter_ms", 0L).coerceIn(0L, 5_000L)
+                    if (rawJitter > 0L) {
+                        pendingReconnectJitterMs = (random.nextDouble() * rawJitter.toDouble()).toLong()
+                    }
+                    if (clusterSecret.isNotBlank()) {
+                        notice.optJSONObject("manifest")?.let { mf ->
+                            onClusterManifestReceived?.invoke(mf)
+                        }
+                    } else {
+                        notice.optJSONObject("domain_topology")?.let { topo ->
+                            try {
+                                val strict = io.github.jurybu.catlink.social.LogicalArrayCodec.parseStrictJsonObject(
+                                    topo.toString(),
+                                    io.github.jurybu.catlink.social.LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 1,
+                                )
+                                onDomainTopologyReceived?.invoke(strict)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    notice.optJSONObject("public_topology")?.let { pubTopo ->
+                        onPublicTopologyReceived?.invoke(pubTopo)
+                    }
+                    val drainingNode = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(notice, "node_id")
+                        .ifBlank { currentNodeId }
+                    val nodeState = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(notice, "node_state")
+                        .ifBlank { "DRAINING" }
+                        .uppercase(Locale.ROOT)
+                    if (drainingNode.isNotEmpty() &&
+                        drainingNode.equals(currentNodeId, ignoreCase = true) &&
+                        (nodeState == "DRAINING" || nodeState == "RETIRED" || nodeState == "IDLE")
+                    ) {
+                        val switchedToIdx = synchronized(cursorLock) {
+                            val idx = activeEndpoints.indexOfFirst { ep ->
+                                !ep.nodeId.equals(drainingNode, ignoreCase = true) &&
+                                    ConnectionConfig.normalizeBaseUrl(ep.url) != ConnectionConfig.normalizeBaseUrl(currentEndpointUrl)
+                            }
+                            if (idx >= 0) {
+                                endpointCursor = idx
+                            }
+                            idx
+                        }
+                        if (switchedToIdx >= 0) {
+                            CatLinkDiagLogger.log(
+                                "INFO",
+                                "Relay5G",
+                                "Received 0x05 DRAIN_NOTICE ($nodeState) for active node $drainingNode; switching to endpoint[$switchedToIdx]"
+                            )
+                            triggerHotSwitchReconnect("drain_notice:$drainingNode")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    CatLinkDiagLogger.log("WARN", "Relay5G", "0x05 DRAIN_NOTICE handling failed: ${t.message}")
+                }
+            }
+
+            FRAME_PUBLIC_TOPOLOGY_UPDATE -> {
+                try {
+                    val pubTopo = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                    onPublicTopologyReceived?.invoke(pubTopo)
+                } catch (t: Throwable) {
+                    CatLinkDiagLogger.log("WARN", "Relay5G", "0x54 PUBLIC_TOPOLOGY_UPDATE handling failed: ${t.message}")
+                }
+            }
+
+            FRAME_DOMAIN_TOPOLOGY_UPDATE -> {
+                // Only accept 0x62 domain topology on zero-cluster-secret tenant v3 5G sockets;
+                // cluster_secret Owner sockets use HMAC-verified ClusterManifest (0x04) as authoritative source.
+                if (clusterSecret.isBlank()) {
+                    try {
+                        val rawStr = String(payloadBytes, Charsets.UTF_8)
+                        val parsed = io.github.jurybu.catlink.social.LogicalArrayCodec.parseStrictJsonObject(
+                            rawStr,
+                            io.github.jurybu.catlink.social.LogicalArrayCodec.DOMAIN_MAX_JSON_DEPTH + 1,
+                        )
+                        val topo = parsed.optJSONObject("domain_topology") ?: parsed
+                        onDomainTopologyReceived?.invoke(topo)
+                    } catch (t: Throwable) {
+                        CatLinkDiagLogger.log("WARN", "Relay5G", "0x62 DOMAIN_TOPOLOGY_UPDATE handling failed: ${t.message}")
+                    }
+                }
             }
 
             FRAME_PEER_PRESENCE -> {
@@ -3247,6 +3515,8 @@ class CloudRelay5gTransport(
         private const val FRAME_SERVER_HELLO = 0x01
         private const val FRAME_CLIENT_AUTH = 0x02
         private const val FRAME_AUTH_OK = 0x03
+        private const val FRAME_TOPOLOGY_UPDATE = 0x04
+        private const val FRAME_DRAIN_NOTICE = 0x05
         private const val FRAME_PING = 0x06
         private const val FRAME_PONG = 0x07
         private const val FRAME_PEER_PRESENCE = 0x08
@@ -3258,6 +3528,8 @@ class CloudRelay5gTransport(
         private const val FRAME_BUNDLE_DOWNLOAD_REQ = 0x23
         private const val FRAME_BUNDLE_DOWNLOAD_RES = 0x24
         private const val FRAME_BUNDLE_RELEASE_ACK = 0x25
+        private const val FRAME_PUBLIC_TOPOLOGY_UPDATE = 0x54
+        private const val FRAME_DOMAIN_TOPOLOGY_UPDATE = 0x62
         private const val FRAME_ERROR_FRAME = 0x7f
     }
 }

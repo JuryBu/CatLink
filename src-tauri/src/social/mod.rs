@@ -1184,12 +1184,57 @@ impl SocialEngine {
         set.into_iter().collect()
     }
 
+    fn select_connectable_relays(
+        relays: &[StoredRelay],
+        exclude_node_id: Option<&str>,
+    ) -> Vec<CardRelayEndpoint> {
+        let excluded = exclude_node_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let active_only: Vec<CardRelayEndpoint> = relays
+            .iter()
+            .filter(|r| {
+                r.state.eq_ignore_ascii_case("ACTIVE")
+                    && excluded.map(|ex| !r.node_id.eq_ignore_ascii_case(ex)).unwrap_or(true)
+            })
+            .map(|r| r.to_card_endpoint())
+            .collect();
+        if !active_only.is_empty() {
+            return active_only;
+        }
+        // Fallback: if all usable nodes are currently DRAINING, keep non-excluded draining nodes
+        let fallback_non_excluded: Vec<CardRelayEndpoint> = relays
+            .iter()
+            .filter(|r| {
+                !r.state.eq_ignore_ascii_case("RETIRED")
+                    && !r.state.eq_ignore_ascii_case("IDLE")
+                    && !r.state.eq_ignore_ascii_case("JOINING")
+                    && excluded.map(|ex| !r.node_id.eq_ignore_ascii_case(ex)).unwrap_or(true)
+            })
+            .map(|r| r.to_card_endpoint())
+            .collect();
+        if !fallback_non_excluded.is_empty() {
+            return fallback_non_excluded;
+        }
+        relays
+            .iter()
+            .filter(|r| {
+                !r.state.eq_ignore_ascii_case("RETIRED")
+                    && !r.state.eq_ignore_ascii_case("IDLE")
+                    && !r.state.eq_ignore_ascii_case("JOINING")
+            })
+            .map(|r| r.to_card_endpoint())
+            .collect()
+    }
+
     fn disconnect_domain_relays(&self, domain_id: &str, state: &tenant_admin::StoredArrayState) {
         let domain_nodes = self.collect_domain_node_ids(domain_id, state);
         let stored_relays = self.store.list_relays().unwrap_or_default();
         let has_non_domain_relays = stored_relays
             .iter()
             .any(|r| !domain_nodes.iter().any(|dn| dn == &r.node_id));
+
+        if !domain_nodes.is_empty() {
+            let _ = self.store.delete_relays(&domain_nodes);
+        }
 
         if let Some(pool) = self.current_pool() {
             pool.update_auth_params(|a| {
@@ -1383,16 +1428,11 @@ impl SocialEngine {
                 });
             }
         }
-        if !stored_relays.is_empty() && self.store.upsert_relays(&stored_relays).is_ok() {
-            if let Some(pool) = self.current_pool() {
-                let active: Vec<CardRelayEndpoint> = stored_relays
-                    .iter()
-                    .filter(|r| {
-                        !r.state.eq_ignore_ascii_case("RETIRED")
-                            && !r.state.eq_ignore_ascii_case("IDLE")
-                    })
-                    .map(|r| r.to_card_endpoint())
-                    .collect();
+        if !stored_relays.is_empty() {
+            if let Err(err) = self.store.replace_relays(&stored_relays) {
+                eprintln!("[catlink-social] replace_relays(domain_topology) failed: {err}");
+            } else if let Some(pool) = self.current_pool() {
+                let active = Self::select_connectable_relays(&stored_relays, None);
                 if !active.is_empty() {
                     pool.ensure_relays(&active);
                 }
@@ -1673,11 +1713,7 @@ impl SocialEngine {
             return Ok(false);
         };
         let relays = self.store.list_relays()?;
-        let active_relays: Vec<CardRelayEndpoint> = relays
-            .iter()
-            .filter(|r| !r.state.eq_ignore_ascii_case("RETIRED") && !r.state.eq_ignore_ascii_case("IDLE"))
-            .map(|r| r.to_card_endpoint())
-            .collect();
+        let active_relays = Self::select_connectable_relays(&relays, None);
         if active_relays.is_empty() {
             return Ok(false);
         }
@@ -1880,20 +1916,19 @@ impl SocialEngine {
                 if let (Ok(stored_relays), Some(pool)) =
                     (self.store.list_relays(), self.current_pool())
                 {
-                    let mut known_active: Vec<CardRelayEndpoint> = stored_relays
-                        .iter()
-                        .filter(|r| {
-                            !r.state.eq_ignore_ascii_case("RETIRED")
-                                && !r.state.eq_ignore_ascii_case("IDLE")
-                        })
-                        .map(|r| r.to_card_endpoint())
-                        .collect();
+                    let draining_id = notice.node_id.trim();
+                    let mut known_active = Self::select_connectable_relays(
+                        &stored_relays,
+                        if draining_id.is_empty() { None } else { Some(draining_id) },
+                    );
                     // Verify any replacement node matches a locally already-pinned node & cert_sha256
                     for n in &notice.replacement_nodes {
                         if let Some(pinned) = stored_relays.iter().find(|r| {
                             r.node_id == n.node_id
                                 && r.cert_sha256.eq_ignore_ascii_case(&n.cert_sha256)
                                 && !r.state.eq_ignore_ascii_case("RETIRED")
+                                && !r.state.eq_ignore_ascii_case("IDLE")
+                                && !r.node_id.eq_ignore_ascii_case(draining_id)
                         }) {
                             if !known_active.iter().any(|k| k.node_id == pinned.node_id) {
                                 known_active.push(pinned.to_card_endpoint());
@@ -2195,17 +2230,14 @@ impl SocialEngine {
                 });
             }
         }
-        if !stored.is_empty() && self.store.upsert_relays(&stored).is_ok() {
-            if let Some(pool) = self.current_pool() {
-                let active: Vec<CardRelayEndpoint> = stored
-                    .iter()
-                    .filter(|r| {
-                        !r.state.eq_ignore_ascii_case("RETIRED")
-                            && !r.state.eq_ignore_ascii_case("IDLE")
-                    })
-                    .map(|r| r.to_card_endpoint())
-                    .collect();
-                pool.ensure_relays(&active);
+        if !stored.is_empty() {
+            if let Err(err) = self.store.replace_relays(&stored) {
+                eprintln!("[catlink-social] replace_relays(public_topology) failed: {err}");
+            } else if let Some(pool) = self.current_pool() {
+                let active = Self::select_connectable_relays(&stored, None);
+                if !active.is_empty() {
+                    pool.ensure_relays(&active);
+                }
             }
         }
     }
@@ -4107,11 +4139,9 @@ impl SocialEngine {
                     .load_account()?
                     .ok_or_else(|| "尚未初始化社交身份，请先创建本地身份".to_string())?;
                 let relays = self.store.list_relays()?;
-                let home_relays: Vec<CardRelayEndpoint> = relays
-                    .iter()
-                    .filter(|r| !r.state.eq_ignore_ascii_case("RETIRED"))
+                let home_relays: Vec<CardRelayEndpoint> = Self::select_connectable_relays(&relays, None)
+                    .into_iter()
                     .take(8)
-                    .map(|r| r.to_card_endpoint())
                     .collect();
                 if home_relays.is_empty() {
                     return Err("尚未配置云中继入口节点，请先扫描一张邀请名片码或导入中继节点".to_string());
@@ -4258,7 +4288,7 @@ impl SocialEngine {
                         updated_at_ms: now,
                     })
                     .collect();
-                self.store.upsert_relays(&stored_relays)?;
+                self.store.upsert_friend_card_relays(&stored_relays)?;
 
                 let card_b64 = B64_STD.encode(&raw_card_bytes);
                 let need_restart_for_adm =
@@ -4742,11 +4772,9 @@ impl SocialEngine {
                     .load_account()?
                     .ok_or_else(|| "尚未初始化社交身份".to_string())?;
                 let relays = self.store.list_relays()?;
-                let home_relays: Vec<CardRelayEndpoint> = relays
-                    .iter()
-                    .filter(|r| !r.state.eq_ignore_ascii_case("RETIRED"))
+                let home_relays: Vec<CardRelayEndpoint> = Self::select_connectable_relays(&relays, None)
+                    .into_iter()
                     .take(8)
-                    .map(|r| r.to_card_endpoint())
                     .collect();
                 if home_relays.is_empty() {
                     return Err("缺少云中继入口节点，无法生成设备迁移码".to_string());

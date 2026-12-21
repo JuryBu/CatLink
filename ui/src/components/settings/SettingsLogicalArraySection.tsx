@@ -532,28 +532,58 @@ export function SettingsLogicalArraySection({
               </div>
             )}
 
-            {/* Active logical array nodes */}
-            {status.nodes.length > 0 && (
+            {/* Active / draining logical array nodes (hide retired/idle ghosts) */}
+            {status.nodes.filter((n) => {
+              const st = (n.state || "ACTIVE").toUpperCase();
+              return st !== "RETIRED" && st !== "IDLE";
+            }).length > 0 && (
               <div className="flex flex-wrap gap-2 min-w-0">
-                {status.nodes.map((n) => (
-                  <span
-                    key={n.node_id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium max-w-full"
-                    style={{
-                      background: "rgba(var(--surface-rgb), 0.55)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ background: n.connected ? "var(--ok)" : "var(--text-muted)" }}
-                    />
-                    <span className="truncate">{n.node_id}</span>
-                    {typeof n.rtt_ms === "number" && (
-                      <span className="tabular-nums opacity-70">{Math.round(n.rtt_ms)}ms</span>
-                    )}
-                  </span>
-                ))}
+                {status.nodes
+                  .filter((n) => {
+                    const st = (n.state || "ACTIVE").toUpperCase();
+                    return st !== "RETIRED" && st !== "IDLE";
+                  })
+                  .map((n) => {
+                    const isDraining = (n.state || "").toUpperCase() === "DRAINING";
+                    return (
+                      <span
+                        key={n.node_id}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium max-w-full"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.55)",
+                          border: isDraining
+                            ? "1px solid rgba(245, 158, 11, 0.45)"
+                            : "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{
+                            background: isDraining
+                              ? "var(--warn)"
+                              : n.connected
+                                ? "var(--ok)"
+                                : "var(--text-muted)",
+                          }}
+                        />
+                        <span className="truncate">{n.node_id}</span>
+                        {isDraining && (
+                          <span
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full"
+                            style={{
+                              background: "rgba(245, 158, 11, 0.16)",
+                              color: "var(--warn)",
+                            }}
+                          >
+                            排空中
+                          </span>
+                        )}
+                        {typeof n.rtt_ms === "number" && (
+                          <span className="tabular-nums opacity-70">{Math.round(n.rtt_ms)}ms</span>
+                        )}
+                      </span>
+                    );
+                  })}
               </div>
             )}
 

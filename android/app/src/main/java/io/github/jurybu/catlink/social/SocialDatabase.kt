@@ -502,7 +502,8 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
                 sni TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'ACTIVE',
                 priority INTEGER NOT NULL DEFAULT 100,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'home'
             )
             """.trimIndent()
         )
@@ -546,6 +547,10 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
                     )
                     """.trimIndent()
                 )
+            } catch (_: Throwable) {
+            }
+            try {
+                db.execSQL("ALTER TABLE social_relays ADD COLUMN source TEXT NOT NULL DEFAULT 'home'")
             } catch (_: Throwable) {
             }
         }
@@ -1291,31 +1296,71 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
 
     // ---- Dynamic Home Relays Cache ----
 
-    fun upsertRelays(relays: List<SocialRelayEndpoint>, replaceActiveSet: Boolean = false) = synchronized(dbLock) {
-        if (relays.isEmpty()) return
+    fun getMinPublicTopologyEpoch(): Long = synchronized(dbLock) {
+        getMetaValue(META_PUBLIC_TOPO_MIN_EPOCH)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
+    fun updateMinPublicTopologyEpoch(epoch: Long) = synchronized(dbLock) {
+        if (epoch <= 0L) return@synchronized
+        val prev = getMetaValue(META_PUBLIC_TOPO_MIN_EPOCH)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        if (epoch > prev) {
+            putMetaValue(META_PUBLIC_TOPO_MIN_EPOCH, epoch.toString())
+        }
+    }
+
+    fun upsertRelays(
+        relays: List<SocialRelayEndpoint>,
+        replaceActiveSet: Boolean = false,
+        source: String = "home",
+    ) = synchronized(dbLock) {
+        val valid = ArrayList<SocialRelayEndpoint>(relays.size)
+        val seenIds = LinkedHashSet<String>()
+        for (r in relays) {
+            val normCert = r.certSha256.trim().lowercase(Locale.ROOT)
+            val cleanId = r.nodeId.trim()
+            val cleanHost = r.host.trim()
+            if (!SocialCrypto.isHexExact(normCert, 32) || cleanId.isEmpty() || cleanHost.isEmpty() || r.port !in 1..65535) {
+                continue
+            }
+            if (seenIds.add(cleanId)) {
+                valid.add(
+                    SocialRelayEndpoint(
+                        nodeId = cleanId,
+                        host = cleanHost,
+                        port = r.port,
+                        certSha256 = normCert,
+                        sni = r.sni.ifBlank { SocialCrypto.DEFAULT_RELAY_SNI },
+                    )
+                )
+            }
+        }
+        if (valid.isEmpty()) return@synchronized
+        val cleanSource = if (source == "friend_card") "friend_card" else "home"
         val now = System.currentTimeMillis()
         val db = writableDatabase
         db.beginTransaction()
         try {
-            if (replaceActiveSet) {
-                db.delete("social_relays", null, null)
+            if (replaceActiveSet && cleanSource == "home") {
+                // Only prune home-authority rows so external federated friend_card relays are preserved
+                db.delete("social_relays", "source != 'friend_card'", null)
             }
-            for ((idx, r) in relays.withIndex()) {
-                val normCert = r.certSha256.trim().lowercase(Locale.ROOT)
-                if (!SocialCrypto.isHexExact(normCert, 32) || r.nodeId.isBlank() || r.host.isBlank() || r.port !in 1..65535) {
-                    continue
-                }
+            for ((idx, r) in valid.withIndex()) {
                 val cv = ContentValues().apply {
                     put("node_id", r.nodeId)
                     put("host", r.host)
                     put("port", r.port)
-                    put("cert_sha256", normCert)
-                    put("sni", r.sni.ifBlank { SocialCrypto.DEFAULT_RELAY_SNI })
+                    put("cert_sha256", r.certSha256)
+                    put("sni", r.sni)
                     put("state", "ACTIVE")
                     put("priority", 100 + idx)
                     put("updated_at_ms", now)
+                    put("source", cleanSource)
                 }
-                db.insertWithOnConflict("social_relays", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                if (cleanSource == "friend_card") {
+                    db.insertWithOnConflict("social_relays", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                } else {
+                    db.insertWithOnConflict("social_relays", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1503,5 +1548,6 @@ class SocialDatabase(context: Context) : SQLiteOpenHelper(
         const val DB_FILE_NAME = "catlink_social.db"
         private const val DB_VERSION = 1
         private const val META_KEY_TOPOLOGY_PK = "pinned_topology_ed25519_pk"
+        private const val META_PUBLIC_TOPO_MIN_EPOCH = "public_topology_min_epoch"
     }
 }

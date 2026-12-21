@@ -1077,6 +1077,15 @@ class RelayPushService : Service() {
                     tenantAuthProvider = {
                         io.github.jurybu.catlink.social.LogicalArrayManager.buildTenantV3TransportAuth(applicationContext, store.loadConnectionConfig())
                     },
+                    onClusterManifestReceived = { manifest ->
+                        handleClusterManifestFrom5g(manifest)
+                    },
+                    onDomainTopologyReceived = { topology ->
+                        io.github.jurybu.catlink.social.SocialManager.onDomainTopologyFrom5gAsync(applicationContext, topology)
+                    },
+                    onPublicTopologyReceived = { pubTopo ->
+                        io.github.jurybu.catlink.social.SocialManager.onPublicTopologyFrom5gAsync(applicationContext, pubTopo)
+                    },
                 )
                 transport.backgroundPowerSave = !isAppForeground
                 createdRef = transport
@@ -1086,6 +1095,37 @@ class RelayPushService : Service() {
         }
         toStart?.start()
         return true
+    }
+
+    private fun handleClusterManifestFrom5g(manifest: JSONObject) {
+        if (isDestroyedFlag || !::store.isInitialized) return
+        applyClusterManifestFromAnyTransport(applicationContext, manifest, "cluster_manifest_5g")
+    }
+
+    private fun applyExternalCloudEndpoints(
+        cloudEndpoints: List<RelayEndpoint>,
+        drainingNodeIds: Set<String>,
+        source: String,
+        emitUiEvent: Boolean,
+    ) {
+        if (isDestroyedFlag || cloudEndpoints.isEmpty()) return
+        val active5g = cloud5gTransport
+        if (active5g != null) {
+            active5g.updateEndpoints(
+                newEndpoints = cloudEndpoints,
+                drainingNodeIds = drainingNodeIds,
+                reason = source,
+            )
+        } else if (!lanWsConnected && !cloud5gConnected) {
+            reconnectSoon(150L)
+        }
+        if (emitUiEvent) {
+            emitConnectionConfigUpdatedToUi(
+                source = source,
+                manifestEpoch = null,
+                nodeIds = cloudEndpoints.map { it.nodeId },
+            )
+        }
     }
 
     private fun connectWebSocket() {
@@ -2179,6 +2219,169 @@ class RelayPushService : Service() {
 
         fun onSocialConnectionChanged(connectedNodeIds: List<String>) {
             activeInstance?.handleSocialConnectionChanged(connectedNodeIds)
+        }
+
+        fun emitConnectionConfigUpdatedToUi(
+            source: String,
+            manifestEpoch: Long? = null,
+            nodeIds: List<String> = emptyList(),
+        ) {
+            val data = JSONObject()
+                .put("source", source)
+                .put("updated_at_ms", System.currentTimeMillis())
+            if (manifestEpoch != null && manifestEpoch > 0L) {
+                data.put("manifest_epoch", manifestEpoch)
+            }
+            if (nodeIds.isNotEmpty()) {
+                val arr = JSONArray()
+                nodeIds.forEach { if (it.isNotBlank()) arr.put(it) }
+                data.put("node_ids", arr)
+            }
+            emitToListeners(
+                JSONObject()
+                    .put("type", "connection_config_updated")
+                    .put("data", data)
+                    .toString()
+            )
+        }
+
+        fun applyClusterManifestFromAnyTransport(
+            context: Context,
+            manifest: JSONObject,
+            source: String = "cluster_manifest",
+        ): Boolean {
+            val appCtx = context.applicationContext
+            val cfgStore = RelayConfigStore(appCtx)
+            val cfg = cfgStore.loadConnectionConfig()
+            if (cfg.clusterSecret.isBlank()) {
+                // Zero-cluster-secret tenant mode must never accept HMAC v1 ClusterManifest
+                return false
+            }
+            if (!CloudTopologyReconciler.verifyClusterManifest(cfg.clusterSecret, manifest)) {
+                CatLinkDiagLogger.log("WARN", "PushSvc", "Rejected ClusterManifest ($source) with invalid HMAC signature")
+                return false
+            }
+            val extracted = CloudTopologyReconciler.extractCloudRpcEndpointsFromManifest(manifest) ?: return false
+            if (extracted.epoch < cfg.manifestEpoch) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "PushSvc",
+                    "Rejected stale ClusterManifest ($source) epoch=${extracted.epoch} < local=${cfg.manifestEpoch}"
+                )
+                return false
+            }
+            if (extracted.activeEndpoints.isEmpty()) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "PushSvc",
+                    "Ignored ClusterManifest ($source) epoch=${extracted.epoch} with 0 ACTIVE cloud nodes"
+                )
+                return false
+            }
+            val updateRes = cfgStore.updateCloudRpcEndpoints(
+                newCloudEndpoints = extracted.activeEndpoints,
+                manifestEpoch = extracted.epoch,
+                manifestSignatureHmac = extracted.signatureHmac,
+                expectedClusterSecret = cfg.clusterSecret,
+                requireExistingCloudOrOwnerConfig = true,
+            )
+            if (updateRes.reason == "stale_manifest_epoch" || updateRes.reason == "cluster_secret_changed") {
+                return false
+            }
+            activeInstance?.cloud5gTransport?.updateEndpoints(
+                newEndpoints = extracted.activeEndpoints,
+                drainingNodeIds = extracted.drainingNodeIds,
+                reason = "${source}_e${extracted.epoch}",
+            )
+            if (updateRes.applied) {
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "PushSvc",
+                    "Applied signed ClusterManifest ($source) epoch=${extracted.epoch} active=${extracted.activeEndpoints.map { it.nodeId }.joinToString(",")} draining=${extracted.drainingNodeIds.joinToString(",")} endpointsChanged=${updateRes.endpointsChanged}"
+                )
+                io.github.jurybu.catlink.social.SocialManager.onCloudManifestEndpointsUpdatedAsync(
+                    appCtx,
+                    extracted.activeSocialRelays,
+                )
+                if (updateRes.endpointsChanged) {
+                    emitConnectionConfigUpdatedToUi(
+                        source = source,
+                        manifestEpoch = extracted.epoch,
+                        nodeIds = extracted.activeEndpoints.map { it.nodeId },
+                    )
+                }
+            }
+            return true
+        }
+
+        fun onExternalCloudTopologySynced(
+            context: Context,
+            activeRelays: List<io.github.jurybu.catlink.social.SocialRelayEndpoint>,
+            drainingNodeIds: Set<String> = emptySet(),
+            source: String = "domain_topology",
+            domainId: String? = null,
+            manifestEpoch: Long? = null,
+        ) {
+            val cloudEndpoints = CloudTopologyReconciler.extractCloudRpcEndpointsFromSocialRelays(activeRelays)
+            if (cloudEndpoints.isEmpty()) return
+            val updateRes = try {
+                RelayConfigStore(context.applicationContext).updateCloudRpcEndpoints(
+                    newCloudEndpoints = cloudEndpoints,
+                    manifestEpoch = manifestEpoch,
+                    expectedDomainId = domainId,
+                    requireExistingCloudOrOwnerConfig = true,
+                )
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "PushSvc", "onExternalCloudTopologySynced store error: ${t.message}")
+                return
+            }
+            if (updateRes.reason == "pure_friend_mode_skip" ||
+                updateRes.reason == "domain_id_mismatch" ||
+                updateRes.reason == "owner_cluster_manifest_authoritative" ||
+                updateRes.reason == "stale_manifest_epoch"
+            ) {
+                return
+            }
+            if (updateRes.endpointsChanged) {
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "PushSvc",
+                    "Synced cloud_rpc endpoints from $source: ${cloudEndpoints.map { it.nodeId }.joinToString(",")}"
+                )
+            }
+            val svc = activeInstance
+            if (svc != null) {
+                svc.applyExternalCloudEndpoints(
+                    cloudEndpoints = cloudEndpoints,
+                    drainingNodeIds = drainingNodeIds,
+                    source = source,
+                    emitUiEvent = updateRes.endpointsChanged,
+                )
+            } else if (updateRes.endpointsChanged) {
+                emitConnectionConfigUpdatedToUi(
+                    source = source,
+                    manifestEpoch = manifestEpoch,
+                    nodeIds = cloudEndpoints.map { it.nodeId },
+                )
+            }
+        }
+
+        fun notifyConnectionConfigChangedFromNative(
+            context: Context,
+            source: String,
+            reloadService: Boolean = false,
+        ) {
+            emitConnectionConfigUpdatedToUi(source = source)
+            if (reloadService && activeInstance != null) {
+                try {
+                    val intent = Intent(context.applicationContext, RelayPushService::class.java).apply {
+                        action = ACTION_RELOAD_CONFIG
+                    }
+                    context.applicationContext.startService(intent)
+                } catch (t: Throwable) {
+                    CatLinkDiagLogger.log("WARN", "PushSvc", "notifyConnectionConfigChangedFromNative reload failed: ${t.message}")
+                }
+            }
         }
 
         private fun emitToListeners(rawJson: String) {

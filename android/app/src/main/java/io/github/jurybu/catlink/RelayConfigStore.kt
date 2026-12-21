@@ -42,6 +42,8 @@ data class ConnectionConfig(
     val domainId: String = "",
     val tenantUid: String = "",
     val bridgePeerId: String = "",
+    val manifestEpoch: Long = 0L,
+    val manifestSignatureHmac: String = "",
 ) {
     fun primaryEndpoint(): RelayEndpoint? = endpoints.firstOrNull { it.url.isNotBlank() }
     fun httpEndpoints(): List<RelayEndpoint> = endpoints.filter { it.url.isNotBlank() && it.mode != "cloud_rpc" }
@@ -91,6 +93,8 @@ data class ConnectionConfig(
         if (domainId.isNotBlank()) obj.put("domain_id", domainId)
         if (tenantUid.isNotBlank()) obj.put("tenant_uid", tenantUid)
         if (bridgePeerId.isNotBlank()) obj.put("bridge_peer_id", bridgePeerId)
+        if (manifestEpoch > 0L) obj.put("manifest_epoch", manifestEpoch)
+        if (manifestSignatureHmac.isNotBlank()) obj.put("manifest_signature_hmac", manifestSignatureHmac)
         return obj.toString()
     }
 
@@ -170,6 +174,8 @@ data class ConnectionConfig(
                     domainId = obj.optString("domain_id", "").trim(),
                     tenantUid = obj.optString("tenant_uid", "").trim(),
                     bridgePeerId = obj.optString("bridge_peer_id", "").trim(),
+                    manifestEpoch = obj.optLong("manifest_epoch", 0L).coerceAtLeast(0L),
+                    manifestSignatureHmac = normalizeSha256(obj.optString("manifest_signature_hmac", "")),
                 )
             } catch (_: Exception) {
                 ConnectionConfig()
@@ -181,13 +187,162 @@ data class ConnectionConfig(
 class RelayConfigStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadConnectionConfig(): ConnectionConfig =
-        ConnectionConfig.fromJsonString(prefs.getString(KEY_CONN_JSON, null))
+    data class CloudConfigUpdateResult(
+        val applied: Boolean,
+        val endpointsChanged: Boolean,
+        val metadataChanged: Boolean,
+        val config: ConnectionConfig,
+        val reason: String = "ok",
+    )
 
-    fun saveConnectionConfig(rawJson: String): ConnectionConfig {
-        val parsed = ConnectionConfig.fromJsonString(rawJson)
+    fun loadConnectionConfig(): ConnectionConfig = synchronized(configWriteLock) {
+        ConnectionConfig.fromJsonString(prefs.getString(KEY_CONN_JSON, null))
+    }
+
+    fun saveConnectionConfig(rawJson: String): ConnectionConfig = synchronized(configWriteLock) {
+        val previous = ConnectionConfig.fromJsonString(prefs.getString(KEY_CONN_JSON, null))
+        var parsed = ConnectionConfig.fromJsonString(rawJson)
+        val sameClusterIdentity =
+            parsed.clusterSecret == previous.clusterSecret &&
+                parsed.domainId == previous.domainId &&
+                parsed.protocolVersion == previous.protocolVersion
+
+        if (!sameClusterIdentity) {
+            // Fresh pairing into a different cluster/domain or protocol mode: reset stale manifest anchor
+            parsed = parsed.copy(manifestEpoch = 0L, manifestSignatureHmac = "")
+        } else if (previous.manifestEpoch > 0L) {
+            val prevCloud = previous.cloudRpcEndpoints()
+            val nextCloud = parsed.cloudRpcEndpoints()
+            if (parsed.manifestEpoch == 0L &&
+                CloudTopologyReconciler.isSameCloudEndpointList(nextCloud, prevCloud)
+            ) {
+                // Non-endpoint pref save with identical cloud nodes: keep monotonic manifest anchor
+                parsed = parsed.copy(
+                    manifestEpoch = previous.manifestEpoch,
+                    manifestSignatureHmac = previous.manifestSignatureHmac,
+                )
+            } else if (parsed.manifestEpoch < previous.manifestEpoch &&
+                nextCloud.isNotEmpty() &&
+                prevCloud.isNotEmpty()
+            ) {
+                // Guard against stale WebView snapshots (e.g. toggling notifications/mute after a
+                // background hot-drift update) rolling back newer signed cloud_rpc endpoints.
+                val protectedEndpoints = ArrayList<RelayEndpoint>(parsed.httpEndpoints().size + prevCloud.size)
+                protectedEndpoints.addAll(parsed.httpEndpoints())
+                protectedEndpoints.addAll(prevCloud)
+                parsed = parsed.copy(
+                    endpoints = protectedEndpoints,
+                    manifestEpoch = previous.manifestEpoch,
+                    manifestSignatureHmac = previous.manifestSignatureHmac,
+                )
+            }
+        }
         prefs.edit().putString(KEY_CONN_JSON, parsed.toJsonString()).apply()
-        return parsed
+        parsed
+    }
+
+    fun updateCloudRpcEndpoints(
+        newCloudEndpoints: List<RelayEndpoint>,
+        manifestEpoch: Long? = null,
+        manifestSignatureHmac: String? = null,
+        expectedClusterSecret: String? = null,
+        expectedDomainId: String? = null,
+        requireExistingCloudOrOwnerConfig: Boolean = true,
+    ): CloudConfigUpdateResult = synchronized(configWriteLock) {
+        val existing = ConnectionConfig.fromJsonString(prefs.getString(KEY_CONN_JSON, null))
+        if (requireExistingCloudOrOwnerConfig) {
+            val hasOwnerOrTenantTransport = existing.cloudRpcEndpoints().isNotEmpty() ||
+                existing.clusterSecret.isNotBlank() ||
+                existing.protocolVersion == 3 ||
+                (existing.domainId.isNotBlank() && existing.authToken.isNotBlank())
+            if (!hasOwnerOrTenantTransport) {
+                return@synchronized CloudConfigUpdateResult(
+                    applied = false,
+                    endpointsChanged = false,
+                    metadataChanged = false,
+                    config = existing,
+                    reason = "pure_friend_mode_skip",
+                )
+            }
+        }
+        if (!expectedClusterSecret.isNullOrBlank() && existing.clusterSecret != expectedClusterSecret) {
+            return@synchronized CloudConfigUpdateResult(
+                applied = false,
+                endpointsChanged = false,
+                metadataChanged = false,
+                config = existing,
+                reason = "cluster_secret_changed",
+            )
+        }
+        if (!expectedDomainId.isNullOrBlank()) {
+            // Never allow an external DomainTopology to overwrite a cluster_secret-only Owner config
+            if (existing.clusterSecret.isNotBlank()) {
+                return@synchronized CloudConfigUpdateResult(
+                    applied = false,
+                    endpointsChanged = false,
+                    metadataChanged = false,
+                    config = existing,
+                    reason = "owner_cluster_manifest_authoritative",
+                )
+            }
+            if (existing.domainId.isNotBlank() && existing.domainId != expectedDomainId) {
+                return@synchronized CloudConfigUpdateResult(
+                    applied = false,
+                    endpointsChanged = false,
+                    metadataChanged = false,
+                    config = existing,
+                    reason = "domain_id_mismatch",
+                )
+            }
+        }
+        if (manifestEpoch != null) {
+            if (manifestEpoch < existing.manifestEpoch) {
+                return@synchronized CloudConfigUpdateResult(
+                    applied = false,
+                    endpointsChanged = false,
+                    metadataChanged = false,
+                    config = existing,
+                    reason = "stale_manifest_epoch",
+                )
+            }
+            val normSig = ConnectionConfig.normalizeSha256(manifestSignatureHmac.orEmpty())
+            if (manifestEpoch == existing.manifestEpoch &&
+                normSig.isNotEmpty() &&
+                normSig == existing.manifestSignatureHmac &&
+                CloudTopologyReconciler.isSameCloudEndpointList(existing.cloudRpcEndpoints(), newCloudEndpoints)
+            ) {
+                return@synchronized CloudConfigUpdateResult(
+                    applied = false,
+                    endpointsChanged = false,
+                    metadataChanged = false,
+                    config = existing,
+                    reason = "unchanged_manifest",
+                )
+            }
+        }
+        val merged = CloudTopologyReconciler.mergeCloudRpcEndpointsIntoConfig(
+            existing = existing,
+            newCloudEndpoints = newCloudEndpoints,
+            manifestEpoch = manifestEpoch,
+            manifestSignatureHmac = manifestSignatureHmac,
+        )
+        if (!merged.endpointsChanged && !merged.metadataChanged) {
+            return@synchronized CloudConfigUpdateResult(
+                applied = false,
+                endpointsChanged = false,
+                metadataChanged = false,
+                config = existing,
+                reason = "no_change",
+            )
+        }
+        prefs.edit().putString(KEY_CONN_JSON, merged.config.toJsonString()).apply()
+        CloudConfigUpdateResult(
+            applied = true,
+            endpointsChanged = merged.endpointsChanged,
+            metadataChanged = merged.metadataChanged,
+            config = merged.config,
+            reason = "updated",
+        )
     }
 
     fun loadUiPrefs(): String = prefs.getString(KEY_UI_PREFS, "") ?: ""
@@ -259,6 +414,7 @@ class RelayConfigStore(context: Context) {
     }
 
     companion object {
+        private val configWriteLock = Any()
         private const val PREFS_NAME = "catlink_native_store_v1"
         private const val KEY_CONN_JSON = "connection_config_json"
         private const val KEY_UI_PREFS = "ui_prefs_json"

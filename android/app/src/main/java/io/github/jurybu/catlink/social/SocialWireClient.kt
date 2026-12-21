@@ -75,7 +75,12 @@ interface SocialWireListener {
     fun onAuthSucceeded(nodeId: String, authOk: JSONObject)
     fun onAuthFatalError(nodeId: String, code: String, message: String)
     fun onConnectionChanged(connectedNodeIds: List<String>)
-    fun onPublicTopologyUpdated(relays: List<SocialRelayEndpoint>)
+    fun onPublicTopologyUpdated(
+        relays: List<SocialRelayEndpoint>,
+        epoch: Long = 0L,
+        drainingNodeIds: Set<String> = emptySet(),
+    )
+    fun onClusterManifestReceived(nodeId: String, manifest: JSONObject) {}
     fun onTopologyPkPinned(pkHex: String)
     fun knownPinnedCertSha256s(): Set<String>
     fun onEnvelopeReceived(nodeId: String, envelope: JSONObject)
@@ -360,6 +365,13 @@ class SocialWireClient(
                         CatLinkDiagLogger.log("INFO", "SocialWire", "Connected CRLY\\x02 node=$serverNodeId mode=${creds.authMode}")
                         notifyConnectionStateChanged()
                         listener.onAuthSucceeded(serverNodeId, authOk)
+
+                        // In owner_dual_v2 mode, handle signed ClusterManifest carried in AUTH_OK
+                        if (creds.clusterSecret.isNotBlank()) {
+                            authOk.optJSONObject("manifest")?.let { mf ->
+                                listener.onClusterManifestReceived(serverNodeId, mf)
+                            }
+                        }
 
                         // Parse & verify public_topology if provided
                         authOk.optJSONObject("public_topology")?.let { handlePublicTopology(it) }
@@ -667,17 +679,22 @@ class SocialWireClient(
                 return false
             }
             val epoch = pubTopo.optLong("epoch", 0L)
-            if (epoch > 0L && epoch < lastAcceptedTopologyEpoch) {
-                CatLinkDiagLogger.log("WARN", "SocialWire", "Rejected stale public_topology epoch=$epoch < $lastAcceptedTopologyEpoch")
+            if (epoch <= 0L || epoch < lastAcceptedTopologyEpoch) {
+                CatLinkDiagLogger.log("WARN", "SocialWire", "Rejected invalid/stale public_topology epoch=$epoch < $lastAcceptedTopologyEpoch")
                 return false
             }
             val nodesArr = pubTopo.optJSONArray("nodes") ?: return false
             val activeRelays = ArrayList<SocialRelayEndpoint>()
+            val drainingIds = LinkedHashSet<String>()
             for (i in 0 until nodesArr.length()) {
                 val n = nodesArr.optJSONObject(i) ?: continue
-                val state = n.optString("state", "ACTIVE").uppercase(Locale.ROOT)
-                if (state != "ACTIVE") continue
                 val nodeId = n.optString("node_id", "").trim()
+                val state = n.optString("state", "ACTIVE").uppercase(Locale.ROOT)
+                if (state == "DRAINING") {
+                    if (nodeId.isNotEmpty()) drainingIds.add(nodeId)
+                    continue
+                }
+                if (state != "ACTIVE") continue
                 val cert = n.optString("cert_sha256", "").trim().lowercase(Locale.ROOT)
                 val eps = n.optJSONArray("endpoints") ?: continue
                 if (nodeId.isEmpty() || !SocialCrypto.isHexExact(cert, 32) || eps.length() == 0) continue
@@ -703,7 +720,7 @@ class SocialWireClient(
             if (epoch > lastAcceptedTopologyEpoch) {
                 lastAcceptedTopologyEpoch = epoch
             }
-            listener.onPublicTopologyUpdated(activeRelays)
+            listener.onPublicTopologyUpdated(activeRelays, epoch, drainingIds)
             updateRelays(activeRelays)
             return true
         }
@@ -737,6 +754,18 @@ class SocialWireClient(
                     }
                 }
 
+                FRAME_TOPOLOGY_UPDATE -> {
+                    try {
+                        val creds = credentialsProvider()
+                        if (creds != null && creds.clusterSecret.isNotBlank()) {
+                            val raw = JSONObject(String(payload, Charsets.UTF_8))
+                            val mf = raw.optJSONObject("manifest") ?: raw
+                            listener.onClusterManifestReceived(serverNodeId, mf)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+
                 FRAME_PUBLIC_TOPOLOGY_UPDATE -> {
                     try {
                         handlePublicTopology(JSONObject(String(payload, Charsets.UTF_8)))
@@ -747,6 +776,12 @@ class SocialWireClient(
                 FRAME_DRAIN_NOTICE -> {
                     try {
                         val notice = JSONObject(String(payload, Charsets.UTF_8))
+                        val creds = credentialsProvider()
+                        if (creds != null && creds.clusterSecret.isNotBlank()) {
+                            notice.optJSONObject("manifest")?.let { mf ->
+                                listener.onClusterManifestReceived(serverNodeId, mf)
+                            }
+                        }
                         val signedTopo = notice.optJSONObject("public_topology")
                         if (signedTopo != null && handlePublicTopology(signedTopo)) {
                             return
@@ -1858,6 +1893,7 @@ class SocialWireClient(
         private const val FRAME_SERVER_HELLO = 0x01
         private const val FRAME_CLIENT_AUTH = 0x02
         private const val FRAME_AUTH_OK = 0x03
+        private const val FRAME_TOPOLOGY_UPDATE = 0x04
         private const val FRAME_DRAIN_NOTICE = 0x05
         private const val FRAME_PING = 0x06
         private const val FRAME_PONG = 0x07

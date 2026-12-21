@@ -1643,6 +1643,9 @@ pub fn build_logical_array_status_payload(
     let nodes: Vec<Value> = if let Some(ref t) = topo {
         t.nodes
             .iter()
+            .filter(|n| {
+                !n.state.eq_ignore_ascii_case("RETIRED") && !n.state.eq_ignore_ascii_case("IDLE")
+            })
             .map(|n| {
                 let connected = ctx.connected_relays.iter().any(|id| id == &n.node_id);
                 json!({
@@ -1675,6 +1678,9 @@ pub fn build_logical_array_status_payload(
     } else {
         ctx.stored_relays
             .iter()
+            .filter(|r| {
+                !r.state.eq_ignore_ascii_case("RETIRED") && !r.state.eq_ignore_ascii_case("IDLE")
+            })
             .map(|r| {
                 let connected = ctx.connected_relays.iter().any(|id| id == &r.node_id);
                 json!({
