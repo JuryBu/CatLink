@@ -3,6 +3,7 @@ import { CatLinkGatewayClient, GatewayHttpError, isAbortError, type GatewayRealt
 import {
   adoptAndroidShareToOutboxVault,
   approveAndroidWirelessAdb,
+  clearAndroidAttachmentCache,
   consumeAndroidPendingShare,
   deleteAndroidOutboxVaultFile,
   denyAndroidWirelessAdb,
@@ -10,6 +11,7 @@ import {
   fetchIpGeoLocation,
   fetchNativeHttpsText,
   fetchSingleSharedFileAsBrowserFile,
+  getAndroidAttachmentCacheStats,
   getAndroidConnectionState,
   getAndroidDiagnosticReport,
   getAndroidOnlineMachinesSnapshot,
@@ -29,7 +31,9 @@ import {
   openAndroidWirelessDebuggingSettings,
   parseNativeRemoteGesturePrefsPayload,
   playSoftNotificationChime,
+  prefetchAndroidAttachments,
   pushDesktopNotification,
+  queryAndroidCachedAttachments,
   readLocalGatewayBootstrap,
   readNativeRemoteGesturePrefs,
   refreshAndroidWirelessAdbDiscovery,
@@ -43,6 +47,7 @@ import {
   shareAttachmentToApps,
   startNativeSelfUpdate,
   stopDesktopRemoteSession,
+  subscribeAndroidAttachmentCached,
   subscribeDesktopRemoteEvents,
   subscribeDesktopRemotePrivacyChanged,
   subscribeDesktopRemoteToolbarDisconnect,
@@ -127,6 +132,7 @@ import {
 import { NavRail, type MainNavTab } from "./components/NavRail";
 import { RightDrawer } from "./components/RightDrawer";
 import { SettingsPage, type SettingsSectionId } from "./components/SettingsPage";
+import type { LocalOfflineCacheSummary } from "./components/settings/SettingsStorageSection";
 import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { AdbActiveBanner } from "./components/AdbActiveBanner";
@@ -292,14 +298,34 @@ import {
   sanitizeRasterImageDataUrl,
 } from "./utils/storageBudget";
 import {
+  THUMB_DISK_CACHE_MAX_BYTES,
   clearThumbDiskCache,
   deleteThumbFromDiskCache,
   getThumbDiskCacheGeneration,
+  getThumbDiskCacheStats,
   normalizeThumbCacheKey,
   normalizeThumbCacheScope,
   readThumbFromDiskCache,
   writeThumbToDiskCache,
 } from "./utils/thumbDiskCache";
+import {
+  OFFLINE_MEDIA_CACHE_MAX_BYTES,
+  OFFLINE_MEDIA_CACHE_MAX_SINGLE_BYTES,
+  clearOfflineMediaCache,
+  deleteOfflineMediaItem,
+  getOfflineMediaCacheGeneration,
+  getOfflineMediaCacheStats,
+  hasOfflineMediaItem,
+  readOfflineOriginalImage,
+  writeOfflineFileBlob,
+  writeOfflineOriginalImage,
+} from "./utils/offlineMediaCache";
+import {
+  AUTO_PREFETCH_FILE_MAX_BYTES,
+  AUTO_PREFETCH_ORIGINAL_IMAGE_MAX_BYTES,
+  buildOfflinePrefetchPlan,
+  readResponseBlobBounded,
+} from "./utils/offlinePrefetchPlan";
 import {
   deriveLastMessagePreview,
   resolveValidClientCreatedAtMs,
@@ -698,7 +724,20 @@ export function App() {
   const backfilledThumbIdsRef = useRef<Set<string>>(new Set());
   const prefetchedThumbStateRef = useRef<Map<string, { status: "ok" | "permanent_err" | "offline"; atMs: number }>>(new Map());
   const prefetchInFlightRef = useRef<Set<string>>(new Set());
+  const prefetchedOrigStateRef = useRef<Map<string, { status: "ok" | "permanent_err" | "offline"; atMs: number }>>(new Map());
+  const prefetchOrigInFlightRef = useRef<Set<string>>(new Set());
+  const prefetchedFileStateRef = useRef<Map<string, { status: "ok" | "permanent_err" | "offline"; atMs: number }>>(new Map());
+  const prefetchFileInFlightRef = useRef<Set<string>>(new Set());
   const prevPrefetchOnlineMachinesRef = useRef<Set<string>>(new Set());
+  const offlinePrefetchPlanRef = useRef<ReturnType<typeof buildOfflinePrefetchPlan>>({
+    thumbs: [],
+    originalImages: [],
+    files: [],
+  });
+  const onlineMachinesRef = useRef<string[]>([]);
+  const [pageVisibleNonce, setPageVisibleNonce] = useState(0);
+  const [bridgeReadyNonce, setBridgeReadyNonce] = useState(0);
+  const [localOfflineCacheStats, setLocalOfflineCacheStats] = useState<LocalOfflineCacheSummary | null>(null);
   const [cacheEpoch, setCacheEpoch] = useState(0);
   const cacheEpochRef = useRef(0);
   cacheEpochRef.current = cacheEpoch;
@@ -1491,63 +1530,116 @@ export function App() {
     return null;
   }, []);
 
-  const invalidateLocalMediaCaches = useCallback(async (clearScopeHint = false) => {
-    cacheEpochRef.current += 1;
-    setCacheEpoch((e) => e + 1);
-    for (const ctrl of imageAbortControllersRef.current) {
-      try {
-        ctrl.abort();
-      } catch {
-        // ignore abort error
+  const refreshLocalOfflineCacheStats = useCallback(async () => {
+    try {
+      const [thumbStats, mediaStats] = await Promise.all([
+        getThumbDiskCacheStats().catch(() => ({ count: 0, approxBytes: 0 })),
+        getOfflineMediaCacheStats().catch(() => ({ count: 0, approxBytes: 0, origCount: 0, fileCount: 0 })),
+      ]);
+      const isAndroid = detectPlatform() === "android";
+      const nativeStats = isAndroid
+        ? getAndroidAttachmentCacheStats()
+        : { bytes: 0, files: 0, budgetBytes: 0 };
+      const budgetBytes =
+        THUMB_DISK_CACHE_MAX_BYTES +
+        OFFLINE_MEDIA_CACHE_MAX_BYTES +
+        (isAndroid ? nativeStats.budgetBytes : 0);
+      if (appMountedRef.current) {
+        setLocalOfflineCacheStats({
+          totalBytes: thumbStats.approxBytes + mediaStats.approxBytes + nativeStats.bytes,
+          budgetBytes,
+          itemCount: thumbStats.count + mediaStats.count + nativeStats.files,
+          thumbBytes: thumbStats.approxBytes,
+          mediaBytes: mediaStats.approxBytes,
+          nativeAttachmentBytes: nativeStats.bytes,
+        });
       }
+    } catch {
+      // ignore stats read error
     }
-    imageAbortControllersRef.current.clear();
-    imageCacheRef.current.clear();
-    origImageCacheRef.current.clear();
-    unscaledImageUrlsRef.current.clear();
-    inFlightImagesRef.current.clear();
-    inFlightOrigImagesRef.current.clear();
-    prefetchedThumbStateRef.current.clear();
-    prefetchInFlightRef.current.clear();
-    setImageCacheBytes(0);
-    clearCachedMessagesHistory();
-    lastPersistedHistorySigRef.current = {};
-    if (clearScopeHint) {
-      try {
-        localStorage.removeItem("catlink.thumb_scope.v1");
-      } catch {
-        // ignore
-      }
-      historyCacheHydratedScopeRef.current = null;
-      // Invalidate all in-flight history requests and purge non-friend in-memory messages on account/domain switch
-      for (const k of Object.keys(historyLoadSeqByEntityRef.current)) {
-        historyLoadSeqByEntityRef.current[k] = (historyLoadSeqByEntityRef.current[k] || 0) + 1;
-      }
-      setMessagesByEntity((prev) => {
-        const next: Record<string, CleanMessageView[]> = {};
-        for (const [eid, list] of Object.entries(prev)) {
-          if (isFriendEntityId(eid)) {
-            next[eid] = list;
-          }
-        }
-        messagesByEntityRef.current = next;
-        return next;
-      });
-      historyLoadStateRef.current = {};
-      setHistoryLoadStateByEntity({});
-      setHistoryLoadErrorByEntity({});
-    }
-    await clearThumbDiskCache().catch(() => {});
   }, []);
 
-  const clearAllCaches = useCallback(async (options?: { clearUploads?: boolean }) => {
-    await invalidateLocalMediaCaches(false);
-    if (clientRef.current?.hasCredentials()) {
-      await clientRef.current.clearBackendCache(options);
-      const nextStats = await clientRef.current.fetchStorageStats();
-      if (nextStats) setBackendStorage(nextStats);
+  const invalidateLocalMediaCaches = useCallback(
+    async (clearScopeHint = false, clearPersistentOffline = false) => {
+      cacheEpochRef.current += 1;
+      setCacheEpoch((e) => e + 1);
+      for (const ctrl of imageAbortControllersRef.current) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore abort error
+        }
+      }
+      imageAbortControllersRef.current.clear();
+      imageCacheRef.current.clear();
+      origImageCacheRef.current.clear();
+      unscaledImageUrlsRef.current.clear();
+      inFlightImagesRef.current.clear();
+      inFlightOrigImagesRef.current.clear();
+      setImageCacheBytes(0);
+      if (clearScopeHint) {
+        clearCachedMessagesHistory();
+        lastPersistedHistorySigRef.current = {};
+        try {
+          localStorage.removeItem("catlink.thumb_scope.v1");
+        } catch {
+          // ignore
+        }
+        historyCacheHydratedScopeRef.current = null;
+        // Invalidate all in-flight history requests and purge non-friend in-memory messages on account/domain switch
+        for (const k of Object.keys(historyLoadSeqByEntityRef.current)) {
+          historyLoadSeqByEntityRef.current[k] = (historyLoadSeqByEntityRef.current[k] || 0) + 1;
+        }
+        setMessagesByEntity((prev) => {
+          const next: Record<string, CleanMessageView[]> = {};
+          for (const [eid, list] of Object.entries(prev)) {
+            if (isFriendEntityId(eid)) {
+              next[eid] = list;
+            }
+          }
+          messagesByEntityRef.current = next;
+          return next;
+        });
+        historyLoadStateRef.current = {};
+        setHistoryLoadStateByEntity({});
+        setHistoryLoadErrorByEntity({});
+      }
+      if (clearScopeHint || clearPersistentOffline) {
+        prefetchedThumbStateRef.current.clear();
+        prefetchInFlightRef.current.clear();
+        prefetchedOrigStateRef.current.clear();
+        prefetchOrigInFlightRef.current.clear();
+        prefetchedFileStateRef.current.clear();
+        prefetchFileInFlightRef.current.clear();
+        await Promise.all([
+          clearThumbDiskCache().catch(() => {}),
+          clearOfflineMediaCache().catch(() => {}),
+        ]);
+        clearAndroidAttachmentCache();
+      }
+      await refreshLocalOfflineCacheStats();
+    },
+    [refreshLocalOfflineCacheStats]
+  );
+
+  const clearAllCaches = useCallback(
+    async (options?: { clearUploads?: boolean; clearOfflineMedia?: boolean }) => {
+      const clearOffline = Boolean(options?.clearOfflineMedia);
+      await invalidateLocalMediaCaches(false, clearOffline);
+      if (!clearOffline && clientRef.current?.hasCredentials()) {
+        await clientRef.current.clearBackendCache({ clearUploads: Boolean(options?.clearUploads) });
+        const nextStats = await clientRef.current.fetchStorageStats();
+        if (nextStats) setBackendStorage(nextStats);
+      }
+    },
+    [invalidateLocalMediaCaches]
+  );
+
+  useEffect(() => {
+    if (activeTab === "settings") {
+      void refreshLocalOfflineCacheStats();
     }
-  }, [invalidateLocalMediaCaches]);
+  }, [activeTab, settingsSection, refreshLocalOfflineCacheStats]);
 
   // Resolve runtime app version & platform info once on startup
   useEffect(() => {
@@ -1955,80 +2047,123 @@ export function App() {
     return promise;
   }, [getThumbCacheScope]);
 
-  const loadOriginalImageUrl = useCallback(async (rawUrl: string): Promise<string> => {
-    if (!rawUrl) return "";
-    const existing = origImageCacheRef.current.get(rawUrl);
-    if (existing) return existing;
-    if (unscaledImageUrlsRef.current.has(rawUrl)) {
-      const thumbKey = rawUrl.includes("variant=thumb")
-        ? rawUrl
-        : `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}variant=thumb`;
-      const cachedFull = imageCacheRef.current.get(rawUrl) || imageCacheRef.current.get(thumbKey);
-      if (cachedFull) return cachedFull;
-    }
-    const inflight = inFlightOrigImagesRef.current.get(rawUrl);
-    if (inflight) return inflight;
+  const loadOriginalImageUrl = useCallback(
+    async (rawUrl: string): Promise<string> => {
+      if (!rawUrl) return "";
+      const existing = origImageCacheRef.current.get(rawUrl);
+      if (existing) return existing;
+      if (unscaledImageUrlsRef.current.has(rawUrl)) {
+        const thumbKey = rawUrl.includes("variant=thumb")
+          ? rawUrl
+          : `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}variant=thumb`;
+        const cachedFull = imageCacheRef.current.get(rawUrl) || imageCacheRef.current.get(thumbKey);
+        if (cachedFull) return cachedFull;
+      }
+      const scope = getThumbCacheScope();
+      const dedupeKey = normalizeThumbCacheKey(rawUrl, scope ?? undefined) || rawUrl;
+      const inflight = inFlightOrigImagesRef.current.get(dedupeKey);
+      if (inflight) return inflight;
 
-    const promise = (async () => {
-      const controller = new AbortController();
-      imageAbortControllersRef.current.add(controller);
-      const timer = window.setTimeout(() => controller.abort(), 90_000);
-      try {
-        const resp = await fetch(rawUrl, { signal: controller.signal });
-        if (resp.status === 410) {
-          return ORIGINAL_EVICTED_SENTINEL;
-        }
-        if (!resp.ok) {
+      const startCacheEpoch = cacheEpochRef.current;
+      const startMediaGen = getOfflineMediaCacheGeneration();
+      const promise = (async () => {
+        // Layer 2: Scoped persistent IndexedDB original image cache (instant offline hit)
+        if (scope) {
           try {
-            const errText = await resp.text();
-            if (/ORIGINAL_EVICTED/i.test(errText)) {
-              return ORIGINAL_EVICTED_SENTINEL;
-            }
+            const diskOrig = await readOfflineOriginalImage(rawUrl, scope);
             if (
-              resp.status === 503 &&
-              /SOURCE_MACHINE_OFFLINE|TARGET_MACHINE_OFFLINE|NO_ONLINE_BRIDGE/i.test(errText)
+              diskOrig &&
+              diskOrig.size > 0 &&
+              startCacheEpoch === cacheEpochRef.current &&
+              startMediaGen === getOfflineMediaCacheGeneration()
             ) {
-              return `${SOURCE_OFFLINE_SENTINEL_PREFIX}${parseFileFetchErrorHint(resp.status, errText)}`;
-            }
-            if (resp.status === 503) {
-              return `${SOURCE_OFFLINE_SENTINEL_PREFIX}来源电脑离线，上线后可查看`;
+              const objUrl = origImageCacheRef.current.put(rawUrl, diskOrig);
+              setImageCacheBytes(
+                imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
+              );
+              return objUrl;
             }
           } catch {
-            // ignore
+            // Disk read failure must never block network fetch
           }
-          return "";
         }
-        const origBlob = await resp.blob();
-        const objUrl = origImageCacheRef.current.put(rawUrl, origBlob);
-        setImageCacheBytes(
-          imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
-        );
-        return objUrl;
-      } catch {
-        return "";
-      } finally {
-        window.clearTimeout(timer);
-        imageAbortControllersRef.current.delete(controller);
-        inFlightOrigImagesRef.current.delete(rawUrl);
-      }
-    })();
-    inFlightOrigImagesRef.current.set(rawUrl, promise);
-    return promise;
-  }, []);
+
+        const controller = new AbortController();
+        imageAbortControllersRef.current.add(controller);
+        const timer = window.setTimeout(() => controller.abort(), 90_000);
+        try {
+          const resp = await fetch(rawUrl, { signal: controller.signal });
+          if (resp.status === 410) {
+            return ORIGINAL_EVICTED_SENTINEL;
+          }
+          if (!resp.ok) {
+            try {
+              const errText = await resp.text();
+              if (/ORIGINAL_EVICTED/i.test(errText)) {
+                return ORIGINAL_EVICTED_SENTINEL;
+              }
+              if (
+                resp.status === 503 &&
+                /SOURCE_MACHINE_OFFLINE|TARGET_MACHINE_OFFLINE|NO_ONLINE_BRIDGE/i.test(errText)
+              ) {
+                return `${SOURCE_OFFLINE_SENTINEL_PREFIX}${parseFileFetchErrorHint(resp.status, errText)}`;
+              }
+              if (resp.status === 503) {
+                return `${SOURCE_OFFLINE_SENTINEL_PREFIX}来源电脑离线，上线后可查看`;
+              }
+            } catch {
+              // ignore
+            }
+            return "";
+          }
+          const origBlob = await resp.blob();
+          if (
+            startCacheEpoch !== cacheEpochRef.current ||
+            startMediaGen !== getOfflineMediaCacheGeneration()
+          ) {
+            return "";
+          }
+          if (scope && origBlob.size > 0 && origBlob.size <= OFFLINE_MEDIA_CACHE_MAX_SINGLE_BYTES) {
+            void writeOfflineOriginalImage(rawUrl, origBlob, scope).catch(() => {});
+          }
+          const objUrl = origImageCacheRef.current.put(rawUrl, origBlob);
+          setImageCacheBytes(
+            imageCacheRef.current.stats().approxBytes + origImageCacheRef.current.stats().approxBytes
+          );
+          return objUrl;
+        } catch {
+          return "";
+        } finally {
+          window.clearTimeout(timer);
+          imageAbortControllersRef.current.delete(controller);
+          inFlightOrigImagesRef.current.delete(dedupeKey);
+        }
+      })();
+      inFlightOrigImagesRef.current.set(dedupeKey, promise);
+      return promise;
+    },
+    [getThumbCacheScope]
+  );
 
   const handleSaveConnection = useCallback(
     async (next: ConnectionProfile, options?: { forceReconnect?: boolean }) => {
       const prev = connectionRef.current;
-      const transportChanged =
+      const identityChanged =
         prev.auth_token.trim() !== next.auth_token.trim() ||
         (prev.cluster_secret || "").trim() !== (next.cluster_secret || "").trim() ||
-        JSON.stringify(prev.endpoints) !== JSON.stringify(next.endpoints);
+        (prev.domain_id || "").trim() !== (next.domain_id || "").trim() ||
+        (prev.tenant_uid || "").trim() !== (next.tenant_uid || "").trim() ||
+        (prev.owner_peer_id || "").trim() !== (next.owner_peer_id || "").trim();
+      const transportChanged =
+        identityChanged || JSON.stringify(prev.endpoints) !== JSON.stringify(next.endpoints);
       if (transportChanged) {
         setGatewayBootstrap(null);
         setGatewayCapabilities({});
         setRunStateByEntity({});
         setSlashCommandsByEntity({});
-        void invalidateLocalMediaCaches(true);
+        if (identityChanged) {
+          void invalidateLocalMediaCaches(true);
+        }
       }
       setConnection(next);
       await saveStoredState(
@@ -4642,6 +4777,7 @@ export function App() {
           if (activeScope) {
             for (const fid of deletedIds) {
               void deleteThumbFromDiskCache(fid, activeScope).catch(() => {});
+              void deleteOfflineMediaItem(fid, activeScope).catch(() => {});
             }
           }
           if (evictedA > 0 || evictedB > 0) {
@@ -4811,6 +4947,9 @@ export function App() {
         ev.type === "peer_presence" ||
         ev.type === "bridge_ready"
       ) {
+        if (ev.type === "bridge_ready") {
+          setBridgeReadyNonce((n) => n + 1);
+        }
         void refreshDirectoryAndStatus(client);
         if (ev.type === "peer_presence" || ev.type === "bridge_ready") {
           if (isPageHiddenRef.current || isPageHidden()) {
@@ -4851,11 +4990,21 @@ export function App() {
       ) {
         void social.refreshSocialState();
       } else if (ev.type === "connection_config_updated") {
+        const prevConn = connectionRef.current;
         const refreshedConn = reloadAndroidConnectionConfig();
         if (refreshedConn) {
+          const identityChanged =
+            prevConn.auth_token.trim() !== refreshedConn.auth_token.trim() ||
+            (prevConn.cluster_secret || "").trim() !== (refreshedConn.cluster_secret || "").trim() ||
+            (prevConn.domain_id || "").trim() !== (refreshedConn.domain_id || "").trim() ||
+            (prevConn.tenant_uid || "").trim() !== (refreshedConn.tenant_uid || "").trim() ||
+            (prevConn.owner_peer_id || "").trim() !== (refreshedConn.owner_peer_id || "").trim();
           connectionRef.current = refreshedConn;
           setConnection(refreshedConn);
           clientRef.current?.updateProfile(refreshedConn);
+          if (identityChanged) {
+            void invalidateLocalMediaCaches(true);
+          }
         }
         bumpArrayRefresh();
       } else if (ev.type === "array_status_updated" || ev.type === "domain_topology_updated" || ev.type === "tenant_grant_updated") {
@@ -8338,67 +8487,63 @@ export function App() {
       }
       return clientRef.current ? clientRef.current.buildFileUrl(fid, variant, sourceMachine) : "";
     },
-    [social.socialClient]
+    [bridgeReadyNonce, social.socialClient]
   );
 
   socialSelfUidRef.current = social.selfUid;
 
-  // Compute stable recent image candidate list (avoids re-running effect on unrelated streaming deltas)
-  const prefetchCandidates = useMemo(() => {
-    const targetEntityIds = new Set<string>([TRANSFER_ENTITY_ID]);
-    if (selectedEntityId && !isFriendEntityId(selectedEntityId)) {
-      targetEntityIds.add(selectedEntityId);
-    }
-    const list: Array<{ fid: string; sourceMachine?: string }> = [];
-    const seen = new Set<string>();
-    for (const eid of targetEntityIds) {
-      const msgs = messagesByEntity[eid];
-      if (!Array.isArray(msgs) || msgs.length === 0) continue;
-      const recent = msgs.slice(-12);
-      for (let i = recent.length - 1; i >= 0; i -= 1) {
-        const m = recent[i];
-        const atts = Array.isArray((m.meta as { attachments?: SafeAttachmentMeta[] } | undefined)?.attachments)
-          ? (m.meta as { attachments: SafeAttachmentMeta[] }).attachments
-          : [];
-        for (const a of atts) {
-          const fid = typeof a?.file_id === "string" ? a.file_id.trim() : "";
-          if (!fid || seen.has(fid)) continue;
-          const mime = (a.mime_type || "").toLowerCase();
-          const name = a.name || "";
-          const isImg =
-            a.kind === "image" ||
-            (mime.startsWith("image/") && !mime.includes("svg")) ||
-            /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(name);
-          if (!isImg) continue;
-          seen.add(fid);
-          const sm =
-            (typeof (a as unknown as { source_machine?: unknown }).source_machine === "string" &&
-              String((a as unknown as { source_machine?: string }).source_machine).trim()) ||
-            m.from_machine ||
-            undefined;
-          list.push({ fid, sourceMachine: sm });
-          if (list.length >= 16) break;
-        }
-        if (list.length >= 16) break;
-      }
-      if (list.length >= 16) break;
-    }
-    return list;
-  }, [messagesByEntity, selectedEntityId]);
+  // Subscribe to Android native background prefetch outcomes so prefetchedFileStateRef stays accurate
+  // (prevents 90s re-submission loops on 404/410/over-4MiB files and upgrades completed items to "ok").
+  useEffect(() => {
+    if (detectPlatform() !== "android") return;
+    return subscribeAndroidAttachmentCached((ev) => {
+      const rawKey = (ev.key || "").trim();
+      const fid = rawKey.startsWith("f_") || rawKey.startsWith("v_") ? rawKey.slice(2) : rawKey;
+      if (!fid) return;
+      prefetchedFileStateRef.current.set(fid, {
+        status: ev.status,
+        atMs: Date.now(),
+      });
+    });
+  }, []);
 
-  const prefetchCandidatesKey = useMemo(
-    () => prefetchCandidates.map((c) => `${c.fid}@${c.sourceMachine || ""}`).join("|"),
-    [prefetchCandidates]
+  // Compute stable recent media/file prefetch plan (avoids re-running effect on unrelated streaming deltas)
+  const offlinePrefetchPlan = useMemo(
+    () =>
+      buildOfflinePrefetchPlan({
+        messagesByEntity,
+        selectedEntityId,
+        transferEntityId: TRANSFER_ENTITY_ID,
+        isFriendEntity: (eid) => isFriendEntityId(eid) || isRoomEntityId(eid),
+        maxRecentExtraEntities: 3,
+      }),
+    [messagesByEntity, selectedEntityId]
   );
+  offlinePrefetchPlanRef.current = offlinePrefetchPlan;
+  onlineMachinesRef.current = machinePresence.onlineMachines;
+
+  const prefetchCandidatesKey = useMemo(() => {
+    const tKey = offlinePrefetchPlan.thumbs.map((c) => `${c.fid}@${c.sourceMachine || ""}`).join("|");
+    const oKey = offlinePrefetchPlan.originalImages
+      .map((c) => `${c.fid}:${c.bytes}@${c.sourceMachine || ""}`)
+      .join("|");
+    const fKey = offlinePrefetchPlan.files
+      .map((c) => `${c.fid}:${c.bytes}@${c.sourceMachine || ""}`)
+      .join("|");
+    return `${tKey}##${oKey}##${fKey}`;
+  }, [offlinePrefetchPlan]);
   const prefetchOnlineMachinesKey = machinePresence.onlineMachines.slice().sort().join(",");
 
-  // Silent low-concurrency disk-only background thumbnail prefetch:
-  // - Writes directly to IndexedDB WITHOUT creating ObjectURLs or evicting on-screen LRU images
-  // - Pauses when app is backgrounded/hidden
-  // - Never storms on 404 or single-offline-machine 503 (retries 503 only when a new machine comes online)
+  // Silent low-concurrency disk-only background prefetch (Wi-Fi + 5G):
+  // - Stage 1: Thumbnails (<= 512 KiB, concurrency 2) -> catlink_thumb_disk_cache_v2
+  // - Stage 2: Original images (<= 8 MiB, concurrency 1, streamed bounded) -> catlink_offline_media_cache_v1
+  // - Stage 3: Lightweight docs/materials (<= 4 MiB): Android native persistent filesDir/attachment_cache,
+  //   Desktop/Web -> catlink_offline_media_cache_v1
+  // - Zero ObjectURL allocations (never evicts on-screen RAM LRU), aborts immediately when backgrounded
   useEffect(() => {
-    // Release offline-marked entries only when a new machine comes online
-    const curSet = new Set(machinePresence.onlineMachines);
+    const onlineMachines = onlineMachinesRef.current;
+    const plan = offlinePrefetchPlanRef.current;
+    const curSet = new Set(onlineMachines);
     let hasNewlyOnlineMachine = false;
     for (const m of curSet) {
       if (!prevPrefetchOnlineMachinesRef.current.has(m)) {
@@ -8408,36 +8553,84 @@ export function App() {
     }
     prevPrefetchOnlineMachinesRef.current = curSet;
     if (hasNewlyOnlineMachine) {
-      for (const [fid, st] of prefetchedThumbStateRef.current.entries()) {
-        if (st.status === "offline") {
-          prefetchedThumbStateRef.current.delete(fid);
+      for (const stateMap of [
+        prefetchedThumbStateRef.current,
+        prefetchedOrigStateRef.current,
+        prefetchedFileStateRef.current,
+      ]) {
+        for (const [fid, st] of stateMap.entries()) {
+          if (st.status === "offline") {
+            stateMap.delete(fid);
+          }
         }
       }
     }
 
     if (!connected || !personalization.auto_download_media || isPageHiddenRef.current) return;
-    if (machinePresence.known && machinePresence.onlineMachines.length === 0) return;
+    if (machinePresence.known && onlineMachines.length === 0) return;
     const client = clientRef.current;
     const scope = getThumbCacheScope();
     if (!client || !client.hasCredentials() || !scope) return;
 
     const nowMs = Date.now();
-    const queue = prefetchCandidates.filter((item) => {
-      if (prefetchInFlightRef.current.has(item.fid)) return false;
-      const st = prefetchedThumbStateRef.current.get(item.fid);
+    const shouldTry = (
+      item: { fid: string; sourceMachine?: string },
+      inFlight: Set<string>,
+      stateMap: Map<string, { status: "ok" | "permanent_err" | "offline"; atMs: number }>
+    ) => {
+      if (inFlight.has(item.fid)) return false;
+      if (machinePresence.known && item.sourceMachine && !curSet.has(item.sourceMachine)) {
+        return false;
+      }
+      const st = stateMap.get(item.fid);
       if (!st) return true;
       if (st.status === "ok" || st.status === "permanent_err") return false;
-      // Offline entries cool down for at least 90s unless a new machine comes online
       return nowMs - st.atMs > 90_000;
-    });
-    if (queue.length === 0) return;
+    };
+
+    const thumbQueue = plan.thumbs.filter((item) =>
+      shouldTry(item, prefetchInFlightRef.current, prefetchedThumbStateRef.current)
+    );
+    const origQueue = plan.originalImages.filter((item) =>
+      shouldTry(item, prefetchOrigInFlightRef.current, prefetchedOrigStateRef.current)
+    );
+    const fileQueue = plan.files.filter((item) =>
+      shouldTry(item, prefetchFileInFlightRef.current, prefetchedFileStateRef.current)
+    );
+
+    if (thumbQueue.length === 0 && origQueue.length === 0 && fileQueue.length === 0) return;
 
     let cancelled = false;
-    let cursor = 0;
     const startDiskGen = getThumbDiskCacheGeneration();
+    const startMediaGen = getOfflineMediaCacheGeneration();
     const controller = new AbortController();
 
-    const prefetchOneToDiskOnly = async (item: { fid: string; sourceMachine?: string }) => {
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        cancelled = true;
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      } else if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        setPageVisibleNonce((n) => n + 1);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    const trimStateMap = (
+      map: Map<string, { status: "ok" | "permanent_err" | "offline"; atMs: number }>
+    ) => {
+      if (map.size > 800) {
+        const keys = Array.from(map.keys()).slice(0, 200);
+        for (const k of keys) map.delete(k);
+      }
+    };
+
+    const prefetchThumbOne = async (item: { fid: string; sourceMachine?: string }) => {
       const thumbUrl = client.buildFileUrl(item.fid, "thumb", item.sourceMachine);
       if (!thumbUrl) return;
       prefetchInFlightRef.current.add(item.fid);
@@ -8461,40 +8654,193 @@ export function App() {
           prefetchedThumbStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
           return;
         }
-        const blob = await resp.blob();
+        const bounded = await readResponseBlobBounded(resp, AUTO_PREFETCH_ORIGINAL_IMAGE_MAX_BYTES);
         if (cancelled || startDiskGen !== getThumbDiskCacheGeneration()) return;
-        if (blob.size > 0) {
+        if (bounded.exceeded) {
+          prefetchedThumbStateRef.current.set(item.fid, { status: "permanent_err", atMs: Date.now() });
+          return;
+        }
+        const blob = bounded.blob;
+        if (blob && blob.size > 0) {
           const toStore =
             blob.size <= 512 * 1024 ? blob : await createPersistentThumbBlob(blob);
           if (toStore && toStore.size > 0 && startDiskGen === getThumbDiskCacheGeneration()) {
-            await writeThumbToDiskCache(thumbUrl, toStore, scope);
-            prefetchedThumbStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+            const saved = await writeThumbToDiskCache(thumbUrl, toStore, scope);
+            if (saved && startDiskGen === getThumbDiskCacheGeneration()) {
+              prefetchedThumbStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+            }
           }
         }
       } catch {
-        // Abort or transient network error: do not mark ok so next reconnect can retry cleanly
+        // Abort or transient network error: retry cleanly on next reconnect
       } finally {
         prefetchInFlightRef.current.delete(item.fid);
-        if (prefetchedThumbStateRef.current.size > 800) {
-          // Bound state map size
-          const keys = Array.from(prefetchedThumbStateRef.current.keys()).slice(0, 200);
-          for (const k of keys) prefetchedThumbStateRef.current.delete(k);
+        trimStateMap(prefetchedThumbStateRef.current);
+      }
+    };
+
+    const prefetchOrigOne = async (item: { fid: string; bytes: number; sourceMachine?: string }) => {
+      const rawUrl = client.buildFileUrl(item.fid, "original", item.sourceMachine);
+      if (!rawUrl) return;
+      prefetchOrigInFlightRef.current.add(item.fid);
+      try {
+        const already = await hasOfflineMediaItem(rawUrl, "orig", scope);
+        if (already) {
+          prefetchedOrigStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+          return;
+        }
+        if (cancelled || isPageHiddenRef.current) return;
+        const resp = await fetch(rawUrl, { signal: controller.signal });
+        if (resp.status === 503) {
+          prefetchedOrigStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
+          return;
+        }
+        if (resp.status === 404 || resp.status === 410) {
+          prefetchedOrigStateRef.current.set(item.fid, { status: "permanent_err", atMs: Date.now() });
+          return;
+        }
+        if (!resp.ok) {
+          prefetchedOrigStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
+          return;
+        }
+        const bounded = await readResponseBlobBounded(resp, AUTO_PREFETCH_ORIGINAL_IMAGE_MAX_BYTES);
+        if (cancelled || startMediaGen !== getOfflineMediaCacheGeneration()) return;
+        if (bounded.exceeded) {
+          prefetchedOrigStateRef.current.set(item.fid, { status: "permanent_err", atMs: Date.now() });
+          return;
+        }
+        if (bounded.blob && bounded.blob.size > 0 && startMediaGen === getOfflineMediaCacheGeneration()) {
+          const saved = await writeOfflineOriginalImage(rawUrl, bounded.blob, scope);
+          if (saved && startMediaGen === getOfflineMediaCacheGeneration()) {
+            prefetchedOrigStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+          }
+        }
+      } catch {
+        // Ignore abort / transient error
+      } finally {
+        prefetchOrigInFlightRef.current.delete(item.fid);
+        trimStateMap(prefetchedOrigStateRef.current);
+      }
+    };
+
+    const prefetchFileWebOne = async (item: { fid: string; bytes: number; sourceMachine?: string }) => {
+      const rawUrl = client.buildFileUrl(item.fid, "original", item.sourceMachine);
+      if (!rawUrl) return;
+      prefetchFileInFlightRef.current.add(item.fid);
+      try {
+        const already = await hasOfflineMediaItem(rawUrl, "file", scope);
+        if (already) {
+          prefetchedFileStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+          return;
+        }
+        if (cancelled || isPageHiddenRef.current) return;
+        const resp = await fetch(rawUrl, { signal: controller.signal });
+        if (resp.status === 503) {
+          prefetchedFileStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
+          return;
+        }
+        if (resp.status === 404 || resp.status === 410) {
+          prefetchedFileStateRef.current.set(item.fid, { status: "permanent_err", atMs: Date.now() });
+          return;
+        }
+        if (!resp.ok) {
+          prefetchedFileStateRef.current.set(item.fid, { status: "offline", atMs: Date.now() });
+          return;
+        }
+        const bounded = await readResponseBlobBounded(resp, AUTO_PREFETCH_FILE_MAX_BYTES);
+        if (cancelled || startMediaGen !== getOfflineMediaCacheGeneration()) return;
+        if (bounded.exceeded) {
+          prefetchedFileStateRef.current.set(item.fid, { status: "permanent_err", atMs: Date.now() });
+          return;
+        }
+        if (bounded.blob && bounded.blob.size > 0 && startMediaGen === getOfflineMediaCacheGeneration()) {
+          const saved = await writeOfflineFileBlob(rawUrl, bounded.blob, scope);
+          if (saved && startMediaGen === getOfflineMediaCacheGeneration()) {
+            prefetchedFileStateRef.current.set(item.fid, { status: "ok", atMs: Date.now() });
+          }
+        }
+      } catch {
+        // Ignore abort / transient error
+      } finally {
+        prefetchFileInFlightRef.current.delete(item.fid);
+        trimStateMap(prefetchedFileStateRef.current);
+      }
+    };
+
+    // Dispatch Android native low-priority single-threaded file prefetch (streams directly to filesDir/attachment_cache)
+    const isAndroid = detectPlatform() === "android";
+    if (isAndroid && fileQueue.length > 0) {
+      const candidateBatch = fileQueue
+        .map((f) => {
+          const url = client.buildFileUrl(f.fid, "original", f.sourceMachine);
+          return url
+            ? {
+                fid: f.fid,
+                key: `f_${f.fid}`,
+                url,
+                name: f.name,
+                mime: f.mime,
+                bytes: f.bytes,
+              }
+            : null;
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      const alreadyStatus = queryAndroidCachedAttachments(
+        candidateBatch.map((x) => ({ key: x.key, url: x.url, name: x.name }))
+      );
+      const ts = Date.now();
+      const uncachedBatch = candidateBatch.filter((x) => {
+        if (alreadyStatus[x.key]) {
+          prefetchedFileStateRef.current.set(x.fid, { status: "ok", atMs: ts });
+          return false;
+        }
+        return true;
+      });
+      if (uncachedBatch.length > 0 && prefetchAndroidAttachments(uncachedBatch)) {
+        for (const x of uncachedBatch) {
+          // Short cooldown while native single-thread queue runs; native attachment_cached event upgrades to ok/permanent_err/offline
+          prefetchedFileStateRef.current.set(x.fid, { status: "offline", atMs: ts });
+        }
+      }
+    }
+
+    const runPipeline = async () => {
+      // 1. Prioritize thumbnails first (concurrency 2) so chat bubbles stay crisp immediately
+      if (thumbQueue.length > 0) {
+        let tCursor = 0;
+        const runThumbWorker = async () => {
+          while (!cancelled && !isPageHiddenRef.current && tCursor < thumbQueue.length) {
+            const idx = tCursor++;
+            await prefetchThumbOne(thumbQueue[idx]);
+          }
+        };
+        const tConc = Math.min(2, thumbQueue.length);
+        await Promise.all(Array.from({ length: tConc }, () => runThumbWorker()));
+      }
+
+      // 2. Silently cache recent original images (concurrency 1)
+      for (const item of origQueue) {
+        if (cancelled || isPageHiddenRef.current) break;
+        await prefetchOrigOne(item);
+      }
+
+      // 3. On Desktop/Web, silently cache recent lightweight readable materials (concurrency 1)
+      if (!isAndroid) {
+        for (const item of fileQueue) {
+          if (cancelled || isPageHiddenRef.current) break;
+          await prefetchFileWebOne(item);
         }
       }
     };
 
-    const runWorker = async () => {
-      while (!cancelled && !isPageHiddenRef.current && cursor < queue.length) {
-        const idx = cursor++;
-        await prefetchOneToDiskOnly(queue[idx]);
-      }
-    };
-    const concurrency = Math.min(2, queue.length);
-    for (let w = 0; w < concurrency; w += 1) {
-      void runWorker();
-    }
+    void runPipeline();
+
     return () => {
       cancelled = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       try {
         controller.abort();
       } catch {
@@ -8502,12 +8848,12 @@ export function App() {
       }
     };
   }, [
+    bridgeReadyNonce,
     connected,
     getThumbCacheScope,
     machinePresence.known,
-    machinePresence.onlineMachines,
+    pageVisibleNonce,
     personalization.auto_download_media,
-    prefetchCandidates,
     prefetchCandidatesKey,
     prefetchOnlineMachinesKey,
   ]);
@@ -8515,7 +8861,7 @@ export function App() {
   const buildEntryUrl = useCallback(
     (bid: string, name: string) =>
       clientRef.current ? clientRef.current.buildBundleEntryUrl(bid, name) : "",
-    []
+    [bridgeReadyNonce]
   );
 
   const handleFetchTransferItems = useCallback(async (): Promise<TransferItem[]> => {
@@ -10752,6 +11098,7 @@ export function App() {
                   buildEntryUrl={buildEntryUrl}
                   resolveSocialMediaUrl={(fid) => social.socialClient.resolveSocialMediaUrl(fid)}
                   cacheEpoch={cacheEpoch}
+                  cacheScope={getThumbCacheScope()}
                   loadCachedImageUrl={loadCachedImageUrl}
                   loadOriginalImageUrl={loadOriginalImageUrl}
                   allEntities={effectiveEntities}
@@ -11198,6 +11545,7 @@ export function App() {
               backendStorage={backendStorage}
               outboxBytes={outbox.totalBytes}
               outboxItemCount={outbox.items.length}
+              localOfflineCache={localOfflineCacheStats}
               profileSyncStatus={profileSyncStatus}
               lastProfileSyncedAtMs={lastProfileSyncedAtMs}
               appRuntimeInfo={appRuntimeInfo}
@@ -11300,6 +11648,7 @@ export function App() {
               onOpenFriendCard={social.openFriendCard}
               onOpenAddFriend={social.openAddFriend}
               onOpenJoinArrayPass={social.openJoinArrayPass}
+              onAfterLeaveArray={() => invalidateLocalMediaCaches(true)}
               onHandleScannedCatLinkUri={social.handleRouteCatLinkUri}
             />
           )}

@@ -134,4 +134,47 @@ class RelayConfigTest {
         // Non-transport fields must not trigger unnecessary reconnect
         assertFalse(base.hasTransportConfigChanged(base.copy(notificationsEnabled = false, mutedEntities = setOf("L_quiet"))))
     }
+
+    @Test
+    fun attachmentCacheScopeIsStableAcrossEndpointChangesAndIsolatedAcrossAccounts() {
+        val cfgA = ConnectionConfig(
+            endpoints = listOf(RelayEndpoint(url = "https://192.0.2.10:19843")),
+            authToken = "tok-a",
+            clusterSecret = "secret-a",
+            ownerPeerId = "P_owner",
+            domainId = "dom_1111222233334444",
+            tenantUid = "u_alice",
+            manifestEpoch = 1L,
+        )
+        val cfgADrifted = cfgA.copy(
+            endpoints = listOf(RelayEndpoint(url = "tls://198.51.100.99:443", mode = "cloud_rpc")),
+            manifestEpoch = 99L,
+            notificationsEnabled = false,
+        )
+        val cfgOtherTenant = cfgA.copy(tenantUid = "u_bob")
+        val cfgOtherDomain = cfgA.copy(domainId = "dom_9999888877776666")
+        val cfgEmpty = ConnectionConfig()
+
+        val scopeA = cfgA.computeAttachmentCacheScope()
+        assertTrue(scopeA.startsWith("sc_"))
+        assertFalse(scopeA.contains("secret-a"))
+        assertFalse(scopeA.contains("tok-a"))
+        assertEquals(scopeA, cfgADrifted.computeAttachmentCacheScope())
+        assertTrue(scopeA != cfgOtherTenant.computeAttachmentCacheScope())
+        assertTrue(scopeA != cfgOtherDomain.computeAttachmentCacheScope())
+        assertEquals("", cfgEmpty.computeAttachmentCacheScope())
+
+        // Case normalization & fallback branches (dom / cs / tok)
+        val cfgCaseVariant = cfgA.copy(domainId = "DOM_1111222233334444", tenantUid = "U_ALICE")
+        assertEquals(scopeA, cfgCaseVariant.computeAttachmentCacheScope())
+
+        val domOnly = ConnectionConfig(domainId = "dom_1111222233334444", ownerPeerId = "P_owner")
+        val csOnly = ConnectionConfig(clusterSecret = "cluster-sec-1", ownerPeerId = "P_owner")
+        val tokOnly = ConnectionConfig(authToken = "tok-only-1", ownerPeerId = "P_owner")
+        assertTrue(domOnly.computeAttachmentCacheScope().startsWith("sc_"))
+        assertTrue(csOnly.computeAttachmentCacheScope().startsWith("sc_"))
+        assertTrue(tokOnly.computeAttachmentCacheScope().startsWith("sc_"))
+        assertTrue(domOnly.computeAttachmentCacheScope() != csOnly.computeAttachmentCacheScope())
+        assertTrue(csOnly.computeAttachmentCacheScope() != tokOnly.computeAttachmentCacheScope())
+    }
 }

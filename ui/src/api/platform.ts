@@ -93,6 +93,9 @@ interface AndroidBridge {
   saveAttachmentToDownloads?(rawUrl: string, fileName: string, mimeHint: string): string;
   shareAttachment?(rawUrl: string, fileName: string, mimeHint: string): string;
   getAttachmentCacheStatusJson?(itemsJson: string): string;
+  prefetchAttachmentsJson?(itemsJson: string): boolean;
+  getAttachmentCacheStatsJson?(): string;
+  clearAttachmentCache?(): boolean;
   requestIpGeoLocation?(requestId: string): boolean;
   getWirelessAdbStateJson?(): string;
   refreshWirelessAdbDiscovery?(): boolean;
@@ -1901,6 +1904,123 @@ export function queryAndroidCachedAttachments(
 }
 
 const attachmentProgressListeners = new Set<(ev: AttachmentProgressEvent) => void>();
+const attachmentCachedListeners = new Set<(ev: AndroidAttachmentCachedEvent) => void>();
+
+export interface AndroidAttachmentCacheStats {
+  bytes: number;
+  files: number;
+  budgetBytes: number;
+}
+
+export interface AndroidAttachmentCachedEvent {
+  key: string;
+  url: string;
+  name: string;
+  bytes: number;
+  status: "ok" | "permanent_err" | "offline";
+}
+
+export function prefetchAndroidAttachments(
+  items: Array<{ key: string; url: string; name: string; mime?: string; bytes?: number }>
+): boolean {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.prefetchAttachmentsJson !== "function" ||
+    !Array.isArray(items) ||
+    items.length === 0
+  ) {
+    return false;
+  }
+  try {
+    const payload = items
+      .filter((it) => it && it.url && it.name)
+      .slice(0, 12)
+      .map((it) => ({
+        key: it.key || "",
+        url: stripAuthTokenFromUrl(it.url),
+        name: it.name,
+        mime: it.mime || "",
+        bytes: Math.max(0, Math.floor(Number(it.bytes) || 0)),
+      }));
+    if (payload.length === 0) return false;
+    return Boolean(window.CatLinkAndroid.prefetchAttachmentsJson(JSON.stringify(payload)));
+  } catch {
+    return false;
+  }
+}
+
+export function getAndroidAttachmentCacheStats(): AndroidAttachmentCacheStats {
+  const fallback: AndroidAttachmentCacheStats = {
+    bytes: 0,
+    files: 0,
+    budgetBytes: 320 * 1024 * 1024,
+  };
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.getAttachmentCacheStatsJson !== "function"
+  ) {
+    return fallback;
+  }
+  try {
+    const raw = window.CatLinkAndroid.getAttachmentCacheStatsJson();
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      bytes: Math.max(0, Number(parsed.bytes) || 0),
+      files: Math.max(0, Math.floor(Number(parsed.files) || 0)),
+      budgetBytes: Math.max(0, Number(parsed.budget_bytes) || fallback.budgetBytes),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function clearAndroidAttachmentCache(): boolean {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.clearAttachmentCache !== "function"
+  ) {
+    return false;
+  }
+  try {
+    return Boolean(window.CatLinkAndroid.clearAttachmentCache());
+  } catch {
+    return false;
+  }
+}
+
+export function emitAndroidAttachmentCachedFromNative(rawData: unknown): void {
+  if (attachmentCachedListeners.size === 0 || !rawData || typeof rawData !== "object") return;
+  const obj = rawData as Record<string, unknown>;
+  const rawStatus = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "ok";
+  const status: "ok" | "permanent_err" | "offline" =
+    rawStatus === "permanent_err" ? "permanent_err" : rawStatus === "offline" ? "offline" : "ok";
+  const ev: AndroidAttachmentCachedEvent = {
+    key: typeof obj.key === "string" ? obj.key.trim() : "",
+    url: typeof obj.url === "string" ? obj.url.trim() : "",
+    name: typeof obj.name === "string" ? obj.name.trim() : "",
+    bytes: Math.max(0, Number(obj.bytes) || 0),
+    status,
+  };
+  if (!ev.key && !ev.url) return;
+  for (const listener of attachmentCachedListeners) {
+    try {
+      listener(ev);
+    } catch {
+      // isolate subscriber error
+    }
+  }
+}
+
+export function subscribeAndroidAttachmentCached(
+  listener: (ev: AndroidAttachmentCachedEvent) => void
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  attachmentCachedListeners.add(listener);
+  return () => {
+    attachmentCachedListeners.delete(listener);
+  };
+}
 
 export function emitAndroidAttachmentProgressFromNative(rawData: unknown): void {
   if (attachmentProgressListeners.size === 0) return;

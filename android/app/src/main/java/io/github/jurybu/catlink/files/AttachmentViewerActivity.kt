@@ -51,7 +51,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.jurybu.catlink.CatLinkDiagLogger
-import io.github.jurybu.catlink.CatLinkNativeHelpers
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -239,6 +238,7 @@ class AttachmentViewerActivity : ComponentActivity() {
     private var mimeType: String = "application/octet-stream"
     private var expectedBytes: Long = 0L
     private var bucketId: String = ""
+    private var isSocialMediaPreview: Boolean = false
     private var sourceEntityId: String = ""
 
     @Volatile
@@ -277,11 +277,11 @@ class AttachmentViewerActivity : ComponentActivity() {
         expectedBytes = intent.getLongExtra(EXTRA_BYTES, 0L).coerceAtLeast(0L)
         sourceEntityId = io.github.jurybu.catlink.RelayPushService.activeEntityInUi.trim()
 
-        val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        isSocialMediaPreview = AttachmentFileHelpers.canonicalizeCacheUrl(rawUrl)?.startsWith("/social-media/") == true
         bucketId = if (inlineTempFilePath.isNotBlank()) {
             "inline_widgets"
         } else {
-            AttachmentFileHelpers.computeCacheBucketId(cleanUrl, fileName)
+            CatLinkAttachmentManager.resolveBucketId(applicationContext, rawUrl, fileName)
         }
         CatLinkAttachmentManager.markBucketActive(bucketId)
 
@@ -413,6 +413,9 @@ class AttachmentViewerActivity : ComponentActivity() {
         activeCancelHandle = null
         mainHandler.removeCallbacksAndMessages(null)
         CatLinkAttachmentManager.unmarkBucketActive(bucketId)
+        if (isSocialMediaPreview && bucketId.isNotBlank()) {
+            CatLinkAttachmentManager.cleanupSocialPreviewBucket(applicationContext, bucketId)
+        }
         closePdfRendererAsync()
         releaseVideoPlayer()
         releaseAudioPlayer()
@@ -2601,7 +2604,15 @@ class AttachmentViewerActivity : ComponentActivity() {
 
     private fun showErrorCard(message: String) {
         contentHost.removeAllViews()
-        subtitleView.text = buildSubtitle(expectedBytes, "打开失败")
+        val isOfflineErr = message.contains("离线")
+        val isTimeoutErr = !isOfflineErr && message.contains("超时")
+        val isRetryableErr = isOfflineErr || isTimeoutErr
+        val subtitleStatus = when {
+            isOfflineErr -> "电脑当前离线"
+            isTimeoutErr -> "请求超时"
+            else -> "打开失败"
+        }
+        subtitleView.text = buildSubtitle(expectedBytes, subtitleStatus)
         val fgColor = if (isDarkMode) Color.parseColor("#f1f5f9") else Color.parseColor("#0f172a")
         val mutedColor = if (isDarkMode) Color.parseColor("#94a3b8") else Color.parseColor("#64748b")
 
@@ -2615,7 +2626,11 @@ class AttachmentViewerActivity : ComponentActivity() {
             )
         }
         box.addView(TextView(this).apply {
-            text = "暂时无法预览该文件"
+            text = when {
+                isOfflineErr -> "来源电脑当前离线"
+                isTimeoutErr -> "拉取文件超时"
+                else -> "暂时无法预览该文件"
+            }
             setTextColor(fgColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
@@ -2630,8 +2645,8 @@ class AttachmentViewerActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) }
         })
-        box.addView(makeActionButton("重新下载并打开", Color.parseColor("#0284c7"), Color.WHITE) {
-            startLoadAndRender(forceRedownload = true)
+        box.addView(makeActionButton(if (isRetryableErr) "重试打开" else "重新下载并打开", Color.parseColor("#0284c7"), Color.WHITE) {
+            startLoadAndRender(forceRedownload = !isRetryableErr)
         })
         contentHost.addView(box)
     }

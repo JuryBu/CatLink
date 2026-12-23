@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
         store = RelayConfigStore(this)
         AppSelfUpdater.cleanupOldUpdateFilesAsync(applicationContext.cacheDir)
         io.github.jurybu.catlink.files.IncomingShareManager.cleanupStaleInboxAsync(applicationContext.cacheDir)
+        io.github.jurybu.catlink.files.CatLinkAttachmentManager.cleanupLegacyAndSocialTempCachesAsync(applicationContext)
         cleanupStaleCameraCapturesAsync()
         pendingTargetEntity = intent?.getStringExtra(RelayPushService.EXTRA_TARGET_ENTITY)
         intent?.dataString?.takeIf { CatLinkNativeHelpers.isSupportedPairingUri(it) }?.let {
@@ -952,6 +953,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         // Flip service foreground state BEFORE pausing WebView so incoming events buffer atomically.
         RelayPushService.setAppForegroundState(this, false)
+        io.github.jurybu.catlink.files.CatLinkAttachmentManager.cancelActivePrefetch()
         isActivityResumed = false
         if (::webView.isInitialized && CatLinkNativeHelpers.shouldPauseWebViewOnPause(isPickingExternalFile)) {
             webView.onPause()
@@ -1098,7 +1100,21 @@ class MainActivity : ComponentActivity() {
                 }
                 localDownloadClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code}")
+                        val snippet = try {
+                            resp.body?.byteStream()?.use { input ->
+                                val buf = ByteArray(4096)
+                                var total = 0
+                                while (total < buf.size) {
+                                    val n = input.read(buf, total, buf.size - total)
+                                    if (n <= 0) break
+                                    total += n
+                                }
+                                if (total > 0) String(buf, 0, total, Charsets.UTF_8) else ""
+                            }.orEmpty()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        throw IOException(io.github.jurybu.catlink.files.AttachmentFileHelpers.formatDownloadHttpError(resp.code, snippet))
                     }
                     val body = resp.body ?: throw IOException("响应体为空")
                     val resolvedMime = resp.header("Content-Type")
@@ -1264,6 +1280,11 @@ class MainActivity : ComponentActivity() {
             val previous = store.loadConnectionConfig()
             val saved = store.saveConnectionConfig(json)
             val changed = hasTransportConfigChanged(previous, saved)
+            val prevScope = previous.computeAttachmentCacheScope()
+            val nextScope = saved.computeAttachmentCacheScope()
+            if (prevScope.isNotEmpty() && prevScope != nextScope) {
+                io.github.jurybu.catlink.files.CatLinkAttachmentManager.clearPersistentAttachmentCache(applicationContext)
+            }
             CatLinkDiagLogger.log("INFO", "JsBridge", "saveConnectionConfig changed=$changed")
             if (changed) {
                 try {
@@ -1707,6 +1728,30 @@ class MainActivity : ComponentActivity() {
             return io.github.jurybu.catlink.files.CatLinkAttachmentManager.queryCacheStatusMapJson(
                 context = this@MainActivity,
                 itemsJson = itemsJson,
+            )
+        }
+
+        @JavascriptInterface
+        fun prefetchAttachmentsJson(itemsJson: String): Boolean {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.prefetchAttachmentsAsync(
+                context = this@MainActivity,
+                itemsJson = itemsJson,
+            ) { eventJson ->
+                emitToJs(eventJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun getAttachmentCacheStatsJson(): String {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.getPersistentCacheStatsJson(
+                context = applicationContext,
+            )
+        }
+
+        @JavascriptInterface
+        fun clearAttachmentCache(): Boolean {
+            return io.github.jurybu.catlink.files.CatLinkAttachmentManager.clearPersistentAttachmentCache(
+                context = applicationContext,
             )
         }
 

@@ -522,6 +522,102 @@ class AttachmentFileHelpersTest {
         assertEquals("1:01:01", AttachmentFileHelpers.formatMediaDurationMs(3_661_000L))
     }
 
+    @Test
+    fun canonicalizeCacheUrlAndScopedBucketSurvivePortHostAndQueryChanges() {
+        val urlPortA = "http://127.0.0.1:41234/api/v1/files/f_abc12345?token=secretA&source_machine=development"
+        val urlPortB = "http://127.0.0.1:58901/api/v1/files/f_abc12345?source_machine=training&token=secretB"
+        val urlLan = "https://198.51.100.88:19843/api/v1/files/f_abc12345"
+
+        assertEquals("/api/v1/files/f_abc12345", AttachmentFileHelpers.canonicalizeCacheUrl(urlPortA))
+        assertEquals("/api/v1/files/f_abc12345", AttachmentFileHelpers.canonicalizeCacheUrl(urlPortB))
+        assertEquals("/api/v1/files/f_abc12345", AttachmentFileHelpers.canonicalizeCacheUrl(urlLan))
+        assertEquals(
+            "/api/v1/files/f_abc12345?variant=thumb",
+            AttachmentFileHelpers.canonicalizeCacheUrl("http://127.0.0.1:41234/api/v1/files/f_abc12345?variant=THUMB&token=t1"),
+        )
+        assertEquals(
+            "/api/v1/bundles/bnd_123456/entries/%E6%80%BB%E7%BA%B2.md",
+            AttachmentFileHelpers.canonicalizeCacheUrl("http://127.0.0.1:41234/api/v1/bundles/bnd_123456/entries/%E6%80%BB%E7%BA%B2.md?token=abc"),
+        )
+        assertEquals(
+            "/social-media/bnd_99887766",
+            AttachmentFileHelpers.canonicalizeCacheUrl("https://appassets.androidplatform.net/social-media/bnd_99887766"),
+        )
+
+        // Reject arbitrary remote paths and traversal attempts
+        assertEquals(null, AttachmentFileHelpers.canonicalizeCacheUrl("https://evil.example.com/static/a.md"))
+        assertEquals(null, AttachmentFileHelpers.canonicalizeCacheUrl("http://127.0.0.1:41234/api/v1/files/../secret"))
+        assertEquals(null, AttachmentFileHelpers.canonicalizeCacheUrl("http://127.0.0.1:41234/api/v1/files/%2e%2e/secret"))
+
+        // Same scope + different ports/hosts/query params -> identical bucket id
+        val b1 = AttachmentFileHelpers.computeScopedCacheBucketId(urlPortA, "总纲.md", "sc_domain1")
+        val b2 = AttachmentFileHelpers.computeScopedCacheBucketId(urlPortB, "总纲.md", "sc_domain1")
+        val b3 = AttachmentFileHelpers.computeScopedCacheBucketId(urlLan, "总纲.md", "sc_domain1")
+        assertEquals(b1, b2)
+        assertEquals(b1, b3)
+
+        // Different account/domain scopes -> strictly isolated bucket ids
+        val bOther = AttachmentFileHelpers.computeScopedCacheBucketId(urlPortA, "总纲.md", "sc_domain2")
+        assertTrue(b1 != bOther)
+
+        // Offline lookup URL safety gate blocks arbitrary hosts while allowing loopback bridge, relative bridge paths & social media asset origin
+        assertTrue(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(urlPortA))
+        assertTrue(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl("/api/v1/files/f_abc12345"))
+        assertTrue(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl("/api/v1/bundles/bnd_123456/entries/notes.md"))
+        assertTrue(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl("https://appassets.androidplatform.net/social-media/bnd_99887766"))
+        assertFalse(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl("/social-media/bnd_99887766"))
+        assertFalse(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl("https://evil.example.com/api/v1/files/f_abc12345"))
+        assertFalse(AttachmentFileHelpers.isSafeOfflineCacheLookupUrl("http://198.51.100.88:19843/api/v1/files/f_abc12345"))
+    }
+
+    @Test
+    fun formatDownloadHttpErrorProducesFriendlyOfflineAndExpiryMessages() {
+        val devOffline = AttachmentFileHelpers.formatDownloadHttpError(
+            503,
+            """{"error":"SOURCE_MACHINE_OFFLINE","source_machine":"development"}""",
+        )
+        assertTrue(devOffline.contains("开发机"))
+        assertTrue(devOffline.contains("离线"))
+
+        val trainOffline = AttachmentFileHelpers.formatDownloadHttpError(
+            503,
+            """{"error":"TARGET_MACHINE_OFFLINE","source_machine":"training"}""",
+        )
+        assertTrue(trainOffline.contains("训练机"))
+        assertTrue(trainOffline.contains("离线"))
+
+        val generic503 = AttachmentFileHelpers.formatDownloadHttpError(503, "")
+        assertTrue(generic503.contains("离线"))
+
+        val evicted = AttachmentFileHelpers.formatDownloadHttpError(410, """{"error":"ORIGINAL_EVICTED"}""")
+        assertTrue(evicted.contains("原件"))
+
+        val notFound = AttachmentFileHelpers.formatDownloadHttpError(404, "")
+        assertTrue(notFound.contains("不存在"))
+    }
+
+    @Test
+    fun isEligibleAutoPrefetchAttachmentFiltersDocsAndRejectsLargeOrVideoFiles() {
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("差分理论总纲.md", "text/markdown", 165_700L))
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("paper.pdf", "application/pdf", 3_500_000L))
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("demo.html", "text/html", 512_000L))
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("report.docx", "application/octet-stream", 1_200_000L))
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("voice.webm", "audio/webm;codecs=opus", 80_000L))
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("offlineMediaCache.ts", "text/plain", 18_000L))
+        assertTrue(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("unknown_len.md", "text/markdown", 0L))
+
+        // Over 4 MiB threshold rejected
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("huge.pdf", "application/pdf", 5L * 1024L * 1024L))
+        // Images handled by dedicated original-image disk cache
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("photo.jpg", "image/jpeg", 400_000L))
+        // Videos, installers, and binary archives excluded
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("clip.mp4", "video/mp4", 1_000_000L))
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("video.webm", "video/webm", 500_000L))
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("stream.ts", "video/mp2t", 500_000L))
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("app.apk", "application/vnd.android.package-archive", 2_000_000L))
+        assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("pack.zip", "application/zip", 200_000L))
+    }
+
     private fun writeZip(target: File, entries: Map<String, String>) {
         ZipOutputStream(FileOutputStream(target)).use { zos ->
             for ((name, content) in entries) {

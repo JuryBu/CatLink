@@ -7,6 +7,12 @@
         name="shared_downloads"
         path="downloads/" />
     <cache-path
+        name="social_preview_tmp"
+        path="social_preview_tmp/" />
+    <files-path
+        name="persistent_attachments"
+        path="attachment_cache/" />
+    <cache-path
         name="camera_captures"
         path="camera_captures/" />
 </paths>

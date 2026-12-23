@@ -86,7 +86,10 @@ import type { UpdateCheckResult, UpdateProgressEvent } from "../utils/updater";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { PairingQrModal, PairingQrSvg } from "./PairingQrModal";
 import { QrScannerModal } from "./QrScannerModal";
-import { SettingsStorageSection } from "./settings/SettingsStorageSection";
+import {
+  SettingsStorageSection,
+  type LocalOfflineCacheSummary,
+} from "./settings/SettingsStorageSection";
 import { SettingsAgentGuideSection } from "./settings/SettingsAgentGuideSection";
 import { SettingsLogicalArraySection } from "./settings/SettingsLogicalArraySection";
 import { SettingsUpdatesSection } from "./settings/SettingsUpdatesSection";
@@ -128,6 +131,7 @@ export interface SettingsPageProps {
   backendStorage: BackendStorageStats | null;
   outboxBytes?: number;
   outboxItemCount?: number;
+  localOfflineCache?: LocalOfflineCacheSummary | null;
   profileSyncStatus: "synced" | "syncing" | "local_only" | "error";
   lastProfileSyncedAtMs?: number | null;
   appRuntimeInfo: AppRuntimeInfo;
@@ -154,7 +158,7 @@ export interface SettingsPageProps {
     opts?: { skipCloudSync?: boolean }
   ) => void;
   onTriggerProfileSync: () => Promise<void>;
-  onClearMemoryCache: (options?: { clearUploads?: boolean }) => Promise<void>;
+  onClearMemoryCache: (options?: { clearUploads?: boolean; clearOfflineMedia?: boolean }) => Promise<void>;
   onClearAllLocalMessages: () => void;
   onFetchPairingQr: () => Promise<PairingQrPayload | null>;
   onCheckForUpdates: (mirrorPrefixOverride?: string) => Promise<void>;
@@ -176,6 +180,7 @@ export interface SettingsPageProps {
   onOpenFriendCard?: () => void;
   onOpenAddFriend?: (initialUri?: string) => void;
   onOpenJoinArrayPass?: (initialUri?: string) => void;
+  onAfterLeaveArray?: () => Promise<void> | void;
   onHandleScannedCatLinkUri?: (rawUri: string) => boolean;
 }
 
@@ -374,6 +379,7 @@ export function SettingsPage({
   backendStorage,
   outboxBytes = 0,
   outboxItemCount = 0,
+  localOfflineCache = null,
   profileSyncStatus,
   lastProfileSyncedAtMs = null,
   appRuntimeInfo,
@@ -415,6 +421,7 @@ export function SettingsPage({
   onOpenFriendCard,
   onOpenAddFriend,
   onOpenJoinArrayPass,
+  onAfterLeaveArray,
   onHandleScannedCatLinkUri,
 }: SettingsPageProps) {
   const platform = detectPlatform();
@@ -2659,10 +2666,10 @@ export function SettingsPage({
                       <div className="min-w-0">
                         <div className="text-[12.5px] font-semibold flex items-center gap-1.5">
                           <ImageIcon className="w-4 h-4 shrink-0" style={{ color: "var(--accent)" }} />
-                          <span>自动加载图片与媒体缩略图</span>
+                          <span>自动加载缩略图并预缓存近期原图与材料</span>
                         </div>
                         <div className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                          开启后在聊天流内自动渲染图片预览（非 Wi-Fi 省流可关闭，改为点击按需加载）
+                          开启后在 Wi-Fi 与 5G 下自动预缓存近期 4 MB 内文档与 8 MB 内高清原图，电脑关机也能随时看（本机封顶 {platform === "android" ? "512 MB" : "192 MB"} 自动淘汰，省流可关闭）
                         </div>
                       </div>
                       <TogglePill
@@ -2707,6 +2714,7 @@ export function SettingsPage({
                 supportsLogicalArrayV3={supportsLogicalArrayV3}
                 refreshNonce={arrayRefreshNonce}
                 onOpenJoinPassModal={(initialUri) => onOpenJoinArrayPass?.(initialUri)}
+                onAfterLeaveArray={onAfterLeaveArray}
                 onNotifyTip={setTip}
               />
             )}
@@ -2938,6 +2946,7 @@ export function SettingsPage({
                 backendStorage={backendStorage}
                 outboxBytes={outboxBytes}
                 outboxItemCount={outboxItemCount}
+                localOfflineCache={localOfflineCache}
                 onClearMemoryCache={onClearMemoryCache}
                 onClearAllLocalMessages={onClearAllLocalMessages}
                 onNotifyTip={setTip}

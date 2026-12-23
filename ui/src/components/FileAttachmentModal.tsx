@@ -42,14 +42,21 @@ import {
 import { prepareSandboxedWidgetHtml, sanitizeSvgMarkup } from "../utils/richMediaSanitizer";
 import { formatBytes } from "../utils/themeSchedule";
 import { parseFileFetchErrorHint } from "../utils/multiMachineSync";
+import {
+  OFFLINE_MEDIA_CACHE_MAX_SINGLE_BYTES,
+  readOfflineFileBlob,
+  writeOfflineFileBlob,
+} from "../utils/offlineMediaCache";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { VectorZoomModal } from "./rich/VisualBlocksCards";
 
 export interface FileAttachmentModalProps {
   file: FileAttachmentDescriptor | null;
+  cacheScope?: string | null;
   hasOverlayAbove?: boolean;
   busyAction?: string | null;
   onClose: () => void;
+  onCachedOnDisk?: (fileKey: string) => void;
   onForwardInApp?: (file: FileAttachmentDescriptor) => void;
   onShareOrReveal?: (file: FileAttachmentDescriptor) => void;
   onOpenExternal: (file: FileAttachmentDescriptor) => void;
@@ -202,9 +209,11 @@ function renderLargeIcon(cls: FileAttachmentClassification): JSX.Element {
 
 export function FileAttachmentModal({
   file,
+  cacheScope = null,
   hasOverlayAbove = false,
   busyAction = null,
   onClose,
+  onCachedOnDisk,
   onForwardInApp,
   onShareOrReveal,
   onOpenExternal,
@@ -229,6 +238,9 @@ export function FileAttachmentModal({
   const copyTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onCachedOnDiskRef = useRef(onCachedOnDisk);
+  onCachedOnDiskRef.current = onCachedOnDisk;
+  const lastConsumedReloadNonceRef = useRef(0);
 
   const revokeActivePreviewResources = useCallback(() => {
     if (activeBlobUrlRef.current) {
@@ -284,6 +296,8 @@ export function FileAttachmentModal({
     setConfirmedUntrustedHtmlKey(null);
     setSvgZoomOpen(false);
     setVideoLoadFailed(false);
+    setReloadNonce(0);
+    lastConsumedReloadNonceRef.current = 0;
   }, [file?.key]);
 
   // Fetch and prepare preview content for html / svg / markdown / pdf / code
@@ -305,17 +319,6 @@ export function FileAttachmentModal({
 
     if (!targetUrl) {
       setPreview({ status: "error", message: "当前未获取到有效的文件下载地址，请先检查网关连接" });
-      return;
-    }
-
-    if (cls.kind === "audio") {
-      setPreview({ status: "audio", audioUrl: targetUrl });
-      return;
-    }
-
-    if (cls.kind === "video") {
-      setVideoLoadFailed(false);
-      setPreview({ status: "video", videoUrl: targetUrl });
       return;
     }
 
@@ -349,8 +352,163 @@ export function FileAttachmentModal({
       return;
     }
 
+    const canPersistOffline = Boolean(cacheScope && !file.isExternalUntrusted);
+    const forceNetworkReload = reloadNonce > lastConsumedReloadNonceRef.current;
+    if (forceNetworkReload) {
+      lastConsumedReloadNonceRef.current = reloadNonce;
+    }
     const controller = new AbortController();
     let cancelled = false;
+
+    const renderFromBlob = async (blob: Blob, truncated = false) => {
+      if (cancelled) return;
+      if (cls.kind === "audio") {
+        const audioUrl = URL.createObjectURL(blob);
+        if (cancelled) {
+          URL.revokeObjectURL(audioUrl);
+          return;
+        }
+        activeBlobUrlRef.current = audioUrl;
+        setPreview({ status: "audio", audioUrl });
+        return;
+      }
+      if (cls.kind === "video") {
+        const videoUrl = URL.createObjectURL(blob);
+        if (cancelled) {
+          URL.revokeObjectURL(videoUrl);
+          return;
+        }
+        activeBlobUrlRef.current = videoUrl;
+        setVideoLoadFailed(false);
+        setPreview({ status: "video", videoUrl });
+        return;
+      }
+      if (cls.kind === "html") {
+        const buf = new Uint8Array(await blob.arrayBuffer());
+        if (cancelled) return;
+        const decodedHtml = decodeHtmlChunks([buf]);
+        const prepared = prepareSandboxedWidgetHtml(decodedHtml.html, {
+          allowExternalResources: allowExternalHtml,
+          disableResizeHelper: true,
+        });
+        const preparedBytes = new TextEncoder().encode(prepared.html);
+        const resolved = await createHtmlPreviewSource({
+          chunks: [preparedBytes],
+          filename: file.name,
+          isTauriDesktop: detectPlatform() === "tauri",
+          allowExternalHttps: allowExternalHtml,
+          isCancelled: () => cancelled,
+        });
+        if (!resolved || cancelled) {
+          if (resolved?.kind === "ready") {
+            if (resolved.desktopPreviewId) {
+              void revokeDesktopHtmlPreview(resolved.desktopPreviewId);
+            } else if (resolved.mode === "blob") {
+              URL.revokeObjectURL(resolved.url);
+            }
+          }
+          return;
+        }
+        if (resolved.kind === "error") {
+          setPreview({ status: "error", message: resolved.message });
+          return;
+        }
+        if (resolved.desktopPreviewId) {
+          activeDesktopPreviewIdRef.current = resolved.desktopPreviewId;
+        } else {
+          activeBlobUrlRef.current = resolved.url;
+        }
+        rawHtmlSourceRef.current = decodedHtml.html;
+        setPreview({
+          status: "html",
+          previewUrl: resolved.url,
+          loadedBytes: decodedHtml.byteLength,
+          externalHosts: prepared.externalHosts,
+        });
+        return;
+      }
+      if (cls.kind === "svg") {
+        const rawSvg = await blob.text();
+        if (cancelled) return;
+        const safeSvg = sanitizeSvgMarkup(rawSvg);
+        let svgBlobUrl: string | null = null;
+        if (safeSvg) {
+          svgBlobUrl = URL.createObjectURL(
+            new Blob([safeSvg], { type: "image/svg+xml;charset=utf-8" })
+          );
+          if (cancelled) {
+            URL.revokeObjectURL(svgBlobUrl);
+            return;
+          }
+          activeBlobUrlRef.current = svgBlobUrl;
+        }
+        setPreview({
+          status: "svg",
+          svgBlobUrl,
+          rawSvg,
+          loadedBytes: blob.size,
+        });
+        return;
+      }
+      if (cls.kind === "pdf") {
+        const pdfBlob =
+          blob.type === "application/pdf" ? blob : new Blob([blob], { type: "application/pdf" });
+        const blobUrl = URL.createObjectURL(pdfBlob);
+        if (cancelled) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        activeBlobUrlRef.current = blobUrl;
+        setPreview({ status: "pdf", blobUrl, loadedBytes: pdfBlob.size });
+        return;
+      }
+      const text = await blob.text();
+      if (cancelled) return;
+      if (cls.kind === "markdown") {
+        setPreview({ status: "markdown", text, truncated });
+      } else {
+        setPreview({ status: "code", text, truncated });
+      }
+    };
+
+    if (cls.kind === "audio" || cls.kind === "video") {
+      if (!canPersistOffline || forceNetworkReload) {
+        if (cls.kind === "audio") {
+          setPreview({ status: "audio", audioUrl: targetUrl });
+        } else {
+          setVideoLoadFailed(false);
+          setPreview({ status: "video", videoUrl: targetUrl });
+        }
+        return () => {
+          cancelled = true;
+          revokeActivePreviewResources();
+        };
+      }
+      void (async () => {
+        try {
+          const cached = await readOfflineFileBlob(targetUrl, cacheScope);
+          if (cancelled) return;
+          if (cached && cached.size > 0) {
+            onCachedOnDiskRef.current?.(file.key);
+            await renderFromBlob(cached);
+            return;
+          }
+        } catch {
+          // fall through to streaming URL
+        }
+        if (cancelled) return;
+        if (cls.kind === "audio") {
+          setPreview({ status: "audio", audioUrl: targetUrl });
+        } else {
+          setVideoLoadFailed(false);
+          setPreview({ status: "video", videoUrl: targetUrl });
+        }
+      })();
+      return () => {
+        cancelled = true;
+        revokeActivePreviewResources();
+      };
+    }
 
     setPreview({
       status: "loading",
@@ -361,6 +519,21 @@ export function FileAttachmentModal({
 
     void (async () => {
       try {
+        // Layer 1: Scoped persistent IndexedDB offline cache (instant hit even when source PC is offline)
+        if (canPersistOffline && !forceNetworkReload) {
+          try {
+            const cached = await readOfflineFileBlob(targetUrl, cacheScope);
+            if (cancelled) return;
+            if (cached && cached.size > 0) {
+              onCachedOnDiskRef.current?.(file.key);
+              await renderFromBlob(cached, false);
+              return;
+            }
+          } catch {
+            // Disk cache failure must never block network preview
+          }
+        }
+
         const resp = await fetch(targetUrl, { signal: controller.signal });
         if (cancelled) return;
         if (!resp.ok) {
@@ -377,6 +550,21 @@ export function FileAttachmentModal({
           }
         };
 
+        const persistIfBounded = (blob: Blob) => {
+          if (
+            canPersistOffline &&
+            cacheScope &&
+            blob.size > 0 &&
+            blob.size <= OFFLINE_MEDIA_CACHE_MAX_SINGLE_BYTES
+          ) {
+            void writeOfflineFileBlob(targetUrl, blob, cacheScope)
+              .then((saved) => {
+                if (saved) onCachedOnDiskRef.current?.(file.key);
+              })
+              .catch(() => {});
+          }
+        };
+
         if (cls.kind === "html") {
           const { chunks, totalBytes, exceeded } = await readResponseWithProgress(
             resp,
@@ -389,51 +577,9 @@ export function FileAttachmentModal({
             setPreview({ status: "html_too_large", bytes: totalBytes || file.bytes });
             return;
           }
-          const decodedHtml = decodeHtmlChunks(chunks);
-          const prepared = prepareSandboxedWidgetHtml(decodedHtml.html, {
-            allowExternalResources: allowExternalHtml,
-            disableResizeHelper: true,
-          });
-          const preparedBytes = new TextEncoder().encode(prepared.html);
-          // On Tauri desktop, serve HTML from an isolated custom protocol so inline scripts & WebGL2
-          // run under the preview's own CSP without relaxing the main window's `script-src 'self'`.
-          // On Web browsers, `prepareSandboxedWidgetHtml` injects strict offline CSP meta into the blob.
-          const resolved = await createHtmlPreviewSource({
-            chunks: [preparedBytes],
-            filename: file.name,
-            isTauriDesktop: detectPlatform() === "tauri",
-            allowExternalHttps: allowExternalHtml,
-            isCancelled: () => cancelled,
-          });
-          if (!resolved || cancelled) {
-            if (resolved?.kind === "ready") {
-              if (resolved.desktopPreviewId) {
-                void revokeDesktopHtmlPreview(resolved.desktopPreviewId);
-              } else if (resolved.mode === "blob") {
-                URL.revokeObjectURL(resolved.url);
-              }
-            }
-            return;
-          }
-          if (resolved.kind === "error") {
-            setPreview({
-              status: "error",
-              message: resolved.message,
-            });
-            return;
-          }
-          if (resolved.desktopPreviewId) {
-            activeDesktopPreviewIdRef.current = resolved.desktopPreviewId;
-          } else {
-            activeBlobUrlRef.current = resolved.url;
-          }
-          rawHtmlSourceRef.current = decodedHtml.html;
-          setPreview({
-            status: "html",
-            previewUrl: resolved.url,
-            loadedBytes: decodedHtml.byteLength,
-            externalHosts: prepared.externalHosts,
-          });
+          const rawBlob = new Blob(chunks as BlobPart[], { type: "text/html;charset=utf-8" });
+          persistIfBounded(rawBlob);
+          await renderFromBlob(rawBlob, false);
           return;
         }
 
@@ -452,28 +598,9 @@ export function FileAttachmentModal({
             });
             return;
           }
-          const rawSvg = new TextDecoder("utf-8", { fatal: false }).decode(
-            chunks.length === 1 ? chunks[0] : new Uint8Array(await new Blob(chunks as BlobPart[]).arrayBuffer())
-          );
-          if (cancelled) return;
-          const safeSvg = sanitizeSvgMarkup(rawSvg);
-          let svgBlobUrl: string | null = null;
-          if (safeSvg) {
-            svgBlobUrl = URL.createObjectURL(
-              new Blob([safeSvg], { type: "image/svg+xml;charset=utf-8" })
-            );
-            if (cancelled) {
-              URL.revokeObjectURL(svgBlobUrl);
-              return;
-            }
-            activeBlobUrlRef.current = svgBlobUrl;
-          }
-          setPreview({
-            status: "svg",
-            svgBlobUrl,
-            rawSvg,
-            loadedBytes: totalBytes,
-          });
+          const svgRawBlob = new Blob(chunks as BlobPart[], { type: "image/svg+xml;charset=utf-8" });
+          persistIfBounded(svgRawBlob);
+          await renderFromBlob(svgRawBlob, false);
           return;
         }
 
@@ -493,13 +620,8 @@ export function FileAttachmentModal({
             return;
           }
           const pdfBlob = new Blob(chunks as BlobPart[], { type: "application/pdf" });
-          const blobUrl = URL.createObjectURL(pdfBlob);
-          if (cancelled) {
-            URL.revokeObjectURL(blobUrl);
-            return;
-          }
-          activeBlobUrlRef.current = blobUrl;
-          setPreview({ status: "pdf", blobUrl, loadedBytes: pdfBlob.size });
+          persistIfBounded(pdfBlob);
+          await renderFromBlob(pdfBlob, false);
           return;
         }
 
@@ -512,13 +634,10 @@ export function FileAttachmentModal({
         );
         if (cancelled) return;
         const textBlob = new Blob(chunks as BlobPart[], { type: "text/plain;charset=utf-8" });
-        const text = await textBlob.text();
-        if (cancelled) return;
-        if (cls.kind === "markdown") {
-          setPreview({ status: "markdown", text, truncated: exceeded });
-        } else {
-          setPreview({ status: "code", text, truncated: exceeded });
+        if (!exceeded) {
+          persistIfBounded(textBlob);
         }
+        await renderFromBlob(textBlob, exceeded);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -534,7 +653,7 @@ export function FileAttachmentModal({
       controller.abort();
       revokeActivePreviewResources();
     };
-  }, [allowExternalHtml, cls, confirmedUntrustedHtmlKey, file, reloadNonce, revokeActivePreviewResources]);
+  }, [allowExternalHtml, cacheScope, cls, confirmedUntrustedHtmlKey, file, reloadNonce, revokeActivePreviewResources]);
 
   const handleCopyText = useCallback(
     async (text: string, label = "已复制全文") => {

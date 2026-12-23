@@ -26,6 +26,8 @@ object AttachmentFileHelpers {
     const val MAX_OFFICE_TOTAL_BYTES = 32 * 1024 * 1024
     const val MAX_TEXT_PREVIEW_BYTES = 4 * 1024 * 1024
     const val MAX_HTML_CACHE_BYTES = 128L * 1024L * 1024L
+    const val MAX_PERSISTENT_ATTACHMENT_CACHE_BYTES = 320L * 1024L * 1024L
+    const val MAX_AUTO_PREFETCH_ATTACHMENT_BYTES = 4L * 1024L * 1024L
     const val VIEWER_HOST = "viewer.catlink.local"
     const val VIEWER_PATH_PREFIX = "/file/"
     const val READER_ENTRY_PATH = "/reader/index.html"
@@ -339,11 +341,117 @@ object AttachmentFileHelpers {
         return cleaned
     }
 
+    private val CANONICAL_FILE_PATH_RE = Regex("^/api/v1/files/[A-Za-z0-9_.-]{4,128}$")
+    private val CANONICAL_BUNDLE_ENTRY_PATH_RE = Regex("^/api/v1/bundles/[A-Za-z0-9_.-]{4,128}/entries/[^/?#\\\\]+$")
+    private val CANONICAL_SOCIAL_MEDIA_PATH_RE = Regex("^/social-media/[A-Za-z0-9_.-]{4,96}$")
+    private val JSON_SOURCE_MACHINE_RE = Regex("\"source_machine\"\\s*:\\s*\"([A-Za-z0-9_.:-]{1,64})\"")
+    private val PREFETCH_ALLOWED_EXTS: Set<String> = setOf(
+        "md", "markdown", "txt", "log", "pdf", "html", "htm", "xhtml", "svg",
+        "docx", "xlsx", "pptx", "doc", "xls", "ppt", "rtf", "odt", "ods", "odp",
+        "csv", "tsv", "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+        "tex", "ltx", "bib", "sty", "cls",
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "less",
+        "py", "kt", "kts", "java", "rs", "go", "c", "cc", "cpp", "h", "hpp",
+        "cs", "glsl", "hlsl", "wgsl", "shader", "sh", "bash", "ps1", "bat", "sql",
+        "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus",
+    )
+
     /**
-     * Deterministic cache bucket id derived from canonical (token-stripped) URL + sanitized filename.
+     * Strips volatile scheme, host, random loopback proxy port, auth tokens, and routing query hints
+     * (`?token=`, `?source_machine=`) so cached attachments survive app restarts, upgrades, and LAN <-> 5G
+     * switches without ever missing already-downloaded files.
+     *
+     * Returns null for unrecognized or unsafe paths (never caches arbitrary remote URLs or path traversals).
+     */
+    fun canonicalizeCacheUrl(rawUrl: String?): String? {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+
+        val pathAndQuery = when {
+            trimmed.startsWith("/") -> trimmed.substringBefore('#')
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> {
+                try {
+                    val uri = java.net.URI(trimmed)
+                    val p = uri.rawPath.orEmpty()
+                    val q = uri.rawQuery
+                    if (q.isNullOrEmpty()) p else "$p?$q"
+                } catch (_: Exception) {
+                    return null
+                }
+            }
+            else -> return null
+        }
+
+        val qIdx = pathAndQuery.indexOf('?')
+        val pathname = if (qIdx >= 0) pathAndQuery.substring(0, qIdx) else pathAndQuery
+        val rawQuery = if (qIdx >= 0) pathAndQuery.substring(qIdx + 1) else ""
+
+        if (pathname.isEmpty() || pathname.contains("..") || pathname.contains('\\') || pathname.contains("%2e", ignoreCase = true)) {
+            return null
+        }
+
+        if (CANONICAL_SOCIAL_MEDIA_PATH_RE.matches(pathname)) {
+            return pathname
+        }
+
+        val isFile = CANONICAL_FILE_PATH_RE.matches(pathname)
+        val isBundleEntry = !isFile && CANONICAL_BUNDLE_ENTRY_PATH_RE.matches(pathname)
+        if (!isFile && !isBundleEntry) {
+            return null
+        }
+
+        var isThumbVariant = false
+        if (rawQuery.isNotEmpty()) {
+            for (pair in rawQuery.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val k = pair.substring(0, eq).trim().lowercase(Locale.ROOT)
+                val v = pair.substring(eq + 1).trim().lowercase(Locale.ROOT)
+                if (k == "variant" && v == "thumb") {
+                    isThumbVariant = true
+                    break
+                }
+            }
+        }
+        return if (isThumbVariant) "$pathname?variant=thumb" else pathname
+    }
+
+    /**
+     * Checks whether a URL refers to either a local loopback CatLink bridge file endpoint or the local
+     * Android WebViewAssetLoader `/social-media/` origin so offline cache lookups remain strictly SSRF-safe
+     * even before the ephemeral local bridge port finishes binding on cold launch.
+     */
+    fun isSafeOfflineCacheLookupUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val canonical = canonicalizeCacheUrl(trimmed) ?: return false
+        if (trimmed.startsWith("/")) {
+            return canonical.startsWith("/api/v1/files/") || canonical.startsWith("/api/v1/bundles/")
+        }
+        return try {
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            when {
+                canonical.startsWith("/social-media/") ->
+                    scheme == "https" && host == "appassets.androidplatform.net" && (uri.port == -1 || uri.port == 443)
+                else ->
+                    scheme == "http" && host == "127.0.0.1" && uri.port in 1..65535
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Deterministic cache bucket id derived from canonical URL + sanitized filename (backward compatible
+     * for inline synthetic keys while normalizing bridge file URLs to host/port-independent paths).
      */
     fun computeCacheBucketId(cleanUrl: String, fileName: String): String {
-        val norm = "${cleanUrl.trim()}|${sanitizeAttachmentFileName(fileName)}"
+        val stableKey = canonicalizeCacheUrl(cleanUrl) ?: cleanUrl.trim()
+        val norm = "$stableKey|${sanitizeAttachmentFileName(fileName)}"
         val digest = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
         val sb = StringBuilder(20)
         sb.append("att_")
@@ -351,6 +459,121 @@ object AttachmentFileHelpers {
             sb.append(String.format(Locale.ROOT, "%02x", digest[i]))
         }
         return sb.toString()
+    }
+
+    /**
+     * Account/domain-isolated deterministic cache bucket id for persistent attachment storage.
+     */
+    fun computeScopedCacheBucketId(rawUrl: String, fileName: String, cacheScope: String): String {
+        val stableKey = canonicalizeCacheUrl(rawUrl) ?: rawUrl.trim()
+        val cleanScope = cacheScope.trim().lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_.:-]"), "_").take(64)
+        val norm = "$cleanScope|$stableKey|${sanitizeAttachmentFileName(fileName)}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(20)
+        sb.append("att_")
+        for (i in 0 until 8) {
+            sb.append(String.format(Locale.ROOT, "%02x", digest[i]))
+        }
+        return sb.toString()
+    }
+
+    fun formatMachineDisplayLabel(machineId: String?): String {
+        val clean = machineId?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+        return when (clean.lowercase(Locale.ROOT)) {
+            "development", "dev" -> "开发机"
+            "training", "train" -> "训练机"
+            else -> clean.take(32)
+        }
+    }
+
+    /**
+     * Converts raw HTTP status codes and bridge JSON error bodies into clear, human-readable offline
+     * or expiry guidance instead of exposing raw "HTTP 503" failures.
+     */
+    fun formatDownloadHttpError(httpCode: Int, bodySnippet: String?): String {
+        val snippet = bodySnippet.orEmpty()
+        val sourceMachine = JSON_SOURCE_MACHINE_RE.find(snippet)?.groupValues?.getOrNull(1).orEmpty()
+        val machineLabel = formatMachineDisplayLabel(sourceMachine)
+
+        if (httpCode == 503) {
+            return if (machineLabel.isNotEmpty()) {
+                "来源电脑（$machineLabel）当前离线，上线后点重试即可查看"
+            } else if (snippet.contains("SOURCE_MACHINE_OFFLINE", ignoreCase = true) ||
+                snippet.contains("TARGET_MACHINE_OFFLINE", ignoreCase = true) ||
+                snippet.contains("NO_ONLINE_BRIDGE", ignoreCase = true) ||
+                snippet.contains("offline", ignoreCase = true)
+            ) {
+                "来源电脑当前离线，上线后点重试即可查看"
+            } else {
+                "电脑当前离线或暂未连上，上线后点重试即可查看"
+            }
+        }
+        if (httpCode == 504 || snippet.contains("PEER_RPC_TIMEOUT", ignoreCase = true)) {
+            return if (machineLabel.isNotEmpty()) {
+                "从 $machineLabel 拉取文件超时，请稍后点重试"
+            } else {
+                "拉取文件超时，请稍后点重试"
+            }
+        }
+        if (httpCode == 410 || snippet.contains("ORIGINAL_EVICTED", ignoreCase = true)) {
+            return "该文件的电脑端原件已自动滚动清理"
+        }
+        if (httpCode == 404) {
+            return "文件已不存在或已被清理"
+        }
+        if (httpCode == 401 || httpCode == 403) {
+            return "设备连接凭证已变化，请返回检查连接后重试"
+        }
+        return "下载失败 (HTTP $httpCode)"
+    }
+
+    /**
+     * Determines whether a non-image attachment is eligible for silent Wi-Fi/5G background prefetching.
+     * Allows readable documents, code, Markdown, HTML, Office files, PDFs, and compact voice/audio clips
+     * up to `maxBytes` (default 4 MiB), while skipping images (handled by the image cache), videos,
+     * installers, and large binary archives.
+     */
+    fun isEligibleAutoPrefetchAttachment(
+        fileName: String?,
+        mimeType: String?,
+        expectedBytes: Long,
+        maxBytes: Long = MAX_AUTO_PREFETCH_ATTACHMENT_BYTES,
+    ): Boolean {
+        if (maxBytes <= 0L) return false
+        if (expectedBytes > 0L && expectedBytes > maxBytes) return false
+        val ext = extractExtension(fileName)
+        val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+
+        // Images (except SVG diagrams) are cached in the dedicated original-image disk cache
+        if (ext in HINT_IMAGE_EXTS || (cleanMime.startsWith("image/") && cleanMime != "image/svg+xml")) {
+            return false
+        }
+        // Explicitly reject videos, installers, and large binary archives
+        // Note: .ts is TypeScript code unless MIME explicitly declares video/* (e.g. MPEG-TS video/mp2t)
+        if (ext == "webm" && !cleanMime.startsWith("audio/")) return false
+        if (ext == "ts" && cleanMime.startsWith("video/")) return false
+        if ((ext in HINT_VIDEO_EXTS && ext != "ts") || cleanMime.startsWith("video/")) return false
+        if (ext in HINT_APK_EXTS || cleanMime == "application/vnd.android.package-archive") return false
+        if (ext in HINT_ARCHIVE_EXTS) return false
+
+        if (ext.isNotEmpty() && ext in PREFETCH_ALLOWED_EXTS) {
+            return true
+        }
+        if (cleanMime.startsWith("text/") ||
+            cleanMime.startsWith("audio/") ||
+            cleanMime == "application/pdf" ||
+            cleanMime == "application/json" ||
+            cleanMime == "application/xml" ||
+            cleanMime == "image/svg+xml" ||
+            cleanMime.contains("officedocument") ||
+            cleanMime == "application/msword" ||
+            cleanMime == "application/vnd.ms-excel" ||
+            cleanMime == "application/vnd.ms-powerpoint"
+        ) {
+            return true
+        }
+        return false
     }
 
     /**

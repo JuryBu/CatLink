@@ -773,6 +773,10 @@ object LogicalArrayManager {
                         updateKickedAtMsLocked(db, kickDomainId, kickedAtMs)
                     }
                 }
+                try {
+                    io.github.jurybu.catlink.files.CatLinkAttachmentManager.clearPersistentAttachmentCache(appCtx)
+                } catch (_: Throwable) {
+                }
                 SocialManager.emitLogicalArrayEventToUi(
                     "tenant_kicked",
                     JSONObject(data.toString()).put("local_history_preserved", true),

@@ -34,10 +34,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Manages streaming local attachment caching (LAN & 5G CBIN-V1 via LocalHttpProxyBridge),
- * bounded LRU disk hygiene (<= 256 MiB), cooperative cancellation, and native Android actions:
+ * account/domain-scoped persistent offline storage (`filesDir/attachment_cache`, <= 320 MiB LRU;
+ * combined with 32 MiB thumbnails + 160 MiB original images/web cache = 512 MiB total budget),
+ * silent background prefetching, cooperative cancellation, and native Android actions:
  * - In-app rich full-screen viewer (WebGL2 HTML / Markdown / native PDF / OOXML Office /
  *   native Video & Audio / LaTeX / CSV / SVG / ZIP manifest / formatted JSON & code)
  * - Open with external apps (format-matched MIME via FileProvider ACTION_VIEW chooser)
@@ -46,19 +49,101 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object CatLinkAttachmentManager {
 
-    private const val MAX_CACHE_TOTAL_BYTES = 256L * 1024L * 1024L
+    private const val MAX_PERSISTENT_CACHE_TOTAL_BYTES = AttachmentFileHelpers.MAX_PERSISTENT_ATTACHMENT_CACHE_BYTES
+    private const val MAX_TEMP_CACHE_TOTAL_BYTES = 128L * 1024L * 1024L
     private const val MAX_SINGLE_FILE_BYTES = AttachmentFileHelpers.MAX_HTML_CACHE_BYTES
+    private const val MAX_PREFETCH_SINGLE_BYTES = AttachmentFileHelpers.MAX_AUTO_PREFETCH_ATTACHMENT_BYTES
     private const val STREAM_BUFFER_BYTES = 65_536
+    private const val MAX_PREFETCH_BATCH_ITEMS = 12
+    private const val MAX_ERROR_BODY_SNIPPET_BYTES = 4096
 
     @Volatile
     var lastUiDarkTheme: Boolean? = null
+
+    private val cacheClearGeneration = AtomicLong(0L)
 
     private val downloadExecutor = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "catlink-att-dl").apply { isDaemon = true }
     }
 
+    private val prefetchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "catlink-att-prefetch").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+
     private val saveExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "catlink-att-save").apply { isDaemon = true }
+    }
+
+    private val prefetchHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val prefetchQueuedBuckets = ConcurrentHashMap<String, Long>()
+    private val prefetchTokenSeq = AtomicLong(0L)
+    private val inFlightPrefetchCalls = ConcurrentHashMap<String, Call>()
+
+    fun cancelActivePrefetch() {
+        try {
+            val snapshot = inFlightPrefetchCalls.values.toList()
+            inFlightPrefetchCalls.clear()
+            for (call in snapshot) {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                }
+            }
+            prefetchHttpClient.dispatcher.cancelAll()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Cleans up legacy v0.9.8 `cacheDir/downloads/att_*` buckets and stale `social_preview_tmp`
+     * copies on app startup so upgrades never double-occupy storage or keep leftover decrypted copies.
+     */
+    fun cleanupLegacyAndSocialTempCachesAsync(context: Context) {
+        val appCtx = context.applicationContext
+        prefetchExecutor.execute {
+            try {
+                val legacyRoot = File(appCtx.cacheDir, "downloads")
+                legacyRoot.listFiles()?.forEach { entry ->
+                    val name = entry.name
+                    if (name == "inline_widgets" || activeBuckets.contains(name)) return@forEach
+                    entry.deleteRecursively()
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                val socialTmp = File(appCtx.cacheDir, "social_preview_tmp")
+                socialTmp.listFiles()?.forEach { entry ->
+                    if (activeBuckets.contains(entry.name)) return@forEach
+                    entry.deleteRecursively()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun cleanupSocialPreviewBucket(context: Context, bucketId: String) {
+        if (bucketId.isBlank() || activeBuckets.contains(bucketId)) return
+        val appCtx = context.applicationContext
+        prefetchExecutor.execute {
+            if (activeBuckets.contains(bucketId)) return@execute
+            try {
+                val dir = File(socialPreviewTempDir(appCtx), bucketId)
+                if (dir.exists()) dir.deleteRecursively()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private val httpClient: OkHttpClient by lazy {
@@ -163,22 +248,378 @@ object CatLinkAttachmentManager {
         return dir
     }
 
-    fun resolveCachedFile(context: Context, rawUrl: String, fileName: String): File {
-        val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
-        val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
-        val bucketId = AttachmentFileHelpers.computeCacheBucketId(cleanUrl, safeName)
-        val bucketDir = File(cacheRootDir(context), bucketId)
-        return File(bucketDir, safeName)
+    fun persistentCacheRootDir(context: Context): File {
+        val dir = File(context.applicationContext.filesDir, "attachment_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
     }
 
+    fun socialPreviewTempDir(context: Context): File {
+        val dir = File(context.applicationContext.cacheDir, "social_preview_tmp")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun resolveCacheScope(context: Context): String {
+        return try {
+            RelayConfigStore(context.applicationContext).loadConnectionConfig().computeAttachmentCacheScope()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private data class ResolvedCacheSlot(
+        val bucketId: String,
+        val rootDir: File,
+        val targetFile: File,
+        val isPersistent: Boolean,
+        val isSocialMedia: Boolean,
+        val cacheScope: String,
+    )
+
+    private fun resolveCacheSlot(context: Context, rawUrl: String, fileName: String): ResolvedCacheSlot {
+        val appCtx = context.applicationContext
+        val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
+        val isSocial = CatLinkNativeHelpers.extractSocialMediaBundleId(cleanUrl) != null
+        if (isSocial) {
+            val bucketId = AttachmentFileHelpers.computeCacheBucketId(cleanUrl, safeName)
+            val root = socialPreviewTempDir(appCtx)
+            return ResolvedCacheSlot(
+                bucketId = bucketId,
+                rootDir = root,
+                targetFile = File(File(root, bucketId), safeName),
+                isPersistent = false,
+                isSocialMedia = true,
+                cacheScope = "",
+            )
+        }
+        val scope = resolveCacheScope(appCtx)
+        val canonical = AttachmentFileHelpers.canonicalizeCacheUrl(cleanUrl)
+        if (scope.isNotEmpty() && canonical != null) {
+            val bucketId = AttachmentFileHelpers.computeScopedCacheBucketId(canonical, safeName, scope)
+            val root = persistentCacheRootDir(appCtx)
+            return ResolvedCacheSlot(
+                bucketId = bucketId,
+                rootDir = root,
+                targetFile = File(File(root, bucketId), safeName),
+                isPersistent = true,
+                isSocialMedia = false,
+                cacheScope = scope,
+            )
+        }
+        val bucketId = AttachmentFileHelpers.computeCacheBucketId(cleanUrl, safeName)
+        val root = cacheRootDir(appCtx)
+        return ResolvedCacheSlot(
+            bucketId = bucketId,
+            rootDir = root,
+            targetFile = File(File(root, bucketId), safeName),
+            isPersistent = false,
+            isSocialMedia = false,
+            cacheScope = scope,
+        )
+    }
+
+    fun resolveBucketId(context: Context, rawUrl: String, fileName: String): String =
+        resolveCacheSlot(context, rawUrl, fileName).bucketId
+
+    fun resolveCachedFile(context: Context, rawUrl: String, fileName: String): File =
+        resolveCacheSlot(context, rawUrl, fileName).targetFile
+
     fun isCached(context: Context, rawUrl: String, fileName: String): Boolean {
-        val f = resolveCachedFile(context, rawUrl, fileName)
-        if (f.isFile && f.length() > 0L) return true
-        val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(rawUrl)
+        val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(cleanUrl)
         if (socialBundleId != null && SocialManager.hasLocalMediaFile(context, socialBundleId)) {
             return true
         }
-        return false
+        val f = resolveCachedFile(context, rawUrl, fileName)
+        return f.isFile && f.length() > 0L
+    }
+
+    fun getPersistentCacheStatsJson(context: Context): String {
+        return try {
+            val root = persistentCacheRootDir(context.applicationContext)
+            var totalBytes = 0L
+            var fileCount = 0
+            root.listFiles()?.forEach { bucket ->
+                if (bucket.isDirectory) {
+                    bucket.listFiles()?.forEach { child ->
+                        if (child.isFile && !child.name.endsWith(".dl.tmp")) {
+                            totalBytes += child.length().coerceAtLeast(0L)
+                            fileCount++
+                        }
+                    }
+                } else if (bucket.isFile && !bucket.name.endsWith(".dl.tmp")) {
+                    totalBytes += bucket.length().coerceAtLeast(0L)
+                    fileCount++
+                }
+            }
+            JSONObject()
+                .put("bytes", totalBytes)
+                .put("files", fileCount)
+                .put("budget_bytes", MAX_PERSISTENT_CACHE_TOTAL_BYTES)
+                .toString()
+        } catch (_: Throwable) {
+            JSONObject()
+                .put("bytes", 0L)
+                .put("files", 0)
+                .put("budget_bytes", MAX_PERSISTENT_CACHE_TOTAL_BYTES)
+                .toString()
+        }
+    }
+
+    fun clearPersistentAttachmentCache(context: Context): Boolean {
+        cacheClearGeneration.incrementAndGet()
+        cancelActivePrefetch()
+        prefetchQueuedBuckets.clear()
+        val appCtx = context.applicationContext
+        var ok = true
+        val rootsToClear = listOf(
+            persistentCacheRootDir(appCtx) to false,
+            socialPreviewTempDir(appCtx) to false,
+            cacheRootDir(appCtx) to true,
+        )
+        for ((root, keepInlineWidgets) in rootsToClear) {
+            try {
+                root.listFiles()?.forEach { entry ->
+                    val name = entry.name
+                    if (keepInlineWidgets && name == "inline_widgets") return@forEach
+                    if (activeBuckets.contains(name)) return@forEach
+                    if (!entry.deleteRecursively()) {
+                        ok = false
+                    }
+                }
+            } catch (_: Throwable) {
+                ok = false
+            }
+        }
+        CatLinkDiagLogger.log("INFO", "Attachment", "clearPersistentAttachmentCache ok=$ok")
+        return ok
+    }
+
+    /**
+     * Low-priority single-threaded background prefetch for recent lightweight non-image documents
+     * (<= 4 MiB) on Wi-Fi & 5G. Runs strictly while app is foreground, never touches friend E2EE media,
+     * never blocks user-initiated downloads, and emits `attachment_cached` when a file lands cleanly.
+     */
+    fun prefetchAttachmentsAsync(
+        context: Context,
+        itemsJson: String,
+        onCached: ((String) -> Unit)? = null,
+    ): Boolean {
+        val appCtx = context.applicationContext
+        if (!RelayPushService.isAppForeground) return false
+        val bridgePort = RelayPushService.localBridgePort
+        if (bridgePort <= 0) return false
+        val scope = resolveCacheScope(appCtx)
+        if (scope.isEmpty()) return false
+
+        val parsedItems = try {
+            val arr = JSONArray(itemsJson)
+            val list = ArrayList<JSONObject>(minOf(arr.length(), MAX_PREFETCH_BATCH_ITEMS))
+            val cap = minOf(arr.length(), MAX_PREFETCH_BATCH_ITEMS)
+            for (i in 0 until cap) {
+                val obj = arr.optJSONObject(i) ?: continue
+                list.add(obj)
+            }
+            list
+        } catch (_: Throwable) {
+            return false
+        }
+        if (parsedItems.isEmpty()) return false
+
+        val startGen = cacheClearGeneration.get()
+        val emitPrefetchStatus = { itemKey: String, cleanUrl: String, safeName: String, bytes: Long, status: String ->
+            val ev = JSONObject()
+                .put("type", "attachment_cached")
+                .put(
+                    "data",
+                    JSONObject()
+                        .put("key", itemKey)
+                        .put("url", cleanUrl)
+                        .put("name", safeName)
+                        .put("bytes", bytes)
+                        .put("status", status)
+                )
+                .toString()
+            onCached?.invoke(ev)
+        }
+        for (item in parsedItems) {
+            val itemKey = item.optString("key", "").trim()
+            val rawUrl = item.optString("url", "").trim()
+            val fileName = item.optString("name", "").trim()
+            val mimeHint = item.optString("mime", "").trim()
+            val expectedBytes = item.optLong("bytes", 0L).coerceAtLeast(0L)
+            if (rawUrl.isEmpty() || fileName.isEmpty()) continue
+
+            val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+            // Never prefetch friend E2EE media or arbitrary URLs
+            if (CatLinkNativeHelpers.extractSocialMediaBundleId(cleanUrl) != null) continue
+            if (!CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, bridgePort)) continue
+            val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
+            if (!AttachmentFileHelpers.isEligibleAutoPrefetchAttachment(safeName, mimeHint, expectedBytes, MAX_PREFETCH_SINGLE_BYTES)) {
+                continue
+            }
+            val slot = resolveCacheSlot(appCtx, rawUrl, safeName)
+            if (!slot.isPersistent || slot.cacheScope != scope) continue
+            if (slot.targetFile.isFile && slot.targetFile.length() > 0L) {
+                emitPrefetchStatus(itemKey, cleanUrl, safeName, slot.targetFile.length(), "ok")
+                continue
+            }
+            val queueToken = prefetchTokenSeq.incrementAndGet()
+            if (prefetchQueuedBuckets.putIfAbsent(slot.bucketId, queueToken) != null) continue
+
+            prefetchExecutor.execute {
+                var activeCall: Call? = null
+                var tmpFile: File? = null
+                try {
+                    if (!RelayPushService.isAppForeground || startGen != cacheClearGeneration.get()) return@execute
+                    if (resolveCacheScope(appCtx) != scope) return@execute
+                    if (slot.targetFile.isFile && slot.targetFile.length() > 0L) {
+                        emitPrefetchStatus(itemKey, cleanUrl, safeName, slot.targetFile.length(), "ok")
+                        return@execute
+                    }
+                    val currentPort = RelayPushService.localBridgePort
+                    if (currentPort <= 0 || !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, currentPort)) return@execute
+
+                    // Stream to an isolated temporary file WITHOUT holding bucketLock so user-initiated opens are never blocked
+                    val bucketDir = slot.targetFile.parentFile ?: return@execute
+                    if (!bucketDir.exists()) bucketDir.mkdirs()
+                    val staging = File(bucketDir, "$safeName.${System.nanoTime()}.pf.tmp")
+                    tmpFile = staging
+                    if (staging.exists()) staging.delete()
+
+                    val store = RelayConfigStore(appCtx)
+                    val bearerToken = store.loadConnectionConfig().authToken.trim()
+                        .ifBlank { CatLinkNativeHelpers.extractQueryToken(rawUrl) }
+                    val reqBuilder = Request.Builder().url(cleanUrl).get()
+                    if (bearerToken.isNotEmpty()) {
+                        reqBuilder.header("Authorization", "Bearer $bearerToken")
+                    }
+
+                    val call = prefetchHttpClient.newCall(reqBuilder.build())
+                    activeCall = call
+                    inFlightPrefetchCalls[slot.bucketId] = call
+
+                    var reachedEof = false
+                    var downloaded = 0L
+                    var outcomeStatus = "offline"
+
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            outcomeStatus = if (resp.code == 404 || resp.code == 410) "permanent_err" else "offline"
+                            return@use
+                        }
+                        val body = resp.body ?: run {
+                            outcomeStatus = "offline"
+                            return@use
+                        }
+                        val declaredLen = body.contentLength()
+                        if (declaredLen > MAX_PREFETCH_SINGLE_BYTES) {
+                            outcomeStatus = "permanent_err"
+                            call.cancel()
+                            return@use
+                        }
+
+                        var abortedLimit = false
+                        var abortedState = false
+                        FileOutputStream(staging, false).use { fos ->
+                            body.byteStream().use { input ->
+                                val buf = ByteArray(STREAM_BUFFER_BYTES)
+                                while (true) {
+                                    if (!RelayPushService.isAppForeground || startGen != cacheClearGeneration.get()) {
+                                        abortedState = true
+                                        call.cancel()
+                                        break
+                                    }
+                                    val n = input.read(buf)
+                                    if (n < 0) {
+                                        reachedEof = true
+                                        break
+                                    }
+                                    if (n > 0) {
+                                        downloaded += n.toLong()
+                                        if (downloaded > MAX_PREFETCH_SINGLE_BYTES) {
+                                            abortedLimit = true
+                                            call.cancel()
+                                            break
+                                        }
+                                        fos.write(buf, 0, n)
+                                    }
+                                }
+                            }
+                            if (reachedEof && !abortedLimit && !abortedState) {
+                                fos.flush()
+                            }
+                        }
+
+                        if (abortedLimit) {
+                            outcomeStatus = "permanent_err"
+                            return@use
+                        }
+                        if (!reachedEof || abortedState || downloaded <= 0L || downloaded > MAX_PREFETCH_SINGLE_BYTES) {
+                            outcomeStatus = "offline"
+                            return@use
+                        }
+                        outcomeStatus = "ready_to_commit"
+                    }
+
+                    if (outcomeStatus != "ready_to_commit") {
+                        if (startGen == cacheClearGeneration.get()) {
+                            emitPrefetchStatus(itemKey, cleanUrl, safeName, 0L, outcomeStatus)
+                        }
+                        return@execute
+                    }
+
+                    // Brief bucketLock ONLY for atomic commit; discard cleanly if cache was cleared or user already downloaded
+                    val lock = acquireBucketLock(slot.bucketId)
+                    var committed = false
+                    var finalBytes = downloaded
+                    try {
+                        synchronized(lock) {
+                            if (startGen != cacheClearGeneration.get() || resolveCacheScope(appCtx) != scope) {
+                                return@synchronized
+                            }
+                            if (slot.targetFile.isFile && slot.targetFile.length() > 0L) {
+                                finalBytes = slot.targetFile.length()
+                                committed = true
+                                return@synchronized
+                            }
+                            if (!staging.renameTo(slot.targetFile)) {
+                                staging.copyTo(slot.targetFile, overwrite = true)
+                                staging.delete()
+                            }
+                            val now = System.currentTimeMillis()
+                            slot.targetFile.setLastModified(now)
+                            bucketDir.setLastModified(now)
+                            committed = true
+                        }
+                    } finally {
+                        releaseBucketLock(slot.bucketId, lock)
+                    }
+
+                    if (committed) {
+                        pruneCacheLruQuietly(slot.rootDir, MAX_PERSISTENT_CACHE_TOTAL_BYTES, protectBucketId = slot.bucketId)
+                        emitPrefetchStatus(itemKey, cleanUrl, safeName, finalBytes, "ok")
+                    }
+                } catch (_: Throwable) {
+                    if (startGen == cacheClearGeneration.get() && RelayPushService.isAppForeground) {
+                        emitPrefetchStatus(itemKey, cleanUrl, safeName, 0L, "offline")
+                    }
+                } finally {
+                    val c = activeCall
+                    if (c != null) {
+                        inFlightPrefetchCalls.remove(slot.bucketId, c)
+                    }
+                    try {
+                        if (tmpFile != null && tmpFile.exists()) tmpFile.delete()
+                    } catch (_: Exception) {
+                    }
+                    prefetchQueuedBuckets.remove(slot.bucketId, queueToken)
+                }
+            }
+        }
+        return true
     }
 
     fun queryCacheStatusMapJson(context: Context, itemsJson: String): String {
@@ -225,16 +666,28 @@ object CatLinkAttachmentManager {
         val bridgePort = RelayPushService.localBridgePort
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
         val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(cleanUrl)
-        if (socialBundleId == null && !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, bridgePort)) {
+        val isLiveLocalBridge = CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, bridgePort)
+        val isSafeOfflineLookup = socialBundleId != null || isLiveLocalBridge || AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(cleanUrl)
+        if (!isSafeOfflineLookup) {
             throw IOException("仅允许从已认证的本地加密代理或本地社交解密媒体库读取附件")
         }
         if (cancelHandle?.isCancelled() == true) {
             throw IOException("下载已取消")
         }
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
-        val bucketId = AttachmentFileHelpers.computeCacheBucketId(cleanUrl, safeName)
-        val bucketDir = File(cacheRootDir(appCtx), bucketId)
-        val targetFile = File(bucketDir, safeName)
+        val slot = resolveCacheSlot(appCtx, rawUrl, safeName)
+        val bucketId = slot.bucketId
+        val targetFile = slot.targetFile
+        val bucketDir = targetFile.parentFile ?: File(slot.rootDir, bucketId)
+        val startGen = cacheClearGeneration.get()
+
+        // Preempt any low-priority background prefetch for the same bucket so user-initiated opens proceed immediately
+        inFlightPrefetchCalls.remove(bucketId)?.let { pfCall ->
+            try {
+                pfCall.cancel()
+            } catch (_: Exception) {
+            }
+        }
 
         val lock = acquireBucketLock(bucketId)
         try {
@@ -258,6 +711,11 @@ object CatLinkAttachmentManager {
                         )
                     )
                     return targetFile
+                }
+
+                // Only verify active localBridgePort when actually hitting the network (cache miss / force redownload)
+                if (socialBundleId == null && !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort)) {
+                    throw IOException("来源电脑当前离线或本地网关未就绪，上线后点重试即可查看")
                 }
 
                 if (!bucketDir.exists()) bucketDir.mkdirs()
@@ -314,6 +772,9 @@ object CatLinkAttachmentManager {
                         if (copied <= 0L) {
                             throw IOException("社交附件内容为空")
                         }
+                        if (startGen != cacheClearGeneration.get()) {
+                            throw IOException("缓存已重置，请重新打开")
+                        }
                         if (!tmpFile.renameTo(targetFile)) {
                             tmpFile.copyTo(targetFile, overwrite = true)
                             tmpFile.delete()
@@ -341,7 +802,7 @@ object CatLinkAttachmentManager {
                             }
                         }
                     }
-                    pruneCacheLruQuietly(appCtx, protectBucketId = bucketId)
+                    pruneCacheLruQuietly(slot.rootDir, MAX_TEMP_CACHE_TOTAL_BYTES, protectBucketId = bucketId)
                     return targetFile
                 }
 
@@ -372,7 +833,8 @@ object CatLinkAttachmentManager {
                 try {
                     call.execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw IOException("下载失败 (HTTP ${resp.code})")
+                            val snippet = readBoundedErrorBodySnippet(resp)
+                            throw IOException(AttachmentFileHelpers.formatDownloadHttpError(resp.code, snippet))
                         }
                         val body = resp.body ?: throw IOException("响应内容为空")
                         val contentLen = body.contentLength().let { if (it > 0L) it else expectedBytes.coerceAtLeast(0L) }
@@ -428,6 +890,9 @@ object CatLinkAttachmentManager {
                         if (downloaded <= 0L) {
                             throw IOException("下载文件内容为空")
                         }
+                        if (startGen != cacheClearGeneration.get()) {
+                            throw IOException("缓存已重置，请重新打开")
+                        }
                         // Same-directory rename is atomic on Linux/Android ext4/f2fs (avoids delete-before-rename window)
                         if (!tmpFile.renameTo(targetFile)) {
                             tmpFile.copyTo(targetFile, overwrite = true)
@@ -458,7 +923,8 @@ object CatLinkAttachmentManager {
                         }
                     }
                 }
-                pruneCacheLruQuietly(appCtx, protectBucketId = bucketId)
+                val budgetBytes = if (slot.isPersistent) MAX_PERSISTENT_CACHE_TOTAL_BYTES else MAX_TEMP_CACHE_TOTAL_BYTES
+                pruneCacheLruQuietly(slot.rootDir, budgetBytes, protectBucketId = bucketId)
                 return targetFile
             }
         } finally {
@@ -546,9 +1012,10 @@ object CatLinkAttachmentManager {
         expectedBytes: Long,
     ): JSONObject {
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
-        if (!CatLinkNativeHelpers.isSocialMediaAssetUrl(cleanUrl) &&
-            !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort)
-        ) {
+        val isLocal = CatLinkNativeHelpers.isSocialMediaAssetUrl(cleanUrl) ||
+            CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort) ||
+            (AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(cleanUrl) && isCached(context, rawUrl, fileName))
+        if (!isLocal) {
             return JSONObject().put("ok", false).put("error", "不支持预览非本地加密网关或社交解密媒体文件")
         }
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
@@ -592,6 +1059,12 @@ object CatLinkAttachmentManager {
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
         val resolvedMime = AttachmentFileHelpers.resolveMimeType(safeName, mimeHint)
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        val isTrustedSource = CatLinkNativeHelpers.isSocialMediaAssetUrl(cleanUrl) ||
+            CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort) ||
+            AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(cleanUrl)
+        if (!isTrustedSource) {
+            return JSONObject().put("ok", false).put("error", "不支持从非本地可信来源打开附件")
+        }
         val existing = resolveCachedFile(appCtx, rawUrl, safeName)
         // Fast path: already cached on disk -> launch external chooser immediately without queuing behind slow 5G downloads
         if (existing.isFile && existing.length() > 0L) {
@@ -690,7 +1163,7 @@ object CatLinkAttachmentManager {
         Regex("^data:(image/(?:png|jpe?g|webp|gif|bmp|avif));base64,([A-Za-z0-9+/=\\s]+)$", RegexOption.IGNORE_CASE)
     private val INLINE_ZIP_DATA_URI_RE =
         Regex("^data:(application/zip|application/x-zip-compressed|application/octet-stream);base64,([A-Za-z0-9+/=\\s]+)$", RegexOption.IGNORE_CASE)
-    private const val MAX_INLINE_SHARE_IMAGE_BYTES = 8 * 1024 * 1024
+    private const val MAX_INLINE_SHARE_IMAGE_BYTES = 16 * 1024 * 1024
 
     private fun handleInlineZipDataUriAsync(
         context: Context,
@@ -764,7 +1237,7 @@ object CatLinkAttachmentManager {
         val mime = match.groupValues[1].lowercase(java.util.Locale.ROOT)
         val b64 = match.groupValues[2].replace(Regex("\\s+"), "")
         if (b64.length > (MAX_INLINE_SHARE_IMAGE_BYTES * 4) / 3 + 16) {
-            return JSONObject().put("ok", false).put("error", "图片超过 8 MiB 分享上限")
+            return JSONObject().put("ok", false).put("error", "图片超过 16 MiB 分享上限")
         }
         val ext = when (mime) {
             "image/jpeg", "image/jpg" -> "jpg"
@@ -823,6 +1296,12 @@ object CatLinkAttachmentManager {
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
         val resolvedMime = AttachmentFileHelpers.resolveMimeType(safeName, mimeHint)
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        val isTrustedSource = CatLinkNativeHelpers.isSocialMediaAssetUrl(cleanUrl) ||
+            CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort) ||
+            AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(cleanUrl)
+        if (!isTrustedSource) {
+            return JSONObject().put("ok", false).put("error", "不支持从非本地可信来源转发附件")
+        }
         val existing = resolveCachedFile(appCtx, rawUrl, safeName)
         if (existing.isFile && existing.length() > 0L) {
             val now = System.currentTimeMillis()
@@ -919,6 +1398,62 @@ object CatLinkAttachmentManager {
         }
     }
 
+    private fun saveInlineDataImageAsync(
+        context: Context,
+        dataUrl: String,
+        fileName: String,
+    ): JSONObject {
+        val appCtx = context.applicationContext
+        val match = INLINE_IMAGE_DATA_URI_RE.matchEntire(dataUrl.trim())
+            ?: return JSONObject().put("ok", false).put("error", "不支持的图片数据格式")
+        val mime = match.groupValues[1].lowercase(java.util.Locale.ROOT)
+        val b64 = match.groupValues[2].replace(Regex("\\s+"), "")
+        if (b64.length > (MAX_INLINE_SHARE_IMAGE_BYTES * 4) / 3 + 16) {
+            return JSONObject().put("ok", false).put("error", "图片超过 16 MiB 保存上限")
+        }
+        val ext = when (mime) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/bmp" -> "bmp"
+            "image/avif" -> "avif"
+            else -> "png"
+        }
+        val sanitizedBase = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
+        val finalName = if (Regex("\\.(png|jpe?g|webp|gif|bmp|avif)$", RegexOption.IGNORE_CASE).containsMatchIn(sanitizedBase)) {
+            sanitizedBase
+        } else {
+            "$sanitizedBase.$ext"
+        }
+        saveExecutor.execute {
+            try {
+                val rawBytes = Base64.decode(b64, Base64.DEFAULT)
+                if (rawBytes.isEmpty() || rawBytes.size > MAX_INLINE_SHARE_IMAGE_BYTES) {
+                    showToast(appCtx, "图片内容无效或超出上限，无法保存", Toast.LENGTH_LONG)
+                    return@execute
+                }
+                val tmpDir = File(cacheRootDir(appCtx), "inline_img_save")
+                if (!tmpDir.exists()) tmpDir.mkdirs()
+                val tmpFile = File(tmpDir, "save_${System.nanoTime()}_$finalName")
+                try {
+                    FileOutputStream(tmpFile).use { it.write(rawBytes) }
+                    val savedLabel = saveLocalFileToPhoneDownloads(appCtx, tmpFile, finalName, mime)
+                    showToast(appCtx, savedLabel, Toast.LENGTH_LONG)
+                } finally {
+                    try {
+                        if (tmpFile.exists()) tmpFile.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                CatLinkDiagLogger.log("WARN", "Attachment", "saveInlineDataImageAsync failed: ${t.message}")
+                showToast(appCtx, "保存图片失败：${t.message ?: "请稍后重试"}", Toast.LENGTH_LONG)
+            }
+        }
+        return JSONObject().put("ok", true).put("started", true)
+    }
+
     fun saveToDownloadsAsync(
         context: Context,
         rawUrl: String,
@@ -927,6 +1462,9 @@ object CatLinkAttachmentManager {
         onProgress: ((DownloadProgress) -> Unit)? = null,
     ): JSONObject {
         val trimmedUrl = rawUrl.trim()
+        if (trimmedUrl.startsWith("data:image/", ignoreCase = true)) {
+            return saveInlineDataImageAsync(context, trimmedUrl, fileName)
+        }
         if (trimmedUrl.startsWith("data:application/zip", ignoreCase = true) ||
             trimmedUrl.startsWith("data:application/x-zip-compressed", ignoreCase = true) ||
             trimmedUrl.startsWith("data:application/octet-stream", ignoreCase = true)
@@ -1035,9 +1573,26 @@ object CatLinkAttachmentManager {
         return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
-    private fun pruneCacheLruQuietly(context: Context, protectBucketId: String) {
+    private fun readBoundedErrorBodySnippet(resp: okhttp3.Response): String {
+        return try {
+            val body = resp.body ?: return ""
+            body.byteStream().use { input ->
+                val buf = ByteArray(MAX_ERROR_BODY_SNIPPET_BYTES)
+                var total = 0
+                while (total < buf.size) {
+                    val n = input.read(buf, total, buf.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total <= 0) "" else String(buf, 0, total, Charsets.UTF_8)
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun pruneCacheLruQuietly(root: File, maxTotalBytes: Long, protectBucketId: String) {
         try {
-            val root = cacheRootDir(context)
             val entries = root.listFiles()?.toList().orEmpty()
             var totalBytes = 0L
             val sized = entries.mapNotNull { entry ->
@@ -1046,12 +1601,12 @@ object CatLinkAttachmentManager {
                 totalBytes += size
                 Triple(entry, size, latestMtime)
             }
-            if (totalBytes <= MAX_CACHE_TOTAL_BYTES) return
-            val targetBytes = (MAX_CACHE_TOTAL_BYTES * 3L) / 4L
+            if (totalBytes <= maxTotalBytes) return
+            val targetBytes = (maxTotalBytes * 3L) / 4L
             for ((entry, size, _) in sized.sortedBy { it.third }) {
                 if (totalBytes <= targetBytes) break
                 val name = entry.name
-                if (name == protectBucketId || activeBuckets.contains(name)) continue
+                if (name == protectBucketId || name == "inline_widgets" || activeBuckets.contains(name)) continue
                 if (entry.deleteRecursively()) {
                     totalBytes -= size
                 }

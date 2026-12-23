@@ -10,6 +10,16 @@ const DEFAULT_UPLOADS_BUDGET_BYTES = 512 * 1024 * 1024;
 const DEFAULT_CHAT_THUMBS_BUDGET_BYTES = 128 * 1024 * 1024;
 const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024;
 const DEFAULT_OUTBOX_BUDGET_BYTES = 256 * 1024 * 1024;
+const DEFAULT_LOCAL_OFFLINE_CACHE_BUDGET_BYTES = 512 * 1024 * 1024;
+
+export interface LocalOfflineCacheSummary {
+  totalBytes: number;
+  budgetBytes: number;
+  itemCount: number;
+  thumbBytes: number;
+  mediaBytes: number;
+  nativeAttachmentBytes: number;
+}
 
 function formatBudgetMiB(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
@@ -28,7 +38,8 @@ export interface SettingsStorageSectionProps {
   backendStorage: BackendStorageStats | null;
   outboxBytes?: number;
   outboxItemCount?: number;
-  onClearMemoryCache: (options?: { clearUploads?: boolean }) => Promise<void>;
+  localOfflineCache?: LocalOfflineCacheSummary | null;
+  onClearMemoryCache: (options?: { clearUploads?: boolean; clearOfflineMedia?: boolean }) => Promise<void>;
   onClearAllLocalMessages: () => void;
   onNotifyTip: (msg: string) => void;
 }
@@ -38,11 +49,13 @@ export function SettingsStorageSection({
   backendStorage,
   outboxBytes,
   outboxItemCount,
+  localOfflineCache,
   onClearMemoryCache,
   onClearAllLocalMessages,
   onNotifyTip,
 }: SettingsStorageSectionProps) {
   const [clearingCache, setClearingCache] = useState(false);
+  const [clearingOfflineMedia, setClearingOfflineMedia] = useState(false);
   const [clearingUploads, setClearingUploads] = useState(false);
   const [confirmClearUploads, setConfirmClearUploads] = useState(false);
   const [confirmClearMessages, setConfirmClearMessages] = useState(false);
@@ -71,17 +84,27 @@ export function SettingsStorageSection({
   const handleClearCache = async () => {
     setClearingCache(true);
     try {
-      await onClearMemoryCache({ clearUploads: false });
-      onNotifyTip("已释放内存图片 LRU 与网关临时预览缓存（聊天缩略图永久层与文件传输助手已自动保护）");
+      await onClearMemoryCache({ clearUploads: false, clearOfflineMedia: false });
+      onNotifyTip("已释放内存图片 LRU 与网关临时预览缓存（本机离线原图/材料、缩略图永久层与文件传输助手已保留）");
     } finally {
       setClearingCache(false);
+    }
+  };
+
+  const handleClearOfflineMedia = async () => {
+    setClearingOfflineMedia(true);
+    try {
+      await onClearMemoryCache({ clearUploads: false, clearOfflineMedia: true });
+      onNotifyTip("已清空本机离线原图、材料与缩略图缓存（文件传输助手与手机下载目录不受影响）");
+    } finally {
+      setClearingOfflineMedia(false);
     }
   };
 
   const handleClearOlderUploads = async () => {
     setClearingUploads(true);
     try {
-      await onClearMemoryCache({ clearUploads: true });
+      await onClearMemoryCache({ clearUploads: true, clearOfflineMedia: false });
       setConfirmClearUploads(false);
       onNotifyTip("已清理较早的聊天原图缓存释放空间（气泡高清缩略图与文件传输助手完全保留，永不裂图）");
     } finally {
@@ -122,9 +145,17 @@ export function SettingsStorageSection({
     const safeOutboxCount = Math.max(0, Math.floor(outboxItemCount ?? 0));
     const showOutboxSegment = safeOutboxBytes > 0 || safeOutboxCount > 0;
 
+    const localOfflineBytes = Math.max(0, localOfflineCache?.totalBytes ?? 0);
+    const localOfflineBudgetBytes =
+      (localOfflineCache?.budgetBytes ?? 0) > 0
+        ? localOfflineCache!.budgetBytes
+        : DEFAULT_LOCAL_OFFLINE_CACHE_BUDGET_BYTES;
+    const localOfflineCount = Math.max(0, Math.floor(localOfflineCache?.itemCount ?? 0));
+
     const totalBytes =
       localConfigBytes +
       memImgBytes +
+      localOfflineBytes +
       ringBytes +
       chatThumbsBytes +
       uploadBytes +
@@ -157,6 +188,15 @@ export function SettingsStorageSection({
             } satisfies StorageSegment,
           ]
         : []),
+      {
+        id: "local_offline_cache",
+        label: "本机离线原图与材料缓存",
+        bytes: localOfflineBytes,
+        color: "#3b82f6",
+        budgetBytes: localOfflineBudgetBytes,
+        quotaBadge: `封顶 ${formatBudgetMiB(localOfflineBudgetBytes)} · 自动轮换`,
+        detail: `已用 ${formatBytes(localOfflineBytes)} / ${formatBudgetMiB(localOfflineBudgetBytes)}（${localOfflineCount} 项）· 电脑关机后仍可随时查看已打开或 Wi-Fi/5G 自动预缓存的原图与轻巧文档，满额自动淘汰最旧`,
+      },
       {
         id: "chat_thumbs",
         label: "聊天缩略图永久层（永不裂图）",
@@ -229,9 +269,10 @@ export function SettingsStorageSection({
       chatThumbsBudgetBytes,
       transferBytes,
       transferBudgetBytes,
+      localOfflineBudgetBytes,
       segments,
     };
-  }, [imageCacheBytes, backendStorage, outboxBytes, outboxItemCount]);
+  }, [imageCacheBytes, backendStorage, outboxBytes, outboxItemCount, localOfflineCache]);
 
   return (
     <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-5">
@@ -374,7 +415,32 @@ export function SettingsStorageSection({
       </div>
 
       {/* Action Controls */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-subtle)]">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--border-subtle)]">
+        <div
+          className="p-3.5 rounded-2xl flex flex-col justify-between gap-3 min-w-0"
+          style={{
+            background: "rgba(var(--surface-rgb), 0.42)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="min-w-0">
+            <div className="text-[13px] font-semibold">清理本机离线原图与材料</div>
+            <p className="text-[11.5px] mt-1 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+              一键释放本机离线缓存（{formatBudgetMiB(storageSummary.localOfflineBudgetBytes)} 上限），电脑在线时再点会自动重新缓存，不影响文件传输助手与系统下载目录。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={clearingOfflineMedia}
+            onClick={() => void handleClearOfflineMedia()}
+            className="spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{clearingOfflineMedia ? "正在清理…" : "清理本机离线缓存"}</span>
+          </button>
+        </div>
+
         <div
           className="p-3.5 rounded-2xl flex flex-col justify-between gap-3 min-w-0"
           style={{
@@ -386,15 +452,15 @@ export function SettingsStorageSection({
             <div className="text-[13px] font-semibold">清理临时预览缓存</div>
             <p className="text-[11.5px] mt-1 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
               释放内存图片 LRU 与网关临时预览缓存（{formatBudgetMiB(storageSummary.tempCacheBudgetBytes)}
-              ），完整保留缩略图、聊天原图与文件传输助手。
+              ），保留本机离线原图材料、缩略图与文件传输助手。
             </p>
           </div>
           <button
             type="button"
             disabled={clearingCache}
             onClick={() => void handleClearCache()}
-            className="spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-            style={{ background: "var(--accent)", color: "var(--accent-text)" }}
+            className="glass-chrome spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            style={{ color: "var(--text-primary)" }}
           >
             <Trash2 className="w-3.5 h-3.5 shrink-0" />
             <span>{clearingCache ? "正在清理…" : "清理临时缓存"}</span>
@@ -453,9 +519,9 @@ export function SettingsStorageSection({
             border: "1px solid var(--border-subtle)",
           }}
         >
-          <div>
+          <div className="min-w-0">
             <div className="text-[13px] font-semibold">清空当前窗口消息视图</div>
-            <p className="text-[11.5px] mt-1 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            <p className="text-[11.5px] mt-1 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
               释放本窗口内存里已载入的消息列表（不删 90 天环库，切回会话即可重新拉取）。
             </p>
           </div>
@@ -463,10 +529,10 @@ export function SettingsStorageSection({
             <button
               type="button"
               onClick={() => setConfirmClearMessages(true)}
-              className="glass-chrome spring-btn self-start px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+              className="glass-chrome spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
               style={{ color: "var(--danger)" }}
             >
-              <Trash2 className="w-3.5 h-3.5" />
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
               <span>清空视图缓存</span>
             </button>
           ) : (

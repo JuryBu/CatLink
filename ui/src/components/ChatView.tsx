@@ -77,6 +77,7 @@ import {
   shareAttachmentToApps,
   startAndroidNativeVoiceRecording,
   stopAndroidNativeVoiceRecording,
+  subscribeAndroidAttachmentCached,
   subscribeAndroidAttachmentProgress,
   supportsNativeAndroidAttachmentViewer,
   supportsNativeAndroidVoiceRecorder,
@@ -178,6 +179,11 @@ import {
   resolveCurrentQuoteSelection,
   type SelectionQuoteCandidate,
 } from "./SelectionQuoteBar";
+import {
+  readOfflineFileBlob,
+  readOfflineOriginalImage,
+} from "../utils/offlineMediaCache";
+import { readThumbFromDiskCache } from "../utils/thumbDiskCache";
 import { StickerSaveModal } from "./StickerSaveModal";
 
 export interface ChatViewProps {
@@ -266,6 +272,7 @@ export interface ChatViewProps {
   buildEntryUrl: (bundleId: string, entryName: string) => string;
   resolveSocialMediaUrl?: (fileId: string) => string;
   cacheEpoch?: number;
+  cacheScope?: string | null;
   loadCachedImageUrl: (rawUrl: string) => Promise<string>;
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
   onFetchTransferItems?: () => Promise<TransferItem[]>;
@@ -842,6 +849,7 @@ export function ChatView({
   buildEntryUrl,
   resolveSocialMediaUrl,
   cacheEpoch = 0,
+  cacheScope = null,
   loadCachedImageUrl,
   loadOriginalImageUrl,
   onFetchTransferItems,
@@ -3796,6 +3804,83 @@ export function ChatView({
     [onOpenInAppForward, showFileToast]
   );
 
+  const resolveSafeEntityCacheScope = useCallback((): string | null => {
+    if (!cacheScope) return null;
+    if (entity && (isFriendEntity(entity) || isRoomEntity(entity))) return null;
+    return cacheScope;
+  }, [cacheScope, entity]);
+
+  const blobToImageDataUrl = useCallback(async (rawBlob: Blob, fileName: string): Promise<{ dataUrl: string; mime: string } | null> => {
+    if (rawBlob.size <= 0 || rawBlob.size > 16 * 1024 * 1024) return null;
+    const lower = fileName.toLowerCase();
+    const mime =
+      rawBlob.type && rawBlob.type.startsWith("image/")
+        ? rawBlob.type
+        : lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+          ? "image/jpeg"
+          : lower.endsWith(".webp")
+            ? "image/webp"
+            : lower.endsWith(".gif")
+              ? "image/gif"
+              : lower.endsWith(".bmp")
+                ? "image/bmp"
+                : lower.endsWith(".avif")
+                  ? "image/avif"
+                  : "image/png";
+    const typed = rawBlob.type === mime ? rawBlob : new Blob([rawBlob], { type: mime });
+    const dataUrl = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(typed);
+    });
+    return dataUrl && dataUrl.startsWith("data:image/") ? { dataUrl, mime } : null;
+  }, []);
+
+  const resolveOfflineAndroidImageDataUrl = useCallback(
+    async (src: { url: string; rawUrl?: string }, fileName: string): Promise<{ dataUrl: string; mime: string } | null> => {
+      const safeScope = resolveSafeEntityCacheScope();
+      const rawUrl = (src.rawUrl || "").trim();
+      const displayUrl = (src.url || "").trim();
+      // 1. Prefer already-loaded in-memory blob URL (e.g. lightbox original or bubble image)
+      if (displayUrl.startsWith("blob:")) {
+        try {
+          const resp = await fetch(displayUrl);
+          if (resp.ok) {
+            const b = await resp.blob();
+            const converted = await blobToImageDataUrl(b, fileName);
+            if (converted) return converted;
+          }
+        } catch {
+          // ignore revoked blob URL
+        }
+      }
+      // 2. Fallback to persistent offline original image cache, then persistent thumbnail cache
+      if (safeScope && rawUrl) {
+        try {
+          const origBlob = await readOfflineOriginalImage(rawUrl, safeScope);
+          if (origBlob) {
+            const converted = await blobToImageDataUrl(origBlob, fileName);
+            if (converted) return converted;
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          const thumbBlob = await readThumbFromDiskCache(rawUrl, safeScope);
+          if (thumbBlob) {
+            const converted = await blobToImageDataUrl(thumbBlob, fileName);
+            if (converted) return converted;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    },
+    [blobToImageDataUrl, resolveSafeEntityCacheScope]
+  );
+
   const handleShareImageExternal = useCallback(
     async (src: { url: string; rawUrl?: string; name?: string }) => {
       const targetUrl = (src.rawUrl || src.url || "").trim();
@@ -3815,6 +3900,22 @@ export function ChatView({
       const fileName = /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(baseName)
         ? baseName
         : `${baseName}.${inferredExt}`;
+
+      if (detectPlatform() === "android" && !targetUrl.startsWith("data:")) {
+        const offlineImg = await resolveOfflineAndroidImageDataUrl(src, fileName);
+        if (offlineImg) {
+          const res = await shareAttachmentToApps({
+            url: offlineImg.dataUrl,
+            fileName,
+            mimeHint: offlineImg.mime,
+          });
+          if (res.ok) {
+            if (res.message) showFileToast(res.message, "info");
+            return;
+          }
+        }
+      }
+
       const res = await shareAttachmentToApps({
         url: targetUrl,
         fileName,
@@ -3828,7 +3929,7 @@ export function ChatView({
         showFileToast(res.error || "分享图片失败", "error");
       }
     },
-    [showFileToast]
+    [resolveOfflineAndroidImageDataUrl, showFileToast]
   );
 
   const handleSaveImageToDevice = useCallback(
@@ -3848,6 +3949,13 @@ export function ChatView({
 
       if (targetUrl.startsWith("data:") || targetUrl.startsWith("blob:")) {
         if (detectPlatform() === "android") {
+          if (targetUrl.startsWith("data:image/")) {
+            const res = await saveAttachmentToDevice({ url: targetUrl, fileName, revealInFolder: false });
+            if (res.ok) {
+              showFileToast(res.message || `已保存图片：${fileName}`, "info");
+              return;
+            }
+          }
           showFileToast("内联表情图可直接「加入我的表情包」随账号同步", "info");
           return;
         }
@@ -3865,6 +3973,22 @@ export function ChatView({
         return;
       }
 
+      if (detectPlatform() === "android") {
+        const offlineImg = await resolveOfflineAndroidImageDataUrl(source, fileName);
+        if (offlineImg) {
+          const res = await saveAttachmentToDevice({
+            url: offlineImg.dataUrl,
+            fileName,
+            mimeHint: offlineImg.mime,
+            revealInFolder: false,
+          });
+          if (res.ok) {
+            showFileToast(res.message || `已保存图片：${fileName}`, "info");
+            return;
+          }
+        }
+      }
+
       const res = await saveAttachmentToDevice({
         url: targetUrl,
         fileName,
@@ -3879,7 +4003,7 @@ export function ChatView({
         showFileToast(res.error || "保存图片失败", "error");
       }
     },
-    [showFileToast]
+    [resolveOfflineAndroidImageDataUrl, showFileToast]
   );
 
   const messageFileItems = useMemo(
@@ -3914,6 +4038,12 @@ export function ChatView({
       return changed ? next : prev;
     });
   }, []);
+
+  // Reset stale cached badges when global media cache epoch bumps (cache cleared / account switched)
+  useEffect(() => {
+    setCachedFileKeys({});
+    refreshAndroidFileCacheStatus();
+  }, [cacheEpoch, refreshAndroidFileCacheStatus]);
 
   // Batch-query Android local cache status when message list changes or Activity resumes from native viewer
   useEffect(() => {
@@ -4008,7 +4138,56 @@ export function ChatView({
         showFileToast(ev.message || "文件处理失败，请稍后重试", "error");
       }
     });
-    return unsubscribe;
+    const unsubscribeCached = subscribeAndroidAttachmentCached((ev) => {
+      if (!mountedRef.current || ev.status !== "ok") return;
+      const items = messageFileItemsRef.current;
+      const extractPathname = (u: string): string => {
+        const s = u.trim();
+        if (!s) return "";
+        if (s.startsWith("/")) return s.split(/[?#]/, 1)[0];
+        try {
+          return new URL(s).pathname || "";
+        } catch {
+          return "";
+        }
+      };
+      const evPath = ev.url ? extractPathname(ev.url) : "";
+      const matched = new Set<string>();
+      if (ev.key) {
+        const kDirect = ev.key;
+        const kFile = ev.key.startsWith("f_") ? ev.key : `f_${ev.key}`;
+        const kVoice = ev.key.startsWith("v_") ? ev.key : `v_${ev.key}`;
+        for (const it of items) {
+          if (it.key === kDirect || it.key === kFile || it.key === kVoice) {
+            matched.add(it.key);
+          }
+        }
+      }
+      if (matched.size === 0 && evPath) {
+        for (const it of items) {
+          if (extractPathname(it.cleanUrl) === evPath) {
+            matched.add(it.key);
+          }
+        }
+      }
+      if (matched.size > 0) {
+        setCachedFileKeys((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const k of matched) {
+            if (!next[k]) {
+              next[k] = true;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+    });
+    return () => {
+      unsubscribe();
+      unsubscribeCached();
+    };
   }, [showFileToast]);
 
   const handleOpenFileInApp = useCallback(
@@ -4067,6 +4246,31 @@ export function ChatView({
     [showFileToast]
   );
 
+  const triggerOfflineBlobSaveFallback = useCallback(
+    async (file: FileAttachmentDescriptor): Promise<boolean> => {
+      const safeScope = resolveSafeEntityCacheScope();
+      const targetUrl = (file.rawUrl || file.url || "").trim();
+      if (!safeScope || !targetUrl || detectPlatform() === "android") return false;
+      try {
+        const cached = await readOfflineFileBlob(targetUrl, safeScope);
+        if (!cached || cached.size <= 0) return false;
+        const blobUrl = URL.createObjectURL(cached);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = file.name || "catlink_file";
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 3000);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [resolveSafeEntityCacheScope]
+  );
+
   const handleSaveFileToDevice = useCallback(
     async (file: FileAttachmentDescriptor) => {
       setFileActionBusy("save");
@@ -4085,6 +4289,8 @@ export function ChatView({
           if (res.message) {
             showFileToast(res.message, detectPlatform() === "android" ? "info" : "success");
           }
+        } else if (await triggerOfflineBlobSaveFallback(file)) {
+          showFileToast(`已从本机离线缓存导出：${file.name}`, "success");
         } else {
           showFileToast(res.error || "保存文件失败", "error");
         }
@@ -4092,7 +4298,7 @@ export function ChatView({
         if (mountedRef.current) setFileActionBusy(null);
       }
     },
-    [showFileToast]
+    [showFileToast, triggerOfflineBlobSaveFallback]
   );
 
   const handleShareOrRevealFile = useCallback(
@@ -4112,6 +4318,8 @@ export function ChatView({
           if (res.message) {
             showFileToast(res.message, detectPlatform() === "android" ? "info" : "success");
           }
+        } else if (await triggerOfflineBlobSaveFallback(file)) {
+          showFileToast(`来源电脑离线，已从本机离线缓存导出：${file.name}`, "success");
         } else {
           showFileToast(res.error || "分享操作失败", "error");
         }
@@ -4119,8 +4327,12 @@ export function ChatView({
         if (mountedRef.current) setFileActionBusy(null);
       }
     },
-    [showFileToast]
+    [showFileToast, triggerOfflineBlobSaveFallback]
   );
+
+  const handleFileCachedOnDisk = useCallback((fileKey: string) => {
+    setCachedFileKeys((prev) => (prev[fileKey] ? prev : { ...prev, [fileKey]: true }));
+  }, []);
 
   const handleClosePreviewFile = useCallback(() => {
     setPreviewFile(null);
@@ -6865,9 +7077,11 @@ export function ChatView({
       {previewFile && (
         <FileAttachmentModal
           file={previewFile}
+          cacheScope={entity && (isFriendEntity(entity) || isRoomEntity(entity)) ? null : cacheScope}
           hasOverlayAbove={Boolean(activeFileMenu)}
           busyAction={fileActionBusy}
           onClose={handleClosePreviewFile}
+          onCachedOnDisk={handleFileCachedOnDisk}
           onForwardInApp={onOpenInAppForward ? handleForwardFileInApp : undefined}
           onShareOrReveal={(file) => void handleShareOrRevealFile(file)}
           onOpenExternal={(file) => void handleOpenFileExternal(file)}

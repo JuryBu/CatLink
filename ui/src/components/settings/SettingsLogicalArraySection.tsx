@@ -43,6 +43,7 @@ export interface SettingsLogicalArraySectionProps {
   supportsLogicalArrayV3: boolean;
   refreshNonce?: number;
   onOpenJoinPassModal: (initialUri?: string) => void;
+  onAfterLeaveArray?: () => Promise<void> | void;
   onNotifyTip: (msg: string) => void;
 }
 
@@ -63,6 +64,7 @@ export function SettingsLogicalArraySection({
   supportsLogicalArrayV3,
   refreshNonce = 0,
   onOpenJoinPassModal,
+  onAfterLeaveArray,
   onNotifyTip,
 }: SettingsLogicalArraySectionProps): JSX.Element {
   const platform = detectPlatform();
@@ -182,6 +184,7 @@ export function SettingsLogicalArraySection({
     try {
       const res = await arrayClient.leaveArray(true);
       setConfirmLeaveOpen(false);
+      await onAfterLeaveArray?.();
       onNotifyTip(
         res.purged_bytes && res.purged_bytes > 0
           ? `已安全退出该逻辑阵列（清理云端缓存 ${formatBytes(res.purged_bytes)}，本地历史已完整保留）`

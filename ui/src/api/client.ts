@@ -1,5 +1,6 @@
 import {
   detectPlatform,
+  emitAndroidAttachmentCachedFromNative,
   emitAndroidAttachmentProgressFromNative,
   emitAndroidIpGeoFromNative,
   emitAndroidVoicePermissionFromNative,
@@ -485,6 +486,10 @@ export class CatLinkGatewayClient {
           if (parsed.type === "attachment_progress") {
             emitAndroidAttachmentProgressFromNative(parsed.data);
           }
+          if (parsed.type === "attachment_cached") {
+            emitAndroidAttachmentCachedFromNative(parsed.data);
+            return;
+          }
           if (parsed.type === "ip_geo_result") {
             emitAndroidIpGeoFromNative(parsed);
             return;
@@ -582,6 +587,10 @@ export class CatLinkGatewayClient {
           const parsed = JSON.parse(msg.data) as GatewayRealtimeEvent;
           if (parsed.type === "attachment_progress") {
             emitAndroidAttachmentProgressFromNative(parsed.data);
+          }
+          if (parsed.type === "attachment_cached") {
+            emitAndroidAttachmentCachedFromNative(parsed.data);
+            return;
           }
           if (parsed.type === "ip_geo_result") {
             emitAndroidIpGeoFromNative(parsed);
@@ -1723,8 +1732,21 @@ export class CatLinkGatewayClient {
     }
   }
 
-  buildFileUrl(fileId: string, variant?: "original" | "thumb", sourceMachine?: string): string {
+  private getSafeFileBaseUrl(): string {
+    if (detectPlatform() === "android") {
+      const localBridge = getAndroidLocalBridgeUrl();
+      // Cold-start guard: before LocalHttpProxyBridge binds its ephemeral port, return empty base
+      // so buildFileUrl produces canonical relative `/api/v1/files/...` paths (never `tls://` or raw LAN IPs)
+      // allowing offline persistent caches to hit 0ms immediately.
+      return localBridge ? localBridge.replace(/\/+$/, "") : "";
+    }
     const base = this.getEffectiveBaseUrl();
+    if (/^tls:\/\//i.test(base)) return "";
+    return base;
+  }
+
+  buildFileUrl(fileId: string, variant?: "original" | "thumb", sourceMachine?: string): string {
+    const base = this.getSafeFileBaseUrl();
     const tok = encodeURIComponent(this.profile.auth_token.trim());
     const variantParam = variant === "thumb" ? "&variant=thumb" : "";
     const cleanSource = sanitizeTargetMachineHeader(sourceMachine);
@@ -1733,7 +1755,7 @@ export class CatLinkGatewayClient {
   }
 
   buildBundleEntryUrl(bundleId: string, entryName: string): string {
-    const base = this.getEffectiveBaseUrl();
+    const base = this.getSafeFileBaseUrl();
     const tok = encodeURIComponent(this.profile.auth_token.trim());
     return `${base}/api/v1/bundles/${encodeURIComponent(bundleId)}/entries/${encodeURIComponent(entryName)}?token=${tok}`;
   }

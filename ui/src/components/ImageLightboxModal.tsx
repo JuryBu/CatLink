@@ -18,6 +18,7 @@ import {
   detectPlatform,
   hasCatLinkBackHandlerAbove,
   registerCatLinkBackHandler,
+  saveAttachmentToDevice,
 } from "../api/platform";
 
 export interface LightboxImageItem {
@@ -413,16 +414,69 @@ export function ImageLightboxModal({
     // When original rolled off 512 MiB LRU pool (410), download the crisp persistent thumbnail instead of failing on 410
     const preferThumbHref = isOriginalEvicted ? current.url : "";
     const originalHref = preferThumbHref || current.rawUrl || current.url;
-    const candidateBlobUrl = isOriginalEvicted
-      ? current.url.startsWith("blob:") && !brokenBlobUrlsRef.current.has(current.url)
-        ? current.url
-        : null
-      : resolvedOriginalUrl && !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
+    const candidateBlobUrl =
+      resolvedOriginalUrl && !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
         ? resolvedOriginalUrl
-        : null;
+        : (isOriginalEvicted || isOfflineOriginal) &&
+            current.url.startsWith("blob:") &&
+            !brokenBlobUrlsRef.current.has(current.url)
+          ? current.url
+          : null;
 
-    // Android WebView cannot open/download synthetic blob: URLs reliably
+    // Android WebView cannot open/download synthetic blob: URLs directly.
+    // When we already hold the offline-cached original/thumb blob (<= 16 MiB), bridge it as data:image/...
+    // so saving to Downloads/CatLink succeeds even while the source PC is powered off.
     if (detectPlatform() === "android") {
+      if (candidateBlobUrl) {
+        setDownloading(true);
+        try {
+          const resp = await fetch(candidateBlobUrl);
+          if (resp.ok) {
+            const rawBlob = await resp.blob();
+            if (rawBlob.size > 0 && rawBlob.size <= 16 * 1024 * 1024) {
+              const lowerName = filename.toLowerCase();
+              const inferredMime =
+                rawBlob.type && rawBlob.type.startsWith("image/")
+                  ? rawBlob.type
+                  : lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")
+                    ? "image/jpeg"
+                    : lowerName.endsWith(".webp")
+                      ? "image/webp"
+                      : lowerName.endsWith(".gif")
+                        ? "image/gif"
+                        : lowerName.endsWith(".bmp")
+                          ? "image/bmp"
+                          : lowerName.endsWith(".avif")
+                            ? "image/avif"
+                            : "image/png";
+              const typedBlob =
+                rawBlob.type === inferredMime ? rawBlob : new Blob([rawBlob], { type: inferredMime });
+              const dataUrl = await new Promise<string | null>((resolve) => {
+                const reader = new FileReader();
+                reader.onloadend = () =>
+                  resolve(typeof reader.result === "string" ? reader.result : null);
+                reader.onerror = () => resolve(null);
+                reader.readAsDataURL(typedBlob);
+              });
+              if (dataUrl && dataUrl.startsWith("data:image/")) {
+                const res = await saveAttachmentToDevice({
+                  url: dataUrl,
+                  fileName: filename,
+                  mimeHint: inferredMime,
+                  revealInFolder: false,
+                });
+                if (res.ok) {
+                  return;
+                }
+              }
+            }
+          }
+        } catch {
+          // Fall through to native bridge URL download
+        } finally {
+          setDownloading(false);
+        }
+      }
       if ((isOriginalEvicted || isOfflineOriginal) && current.rawUrl) {
         const thumbHref = current.rawUrl.includes("variant=thumb")
           ? current.rawUrl

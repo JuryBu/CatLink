@@ -3,6 +3,8 @@ package io.github.jurybu.catlink
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.Locale
 
 data class RelayEndpoint(
     val url: String,
@@ -48,6 +50,33 @@ data class ConnectionConfig(
     fun primaryEndpoint(): RelayEndpoint? = endpoints.firstOrNull { it.url.isNotBlank() }
     fun httpEndpoints(): List<RelayEndpoint> = endpoints.filter { it.url.isNotBlank() && it.mode != "cloud_rpc" }
     fun cloudRpcEndpoints(): List<RelayEndpoint> = endpoints.filter { it.url.isNotBlank() && it.mode == "cloud_rpc" }
+
+    /**
+     * Derives a stable, secret-free account/domain isolation scope for persistent local attachment caches.
+     * Deliberately excludes volatile endpoint URLs/ports and manifest epochs so LAN <-> 5G switches,
+     * cloud hot-drifts, and app restarts keep hitting the exact same cached files while account/domain
+     * switches stay strictly isolated.
+     */
+    fun computeAttachmentCacheScope(): String {
+        val cleanDomain = domainId.trim().lowercase(Locale.ROOT)
+        val cleanTenant = tenantUid.trim().lowercase(Locale.ROOT)
+        val cleanOwner = ownerPeerId.trim().lowercase(Locale.ROOT).ifBlank { "p_owner" }
+        val rawKey = when {
+            cleanDomain.isNotEmpty() && cleanTenant.isNotEmpty() -> "v3:$cleanDomain:$cleanTenant"
+            cleanDomain.isNotEmpty() -> "dom:$cleanDomain:$cleanOwner"
+            clusterSecret.trim().isNotEmpty() -> "cs:${clusterSecret.trim()}:$cleanOwner"
+            authToken.trim().isNotEmpty() -> "tok:${authToken.trim()}:$cleanOwner"
+            else -> ""
+        }
+        if (rawKey.isEmpty()) return ""
+        val digest = MessageDigest.getInstance("SHA-256").digest(rawKey.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(20)
+        sb.append("sc_")
+        for (i in 0 until 8) {
+            sb.append(String.format(Locale.ROOT, "%02x", digest[i]))
+        }
+        return sb.toString()
+    }
 
     fun hasTransportConfigChanged(other: ConnectionConfig): Boolean {
         if (authToken != other.authToken) return true
@@ -185,7 +214,8 @@ data class ConnectionConfig(
 }
 
 class RelayConfigStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     data class CloudConfigUpdateResult(
         val applied: Boolean,
@@ -238,6 +268,14 @@ class RelayConfigStore(context: Context) {
             }
         }
         prefs.edit().putString(KEY_CONN_JSON, parsed.toJsonString()).apply()
+        val prevScope = previous.computeAttachmentCacheScope()
+        val nextScope = parsed.computeAttachmentCacheScope()
+        if (prevScope.isNotEmpty() && prevScope != nextScope) {
+            try {
+                io.github.jurybu.catlink.files.CatLinkAttachmentManager.clearPersistentAttachmentCache(appContext)
+            } catch (_: Throwable) {
+            }
+        }
         parsed
     }
 
