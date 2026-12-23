@@ -27,6 +27,7 @@ import {
   Pencil,
   Plus,
   Quote,
+  RefreshCw,
   Send,
   ShieldCheck,
   SlidersHorizontal,
@@ -35,6 +36,7 @@ import {
   Square,
   Trash2,
   User,
+  WifiOff,
   X,
   Zap,
 } from "lucide-react";
@@ -119,6 +121,7 @@ import {
   resolveValidClientCreatedAtMs,
   stripContextRefPreviewItems,
 } from "../utils/messagePreview";
+import type { HistoryLoadStatus } from "../utils/messageHistoryCache";
 import {
   MAX_CUSTOM_STICKERS,
   compressStickerFileToDataUrl,
@@ -240,6 +243,10 @@ export interface ChatViewProps {
   customStickers: CustomSticker[];
   loadingMore: boolean;
   hasMoreHistory: boolean;
+  historyLoadState?: HistoryLoadStatus;
+  historyLoadError?: string | null;
+  onRetryLoadHistory?: () => void;
+  onSwitchCloudReconnect?: () => void;
   sending: boolean;
   entityWallpaperDataUrl: string | null;
   entityAvatarDataUrl: string | null;
@@ -815,6 +822,10 @@ export function ChatView({
   customStickers,
   loadingMore,
   hasMoreHistory,
+  historyLoadState = "loaded",
+  historyLoadError = null,
+  onRetryLoadHistory,
+  onSwitchCloudReconnect,
   sending,
   entityWallpaperDataUrl,
   entityAvatarDataUrl,
@@ -4915,13 +4926,69 @@ export function ChatView({
         )}
       </div>
 
+      {/* Sticky floating sync-error banner directly below header so bottom-scrolled users always see it */}
+      {(messages.length > 0 || visibleOutboxItems.length > 0) && historyLoadState === "error" && (
+        <div
+          data-testid="history-stale-sync-banner"
+          className="absolute left-0 right-0 z-20 flex justify-center px-3 pointer-events-none"
+          style={{ top: "calc(68px + var(--safe-top))" }}
+        >
+          <div
+            className="glass-chrome pointer-events-auto inline-flex flex-wrap items-center justify-center gap-1.5 px-3 py-1.5 rounded-2xl text-[11.5px] max-w-full shadow-md"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.92)",
+              borderColor: "rgba(245, 158, 11, 0.45)",
+              backdropFilter: "blur(16px)",
+              WebkitBackdropFilter: "blur(16px)",
+            }}
+          >
+            <span className="min-w-0 break-words" style={{ color: "var(--text-primary)" }}>
+              暂未拉取到最新消息（{isFriendChat ? "本地记录完整无损" : "电脑本地记录完整无损"}）
+            </span>
+            {onRetryLoadHistory && (
+              <button
+                type="button"
+                data-testid="history-stale-retry-btn"
+                onClick={onRetryLoadHistory}
+                className="spring-btn inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+                style={{
+                  background: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>重新加载</span>
+              </button>
+            )}
+            {!isFriendChat && onSwitchCloudReconnect && (
+              <button
+                type="button"
+                data-testid="history-stale-switch-cloud-btn"
+                onClick={onSwitchCloudReconnect}
+                className="spring-btn inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium cursor-pointer shrink-0 border"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.78)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <span>切云重连</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Scrollable full-bleed chat message flow with top/bottom feather mask */}
       <div
         ref={scrollContainerRef}
         onScroll={handleScrollCheck}
         className="catlink-chat-scroll-fade relative z-10 flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-3 md:px-5"
         style={{
-          paddingTop: "calc(76px + var(--safe-top))",
+          paddingTop:
+            (messages.length > 0 || visibleOutboxItems.length > 0) && historyLoadState === "error"
+              ? "calc(122px + var(--safe-top))"
+              : "calc(76px + var(--safe-top))",
           paddingBottom: "calc(var(--composer-h, 108px) + 12px)",
         }}
       >
@@ -4940,7 +5007,127 @@ export function ChatView({
         )}
 
         {messages.length === 0 && visibleOutboxItems.length === 0 ? (
-          isTransferEntity ? (
+          isFriendBlocked ? (
+            <div className="flex justify-center py-12">
+              <div className="glass-chrome px-4 py-2 rounded-full text-[12px] opacity-80">
+                你已拉黑该好友，解除拉黑后可恢复聊天
+              </div>
+            </div>
+          ) : historyLoadState === "error" ||
+            (!isFriendChat &&
+              !pureSocialMode &&
+              historyLoadState !== "loaded" &&
+              historyLoadState !== "loading" &&
+              (!connected || entityMachineOffline || targetAvailability.kind === "all_machines_offline")) ? (
+            <div
+              data-testid="history-load-error-card"
+              className="flex justify-center py-10 px-3"
+            >
+              <div className="glass-panel rounded-[22px] px-5 py-4 max-w-md w-full text-center space-y-2.5">
+                <div
+                  className="w-10 h-10 mx-auto rounded-2xl flex items-center justify-center"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.16)",
+                    color: "var(--warn)",
+                  }}
+                >
+                  <WifiOff className="w-5 h-5" />
+                </div>
+                <div className="text-[13.5px] font-semibold">暂时未能拉取聊天记录</div>
+                <p
+                  className="text-[12px] leading-relaxed m-0 break-words"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {historyLoadError ||
+                    (!connected
+                      ? "当前网络或云节点正在重连中，稍后将自动同步。"
+                      : entityMachineOffline || targetAvailability.kind === "all_machines_offline"
+                        ? "对应电脑当前离线，上线后将自动同步。"
+                        : "网络或云节点响应波动，暂时未能加载历史消息。")}
+                </p>
+                <div
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-medium max-w-full"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.12)",
+                    color: "var(--ok)",
+                  }}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span className="text-left break-words">
+                    {isFriendChat
+                      ? "历史记录完整保存在本机加密数据库中，不会丢失"
+                      : "历史记录完整保存在电脑本地，不会丢失"}
+                  </span>
+                </div>
+                {(onRetryLoadHistory || (!isFriendChat && onSwitchCloudReconnect)) && (
+                  <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+                    {onRetryLoadHistory && (
+                      <button
+                        type="button"
+                        data-testid="history-retry-btn"
+                        onClick={onRetryLoadHistory}
+                        className="spring-btn inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-[12px] font-medium cursor-pointer"
+                        style={{
+                          background: "var(--accent)",
+                          color: "var(--accent-text)",
+                        }}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>重新加载</span>
+                      </button>
+                    )}
+                    {!isFriendChat && onSwitchCloudReconnect && (
+                      <button
+                        type="button"
+                        data-testid="history-switch-cloud-btn"
+                        onClick={onSwitchCloudReconnect}
+                        className="spring-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[12px] font-medium cursor-pointer border"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.76)",
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <span>切换云节点重连</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : historyLoadState === "loading" ? (
+            <div
+              data-testid="history-loading-pill"
+              className="flex justify-center py-12"
+            >
+              <div className="glass-chrome inline-flex items-center gap-2 px-4 py-2 rounded-full text-[12px] opacity-85">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>正在同步聊天记录...</span>
+              </div>
+            </div>
+          ) : historyLoadState === "idle" &&
+            !(pureSocialMode && !isFriendChat) &&
+            (isFriendChat ? socialConnected : connected) ? (
+            <div
+              data-testid="history-loading-pill"
+              className="flex justify-center py-12 px-3"
+            >
+              <div className="glass-chrome inline-flex flex-wrap items-center justify-center gap-2 px-4 py-2 rounded-full text-[12px] opacity-85">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>正在同步聊天记录...</span>
+                {onRetryLoadHistory && (
+                  <button
+                    type="button"
+                    onClick={onRetryLoadHistory}
+                    className="underline text-[11.5px] font-medium cursor-pointer"
+                    style={{ color: "var(--accent-strong)" }}
+                  >
+                    手动刷新
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : isTransferEntity ? (
             <div className="flex justify-center py-10 px-3">
               <div className="glass-panel rounded-[22px] px-5 py-4 max-w-md text-center space-y-2">
                 <div
@@ -4966,11 +5153,9 @@ export function ChatView({
           ) : (
             <div className="flex justify-center py-12">
               <div className="glass-chrome px-4 py-2 rounded-full text-[12px] opacity-80">
-                {isFriendBlocked
-                  ? "你已拉黑该好友，解除拉黑后可恢复聊天"
-                  : isFriendChat
-                    ? "暂无消息记录，发一句话开启端到端加密聊天吧"
-                    : "暂无消息记录，发一句话开启纯净直连吧"}
+                {isFriendChat
+                  ? "暂无消息记录，发一句话开启端到端加密聊天吧"
+                  : "暂无消息记录，发一句话开启纯净直连吧"}
               </div>
             </div>
           )
@@ -5101,6 +5286,9 @@ export function ChatView({
             deliveredDedupeKeys={suppressedOutboxDedupeKeys}
             machineNames={machineNames}
             connected={connected}
+            targetMachineOffline={
+              entityMachineOffline || targetAvailability.kind === "all_machines_offline"
+            }
             compactBubbles={compactBubbles}
             ownerAvatarDataUrl={ownerAvatarDataUrl}
             ownerDisplayName={ownerDisplayName}

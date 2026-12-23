@@ -205,4 +205,70 @@ describe("deriveLastMessagePreview & wire sanitization", () => {
     assert.match(rustStoreSrc, /pub fn replace_relays\(/);
     assert.match(rustStoreSrc, /DELETE FROM social_relays WHERE source != 'friend_card' AND node_id NOT IN/);
   });
+
+  it("v0.9.8 blackhole cloud failover, history 4-state guard, local cache isolation, and honest outbox status contract", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../..");
+    const read = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+    const trackerSrc = read("android/app/src/main/java/io/github/jurybu/catlink/CloudNodeHealthTracker.kt");
+    assert.match(trackerSrc, /fun invalidateConnection\(/);
+    assert.match(trackerSrc, /fun onCloudDirectFrameSuccess\(/);
+    assert.match(trackerSrc, /fun recordCloudDirectFrameTimeout\(/);
+    assert.match(trackerSrc, /fun recordRpcTimeout\(/);
+    assert.match(trackerSrc, /fun evaluateEmptyCloudFailover\(/);
+    assert.match(trackerSrc, /fun pickPreferredEndpointIndex\(/);
+    assert.match(trackerSrc, /fun isManualReconnectReason\(/);
+    assert.match(trackerSrc, /fun isLocalNetworkUnreachableError\(/);
+    assert.doesNotMatch(trackerSrc, /WakeLock|PARTIAL_WAKE_LOCK/);
+    assert.doesNotMatch(trackerSrc, /\bandroid\./);
+
+    const trackerTestSrc = read("android/app/src/test/java/io/github/jurybu/catlink/CloudNodeHealthTrackerTest.kt");
+    assert.match(trackerTestSrc, /asymmetricBlackhole_consecutiveRpcTimeoutsSwitchImmediatelyFromDegradedCloud/);
+    assert.match(trackerTestSrc, /cloudDirectFrameSuccess_neverResetsRpcTimeoutCounterAndImportBundleTripsImmediately/);
+    assert.match(trackerTestSrc, /invalidateConnection_blocksStaleTimeoutFromKillingNewCloudHandshake/);
+    assert.match(trackerTestSrc, /directCloudFrameTimeout_switchesOnFirstTimeoutAndPreventsPingPongWhenAllQuarantined/);
+    assert.match(trackerTestSrc, /emptyCloudProbe_switchesOnceToFindLivePcAndStaysQuietWhenAllCloudsEmpty/);
+    assert.match(trackerTestSrc, /manualReasonDetection_andNetworkChangeEndpointSelection/);
+
+    const transportSrc = read("android/app/src/main/java/io/github/jurybu/catlink/CloudRelay5gTransport.kt");
+    assert.match(transportSrc, /BUNDLE_UPLOAD_INIT_TIMEOUT_MS\s*=\s*15_000L/);
+    assert.match(transportSrc, /MULTI_PEER_FALLBACK_HOP_TIMEOUT_MS\s*=\s*7_000L/);
+    assert.match(transportSrc, /EMPTY_CLOUD_PROBE_DELAY_MS\s*=\s*3_500L/);
+    assert.match(transportSrc, /private val healthTracker = CloudNodeHealthTracker\(\)/);
+    assert.match(transportSrc, /healthTracker\.invalidateConnection\(/);
+    assert.match(transportSrc, /healthTracker\.onCloudDirectFrameSuccess\(/);
+    assert.match(transportSrc, /CloudNodeHealthTracker\.isManualReconnectReason\(/);
+    assert.match(transportSrc, /fun probeEmptyCloudIfForegroundEligible\(/);
+    assert.match(transportSrc, /handleCloudDirectFrameTimeout\(/);
+    assert.match(transportSrc, /handleRpcTimeout\(/);
+    assert.match(transportSrc, /scheduleEmptyCloudProbe\(/);
+    assert.doesNotMatch(transportSrc, /WakeLock|PARTIAL_WAKE_LOCK/);
+
+    const pushSvcSrc = read("android/app/src/main/java/io/github/jurybu/catlink/RelayPushService.kt");
+    assert.match(pushSvcSrc, /probeEmptyCloudIfForegroundEligible\(\)/);
+    assert.match(pushSvcSrc, /showCloudSwitchHint/);
+    assert.doesNotMatch(pushSvcSrc, /WakeLock|PARTIAL_WAKE_LOCK/);
+
+    const chatViewSrc = read("ui/src/components/ChatView.tsx");
+    assert.match(chatViewSrc, /data-testid="history-load-error-card"/);
+    assert.match(chatViewSrc, /data-testid="history-switch-cloud-btn"/);
+    assert.match(chatViewSrc, /历史记录完整保存在电脑本地，不会丢失/);
+    assert.match(chatViewSrc, /data-testid="history-loading-pill"/);
+    assert.match(chatViewSrc, /targetAvailability\.kind === "all_machines_offline"/);
+
+    const outboxListSrc = read("ui/src/components/OutboxBubbleList.tsx");
+    assert.match(outboxListSrc, /targetMachineOffline\?: boolean/);
+    assert.match(outboxListSrc, /connected && targetMachineOffline === false/);
+    assert.match(outboxListSrc, /STALE_OFFLINE_REASON_RE/);
+
+    const appSrc = read("ui/src/App.tsx");
+    assert.match(appSrc, /historyLoadStateByEntity/);
+    assert.match(appSrc, /historyLoadSeqByEntityRef/);
+    assert.match(appSrc, /setEntityHistoryLoadState/);
+    assert.match(appSrc, /loadCachedMessagesForScope\(/);
+    assert.match(appSrc, /saveCachedMessagesForEntity\(/);
+    assert.match(appSrc, /clearCachedMessagesHistory\(/);
+    assert.match(appSrc, /onSwitchCloudReconnect/);
+    assert.match(appSrc, /data-testid="social-toast"/);
+  });
 });

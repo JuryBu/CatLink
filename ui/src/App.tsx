@@ -154,6 +154,15 @@ import {
   upsertAdoptedEntity,
 } from "./utils/directoryCache";
 import {
+  clearCachedMessagesHistory,
+  formatHistoryLoadErrorMessage,
+  isCacheableHistoryEntityId,
+  loadCachedMessagesForScope,
+  mergeCachedMessagesIntoState,
+  saveCachedMessagesForEntity,
+  type HistoryLoadStatus,
+} from "./utils/messageHistoryCache";
+import {
   TRANSIENT_DISCONNECT_GRACE_MS,
   computeResumeRetryDelayMs,
   formatDeferredAttachmentToast,
@@ -473,6 +482,29 @@ export function App() {
   );
 
   const [messagesByEntity, setMessagesByEntity] = useState<Record<string, CleanMessageView[]>>({});
+  const [historyLoadStateByEntity, setHistoryLoadStateByEntity] = useState<
+    Record<string, HistoryLoadStatus>
+  >({});
+  const [historyLoadErrorByEntity, setHistoryLoadErrorByEntity] = useState<Record<string, string>>(
+    {}
+  );
+  const historyLoadStateRef = useRef<Record<string, HistoryLoadStatus>>(historyLoadStateByEntity);
+  historyLoadStateRef.current = historyLoadStateByEntity;
+  const historyLoadSeqByEntityRef = useRef<Record<string, number>>({});
+  const historyAbortRetryTimerRef = useRef<number | null>(null);
+  const historyCacheSaveTimerRef = useRef<number | null>(null);
+  const lastPersistedHistorySigRef = useRef<Record<string, string>>({});
+  const historyCacheHydratedScopeRef = useRef<string | null>(null);
+
+  const setEntityHistoryLoadState = useCallback((entityId: string, status: HistoryLoadStatus) => {
+    historyLoadStateRef.current = {
+      ...historyLoadStateRef.current,
+      [entityId]: status,
+    };
+    setHistoryLoadStateByEntity((prev) =>
+      prev[entityId] === status ? prev : { ...prev, [entityId]: status }
+    );
+  }, []);
   const [presenceByEntity, setPresenceByEntity] = useState<Record<string, EntityPresenceState>>({});
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMoreByEntity, setHasMoreByEntity] = useState<Record<string, boolean>>({});
@@ -1478,12 +1510,32 @@ export function App() {
     prefetchedThumbStateRef.current.clear();
     prefetchInFlightRef.current.clear();
     setImageCacheBytes(0);
+    clearCachedMessagesHistory();
+    lastPersistedHistorySigRef.current = {};
     if (clearScopeHint) {
       try {
         localStorage.removeItem("catlink.thumb_scope.v1");
       } catch {
         // ignore
       }
+      historyCacheHydratedScopeRef.current = null;
+      // Invalidate all in-flight history requests and purge non-friend in-memory messages on account/domain switch
+      for (const k of Object.keys(historyLoadSeqByEntityRef.current)) {
+        historyLoadSeqByEntityRef.current[k] = (historyLoadSeqByEntityRef.current[k] || 0) + 1;
+      }
+      setMessagesByEntity((prev) => {
+        const next: Record<string, CleanMessageView[]> = {};
+        for (const [eid, list] of Object.entries(prev)) {
+          if (isFriendEntityId(eid)) {
+            next[eid] = list;
+          }
+        }
+        messagesByEntityRef.current = next;
+        return next;
+      });
+      historyLoadStateRef.current = {};
+      setHistoryLoadStateByEntity({});
+      setHistoryLoadErrorByEntity({});
     }
     await clearThumbDiskCache().catch(() => {});
   }, []);
@@ -2900,7 +2952,23 @@ export function App() {
         lastCurrentEntityMsgSyncRef.current = { eid: entityId, atMs: Date.now() };
       }
       const client = clientRef.current;
+      const isInitialFetch = beforeCursor === undefined && jumpBoardSeq === undefined;
       if (isFriendEntityId(entityId)) {
+        const reqSeq = isInitialFetch
+          ? (historyLoadSeqByEntityRef.current[entityId] || 0) + 1
+          : 0;
+        if (isInitialFetch) {
+          historyLoadSeqByEntityRef.current[entityId] = reqSeq;
+          setEntityHistoryLoadState(entityId, "loading");
+          setHistoryLoadErrorByEntity((prev) => {
+            if (!(entityId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[entityId];
+            return copy;
+          });
+        }
+        const isLatestFriendReq = () =>
+          isInitialFetch && historyLoadSeqByEntityRef.current[entityId] === reqSeq;
         if (beforeCursor !== undefined) setLoadingMore(true);
         try {
           const list = await social.socialClient.fetchFriendMessages(entityId, 60, beforeCursor);
@@ -2913,6 +2981,9 @@ export function App() {
             }
             return { ...prev, [entityId]: list };
           });
+          if (isLatestFriendReq()) {
+            setEntityHistoryLoadState(entityId, "loaded");
+          }
           setHasMoreByEntity((prev) => ({ ...prev, [entityId]: list.length >= 60 }));
           const newest = list.length > 0 ? list[list.length - 1] : null;
           if (newest && isActivelyViewingEntity(entityId)) {
@@ -2920,15 +2991,49 @@ export function App() {
               .markFriendRead(entityId, newest.created_at_ms, newest.msg_id)
               .catch(() => {});
           }
-        } catch {
-          // keep current cache
+        } catch (err) {
+          if (isLatestFriendReq()) {
+            if (isAbortError(err)) {
+              if (historyLoadStateRef.current[entityId] === "loading") {
+                setEntityHistoryLoadState(entityId, "idle");
+              }
+            } else {
+              setEntityHistoryLoadState(entityId, "error");
+              setHistoryLoadErrorByEntity((prev) => ({
+                ...prev,
+                [entityId]: formatHistoryLoadErrorMessage(err),
+              }));
+            }
+          }
         } finally {
           if (beforeCursor !== undefined) setLoadingMore(false);
         }
         return;
       }
-      if (!client || !client.hasCredentials()) return;
+      if (!client || !client.hasCredentials()) {
+        if (isInitialFetch && historyLoadStateRef.current[entityId] === "loading") {
+          setEntityHistoryLoadState(entityId, "idle");
+        }
+        return;
+      }
+      const reqSeq = isInitialFetch
+        ? (historyLoadSeqByEntityRef.current[entityId] || 0) + 1
+        : 0;
+      if (isInitialFetch) {
+        historyLoadSeqByEntityRef.current[entityId] = reqSeq;
+      }
+      const isLatestInitialReq = () =>
+        isInitialFetch && historyLoadSeqByEntityRef.current[entityId] === reqSeq;
       if (beforeCursor !== undefined) setLoadingMore(true);
+      if (isInitialFetch) {
+        setEntityHistoryLoadState(entityId, "loading");
+        setHistoryLoadErrorByEntity((prev) => {
+          if (!(entityId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[entityId];
+          return copy;
+        });
+      }
       try {
         const boardMatch = /^board:([^:]+):(.+)$/.exec(entityId);
         if (boardMatch) {
@@ -3003,11 +3108,51 @@ export function App() {
                 mergedOldestSeq = sorted[0]?.local_cursor_seq ?? 1;
                 return { ...prev, [entityId]: sorted };
               });
+              if (isLatestInitialReq()) {
+                setEntityHistoryLoadState(entityId, "loaded");
+                setHistoryLoadErrorByEntity((prev) => {
+                  if (!(entityId in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[entityId];
+                  return copy;
+                });
+                if (isCacheableHistoryEntityId(entityId)) {
+                  const snapExisting = messagesByEntityRef.current[entityId] || [];
+                  const boardCacheMap = new Map<string, CleanMessageView>();
+                  for (const item of [...snapExisting, ...converted]) {
+                    boardCacheMap.set(item.msg_id, item);
+                  }
+                  const boardSorted = Array.from(boardCacheMap.values()).sort(
+                    (a, b) =>
+                      (a.local_cursor_seq ?? a.created_at_ms) -
+                      (b.local_cursor_seq ?? b.created_at_ms)
+                  );
+                  saveCachedMessagesForEntity(getThumbCacheScope(), entityId, boardSorted);
+                }
+              }
               setHasMoreByEntity((prev) => ({ ...prev, [entityId]: mergedOldestSeq > 1 }));
               return;
             }
-          } catch {
-            // fall back to generic ring messages
+            // Empty board confirmed by dedicated endpoint: finish cleanly without redundant fetchMessages RPC
+            if (isLatestInitialReq()) {
+              setEntityHistoryLoadState(entityId, "loaded");
+              setHistoryLoadErrorByEntity((prev) => {
+                if (!(entityId in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[entityId];
+                return copy;
+              });
+            }
+            setHasMoreByEntity((prev) => ({ ...prev, [entityId]: false }));
+            return;
+          } catch (boardErr) {
+            const isLegacyUnsupported =
+              boardErr instanceof GatewayHttpError &&
+              (boardErr.status === 404 || boardErr.status === 405 || boardErr.status === 501);
+            if (!isLegacyUnsupported) {
+              throw boardErr;
+            }
+            // Legacy Bridge without /boards/:m/:b/posts -> fall back to generic ring messages
           }
         }
 
@@ -3106,6 +3251,55 @@ export function App() {
             .sort((a, b) => a.created_at_ms - b.created_at_ms);
           return { ...prev, [entityId]: sorted };
         });
+        if (isLatestInitialReq()) {
+          setEntityHistoryLoadState(entityId, "loaded");
+          setHistoryLoadErrorByEntity((prev) => {
+            if (!(entityId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[entityId];
+            return copy;
+          });
+          if (isCacheableHistoryEntityId(entityId)) {
+            const snapExisting = messagesByEntityRef.current[entityId] || [];
+            const existingById = new Map<string, CleanMessageView>();
+            for (const em of snapExisting) existingById.set(em.msg_id, em);
+            const cacheMap = new Map<string, CleanMessageView>();
+            for (const m of [...snapExisting, ...fetched]) {
+              cacheMap.set(
+                m.msg_id,
+                mergeMessageWithCachedNote(
+                  existingById.get(m.msg_id),
+                  m,
+                  msgNotesRef.current[m.msg_id],
+                  msgDoneNotesRef.current[m.msg_id] ?? null
+                )
+              );
+            }
+            const delSet = deletedTransferFileIdsRef.current;
+            const cacheSorted = Array.from(cacheMap.values())
+              .map((msg) => {
+                if (entityId !== TRANSFER_ENTITY_ID || delSet.size === 0) return msg;
+                const rawMeta = (msg.meta || {}) as {
+                  attachments?: SafeAttachmentMeta[];
+                  voice?: { file_id?: string };
+                };
+                const atts = Array.isArray(rawMeta.attachments) ? rawMeta.attachments : null;
+                const keptAtts = atts ? atts.filter((a) => !a.file_id || !delSet.has(a.file_id)) : null;
+                const voiceDeleted = Boolean(rawMeta.voice?.file_id && delSet.has(rawMeta.voice.file_id));
+                if (!(atts && keptAtts && keptAtts.length !== atts.length) && !voiceDeleted) return msg;
+                const nextMeta: Record<string, unknown> = { ...(msg.meta || {}) };
+                if (keptAtts) nextMeta.attachments = keptAtts;
+                if (voiceDeleted) delete nextMeta.voice;
+                if (!msg.body.trim() && (!keptAtts || keptAtts.length === 0) && !nextMeta.voice) {
+                  return null;
+                }
+                return { ...msg, meta: nextMeta };
+              })
+              .filter((msg): msg is CleanMessageView => msg !== null)
+              .sort((a, b) => a.created_at_ms - b.created_at_ms);
+            saveCachedMessagesForEntity(getThumbCacheScope(), entityId, cacheSorted);
+          }
+        }
 
         // Backfill media-only sidebar preview (e.g. `[图片]`) when directory summary omitted meta
         if (beforeCursor === undefined && fetched.length > 0) {
@@ -3266,8 +3460,47 @@ export function App() {
             omitCursorSeq,
           });
         }
-      } catch {
-        // Ignore transient offline/timeout errors so reconnect bursts do not emit unhandled rejections
+      } catch (err) {
+        if (isAbortError(err)) {
+          if (isLatestInitialReq()) {
+            if (historyLoadStateRef.current[entityId] === "loading") {
+              setEntityHistoryLoadState(entityId, "idle");
+            }
+            if (
+              selectedEntityRef.current === entityId &&
+              transportConnectedRef.current &&
+              !isPageEffectivelyHidden()
+            ) {
+              if (historyAbortRetryTimerRef.current !== null) {
+                window.clearTimeout(historyAbortRetryTimerRef.current);
+              }
+              historyAbortRetryTimerRef.current = window.setTimeout(() => {
+                historyAbortRetryTimerRef.current = null;
+                if (
+                  selectedEntityRef.current === entityId &&
+                  historyLoadStateRef.current[entityId] === "idle" &&
+                  transportConnectedRef.current &&
+                  !isPageEffectivelyHidden()
+                ) {
+                  void loadMessagesForEntity(entityId);
+                }
+              }, 350);
+            }
+          }
+        } else {
+          appendDiagLog(
+            "WARN",
+            "HISTORY",
+            `loadMessagesForEntity(${entityId}) failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+          if (isLatestInitialReq()) {
+            setEntityHistoryLoadState(entityId, "error");
+            setHistoryLoadErrorByEntity((prev) => ({
+              ...prev,
+              [entityId]: formatHistoryLoadErrorMessage(err),
+            }));
+          }
+        }
       } finally {
         if (beforeCursor !== undefined) setLoadingMore(false);
       }
@@ -3275,8 +3508,10 @@ export function App() {
     [
       cacheResolvedTitleFromMessage,
       convertBoardPostsToCleanMessages,
+      getThumbCacheScope,
       isActivelyViewingEntity,
       markEntityNotRunning,
+      setEntityHistoryLoadState,
     ]
   );
 
@@ -5165,6 +5400,79 @@ export function App() {
       void loadMessagesForEntity(selectedEntityId);
     }
   }, [selectedEntityId, mobileInChat, activeTab, loadMessagesForEntity, isActivelyViewingEntity]);
+
+  // 0ms pre-warm recent self-owned conversation history snapshots for the active scope
+  useEffect(() => {
+    if (!booted) return;
+    const scope = getThumbCacheScope();
+    if (!scope || historyCacheHydratedScopeRef.current === scope) return;
+    historyCacheHydratedScopeRef.current = scope;
+    const cached = loadCachedMessagesForScope(scope);
+    if (Object.keys(cached).length === 0) return;
+    setMessagesByEntity((prev) => {
+      const merged = mergeCachedMessagesIntoState(prev, cached);
+      messagesByEntityRef.current = merged;
+      return merged;
+    });
+  }, [booted, gatewayBootstrap, social.selfUid, connection.owner_peer_id, getThumbCacheScope]);
+
+  // Debounced incremental persistence so realtime sends/receives and transfer deletions stay fresh in local cache
+  useEffect(() => {
+    if (!booted) return;
+    const scope = getThumbCacheScope();
+    if (!scope) return;
+    if (historyCacheSaveTimerRef.current !== null) {
+      window.clearTimeout(historyCacheSaveTimerRef.current);
+    }
+    historyCacheSaveTimerRef.current = window.setTimeout(() => {
+      historyCacheSaveTimerRef.current = null;
+      const curScope = getThumbCacheScope();
+      if (!curScope) return;
+      for (const [eid, list] of Object.entries(messagesByEntityRef.current)) {
+        if (!isCacheableHistoryEntityId(eid)) continue;
+        const st = historyLoadStateRef.current[eid];
+        if (list.length === 0 && st !== "loaded") continue;
+        const last = list.length > 0 ? list[list.length - 1] : null;
+        const lastAtts = Array.isArray((last?.meta as { attachments?: unknown[] } | undefined)?.attachments)
+          ? ((last?.meta as { attachments: unknown[] }).attachments.length)
+          : 0;
+        const sig = `${curScope}|${list.length}|${last?.msg_id || ""}|${last?.body?.length || 0}|${lastAtts}`;
+        if (lastPersistedHistorySigRef.current[eid] === sig) continue;
+        lastPersistedHistorySigRef.current[eid] = sig;
+        saveCachedMessagesForEntity(curScope, eid, list);
+      }
+    }, 180);
+    return () => {
+      if (historyCacheSaveTimerRef.current !== null) {
+        window.clearTimeout(historyCacheSaveTimerRef.current);
+        historyCacheSaveTimerRef.current = null;
+      }
+    };
+  }, [booted, messagesByEntity, getThumbCacheScope]);
+
+  // Auto-retry failed or unconfirmed current conversation history when transport or target machine recovers
+  const onlineMachinesKey = machinePresence.onlineMachines.join(",");
+  useEffect(() => {
+    if (!booted || !connected || !selectedEntityId) return;
+    if (isFriendEntityId(selectedEntityId)) return;
+    const curState = historyLoadStateRef.current[selectedEntityId] ?? "idle";
+    if (curState === "loading") return;
+    const hasMsgs = (messagesByEntityRef.current[selectedEntityId]?.length ?? 0) > 0;
+    if (curState !== "error" && !(curState === "idle" && !hasMsgs)) return;
+    const boundMachine = extractEntityMachineId(selectedEntityId);
+    if (machinePresence.known) {
+      if (boundMachine && !machinePresence.onlineMachines.includes(boundMachine)) return;
+      if (!boundMachine && machinePresence.onlineMachines.length === 0) return;
+    }
+    void loadMessagesForEntity(selectedEntityId);
+  }, [
+    booted,
+    connected,
+    machinePresence.known,
+    onlineMachinesKey,
+    selectedEntityId,
+    loadMessagesForEntity,
+  ]);
 
   // Keep Android native active-entity suppression strictly aligned with whether the user is actively viewing that chat
   useEffect(() => {
@@ -10546,6 +10854,30 @@ export function App() {
                   onSendMessage={handleSendMessage}
                   connected={connected}
                   socialConnected={social.socialConnected}
+                  historyLoadState={
+                    selectedEntityId ? historyLoadStateByEntity[selectedEntityId] ?? "idle" : "idle"
+                  }
+                  historyLoadError={
+                    selectedEntityId ? historyLoadErrorByEntity[selectedEntityId] ?? null : null
+                  }
+                  onRetryLoadHistory={
+                    selectedEntityId
+                      ? () => {
+                          if (!isFriendEntityId(selectedEntityId) && !transportConnectedRef.current) {
+                            clientRef.current?.forceReconnect("manual_history_retry");
+                          }
+                          void loadMessagesForEntity(selectedEntityId);
+                        }
+                      : undefined
+                  }
+                  onSwitchCloudReconnect={
+                    selectedEntityId && !isFriendEntityId(selectedEntityId)
+                      ? () => {
+                          clientRef.current?.forceReconnect("manual_history_retry");
+                          showSocialToast("正在切换健康云节点并重新连接...");
+                        }
+                      : undefined
+                  }
                   machinePresence={machinePresence}
                   machineNames={machineDisplayNames}
                   outboxItems={selectedEntityId ? outbox.itemsByEntity[selectedEntityId] : undefined}
@@ -10934,6 +11266,12 @@ export function App() {
               onClearMemoryCache={clearAllCaches}
               onClearAllLocalMessages={() => {
                 setMessagesByEntity({});
+                messagesByEntityRef.current = {};
+                clearCachedMessagesHistory();
+                lastPersistedHistorySigRef.current = {};
+                historyLoadStateRef.current = {};
+                setHistoryLoadStateByEntity({});
+                setHistoryLoadErrorByEntity({});
               }}
               onFetchPairingQr={async () => {
                 if (!clientRef.current || !clientRef.current.hasCredentials()) return null;
@@ -11152,12 +11490,14 @@ export function App() {
         />
       )}
 
-      {/* Lightweight Social Toast (positioned clearly above composer bar) */}
+      {/* Lightweight Social Toast (positioned safely below top status bar so it never blocks multi-line composer) */}
       {socialToast && (
         <div
           role="status"
-          className="fixed bottom-24 md:bottom-20 left-1/2 -translate-x-1/2 z-[120] px-4 py-2 rounded-full text-[12.5px] font-medium shadow-lg pointer-events-none"
+          data-testid="social-toast"
+          className="fixed left-1/2 -translate-x-1/2 z-[120] px-4 py-2 rounded-2xl max-w-[min(90vw,360px)] text-center leading-snug text-[12.5px] font-medium shadow-lg pointer-events-none"
           style={{
+            top: "calc(var(--safe-top, 0px) + 4.25rem)",
             background: "rgba(var(--surface-rgb), 0.94)",
             border: "1px solid var(--border-color)",
             color: "var(--text-primary)",

@@ -26,6 +26,8 @@ export interface OutboxBubbleListProps {
   deliveredDedupeKeys?: Set<string>;
   machineNames?: Record<string, string>;
   connected?: boolean;
+  /** Whether the target PC for this conversation is known to be offline */
+  targetMachineOffline?: boolean;
   compactBubbles?: boolean;
   ownerAvatarDataUrl?: string | null;
   ownerDisplayName?: string;
@@ -71,17 +73,28 @@ function renderFileChipIcon(att: OutboxAttachmentRef) {
   return <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />;
 }
 
-const NETWORK_RETRY_REASON_RE = /网络|波动|中断|重连|超时|fetch|network|502|503|504/i;
+const NETWORK_RETRY_REASON_RE =
+  /网络|波动|中断|重连|超时|fetch|network|timeout|timed out|import-bundle|502|503|504/i;
+const STALE_OFFLINE_REASON_RE = /离线|上线|未连接/;
 
-function formatQueuedStatusText(
+export function formatQueuedStatusText(
   item: OutboxItem,
   machineNames?: Record<string, string>,
-  connected = true
+  connected = true,
+  targetMachineOffline?: boolean
 ): string {
   const isTransfer = item.targetKind === "transfer" || item.targetEntityId === "owner:transfer";
   const reason = (item.statusReason || "").trim();
   if (!connected || (reason && NETWORK_RETRY_REASON_RE.test(reason))) {
     return isTransfer ? "等待网络恢复自动同步" : "等待网络恢复自动发送";
+  }
+  // When both cloud transport and target machine are confirmed online, suppress stale "offline/waiting-online"
+  // reasons so the bubble never contradicts the green online header.
+  if (connected && targetMachineOffline === false) {
+    if (reason && !/[a-z]{4,}/i.test(reason) && !STALE_OFFLINE_REASON_RE.test(reason)) {
+      return reason;
+    }
+    return isTransfer ? "已排队等待同步（点击重试可立即同步）" : "已排队等待发送（点击重试可立即发送）";
   }
   if (reason && !/[a-z]{4,}/i.test(reason)) {
     return reason;
@@ -202,6 +215,7 @@ export function OutboxBubbleList({
   deliveredDedupeKeys,
   machineNames,
   connected = true,
+  targetMachineOffline,
   compactBubbles = false,
   ownerAvatarDataUrl = null,
   ownerDisplayName = "主人",
@@ -256,7 +270,7 @@ export function OutboxBubbleList({
             ? item.lastError || "发送失败"
             : isUncertain
               ? "网络波动，恢复后自动确认"
-              : formatQueuedStatusText(item, machineNames, connected);
+              : formatQueuedStatusText(item, machineNames, connected, targetMachineOffline);
 
         const attachments = Array.isArray(item.attachments) ? item.attachments : [];
         const voiceAttachments = attachments.filter((att) => att.role === "voice");

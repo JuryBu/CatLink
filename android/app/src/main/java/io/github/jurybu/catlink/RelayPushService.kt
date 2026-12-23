@@ -358,6 +358,8 @@ class RelayPushService : Service() {
                         activeEndpointIndex = 0
                         cloud5gTransport?.forceReconnect("app_foreground")
                         reconnectSoon(120L)
+                    } else if (cloud5gConnected && !lanWsConnected) {
+                        cloud5gTransport?.probeEmptyCloudIfForegroundEligible()
                     }
                 }
             }
@@ -926,7 +928,14 @@ class RelayPushService : Service() {
             socOk && hasOwnerTransport -> {
                 snapshotConnected = false
                 snapshotMode = "social_only"
-                snapshotLabel = "${lastSocialLabel.ifBlank { "社交加密直连" }} · 电脑重连中"
+                val cleanHint = lastOfflineReason.trim()
+                val showCloudSwitchHint = cleanHint.isNotEmpty() &&
+                    (cleanHint.contains("云节点") || cleanHint.contains("切换") || cleanHint.contains("探测"))
+                snapshotLabel = if (showCloudSwitchHint) {
+                    cleanHint
+                } else {
+                    "${lastSocialLabel.ifBlank { "社交加密直连" }} · 电脑重连中"
+                }
             }
             else -> {
                 snapshotConnected = false

@@ -169,6 +169,11 @@ class CloudRelay5gTransport(
     private var activeConnectionGen: Long = 0L
     private val offlineDebounceLock = Any()
     private val offlineDebounceFuture = AtomicReference<ScheduledFuture<*>?>(null)
+    private val healthTracker = CloudNodeHealthTracker()
+    private val emptyCloudProbeLock = Any()
+    private val emptyCloudProbeFuture = AtomicReference<ScheduledFuture<*>?>(null)
+    @Volatile
+    private var pendingForcedStatusMessage: String? = null
     private val cursorLock = Any()
     @Volatile
     private var activeEndpoints: List<RelayEndpoint> = endpoints.toList()
@@ -233,6 +238,146 @@ class CloudRelay5gTransport(
 
     fun isPresenceAuthoritative(): Boolean = bridgeRouter.isPresenceAuthoritative()
 
+    private fun currentActiveNodeKey(): String {
+        val nodeId = currentNodeId.trim()
+        if (nodeId.isNotEmpty()) return "node:${nodeId.lowercase(Locale.ROOT)}"
+        val url = CloudNodeHealthTracker.normalizeUrl(currentEndpointUrl)
+        return if (url.isNotEmpty()) "url:$url" else ""
+    }
+
+    private fun cancelEmptyCloudProbe() {
+        synchronized(emptyCloudProbeLock) {
+            emptyCloudProbeFuture.getAndSet(null)?.cancel(false)
+        }
+    }
+
+    private fun scheduleEmptyCloudProbe(connGen: Long) {
+        if (!running.get() || pingExecutor.isShutdown) return
+        if (activeEndpoints.size <= 1) return
+        if (activeConnectionGen != connGen || !connected.get()) return
+        synchronized(emptyCloudProbeLock) {
+            emptyCloudProbeFuture.getAndSet(null)?.cancel(false)
+            if (!running.get() || pingExecutor.isShutdown) return
+            if (activeConnectionGen != connGen || !connected.get()) return
+            try {
+                val next = pingExecutor.schedule(
+                    Runnable {
+                        if (!running.get() || activeConnectionGen != connGen || !connected.get()) return@Runnable
+                        if (!bridgeRouter.isPresenceAuthoritative()) return@Runnable
+                        val onlineNow = bridgeRouter.onlinePeers()
+                        val nodeKey = currentActiveNodeKey()
+                        if (onlineNow.isNotEmpty()) {
+                            healthTracker.onOnlinePeersObserved(connGen, nodeKey, onlineNow.size)
+                            return@Runnable
+                        }
+                        val epsSnapshot = synchronized(cursorLock) { activeEndpoints }
+                        val decision = healthTracker.evaluateEmptyCloudFailover(
+                            connGen = connGen,
+                            nodeKey = nodeKey,
+                            onlineBridgeCount = 0,
+                            endpoints = epsSnapshot,
+                            resolvedNodeIds = endpointNodeIds,
+                        )
+                        if (decision.shouldSwitch) {
+                            applySwitchDecisionAndReconnect(
+                                decision = decision,
+                                statusHint = "当前云节点未见在线电脑，正在切换云节点探测...",
+                            )
+                        }
+                    },
+                    EMPTY_CLOUD_PROBE_DELAY_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+                emptyCloudProbeFuture.set(next)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun applySwitchDecisionAndReconnect(
+        decision: CloudSwitchDecision,
+        statusHint: String,
+    ) {
+        if (!decision.shouldSwitch || !running.get()) return
+        val targetIdx = synchronized(cursorLock) {
+            val eps = activeEndpoints
+            if (eps.isEmpty()) return
+            val clamped = decision.targetIndex.coerceIn(0, eps.lastIndex)
+            endpointCursor = clamped
+            clamped
+        }
+        CatLinkDiagLogger.log(
+            "WARN",
+            "Relay5G",
+            "Health failover switching cloud: reason=${decision.reason} quarantined=${decision.quarantinedNodeKey} (${decision.quarantineDurationMs}ms) -> cursor=$targetIdx (${decision.targetNodeKey})"
+        )
+        pendingForcedStatusMessage = statusHint
+        triggerHotSwitchReconnect("health:${decision.reason}")
+    }
+
+    private fun handleCloudDirectFrameTimeout(connGen: Long, nodeKey: String, opLabel: String) {
+        if (!running.get() || connGen <= 0L) return
+        val epsSnapshot = synchronized(cursorLock) { activeEndpoints }
+        val decision = healthTracker.recordCloudDirectFrameTimeout(
+            connGen = connGen,
+            nodeKey = nodeKey,
+            endpoints = epsSnapshot,
+            resolvedNodeIds = endpointNodeIds,
+            opLabel = opLabel,
+        )
+        if (decision.shouldSwitch) {
+            applySwitchDecisionAndReconnect(
+                decision = decision,
+                statusHint = "检测到云节点响应超时，正在自动切换健康云节点...",
+            )
+        } else if (decision.quarantinedNodeKey.isNotEmpty()) {
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Relay5G",
+                "Cloud frame timeout ($opLabel) quarantined ${decision.quarantinedNodeKey} (${decision.quarantineDurationMs}ms), switch skipped: ${decision.reason}"
+            )
+        }
+    }
+
+    fun probeEmptyCloudIfForegroundEligible() {
+        val gen = activeConnectionGen
+        if (!running.get() || !connected.get() || gen <= 0L) return
+        if (activeEndpoints.size <= 1) return
+        if (!bridgeRouter.isPresenceAuthoritative()) return
+        if (bridgeRouter.onlinePeers().isNotEmpty()) return
+        scheduleEmptyCloudProbe(gen)
+    }
+
+    private fun handleRpcTimeout(
+        connGen: Long,
+        nodeKey: String,
+        attemptedPeerCount: Int,
+        exhaustedAllOnlinePeers: Boolean,
+        rpcLabel: String,
+        immediateIfNoPriorSuccess: Boolean = false,
+        singleLongOpTrip: Boolean = false,
+    ) {
+        if (!running.get() || connGen <= 0L) return
+        val epsSnapshot = synchronized(cursorLock) { activeEndpoints }
+        val decision = healthTracker.recordRpcTimeout(
+            connGen = connGen,
+            nodeKey = nodeKey,
+            attemptedPeerCount = attemptedPeerCount,
+            exhaustedAllOnlinePeers = exhaustedAllOnlinePeers,
+            endpoints = epsSnapshot,
+            resolvedNodeIds = endpointNodeIds,
+            rpcLabel = rpcLabel,
+            immediateIfNoPriorSuccess = immediateIfNoPriorSuccess,
+            singleLongOpTrip = singleLongOpTrip,
+        )
+        if (decision.shouldSwitch) {
+            applySwitchDecisionAndReconnect(
+                decision = decision,
+                statusHint = "当前云节点链路响应超时，正在自动切换健康云节点...",
+            )
+        }
+    }
+
     private fun cancelOfflineDebounce() {
         synchronized(offlineDebounceLock) {
             offlineDebounceFuture.getAndSet(null)?.cancel(false)
@@ -260,6 +405,8 @@ class CloudRelay5gTransport(
                         val remainingDelay = flushed.pendingOfflineDelayMs
                         if (remainingDelay != null && running.get() && activeConnectionGen == connGen) {
                             scheduleOfflineDebounce(connGen, remainingDelay)
+                        } else if (running.get() && activeConnectionGen == connGen && bridgeRouter.isPresenceAuthoritative() && bridgeRouter.onlinePeers().isEmpty()) {
+                            scheduleEmptyCloudProbe(connGen)
                         }
                     },
                     safeDelay,
@@ -387,14 +534,6 @@ class CloudRelay5gTransport(
         }
     }
 
-    private fun advanceEndpointCursor() {
-        synchronized(cursorLock) {
-            val eps = activeEndpoints
-            if (eps.size <= 1) return
-            endpointCursor = (endpointCursor + 1) % eps.size
-        }
-    }
-
     /**
      * Hot-updates the candidate cloud_rpc endpoint set without tearing down a healthy active
      * connection unless the currently connected node is draining, retired, removed, or rotated.
@@ -418,13 +557,24 @@ class CloudRelay5gTransport(
                 drainingNodeIds = drainingNodeIds,
             )
             activeEndpoints = sanitized
-            endpointCursor = decision.preferredIndex.coerceIn(0, sanitized.lastIndex)
+            val rawPreferred = decision.preferredIndex.coerceIn(0, sanitized.lastIndex)
+            endpointCursor = if (!connected.get() || decision.shouldReconnectNow) {
+                healthTracker.pickPreferredEndpointIndex(
+                    endpoints = sanitized,
+                    resolvedNodeIds = endpointNodeIds,
+                    currentIndex = rawPreferred,
+                    preferAdvance = false,
+                )
+            } else {
+                rawPreferred
+            }
             nextUrls = sanitized.map { it.url }.toSet()
         }
         val staleUrls = endpointNodeIds.keys.filter { it !in nextUrls }
         for (u in staleUrls) {
             endpointNodeIds.remove(u)
         }
+        healthTracker.pruneRemovedEndpoints(sanitized, endpointNodeIds)
         if (decision.endpointsChanged || decision.shouldReconnectNow) {
             CatLinkDiagLogger.log(
                 "INFO",
@@ -454,14 +604,25 @@ class CloudRelay5gTransport(
     fun forceReconnect(reason: String) {
         if (!running.get()) return
         val cleanReason = reason.trim().ifBlank { "manual" }
-        if (activeEndpoints.size > 1) {
-            advanceEndpointCursor()
+        val isManual = CloudNodeHealthTracker.isManualReconnectReason(cleanReason)
+        val curKey = currentActiveNodeKey()
+        synchronized(cursorLock) {
+            if (activeEndpoints.size > 1) {
+                endpointCursor = healthTracker.pickPreferredEndpointIndex(
+                    endpoints = activeEndpoints,
+                    resolvedNodeIds = endpointNodeIds,
+                    currentIndex = endpointCursor,
+                    currentNodeKey = curKey,
+                    preferAdvance = isManual,
+                )
+            }
         }
         CatLinkDiagLogger.log(
             "INFO",
             "Relay5G",
-            "forceReconnect requested: $cleanReason (nextCursor=${currentEndpointIndex()})"
+            "forceReconnect requested: $cleanReason (manual=$isManual nextCursor=${currentEndpointIndex()})"
         )
+        pendingForcedStatusMessage = if (isManual) "正在手动切换重连云阵列..." else null
         reconnectRequested.set(true)
         closeActiveSocket("force_reconnect:$cleanReason")
         ioThreadRef.get()?.interrupt()
@@ -481,6 +642,7 @@ class CloudRelay5gTransport(
 
     private fun closeActiveSocket(reason: String) {
         val wasConnected = connected.getAndSet(false)
+        cancelEmptyCloudProbe()
         currentNodeId = ""
         currentEndpointUrl = ""
         val oldSock = socket
@@ -502,7 +664,10 @@ class CloudRelay5gTransport(
             scheduledPingFuture.getAndSet(null)?.cancel(false)
         }
         cancelOfflineDebounce()
-        bridgeRouter.onDisconnected()
+        cancelEmptyCloudProbe()
+        val stopGen = bridgeRouter.onDisconnected()
+        activeConnectionGen = stopGen
+        healthTracker.invalidateConnection(stopGen)
         closeActiveSocket("stop")
         failAllInflight(IllegalStateException("5G cloud transport closed"))
         devicePrivacySnapshots.clear()
@@ -548,6 +713,8 @@ class CloudRelay5gTransport(
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
+        val reqConnGen = activeConnectionGen
+        val reqNodeKey = currentActiveNodeKey()
         val upperMethod = method.uppercase(Locale.ROOT)
         val decision = bridgeRouter.resolveRoute(
             method = upperMethod,
@@ -568,14 +735,31 @@ class CloudRelay5gTransport(
             is BridgeRouteDecision.FallbackLegacy -> {
                 val parsedBody = parseRpcRequestBody(bodyJson)
                 val targetEntity = decision.targetRpcEntity.ifBlank { rpcEntity }
-                val rawResp = sendSingleRpcAttempt(
-                    upperMethod = upperMethod,
-                    path = path,
-                    query = query,
-                    parsedBody = parsedBody,
-                    targetRpcEntity = targetEntity,
-                    timeoutMs = timeoutMs,
-                )
+                val isImportBundleRpc = upperMethod == "POST" && path == "/api/v1/files/import-bundle"
+                val rawResp = try {
+                    sendSingleRpcAttempt(
+                        upperMethod = upperMethod,
+                        path = path,
+                        query = query,
+                        parsedBody = parsedBody,
+                        targetRpcEntity = targetEntity,
+                        timeoutMs = timeoutMs,
+                    )
+                } catch (t: Throwable) {
+                    if (t is OutOfMemoryError) throw t
+                    if (isTimeoutThrowable(t)) {
+                        handleRpcTimeout(
+                            connGen = reqConnGen,
+                            nodeKey = reqNodeKey,
+                            attemptedPeerCount = 1,
+                            exhaustedAllOnlinePeers = false,
+                            rpcLabel = "$upperMethod $path",
+                            singleLongOpTrip = isImportBundleRpc,
+                        )
+                    }
+                    throw t
+                }
+                healthTracker.onBusinessSuccess(reqConnGen, reqNodeKey)
                 return enrichRpcResponseWithPeer(rawResp, null)
             }
             is BridgeRouteDecision.RouteTo -> {
@@ -594,6 +778,15 @@ class CloudRelay5gTransport(
                     listOf(decision.peer to decision.targetRpcEntity)
                 }
 
+                val isImportBundleRpc = upperMethod == "POST" && path == "/api/v1/files/import-bundle"
+                val isDirectedWriteRpc = upperMethod != "GET" && upperMethod != "HEAD" && (hasExplicitPin || path.startsWith("/api/v1/messages"))
+                val perAttemptTimeoutMs = if (allowTimeoutFallback && attempts.size > 1) {
+                    minOf(timeoutMs, MULTI_PEER_FALLBACK_HOP_TIMEOUT_MS)
+                } else {
+                    timeoutMs
+                }
+
+                var timedOutPeers = 0
                 for (idx in attempts.indices) {
                     val (attemptPeer, targetEntity) = attempts[idx]
                     try {
@@ -603,13 +796,22 @@ class CloudRelay5gTransport(
                             query = query,
                             parsedBody = parsedBody,
                             targetRpcEntity = targetEntity,
-                            timeoutMs = timeoutMs,
+                            timeoutMs = perAttemptTimeoutMs,
                         )
                         bridgeRouter.clearTemporaryFailure(attemptPeer.peerId)
+                        // Only direct (zero-timeout) PC replies reset consecutive timeout counter;
+                        // fallback after primary timeout must not mask an asymmetric blackhole on the primary PC.
+                        if (timedOutPeers == 0) {
+                            healthTracker.onBusinessSuccess(reqConnGen, reqNodeKey)
+                        }
                         return enrichRpcResponseWithPeer(rawResp, attemptPeer)
                     } catch (t: Throwable) {
                         if (t is OutOfMemoryError) throw t
-                        if (allowTimeoutFallback && isTimeoutThrowable(t)) {
+                        val timedOut = isTimeoutThrowable(t)
+                        if (timedOut) {
+                            timedOutPeers += 1
+                        }
+                        if (allowTimeoutFallback && timedOut) {
                             bridgeRouter.recordTemporaryFailure(attemptPeer.peerId)
                             if (idx + 1 < attempts.size) {
                                 CatLinkDiagLogger.log(
@@ -619,6 +821,17 @@ class CloudRelay5gTransport(
                                 )
                                 continue
                             }
+                        }
+                        if (timedOut) {
+                            handleRpcTimeout(
+                                connGen = reqConnGen,
+                                nodeKey = reqNodeKey,
+                                attemptedPeerCount = timedOutPeers,
+                                exhaustedAllOnlinePeers = allowTimeoutFallback && timedOutPeers >= attempts.size && attempts.size >= 2,
+                                rpcLabel = "$upperMethod $path",
+                                immediateIfNoPriorSuccess = isDirectedWriteRpc,
+                                singleLongOpTrip = isImportBundleRpc,
+                            )
                         }
                         throw t
                     }
@@ -975,7 +1188,7 @@ class CloudRelay5gTransport(
                 reqId = initReqId,
                 bundleId = bundleId,
                 payloadObj = initObj,
-                timeoutMs = 30_000L,
+                timeoutMs = BUNDLE_UPLOAD_INIT_TIMEOUT_MS,
                 label = "0x20 BUNDLE_UPLOAD_INIT",
             )
             val initStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "status")
@@ -1137,6 +1350,8 @@ class CloudRelay5gTransport(
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
+        val reqConnGen = activeConnectionGen
+        val reqNodeKey = currentActiveNodeKey()
         val targetNodeId = currentNodeId
         val isTenantV3 = clusterSecret.isBlank()
         val effectiveReceiverPeer = if (isTenantV3) {
@@ -1178,26 +1393,43 @@ class CloudRelay5gTransport(
             }
             is BridgeRouteDecision.FallbackLegacy -> {
                 val legacyEntity = routeDecision.targetRpcEntity.ifBlank { rpcEntity }
-                sendSingleRpcAttempt(
-                    upperMethod = "POST",
-                    path = exportPath,
-                    query = rpcQuery,
-                    parsedBody = reqBody,
-                    targetRpcEntity = legacyEntity,
-                    timeoutMs = 120_000L,
-                )
+                try {
+                    val r = sendSingleRpcAttempt(
+                        upperMethod = "POST",
+                        path = exportPath,
+                        query = rpcQuery,
+                        parsedBody = reqBody,
+                        targetRpcEntity = legacyEntity,
+                        timeoutMs = 120_000L,
+                    )
+                    healthTracker.onBusinessSuccess(reqConnGen, reqNodeKey)
+                    r
+                } catch (t: Throwable) {
+                    if (t is OutOfMemoryError) throw t
+                    if (isTimeoutThrowable(t)) {
+                        handleRpcTimeout(
+                            connGen = reqConnGen,
+                            nodeKey = reqNodeKey,
+                            attemptedPeerCount = 1,
+                            exhaustedAllOnlinePeers = false,
+                            rpcLabel = "POST $exportPath",
+                        )
+                    }
+                    throw t
+                }
             }
             is BridgeRouteDecision.RouteTo -> {
-                val candidates = ArrayList<OnlineBridgePeer>(1 + routeDecision.fallbackPeers.size)
-                candidates.add(routeDecision.peer)
-                candidates.addAll(routeDecision.fallbackPeers)
-                val attemptedPeers = LinkedHashSet<String>()
+                val rawCandidates = ArrayList<OnlineBridgePeer>(1 + routeDecision.fallbackPeers.size)
+                rawCandidates.add(routeDecision.peer)
+                rawCandidates.addAll(routeDecision.fallbackPeers)
+                val seenPeerIds = LinkedHashSet<String>()
+                val candidates = rawCandidates.filter { seenPeerIds.add(it.peerId) }
                 val allowTimeoutFallback = pinnedMachineId.isNullOrBlank()
                 var selectedResp: RpcHttpResponse? = null
                 var lastTimeoutError: Throwable? = null
+                var timedOutPeers = 0
                 for (idx in candidates.indices) {
                     val candidate = candidates[idx]
-                    if (!attemptedPeers.add(candidate.peerId)) continue
                     val targetEntity = if (candidate.peerId == routeDecision.peer.peerId) {
                         routeDecision.targetRpcEntity
                     } else {
@@ -1217,7 +1449,11 @@ class CloudRelay5gTransport(
                         )
                     } catch (t: Throwable) {
                         if (t is OutOfMemoryError) throw t
-                        if (allowTimeoutFallback && isTimeoutThrowable(t)) {
+                        val timedOut = isTimeoutThrowable(t)
+                        if (timedOut) {
+                            timedOutPeers += 1
+                        }
+                        if (allowTimeoutFallback && timedOut) {
                             bridgeRouter.recordTemporaryFailure(candidate.peerId)
                             lastTimeoutError = t
                             if (idx + 1 < candidates.size) {
@@ -1229,9 +1465,21 @@ class CloudRelay5gTransport(
                                 continue
                             }
                         }
+                        if (timedOut) {
+                            handleRpcTimeout(
+                                connGen = reqConnGen,
+                                nodeKey = reqNodeKey,
+                                attemptedPeerCount = timedOutPeers,
+                                exhaustedAllOnlinePeers = allowTimeoutFallback && timedOutPeers >= candidates.size && candidates.size >= 2,
+                                rpcLabel = "POST $exportPath",
+                            )
+                        }
                         throw t
                     }
                     bridgeRouter.clearTemporaryFailure(candidate.peerId)
+                    if (timedOutPeers == 0) {
+                        healthTracker.onBusinessSuccess(reqConnGen, reqNodeKey)
+                    }
                     selectedResp = resp
                     val isRetryableMiss = resp.status == 404 ||
                         (resp.status == 503 && isSourceMachineOfflineResponse(resp.bodyJson))
@@ -1489,7 +1737,10 @@ class CloudRelay5gTransport(
     }
 
     private fun computeBundleTimeoutMs(plainBytes: Long): Long {
-        val steps = plainBytes.coerceAtLeast(0L) / (10L * 1024L * 1024L)
+        val safeBytes = plainBytes.coerceAtLeast(0L)
+        if (safeBytes <= 2L * 1024L * 1024L) return 30_000L
+        if (safeBytes <= 10L * 1024L * 1024L) return 60_000L
+        val steps = safeBytes / (10L * 1024L * 1024L)
         return (90_000L + steps * 30_000L).coerceAtMost(240_000L)
     }
 
@@ -1736,6 +1987,8 @@ class CloudRelay5gTransport(
         if (declaredTotalBytes > maxBundleBytes) {
             throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${maxBundleBytes}B cap")
         }
+        val reqConnGen = activeConnectionGen
+        val reqNodeKey = currentActiveNodeKey()
         val reqId = "bdl_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val session = BundleDownloadSession(reqId = reqId, bundleId = bundleId)
         pendingDownloads[reqId] = session
@@ -1811,6 +2064,13 @@ class CloudRelay5gTransport(
                     throw SecurityException("Bundle SHA-256 mismatch: expected=$expectedBundleSha256 actual=$actualSha")
                 }
             }
+            healthTracker.onCloudDirectFrameSuccess(reqConnGen, reqNodeKey)
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            if (isTimeoutThrowable(t)) {
+                handleCloudDirectFrameTimeout(reqConnGen, reqNodeKey, "0x23 BUNDLE_DOWNLOAD")
+            }
+            throw t
         } finally {
             session.close()
             pendingDownloads.remove(reqId, session)
@@ -1843,12 +2103,22 @@ class CloudRelay5gTransport(
         timeoutMs: Long,
         label: String,
     ): JSONObject {
+        val reqConnGen = activeConnectionGen
+        val reqNodeKey = currentActiveNodeKey()
         val future = CompletableFuture<JSONObject>()
         pendingBundleOps[reqId] = future
         pendingBundleOpsByBundleId[bundleId] = future
         try {
             sendFrame(frameType, payloadObj.toString().toByteArray(Charsets.UTF_8))
-            return awaitFuture(future, timeoutMs, label)
+            val res = awaitFuture(future, timeoutMs, label)
+            healthTracker.onCloudDirectFrameSuccess(reqConnGen, reqNodeKey)
+            return res
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            if (isTimeoutThrowable(t)) {
+                handleCloudDirectFrameTimeout(reqConnGen, reqNodeKey, label)
+            }
+            throw t
         } finally {
             pendingBundleOps.remove(reqId, future)
             pendingBundleOpsByBundleId.remove(bundleId, future)
@@ -2140,7 +2410,7 @@ class CloudRelay5gTransport(
         Thread({
             try {
                 if (running.get() && connected.get()) {
-                    dispatchRpc("GET", "/api/v1/status", emptyMap(), null, timeoutMs = 10_000L)
+                    dispatchRpc("GET", "/api/v1/status", emptyMap(), null, timeoutMs = 6_000L)
                 }
             } catch (_: Exception) {
             } finally {
@@ -2179,6 +2449,7 @@ class CloudRelay5gTransport(
                     cancelOfflineDebounce()
                     val connGen = bridgeRouter.beginNewConnection()
                     activeConnectionGen = connGen
+                    healthTracker.invalidateConnection(connGen)
 
                     val uri = URI(currentEp.url)
                     val host = uri.host ?: throw IllegalArgumentException("Invalid endpoint host")
@@ -2228,6 +2499,8 @@ class CloudRelay5gTransport(
                     lastPongAtMs.set(connectedAt)
                     lastPingSentAtMs.set(connectedAt)
 
+                    val connectedNodeKey = healthTracker.endpointKey(currentEp, negotiatedNodeId)
+                    healthTracker.onNewConnection(connGen, connectedNodeKey)
                     connected.set(true)
                     backoffMs = INITIAL_BACKOFF_MS
                     rescheduleHeartbeat(timing.pingIntervalMs)
@@ -2235,6 +2508,7 @@ class CloudRelay5gTransport(
                     onConnectionState(true, "${currentEp.label.ifBlank { currentNodeId }} 5G加密直连")
 
                     val onlinePeersNow = bridgeRouter.onlinePeers()
+                    healthTracker.onOnlinePeersObserved(connGen, connectedNodeKey, onlinePeersNow.size)
                     val primaryPeer = onlinePeersNow.firstOrNull { it.isPrimary } ?: onlinePeersNow.firstOrNull()
                     if (primaryPeer != null && primaryPeer.peerId.isNotBlank() && primaryPeer.peerId != peerId) {
                         gatewayPeerId = primaryPeer.peerId
@@ -2248,6 +2522,9 @@ class CloudRelay5gTransport(
                         } else if (presenceRes.authoritative) {
                             val snapJson = bridgeRouter.buildOnlineSnapshotJson()
                             onRealtimeEvent("""{"type":"machine_presence","data":$snapJson}""")
+                        }
+                        if (presenceRes.authoritative && onlinePeersNow.isEmpty() && activeEndpoints.size > 1) {
+                            scheduleEmptyCloudProbe(connGen)
                         }
                     }
 
@@ -2301,7 +2578,10 @@ class CloudRelay5gTransport(
                     if (t is OutOfMemoryError) throw t
                     connected.set(false)
                     cancelOfflineDebounce()
-                    bridgeRouter.onDisconnected()
+                    cancelEmptyCloudProbe()
+                    val disconnectedGen = bridgeRouter.onDisconnected()
+                    activeConnectionGen = disconnectedGen
+                    healthTracker.invalidateConnection(disconnectedGen)
                     currentNodeId = ""
                     currentEndpointUrl = ""
                     val oldSock = socket
@@ -2331,7 +2611,9 @@ class CloudRelay5gTransport(
                         } else {
                             backoffMs = CatLinkNativeHelpers.computeReconnectBackoffMs(backoffMs, backgroundPowerSave)
                         }
-                        onConnectionState(false, "网络切换，正在重连云阵列...")
+                        val forcedStatus = pendingForcedStatusMessage ?: "网络切换，正在重连云阵列..."
+                        pendingForcedStatusMessage = null
+                        onConnectionState(false, forcedStatus)
                         try {
                             Thread.sleep(sleepMs)
                         } catch (_: InterruptedException) {
@@ -2341,8 +2623,18 @@ class CloudRelay5gTransport(
                         continue
                     }
 
-                    if (activeEndpoints.size > 1) {
-                        advanceEndpointCursor()
+                    val isLocalNetErr = CloudNodeHealthTracker.isLocalNetworkUnreachableError(t)
+                    val disconnectedKey = healthTracker.endpointKey(currentEp, endpointNodeIds[currentEp.url])
+                    synchronized(cursorLock) {
+                        if (activeEndpoints.size > 1) {
+                            endpointCursor = healthTracker.pickPreferredEndpointIndex(
+                                endpoints = activeEndpoints,
+                                resolvedNodeIds = endpointNodeIds,
+                                currentIndex = epIdx,
+                                currentNodeKey = disconnectedKey,
+                                preferAdvance = !isLocalNetErr,
+                            )
+                        }
                     }
                     onConnectionState(false, "云阵列切换重连中 (${t.message ?: "网络波动"})")
                     try {
@@ -2488,6 +2780,17 @@ class CloudRelay5gTransport(
                     val frameJson = JSONObject(String(payloadBytes, Charsets.UTF_8))
                     val res = bridgeRouter.applyPeerPresence(connGen, frameJson)
                     if (res.accepted) {
+                        val onlineNow = bridgeRouter.onlinePeers()
+                        if (onlineNow.isNotEmpty()) {
+                            cancelEmptyCloudProbe()
+                            healthTracker.onOnlinePeersObserved(connGen, currentActiveNodeKey(), onlineNow.size)
+                        } else if (
+                            res.pendingOfflineDelayMs == null &&
+                            bridgeRouter.isPresenceAuthoritative() &&
+                            emptyCloudProbeFuture.get() == null
+                        ) {
+                            scheduleEmptyCloudProbe(connGen)
+                        }
                         for (ev in res.events) {
                             onRealtimeEvent(ev)
                         }
@@ -3505,6 +3808,9 @@ class CloudRelay5gTransport(
         private const val MAX_CBIN_BUNDLE_BYTES = 66L * 1024L * 1024L
         private const val MAX_CONCURRENT_BUNDLE_TRANSFERS = 3
         private const val BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 30L
+        private const val BUNDLE_UPLOAD_INIT_TIMEOUT_MS = 15_000L
+        private const val MULTI_PEER_FALLBACK_HOP_TIMEOUT_MS = 7_000L
+        private const val EMPTY_CLOUD_PROBE_DELAY_MS = 3_500L
         private const val DOWNLOAD_QUEUE_ENQUEUE_TIMEOUT_MS = 15_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
         private const val INITIAL_BACKOFF_MS = 1000L
