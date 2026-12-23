@@ -553,7 +553,7 @@ object AttachmentFileHelpers {
         // Note: .ts is TypeScript code unless MIME explicitly declares video/* (e.g. MPEG-TS video/mp2t)
         if (ext == "webm" && !cleanMime.startsWith("audio/")) return false
         if (ext == "ts" && cleanMime.startsWith("video/")) return false
-        if ((ext in HINT_VIDEO_EXTS && ext != "ts") || cleanMime.startsWith("video/")) return false
+        if ((ext in HINT_VIDEO_EXTS && ext != "ts" && ext != "webm") || cleanMime.startsWith("video/")) return false
         if (ext in HINT_APK_EXTS || cleanMime == "application/vnd.android.package-archive") return false
         if (ext in HINT_ARCHIVE_EXTS) return false
 
