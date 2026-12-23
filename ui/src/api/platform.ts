@@ -708,11 +708,28 @@ export async function loadStoredState(): Promise<StoredAppState> {
     } catch {
       // ignore malformed
     }
+    let loadedNativeUi = false;
     try {
       const uiRaw = window.CatLinkAndroid.loadUiPrefs();
-      if (uiRaw) personalization = hydratePersonalization(JSON.parse(uiRaw));
+      if (uiRaw) {
+        personalization = hydratePersonalization(JSON.parse(uiRaw));
+        loadedNativeUi = true;
+      }
     } catch {
       // ignore malformed
+    }
+    try {
+      if (loadedNativeUi) {
+        // Reclaim legacy 5 MiB WebView localStorage quota on cold start once native file is confirmed valid
+        window.localStorage.removeItem(STORAGE_KEY_UI);
+      } else {
+        const fallbackUiRaw = window.localStorage.getItem(STORAGE_KEY_UI);
+        if (fallbackUiRaw) {
+          personalization = hydratePersonalization(JSON.parse(fallbackUiRaw));
+        }
+      }
+    } catch {
+      // ignore storage errors
     }
     return { connection, personalization };
   }
@@ -723,7 +740,14 @@ export async function loadStoredState(): Promise<StoredAppState> {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<StoredAppState>;
         if (parsed.connection) connection = hydrateConnection(parsed.connection);
-        if (parsed.personalization) personalization = hydratePersonalization(parsed.personalization);
+        if (parsed.personalization) {
+          personalization = hydratePersonalization(parsed.personalization);
+          try {
+            window.localStorage.removeItem(STORAGE_KEY_UI);
+          } catch {
+            // ignore
+          }
+        }
         return { connection, personalization };
       }
     } catch {
@@ -891,14 +915,9 @@ export async function saveStoredState(
   options?: { forceReconnect?: boolean }
 ): Promise<void> {
   const platform = detectPlatform();
-  try {
-    window.localStorage.setItem(STORAGE_KEY_CONN, JSON.stringify(state.connection));
-    window.localStorage.setItem(STORAGE_KEY_UI, JSON.stringify(state.personalization));
-  } catch {
-    // ignore quota error when custom wallpaper is huge
-  }
 
   if (platform === "android" && window.CatLinkAndroid) {
+    let savedNativeUi = false;
     try {
       const nextConnJson = JSON.stringify(state.connection);
       if (options?.forceReconnect || nextConnJson !== lastSavedAndroidConnJson) {
@@ -906,6 +925,18 @@ export async function saveStoredState(
         lastSavedAndroidConnJson = nextConnJson;
       }
       window.CatLinkAndroid.saveUiPrefs(JSON.stringify(state.personalization));
+      savedNativeUi = true;
+    } catch {
+      // ignore
+    }
+    // Keep shared 5 MiB WebView localStorage free for drafts, offline history, adopted entities, and outbox
+    try {
+      window.localStorage.setItem(STORAGE_KEY_CONN, JSON.stringify(state.connection));
+      if (savedNativeUi) {
+        window.localStorage.removeItem(STORAGE_KEY_UI);
+      } else {
+        window.localStorage.setItem(STORAGE_KEY_UI, JSON.stringify(state.personalization));
+      }
     } catch {
       // ignore
     }
@@ -913,10 +944,44 @@ export async function saveStoredState(
   }
 
   if (platform === "tauri") {
+    let savedNative = false;
     try {
       await tauriInvoke("save_user_config", { configJson: JSON.stringify(state) });
+      savedNative = true;
     } catch {
       // ignore
+    }
+    try {
+      window.localStorage.setItem(STORAGE_KEY_CONN, JSON.stringify(state.connection));
+      if (savedNative) {
+        // Never duplicate multi-MB wallpapers/avatars/stickers into 5 MiB WebView localStorage
+        window.localStorage.removeItem(STORAGE_KEY_UI);
+      } else {
+        window.localStorage.setItem(STORAGE_KEY_UI, JSON.stringify(state.personalization));
+      }
+    } catch {
+      // ignore quota error
+    }
+    return;
+  }
+
+  // Pure Web browser mode: persist to localStorage with wallpaper-stripped fallback on QuotaExceededError
+  try {
+    window.localStorage.setItem(STORAGE_KEY_CONN, JSON.stringify(state.connection));
+    window.localStorage.setItem(STORAGE_KEY_UI, JSON.stringify(state.personalization));
+  } catch {
+    try {
+      const slimPersonalization = {
+        ...state.personalization,
+        custom_wallpaper_data_url: null,
+        list_wallpaper_data_url: null,
+        page_wallpapers: {},
+        entity_wallpapers: {},
+        custom_sound_data_url: null,
+      };
+      window.localStorage.setItem(STORAGE_KEY_UI, JSON.stringify(slimPersonalization));
+    } catch {
+      // ignore quota error when browser storage is completely full
     }
   }
 }

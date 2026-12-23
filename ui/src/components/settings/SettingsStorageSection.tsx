@@ -39,7 +39,10 @@ export interface SettingsStorageSectionProps {
   outboxBytes?: number;
   outboxItemCount?: number;
   localOfflineCache?: LocalOfflineCacheSummary | null;
-  onClearMemoryCache: (options?: { clearUploads?: boolean; clearOfflineMedia?: boolean }) => Promise<void>;
+  onClearMemoryCache: (options?: {
+    clearUploads?: boolean;
+    clearOfflineMedia?: boolean;
+  }) => Promise<{ backendCleared?: boolean; backendError?: string } | void>;
   onClearAllLocalMessages: () => void;
   onNotifyTip: (msg: string) => void;
 }
@@ -84,8 +87,14 @@ export function SettingsStorageSection({
   const handleClearCache = async () => {
     setClearingCache(true);
     try {
-      await onClearMemoryCache({ clearUploads: false, clearOfflineMedia: false });
-      onNotifyTip("已释放内存图片 LRU 与网关临时预览缓存（本机离线原图/材料、缩略图永久层与文件传输助手已保留）");
+      const res = await onClearMemoryCache({ clearUploads: false, clearOfflineMedia: false });
+      if (res && res.backendCleared === false) {
+        onNotifyTip(
+          `已释放本机内存图片缓存，但电脑网关临时缓存暂未清理：${res.backendError || "网关当前离线或不可达"}`
+        );
+      } else {
+        onNotifyTip("已释放内存图片 LRU 与网关临时预览缓存（本机离线原图/材料、缩略图永久层与文件传输助手已保留）");
+      }
     } finally {
       setClearingCache(false);
     }
@@ -104,9 +113,13 @@ export function SettingsStorageSection({
   const handleClearOlderUploads = async () => {
     setClearingUploads(true);
     try {
-      await onClearMemoryCache({ clearUploads: true, clearOfflineMedia: false });
+      const res = await onClearMemoryCache({ clearUploads: true, clearOfflineMedia: false });
       setConfirmClearUploads(false);
-      onNotifyTip("已清理较早的聊天原图缓存释放空间（气泡高清缩略图与文件传输助手完全保留，永不裂图）");
+      if (res && res.backendCleared === false) {
+        onNotifyTip(`清理电脑端较早原图失败：${res.backendError || "电脑网关当前离线或不可达，请稍后重试"}`);
+      } else {
+        onNotifyTip("已清理较早的聊天原图缓存释放空间（气泡高清缩略图与文件传输助手完全保留，永不裂图）");
+      }
     } finally {
       setClearingUploads(false);
     }

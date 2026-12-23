@@ -94,7 +94,7 @@ export interface ContactsViewProps {
     machine_id?: string;
     host?: string;
     workspace?: string;
-  }) => Promise<{ supported: boolean; hits: ConversationSearchHit[] }>;
+  }) => Promise<{ supported: boolean; hits: ConversationSearchHit[]; transientError?: boolean }>;
   onSearchBoardPostsRemote?: (params: {
     q: string;
     machine_id?: string;
@@ -208,6 +208,7 @@ export function ContactsView({
   const [searchingRemote, setSearchingRemote] = useState(false);
   const [remoteSearchedQuery, setRemoteSearchedQuery] = useState<string | null>(null);
   const [remoteSupported, setRemoteSupported] = useState<boolean | null>(null);
+  const [remoteTransientError, setRemoteTransientError] = useState(false);
   const [remoteHits, setRemoteHits] = useState<ConversationSearchHit[]>([]);
   const remoteSearchAbortRef = useRef<AbortController | null>(null);
   const remoteSearchReqSeqRef = useRef(0);
@@ -223,6 +224,7 @@ export function ContactsView({
   const [boardPostSearchSupported, setBoardPostSearchSupported] = useState<boolean | null>(
     () => initialPersistedState?.boardPostSearchSupported ?? null
   );
+  const [boardPostSearchTransientError, setBoardPostSearchTransientError] = useState(false);
   const boardPostAbortRef = useRef<AbortController | null>(null);
   const boardPostDebounceRef = useRef<number | null>(null);
   const boardPostReqSeqRef = useRef(0);
@@ -442,6 +444,7 @@ export function ContactsView({
       const reqId = ++boardPostReqSeqRef.current;
       setBoardPostHitsByEntity({});
       setBoardPostSearchedQuery(null);
+      setBoardPostSearchTransientError(false);
       setSearchingBoardPosts(true);
       try {
         const res = await onSearchBoardPostsRemote({
@@ -455,11 +458,13 @@ export function ContactsView({
         setBoardPostHitsByEntity(grouped);
         setBoardPostSearchedQuery(trimmed);
         setBoardPostSearchSupported(typeof res.supported === "boolean" ? res.supported : true);
+        setBoardPostSearchTransientError(Boolean(res.transientError));
       } catch {
         if (!controller.signal.aborted && boardPostReqSeqRef.current === reqId) {
           setBoardPostHitsByEntity({});
           setBoardPostSearchedQuery(trimmed);
-          setBoardPostSearchSupported(false);
+          setBoardPostSearchSupported(true);
+          setBoardPostSearchTransientError(true);
         }
       } finally {
         if (boardPostReqSeqRef.current === reqId) {
@@ -747,6 +752,7 @@ export function ContactsView({
     remoteSearchAbortRef.current = controller;
     const reqSeq = ++remoteSearchReqSeqRef.current;
     setSearchingRemote(true);
+    setRemoteTransientError(false);
     setActiveSection("history");
     try {
       const res = await onSearchRemote({
@@ -761,11 +767,13 @@ export function ContactsView({
       if (controller.signal.aborted || remoteSearchReqSeqRef.current !== reqSeq) return;
       setRemoteSearchedQuery(trimmed || "(全机条件筛选)");
       setRemoteSupported(res.supported);
+      setRemoteTransientError(Boolean(res.transientError));
       setRemoteHits(res.hits || []);
     } catch {
       if (!controller.signal.aborted && remoteSearchReqSeqRef.current === reqSeq) {
         setRemoteSearchedQuery(trimmed || "(全机条件筛选)");
-        setRemoteSupported(false);
+        setRemoteSupported(true);
+        setRemoteTransientError(true);
         setRemoteHits([]);
       }
     } finally {
@@ -1934,18 +1942,24 @@ export function ContactsView({
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums"
                       style={{
                         background:
-                          boardPostSearchSupported === false
+                          boardPostSearchTransientError || boardPostSearchSupported === false
                             ? "rgba(229, 153, 24, 0.16)"
                             : "rgba(18, 184, 134, 0.14)",
                         color:
-                          boardPostSearchSupported === false ? "var(--warn)" : "var(--ok)",
+                          boardPostSearchTransientError || boardPostSearchSupported === false
+                            ? "var(--warn)"
+                            : "var(--ok)",
                       }}
                     >
-                      {boardPostSearchSupported === false
-                        ? "已本地匹配板名与成员"
-                        : totalBoardPostHitsCount > 0
-                          ? `跨机命中 ${totalBoardPostHitsCount} 条帖子`
-                          : "已搜全机帖子（无正文命中）"}
+                      {boardPostSearchTransientError
+                        ? totalBoardPostHitsCount > 0
+                          ? `部分机器暂不可达 · 已命中 ${totalBoardPostHitsCount} 条`
+                          : "跨机检索超时 · 仅显示本地匹配"
+                        : boardPostSearchSupported === false
+                          ? "已本地匹配板名与成员"
+                          : totalBoardPostHitsCount > 0
+                            ? `跨机命中 ${totalBoardPostHitsCount} 条帖子`
+                            : "已搜全机帖子（无正文命中）"}
                     </span>
                   )}
                 </div>
@@ -2482,7 +2496,7 @@ export function ContactsView({
                       跨机模糊检索结果 ·「{remoteSearchedQuery}」
                     </span>
                   </div>
-                  {remoteSupported === true && (
+                  {remoteSupported === true && !remoteTransientError && (
                     <span
                       className="text-[11px] font-medium px-2.5 py-0.5 rounded-full tabular-nums"
                       style={{ background: "var(--accent-soft)", color: "var(--accent-strong)" }}
@@ -2492,7 +2506,18 @@ export function ContactsView({
                   )}
                 </div>
 
-                {remoteSupported === false ? (
+                {remoteTransientError ? (
+                  <div
+                    className="p-3 rounded-2xl text-[12px] leading-relaxed"
+                    style={{
+                      background: "rgba(229, 153, 24, 0.14)",
+                      border: "1px solid rgba(229, 153, 24, 0.28)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    全机跨机检索超时或网关暂不可达，请稍后重试（下方仍展示本机已同步对话）。
+                  </div>
+                ) : remoteSupported === false ? (
                   <div
                     className="p-3 rounded-2xl text-[12px] leading-relaxed"
                     style={{

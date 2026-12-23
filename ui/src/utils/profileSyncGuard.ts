@@ -4,6 +4,8 @@ import type { RemoteDeviceCard } from "../api/remoteTypes.ts";
 const INTERNAL_CONTROL_OPS = new Set([
   "catlink_device_presence",
   "catlink_profile_sync",
+  "catlink_avatar_sync",
+  "catlink_thumb_sync",
   "catlink_read_sync",
   "catlink_transfer_tombstone",
   "catlink_remote_clipboard",
@@ -21,17 +23,20 @@ export interface ProfileSyncGuardResult {
   reason: "ok" | "stale_or_equal" | "incomplete_schema" | "destructive_wipe_guard";
 }
 
-function countRichPersonalAssets(src: {
-  owner_avatar_data_url?: unknown;
-  entity_avatars?: unknown;
-  entity_aliases?: unknown;
-  custom_stickers?: unknown;
-}): number {
+function countRichPersonalAssets(
+  src: {
+    owner_avatar_data_url?: unknown;
+    entity_avatars?: unknown;
+    entity_aliases?: unknown;
+    custom_stickers?: unknown;
+  },
+  opts?: { ignoreEntityAvatars?: boolean }
+): number {
   let score = 0;
   if (typeof src.owner_avatar_data_url === "string" && src.owner_avatar_data_url.trim().startsWith("data:image/")) {
     score += 1;
   }
-  if (isPlainObject(src.entity_avatars)) {
+  if (!opts?.ignoreEntityAvatars && isPlainObject(src.entity_avatars)) {
     score += Object.values(src.entity_avatars).filter(
       (v) => typeof v === "string" && v.trim().startsWith("data:image/")
     ).length;
@@ -61,7 +66,8 @@ export function evaluateRemoteProfileSync(
     | "entity_aliases"
     | "custom_stickers"
   >,
-  remote: OwnerProfileSyncPayload & { explicit_reset?: boolean }
+  remote: OwnerProfileSyncPayload & { explicit_reset?: boolean; avatars_managed_separately?: boolean },
+  opts?: { avatarsManagedSeparately?: boolean }
 ): ProfileSyncGuardResult {
   if (!isPlainObject(remote)) {
     return { accept: false, reason: "incomplete_schema" };
@@ -72,6 +78,8 @@ export function evaluateRemoteProfileSync(
     return { accept: false, reason: "stale_or_equal" };
   }
 
+  const separateAvatars = Boolean(opts?.avatarsManagedSeparately || remote.avatars_managed_separately);
+
   // Must carry the canonical CatLink frontend profile snapshot schema
   const hasCanonicalSchema =
     typeof remote.version === "number" &&
@@ -79,7 +87,7 @@ export function evaluateRemoteProfileSync(
     remote.version >= 1 &&
     typeof remote.owner_display_name === "string" &&
     isPlainObject(remote.entity_aliases) &&
-    isPlainObject(remote.entity_avatars) &&
+    (separateAvatars || isPlainObject(remote.entity_avatars)) &&
     Array.isArray(remote.pinned_entities);
 
   if (!hasCanonicalSchema) {
@@ -87,8 +95,8 @@ export function evaluateRemoteProfileSync(
   }
 
   // Protect rich local user assets from being silently wiped to zero in a single sync frame
-  const localAssetScore = countRichPersonalAssets(local);
-  const remoteAssetScore = countRichPersonalAssets(remote);
+  const localAssetScore = countRichPersonalAssets(local, { ignoreEntityAvatars: separateAvatars });
+  const remoteAssetScore = countRichPersonalAssets(remote, { ignoreEntityAvatars: separateAvatars });
   if (localAssetScore >= 2 && remoteAssetScore === 0 && remote.explicit_reset !== true) {
     return { accept: false, reason: "destructive_wipe_guard" };
   }

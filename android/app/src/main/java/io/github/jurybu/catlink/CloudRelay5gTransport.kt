@@ -3064,7 +3064,19 @@ class CloudRelay5gTransport(
                         val encoding = meta.optString("encoding", "json")
                         var bodyStr = payloadObj.optString("body", "{}")
                         if (encoding == "deflate-base64") {
-                            bodyStr = inflateZlibBase64(bodyStr)
+                            bodyStr = try {
+                                inflateZlibBase64(bodyStr)
+                            } catch (inflateErr: Exception) {
+                                CatLinkDiagLogger.log(
+                                    "WARN",
+                                    "Relay5G",
+                                    "RPC reply inflate failed for reqId=$reqId: ${inflateErr.javaClass.simpleName}: ${inflateErr.message ?: "inflate_error"}"
+                                )
+                                pendingRpcs.remove(reqId)?.completeExceptionally(
+                                    IllegalStateException("5G 响应解压失败或超出体积上限: ${inflateErr.message ?: "inflate_error"}", inflateErr)
+                                )
+                                return
+                            }
                         }
                         val replyPeerId = fromPeer.takeIf { it.isNotBlank() && it != peerId }
                         val replyMachineId = if (replyPeerId != null) {
@@ -3157,26 +3169,44 @@ class CloudRelay5gTransport(
                             null
                         } ?: return
                         val replaceFlag = meta.optBoolean("replace", false)
-                        val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
-                            authToken = authToken,
-                            op = op,
-                            entityId = "profile",
-                            versionToken = updatedAtMs.toString(),
-                            payloadFields = mapOf(
-                                "profile" to profileJson,
-                                "replace" to replaceFlag,
-                            ),
-                        )
+                        val allowedEmpty = extractAllowedEmptyCategories(meta.optJSONArray("allowed_empty_categories"))
                         val proofV2Obj = meta.opt("sync_proof_v2")
                         val proofProvided = if (proofV2Obj is String) {
                             proofV2Obj
                         } else {
                             meta.optString("sync_proof", "")
                         }
-                        if (!CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)) {
+                        if (!verifyProfileSyncProof(
+                                authToken = authToken,
+                                updatedAtMs = updatedAtMs,
+                                profileJson = profileJson,
+                                replaceFlag = replaceFlag,
+                                allowedEmptyCategories = allowedEmpty,
+                                proofProvided = proofProvided,
+                            )
+                        ) {
                             return
                         }
                         onRealtimeEvent(JSONObject().put("type", "profile_sync").put("data", profileJson).toString())
+                        return
+                    }
+
+                    if (op == "catlink_avatar_sync") {
+                        val meta = payloadObj.optJSONObject("meta") ?: return
+                        val updatedAtMs = meta.optLong("updated_at_ms", 0L)
+                        if (updatedAtMs <= 0L) return
+                        val proofProvided = meta.optString("sync_proof_v2", "").ifBlank { meta.optString("sync_proof", "") }
+                        val rawBody = payloadObj.optString("body", "")
+                        val verifiedItems = verifyAndExtractAvatarSyncItems(
+                            authToken = authToken,
+                            updatedAtMs = updatedAtMs,
+                            rawBody = rawBody,
+                            proofProvided = proofProvided,
+                        ) ?: return
+                        val evData = JSONObject()
+                            .put("items", verifiedItems)
+                            .put("updated_at_ms", updatedAtMs)
+                        onRealtimeEvent(JSONObject().put("type", "profile_avatars_updated").put("data", evData).toString())
                         return
                     }
 
@@ -3771,7 +3801,7 @@ class CloudRelay5gTransport(
 
     private fun inflateZlibBase64(b64: String): String {
         val compressed = Base64.decode(b64, Base64.DEFAULT)
-        val inflated = CatLinkRelayCrypto.inflateBounded(compressed, nowrap = false, maxOutputBytes = 2 * 1024 * 1024)
+        val inflated = CatLinkRelayCrypto.inflateBounded(compressed, nowrap = false, maxOutputBytes = 4 * 1024 * 1024)
         return String(inflated, Charsets.UTF_8)
     }
 
@@ -3782,6 +3812,124 @@ class CloudRelay5gTransport(
     }
 
     companion object {
+        internal fun extractAllowedEmptyCategories(rawArray: JSONArray?): List<String> {
+            if (rawArray == null || rawArray.length() == 0) return emptyList()
+            val out = ArrayList<String>(rawArray.length())
+            for (i in 0 until rawArray.length()) {
+                val item = rawArray.optString(i, "").trim()
+                if (item == "custom_stickers" || item == "entity_avatars") {
+                    out.add(item)
+                }
+            }
+            return out
+        }
+
+        internal fun verifyAndExtractAvatarSyncItems(
+            authToken: String,
+            updatedAtMs: Long,
+            rawBody: String,
+            proofProvided: String,
+        ): JSONArray? {
+            if (authToken.isBlank() || updatedAtMs <= 0L || proofProvided.isBlank()) return null
+            if (rawBody.isBlank() || rawBody.toByteArray(Charsets.UTF_8).size > 512 * 1024) return null
+            val bodyObj = try {
+                JSONObject(rawBody)
+            } catch (_: Exception) {
+                return null
+            }
+            val rawItems = bodyObj.optJSONArray("items") ?: return null
+            val len = rawItems.length()
+            if (len <= 0 || len > 32) return null
+
+            val proofItems = ArrayList<Map<String, Any?>>(len)
+            val verifiedItems = JSONArray()
+            for (i in 0 until len) {
+                val it = rawItems.optJSONObject(i) ?: return null
+                val entityId = it.optString("entity_id", "").trim()
+                if (entityId.isEmpty() || entityId.length > 256) return null
+                val deleted = it.optBoolean("deleted", false)
+                val itemTs = it.optLong("updated_at_ms", 0L)
+                if (itemTs <= 0L) return null
+
+                val cleanDataUrl: String
+                val cleanSha256: String
+                val cleanBytes: Int
+                if (deleted) {
+                    cleanDataUrl = ""
+                    cleanSha256 = ""
+                    cleanBytes = 0
+                } else {
+                    cleanDataUrl = it.optString("data_url", "").trim()
+                    if (!cleanDataUrl.startsWith("data:image/")) return null
+                    val rawBytes = cleanDataUrl.toByteArray(Charsets.UTF_8)
+                    if (rawBytes.isEmpty() || rawBytes.size > 32 * 1024) return null
+                    val declaredBytes = it.optInt("bytes", -1)
+                    if (declaredBytes != rawBytes.size) return null
+                    val declaredSha = it.optString("sha256", "").trim().lowercase(Locale.ROOT)
+                    val actualSha = CatLinkRelayCrypto.sha256Hex(rawBytes).lowercase(Locale.ROOT)
+                    if (declaredSha != actualSha) return null
+                    cleanSha256 = actualSha
+                    cleanBytes = rawBytes.size
+                }
+
+                proofItems.add(
+                    mapOf(
+                        "entity_id" to entityId,
+                        "sha256" to cleanSha256,
+                        "bytes" to cleanBytes,
+                        "updated_at_ms" to itemTs,
+                        "deleted" to deleted,
+                    )
+                )
+                val outItem = JSONObject()
+                    .put("entity_id", entityId)
+                    .put("updated_at_ms", itemTs)
+                    .put("sha256", cleanSha256)
+                    .put("bytes", cleanBytes)
+                    .put("deleted", deleted)
+                if (!deleted) {
+                    outItem.put("data_url", cleanDataUrl)
+                }
+                verifiedItems.put(outItem)
+            }
+
+            val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                authToken = authToken,
+                op = "catlink_avatar_sync",
+                entityId = "avatars",
+                versionToken = updatedAtMs.toString(),
+                payloadFields = mapOf("items" to proofItems),
+            )
+            if (!CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)) {
+                return null
+            }
+            return verifiedItems
+        }
+
+        internal fun verifyProfileSyncProof(
+            authToken: String,
+            updatedAtMs: Long,
+            profileJson: JSONObject,
+            replaceFlag: Boolean,
+            allowedEmptyCategories: List<String>,
+            proofProvided: String,
+        ): Boolean {
+            if (authToken.isBlank() || updatedAtMs <= 0L || proofProvided.isBlank()) return false
+            val payloadFields = LinkedHashMap<String, Any?>()
+            payloadFields["profile"] = profileJson
+            payloadFields["replace"] = replaceFlag
+            if (allowedEmptyCategories.isNotEmpty()) {
+                payloadFields["allowed_empty_categories"] = allowedEmptyCategories
+            }
+            val expectedV2 = CatLinkRelayCrypto.computeSyncProofV2(
+                authToken = authToken,
+                op = "catlink_profile_sync",
+                entityId = "profile",
+                versionToken = updatedAtMs.toString(),
+                payloadFields = payloadFields,
+            )
+            return CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)
+        }
         internal fun evaluateRevokedDeviceEnvelope(
             revokedAtMs: Long?,
             createdAtMs: Long,

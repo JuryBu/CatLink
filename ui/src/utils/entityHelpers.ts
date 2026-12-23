@@ -140,17 +140,37 @@ export function isGenericOrRawTitle(title: string, convId?: string): boolean {
   return false;
 }
 
+const MAX_RESOLVED_TITLES = 400;
+
 export function sanitizeResolvedTitles(
-  map?: Record<string, string>
+  map?: Record<string, string>,
+  priorityIds?: Iterable<string>
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (!map || typeof map !== "object") return out;
+  const validEntries: Array<[string, string]> = [];
   for (const [eid, rawTitle] of Object.entries(map)) {
     if (typeof rawTitle !== "string") continue;
     const trimmed = rawTitle.trim();
     const convId = parseEntityCoordinates({ entity_id: eid }).conversation_id;
     if (!trimmed || isGenericOrRawTitle(trimmed, convId)) continue;
-    out[eid] = trimmed;
+    validEntries.push([eid, trimmed]);
+  }
+  if (validEntries.length <= MAX_RESOLVED_TITLES) {
+    for (const [eid, title] of validEntries) out[eid] = title;
+    return out;
+  }
+  const prioritySet = new Set<string>(priorityIds ?? []);
+  const keptPriority: Array<[string, string]> = [];
+  const rest: Array<[string, string]> = [];
+  for (const entry of validEntries) {
+    if (prioritySet.has(entry[0])) keptPriority.push(entry);
+    else rest.push(entry);
+  }
+  const remainingSlots = Math.max(0, MAX_RESOLVED_TITLES - keptPriority.length);
+  const keptRest = remainingSlots > 0 ? rest.slice(-remainingSlots) : [];
+  for (const [eid, title] of [...keptPriority.slice(-MAX_RESOLVED_TITLES), ...keptRest]) {
+    out[eid] = title;
   }
   return out;
 }

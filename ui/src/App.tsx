@@ -254,6 +254,17 @@ import {
   partitionDevicesForPlatform,
 } from "./utils/profileSyncGuard";
 import {
+  AVATAR_SYNC_BATCH_SIZE,
+  chunkArray,
+  computeLocalAvatarFingerprint,
+  loadLocalAvatarSyncMeta,
+  loadProfileSyncDirtyFlag,
+  planAvatarManifestReconcile,
+  saveLocalAvatarSyncMeta,
+  saveProfileSyncDirtyFlag,
+  type LocalAvatarSyncMetaMap,
+} from "./utils/avatarSyncManager";
+import {
   TRANSFER_ENTITY_ID,
   getEffectiveNotifyMode,
   getFriendlyDisplayTitle,
@@ -267,13 +278,14 @@ import {
   sanitizeResolvedTitles,
 } from "./utils/entityHelpers";
 import {
+  MAX_DRAFT_CHARS,
   loadCollapsedDoneBanners,
   loadPersistedDrafts,
   loadPersistedMsgNotes,
   persistMsgNote,
   saveCollapsedDoneBanner,
   savePersistedDrafts,
-  updateDraftMapEntry,
+  updateDraftMapEntryWithInfo,
 } from "./utils/drafts";
 import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pairing";
 import {
@@ -417,7 +429,9 @@ function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPay
     theme_mode: p.theme_mode,
     theme_schedule: p.theme_schedule,
     theme_auto_solar: p.theme_auto_solar ?? true,
-    wallpaper_preset: p.wallpaper_preset,
+    // Keep local-only "custom" wallpaper/sound presets from tearing other devices that lack the local file
+    wallpaper_preset: p.wallpaper_preset === "custom" ? "sky-mist" : p.wallpaper_preset,
+    wallpaper_preset_is_custom: p.wallpaper_preset === "custom",
     chrome_opacity: p.chrome_opacity,
     sidebar_opacity: p.sidebar_opacity,
     bubble_opacity: p.bubble_opacity,
@@ -428,10 +442,51 @@ function buildOwnerProfileSyncPayload(p: UiPersonalization): OwnerProfileSyncPay
     compact_bubbles: p.compact_bubbles,
     global_notify_mode: p.global_notify_mode,
     sound_enabled: p.sound_enabled,
-    sound_preset: p.sound_preset,
+    sound_preset: p.sound_preset === "custom" ? "classic" : p.sound_preset,
+    sound_preset_is_custom: p.sound_preset === "custom",
     send_on_enter: p.send_on_enter,
     burst_merge_ms: p.burst_merge_ms,
+    folder_order: Array.isArray(p.folder_order) ? p.folder_order : [],
+    folder_item_order: p.folder_item_order && typeof p.folder_item_order === "object" ? p.folder_item_order : {},
+    folder_split_by_host: p.folder_split_by_host ?? true,
+    custom_entity_folders:
+      p.custom_entity_folders && typeof p.custom_entity_folders === "object" ? p.custom_entity_folders : {},
+    archived_entities: Array.isArray(p.archived_entities) ? p.archived_entities : [],
+    unarchived_entities: Array.isArray(p.unarchived_entities) ? p.unarchived_entities : [],
+    custom_slash_commands: Array.isArray(p.custom_slash_commands) ? p.custom_slash_commands : [],
   };
+}
+
+const LOCAL_ONLY_PERSONALIZATION_KEYS = new Set<keyof UiPersonalization>([
+  "custom_wallpaper_data_url",
+  "custom_wallpaper_name",
+  "list_wallpaper_data_url",
+  "page_wallpapers",
+  "entity_wallpapers",
+  "custom_sound_data_url",
+  "custom_sound_name",
+  "resolved_titles",
+  "solar_location",
+  "show_right_drawer",
+  "update_mirror_prefix",
+  "list_view_mode",
+  "collapsed_folders",
+  "floating_chrome",
+  "spring_animations",
+  "reduced_motion",
+  "show_notif_preview",
+  "auto_download_media",
+  "voice_to_text_enabled",
+  "profile_updated_at_ms",
+]);
+
+function hasCloudSyncedNonAvatarChanges(patch: Partial<UiPersonalization>): boolean {
+  for (const key of Object.keys(patch) as Array<keyof UiPersonalization>) {
+    if (key === "entity_avatars") continue;
+    if (LOCAL_ONLY_PERSONALIZATION_KEYS.has(key)) continue;
+    return true;
+  }
+  return false;
 }
 
 function shouldFilterOutOfInbox(msg: CleanMessageView): boolean {
@@ -567,6 +622,7 @@ export function App() {
   const [profileSyncStatus, setProfileSyncStatus] = useState<"synced" | "syncing" | "local_only" | "error">(
     "local_only"
   );
+  const [profileSyncError, setProfileSyncError] = useState<string | null>(null);
   const [lastProfileSyncedAtMs, setLastProfileSyncedAtMs] = useState<number | null>(null);
   const [appRuntimeInfo, setAppRuntimeInfo] = useState<AppRuntimeInfo>(() => {
     const p = detectPlatform();
@@ -661,6 +717,14 @@ export function App() {
   const inFlightOrigImagesRef = useRef<Map<string, Promise<string>>>(new Map());
   const saveUiTimerRef = useRef<number | null>(null);
   const profileSyncTimerRef = useRef<number | null>(null);
+  const profileSyncDirtyRef = useRef<boolean>(loadProfileSyncDirtyFlag());
+  const avatarSyncMetaRef = useRef<LocalAvatarSyncMetaMap>(loadLocalAvatarSyncMeta());
+  const avatarSyncInFlightRef = useRef<Promise<{ probedSupport: "supported" | "unsupported" | "unknown"; ok: boolean; errorMessage?: string }> | null>(null);
+  const profileAvatarsV1SupportedRef = useRef<boolean>(false);
+  const pendingAllowedEmptyCategoriesRef = useRef<Set<string>>(new Set());
+  const profilePushGenRef = useRef<number>(0);
+  const lastDraftTruncateToastAtRef = useRef<number>(0);
+  const showSocialToastRef = useRef<(msg: string) => void>(() => {});
   const bootstrapRetriedRef = useRef(false);
   const selectedEntityRef = useRef<string | null>(null);
   const activeTabRef = useRef<MainNavTab>(activeTab);
@@ -840,11 +904,22 @@ export function App() {
   const handleUpdateDraft = useCallback(
     (entityId: string, updater: string | ((prev: string) => string)) => {
       setDraftByEntity((prev) => {
-        const next = updateDraftMapEntry(prev, entityId, updater);
-        if (next !== prev) {
-          savePersistedDrafts(next);
+        const { nextMap, truncated } = updateDraftMapEntryWithInfo(prev, entityId, updater);
+        if (nextMap !== prev) {
+          savePersistedDrafts(nextMap);
         }
-        return next;
+        if (truncated) {
+          queueMicrotask(() => {
+            const now = Date.now();
+            if (now - lastDraftTruncateToastAtRef.current > 4000) {
+              lastDraftTruncateToastAtRef.current = now;
+              showSocialToastRef.current(
+                `输入内容较长，已保留前 ${MAX_DRAFT_CHARS.toLocaleString()} 字；更长文本建议作为文件发送`
+              );
+            }
+          });
+        }
+        return nextMap;
       });
     },
     []
@@ -1344,71 +1419,532 @@ export function App() {
     };
   }, []);
 
-  const pushProfileSyncNow = useCallback(async (prefs: UiPersonalization) => {
-    const client = clientRef.current;
-    if (!client || !client.hasCredentials()) return;
-    setProfileSyncStatus("syncing");
-    const res = await client.pushOwnerProfileSync(buildOwnerProfileSyncPayload(prefs));
-    if (!res.supported) {
-      setProfileSyncStatus("local_only");
-    } else if (res.synced) {
-      setProfileSyncStatus("synced");
-      setLastProfileSyncedAtMs(Date.now());
-    } else {
+  const syncIncrementalAvatars = useCallback(
+    async (options?: {
+      signal?: AbortSignal;
+      notifyError?: boolean;
+    }): Promise<{ probedSupport: "supported" | "unsupported" | "unknown"; ok: boolean; errorMessage?: string }> => {
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) {
+        return {
+          probedSupport: profileAvatarsV1SupportedRef.current ? "supported" : "unknown",
+          ok: false,
+          errorMessage: "网关尚未连接",
+        };
+      }
+      if (avatarSyncInFlightRef.current) {
+        return avatarSyncInFlightRef.current;
+      }
+      const task = (async (): Promise<{
+        probedSupport: "supported" | "unsupported" | "unknown";
+        ok: boolean;
+        errorMessage?: string;
+      }> => {
+        try {
+          const manifestRes = await client.fetchProfileAvatarManifest({
+            includeDeleted: true,
+            signal: options?.signal,
+          });
+          if (manifestRes.supported === false) {
+            profileAvatarsV1SupportedRef.current = false;
+            return { probedSupport: "unsupported", ok: false };
+          }
+          if (manifestRes.transientError || manifestRes.supported !== true) {
+            return {
+              probedSupport: profileAvatarsV1SupportedRef.current ? "supported" : "unknown",
+              ok: false,
+              errorMessage: "拉取头像清单超时，稍后自动重试",
+            };
+          }
+          profileAvatarsV1SupportedRef.current = true;
+          const batchLimit = Math.max(1, Math.min(AVATAR_SYNC_BATCH_SIZE, manifestRes.max_batch_items || 24));
+          const curPrefs = personalizationRef.current;
+          const localAvatars = curPrefs.entity_avatars || {};
+          const metaSnapshot: LocalAvatarSyncMetaMap = { ...avatarSyncMetaRef.current };
+          const plan = planAvatarManifestReconcile({
+            localAvatars,
+            localMeta: metaSnapshot,
+            remoteManifest: manifestRes.manifest,
+            fallbackLocalTimestampMs: curPrefs.profile_updated_at_ms || Date.now(),
+          });
+
+          const metaPatches: LocalAvatarSyncMetaMap = {};
+          let anyError: string | undefined;
+
+          // 1. Push locally added / updated / legacy 65th+ avatars in bounded batches
+          for (const batch of chunkArray(plan.toPushUpserts, batchLimit)) {
+            if (options?.signal?.aborted) break;
+            const pushRes = await client.upsertProfileAvatars(batch);
+            if (!pushRes.supported) {
+              profileAvatarsV1SupportedRef.current = false;
+              return { probedSupport: "unsupported", ok: false };
+            }
+            if (pushRes.ok) {
+              const savedById = new Map(pushRes.saved.map((s) => [s.entity_id, s]));
+              const skippedIds = new Set(pushRes.skipped.map((s) => s.entity_id));
+              for (const item of batch) {
+                if (skippedIds.has(item.entity_id)) {
+                  // Server rejected as stale_timestamp or invalid; do not falsely mark clean
+                  continue;
+                }
+                const saved = savedById.get(item.entity_id);
+                metaPatches[item.entity_id] = {
+                  updated_at_ms: saved?.updated_at_ms || item.updated_at_ms,
+                  local_digest: computeLocalAvatarFingerprint(item.data_url),
+                  ...(saved?.sha256 ? { remote_sha256: saved.sha256 } : {}),
+                };
+              }
+            } else {
+              anyError = pushRes.rejected413
+                ? "部分头像超过 32 KB 或达到 1024 上限，请重新裁剪后再试"
+                : pushRes.errorMessage || "部分对话头像上传暂未完成，稍后自动重试";
+            }
+          }
+
+          // 2. Push locally deleted avatar tombstones
+          if (plan.toPushDeletes.length > 0 && !options?.signal?.aborted) {
+            for (const batch of chunkArray(plan.toPushDeletes, batchLimit)) {
+              const delRes = await client.deleteProfileAvatars(batch.map((d) => d.entity_id));
+              if (delRes.ok) {
+                for (const d of batch) {
+                  metaPatches[d.entity_id] = {
+                    updated_at_ms: d.updated_at_ms,
+                    deleted: true,
+                  };
+                }
+              } else {
+                anyError = anyError || delRes.errorMessage || "头像删除同步暂未完成";
+              }
+            }
+          }
+
+          // 3. Pull missing / updated remote avatars and apply remote deletes cleanly
+          const pulledAvatars: Record<string, string> = {};
+          const pulledDeletes = new Set<string>(plan.toApplyLocalDeletes.map((d) => d.entity_id));
+          for (const d of plan.toApplyLocalDeletes) {
+            metaPatches[d.entity_id] = { updated_at_ms: d.updated_at_ms, deleted: true };
+          }
+          for (const keyBatch of chunkArray(plan.toPullKeys, batchLimit)) {
+            if (options?.signal?.aborted) break;
+            const fetchRes = await client.fetchProfileAvatarsByKeys(keyBatch, { signal: options?.signal });
+            if (!fetchRes.supported || fetchRes.transientError) {
+              anyError = anyError || "拉取远端头像超时，稍后自动重试";
+              continue;
+            }
+            for (const [eid, item] of Object.entries(fetchRes.items)) {
+              if (item.deleted) {
+                pulledDeletes.add(eid);
+                metaPatches[eid] = { updated_at_ms: item.updated_at_ms, deleted: true };
+              } else if (item.data_url) {
+                const safeUrl = sanitizeRasterImageDataUrl(item.data_url);
+                if (safeUrl) {
+                  pulledAvatars[eid] = safeUrl;
+                  metaPatches[eid] = {
+                    updated_at_ms: item.updated_at_ms,
+                    local_digest: computeLocalAvatarFingerprint(safeUrl),
+                    ...(item.sha256 ? { remote_sha256: item.sha256 } : {}),
+                  };
+                }
+              }
+            }
+          }
+
+          // Key-level merge against the LATEST avatarSyncMetaRef so concurrent edits/deletes made
+          // while network batches were in flight are never clobbered or resurrected.
+          const latestMeta: LocalAvatarSyncMetaMap = { ...avatarSyncMetaRef.current };
+          const protectedDirtyKeys = new Set<string>();
+          for (const [eid, patchEntry] of Object.entries(metaPatches)) {
+            const curEntry = latestMeta[eid];
+            if (
+              curEntry &&
+              curEntry.dirty === true &&
+              (curEntry.updated_at_ms > patchEntry.updated_at_ms ||
+                (curEntry.local_digest && patchEntry.local_digest && curEntry.local_digest !== patchEntry.local_digest))
+            ) {
+              protectedDirtyKeys.add(eid);
+              continue;
+            }
+            latestMeta[eid] = patchEntry;
+          }
+          avatarSyncMetaRef.current = latestMeta;
+          saveLocalAvatarSyncMeta(latestMeta);
+
+          const filteredPulledAvatars: Record<string, string> = {};
+          for (const [eid, url] of Object.entries(pulledAvatars)) {
+            if (!protectedDirtyKeys.has(eid) && !avatarSyncMetaRef.current[eid]?.dirty) {
+              filteredPulledAvatars[eid] = url;
+            }
+          }
+          const filteredPulledDeletes = new Set<string>();
+          for (const eid of pulledDeletes) {
+            if (!protectedDirtyKeys.has(eid) && !avatarSyncMetaRef.current[eid]?.dirty) {
+              filteredPulledDeletes.add(eid);
+            }
+          }
+
+          if (
+            appMountedRef.current &&
+            (Object.keys(filteredPulledAvatars).length > 0 || filteredPulledDeletes.size > 0)
+          ) {
+            const prev = personalizationRef.current;
+            const nextAvatars = { ...(prev.entity_avatars || {}) };
+            let changed = false;
+            for (const [eid, url] of Object.entries(filteredPulledAvatars)) {
+              if (nextAvatars[eid] !== url) {
+                nextAvatars[eid] = url;
+                changed = true;
+              }
+            }
+            for (const eid of filteredPulledDeletes) {
+              if (eid in nextAvatars) {
+                delete nextAvatars[eid];
+                changed = true;
+              }
+            }
+            if (changed) {
+              const nextState: UiPersonalization = { ...prev, entity_avatars: nextAvatars };
+              personalizationRef.current = nextState;
+              setPersonalization(nextState);
+              void saveStoredState({ connection: connectionRef.current, personalization: nextState });
+            }
+          }
+
+          if (anyError && options?.notifyError) {
+            showSocialToastRef.current(anyError);
+          }
+          return { probedSupport: "supported", ok: !anyError, errorMessage: anyError };
+        } catch (err) {
+          if (isAbortError(err) || options?.signal?.aborted) {
+            return {
+              probedSupport: profileAvatarsV1SupportedRef.current ? "supported" : "unknown",
+              ok: false,
+            };
+          }
+          const msg = err instanceof Error ? err.message : "头像增量同步失败";
+          if (options?.notifyError) showSocialToastRef.current(msg);
+          return {
+            probedSupport: profileAvatarsV1SupportedRef.current ? "supported" : "unknown",
+            ok: false,
+            errorMessage: msg,
+          };
+        } finally {
+          avatarSyncInFlightRef.current = null;
+        }
+      })();
+      avatarSyncInFlightRef.current = task;
+      return task;
+    },
+    []
+  );
+
+  const pushProfileSyncNow = useCallback(
+    async (
+      prefs: UiPersonalization,
+      options?: { notifyOnFailure?: boolean; allowedEmptyCategories?: string[] }
+    ): Promise<{ ok: boolean; message?: string }> => {
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) {
+        return { ok: false, message: "尚未连接在线电脑网关，已保存在本机" };
+      }
+      const gen = ++profilePushGenRef.current;
+      setProfileSyncStatus("syncing");
+      setProfileSyncError(null);
+
+      // Step 1: Probe/sync incremental independent avatars first (Bridge v3.1.5+)
+      const avatarSyncRes = await syncIncrementalAvatars({ notifyError: false });
+      if (gen !== profilePushGenRef.current) {
+        return { ok: false };
+      }
+      if (avatarSyncRes.probedSupport === "unknown") {
+        // Never blindly send a slim { entity_avatars: {} } payload before confirming whether
+        // the connected gateway supports profile_avatars_v1. Keep dirty and retry once reachable.
+        profileSyncDirtyRef.current = true;
+        saveProfileSyncDirtyFlag(true);
+        const msg = avatarSyncRes.errorMessage || "网关连通波动，资料已保存在本机，恢复后将自动同步";
+        setProfileSyncError(msg);
+        setProfileSyncStatus("error");
+        if (options?.notifyOnFailure) {
+          showSocialToastRef.current(msg);
+        }
+        return { ok: false, message: msg };
+      }
+      const avatarsSeparate = avatarSyncRes.probedSupport === "supported";
+
+      const mergedAllowedEmpty = Array.from(
+        new Set([
+          ...(options?.allowedEmptyCategories || []),
+          ...Array.from(pendingAllowedEmptyCategoriesRef.current),
+        ])
+      );
+      const latestPrefs = personalizationRef.current || prefs;
+      const res = await client.pushOwnerProfileSync(buildOwnerProfileSyncPayload(latestPrefs), {
+        avatarsManagedSeparately: avatarsSeparate,
+        allowedEmptyCategories: mergedAllowedEmpty.length > 0 ? mergedAllowedEmpty : undefined,
+      });
+
+      if (gen !== profilePushGenRef.current) {
+        return { ok: res.synced };
+      }
+
+      if (!res.supported) {
+        setProfileSyncStatus("local_only");
+        setProfileSyncError(null);
+        return { ok: false, message: "当前网关暂不支持跨端资料同步，已保存在本机" };
+      }
+      if (res.synced && (!avatarsSeparate || avatarSyncRes.ok)) {
+        profileSyncDirtyRef.current = false;
+        saveProfileSyncDirtyFlag(false);
+        pendingAllowedEmptyCategoriesRef.current.clear();
+        setProfileSyncStatus("synced");
+        setProfileSyncError(null);
+        setLastProfileSyncedAtMs(Date.now());
+        return { ok: true, message: "已完成备注名、头像与跨端偏好同步" };
+      }
+
+      profileSyncDirtyRef.current = true;
+      saveProfileSyncDirtyFlag(true);
+      let friendlyMsg = "跨端同步暂未完成，已保存在本机，连网后将自动补推";
       if (res.rejected409) {
         appendDiagLog("WARN", "PROFILE_SYNC", "Server rejected destructive profile overwrite (409); keeping cloud profile safe");
+        friendlyMsg = "云端安全保护拦截了清空式覆盖（409），已保留云端数据并稍后重试";
       } else if (res.rejected413) {
         appendDiagLog(
           "WARN",
           "PROFILE_SYNC",
           `Server rejected oversized profile sync (413): ${res.errorMessage || "PROFILE_TOO_LARGE"}`
         );
+        friendlyMsg = avatarsSeparate
+          ? "资料包体积超过网关 1 MiB 限制（请检查自定义表情数量或体积）"
+          : "对话头像或表情已达旧版网关上限（413），请升级电脑端网关至 v3.1.5 后自动补推";
+      } else if (avatarsSeparate && !avatarSyncRes.ok && avatarSyncRes.errorMessage) {
+        friendlyMsg = avatarSyncRes.errorMessage;
+      } else if (res.errorMessage) {
+        friendlyMsg = `跨端同步暂未完成：${res.errorMessage}`;
       }
+      setProfileSyncError(friendlyMsg);
       setProfileSyncStatus("error");
-    }
-  }, []);
+      if (options?.notifyOnFailure || res.rejected413 || res.rejected409) {
+        showSocialToastRef.current(friendlyMsg);
+      }
+      return { ok: false, message: friendlyMsg };
+    },
+    [syncIncrementalAvatars]
+  );
+
+  const pushAvatarDeltaNow = useCallback(
+    async (
+      upserts: Array<{ entity_id: string; data_url: string; updated_at_ms: number }>,
+      deletes: Array<{ entity_id: string; updated_at_ms: number }>
+    ) => {
+      const client = clientRef.current;
+      if (!client || !client.hasCredentials()) return;
+      let anyFailure: string | null = null;
+      if (upserts.length > 0) {
+        const res = await client.upsertProfileAvatars(upserts);
+        if (!res.supported) {
+          profileAvatarsV1SupportedRef.current = false;
+          // Fall back to full profile sync on legacy gateways
+          void pushProfileSyncNow(personalizationRef.current, { notifyOnFailure: true });
+          return;
+        }
+        if (res.ok) {
+          const nextMeta: LocalAvatarSyncMetaMap = { ...avatarSyncMetaRef.current };
+          const savedById = new Map(res.saved.map((s) => [s.entity_id, s]));
+          const skippedIds = new Set(res.skipped.map((s) => s.entity_id));
+          for (const item of upserts) {
+            if (skippedIds.has(item.entity_id)) continue;
+            const saved = savedById.get(item.entity_id);
+            nextMeta[item.entity_id] = {
+              updated_at_ms: saved?.updated_at_ms || item.updated_at_ms,
+              local_digest: computeLocalAvatarFingerprint(item.data_url),
+              ...(saved?.sha256 ? { remote_sha256: saved.sha256 } : {}),
+            };
+          }
+          avatarSyncMetaRef.current = nextMeta;
+          saveLocalAvatarSyncMeta(nextMeta);
+          const hasOtherDirtyAvatars = Object.values(nextMeta).some((m) => m.dirty === true);
+          if (!profileSyncDirtyRef.current && !hasOtherDirtyAvatars) {
+            setProfileSyncStatus("synced");
+            setProfileSyncError(null);
+            setLastProfileSyncedAtMs(Date.now());
+          }
+        } else {
+          anyFailure = res.rejected413
+            ? "头像体积超过 32 KB 限制或已达 1024 上限，请重新裁剪后再试"
+            : res.errorMessage || "头像已保存本机，跨端同步暂未完成，稍后自动补推";
+        }
+      }
+      if (deletes.length > 0) {
+        const res = await client.deleteProfileAvatars(deletes.map((d) => d.entity_id));
+        if (!res.supported) {
+          profileAvatarsV1SupportedRef.current = false;
+          void pushProfileSyncNow(personalizationRef.current, { notifyOnFailure: true });
+          return;
+        }
+        if (res.ok) {
+          const nextMeta: LocalAvatarSyncMetaMap = { ...avatarSyncMetaRef.current };
+          for (const d of deletes) {
+            nextMeta[d.entity_id] = { updated_at_ms: d.updated_at_ms, deleted: true };
+          }
+          avatarSyncMetaRef.current = nextMeta;
+          saveLocalAvatarSyncMeta(nextMeta);
+          const hasOtherDirtyAvatars = Object.values(nextMeta).some((m) => m.dirty === true);
+          if (!profileSyncDirtyRef.current && !hasOtherDirtyAvatars) {
+            setProfileSyncStatus("synced");
+            setProfileSyncError(null);
+            setLastProfileSyncedAtMs(Date.now());
+          }
+        } else {
+          anyFailure = anyFailure || res.errorMessage || "头像删除已保存本机，跨端同步稍后自动补推";
+        }
+      }
+      if (anyFailure) {
+        setProfileSyncError(anyFailure);
+        setProfileSyncStatus("error");
+        showSocialToastRef.current(anyFailure);
+      }
+    },
+    [pushProfileSyncNow]
+  );
 
   const updatePersonalization = useCallback(
     (patch: Partial<UiPersonalization>, opts?: { skipCloudSync?: boolean }) => {
-      setPersonalization((prev) => {
-        const nextUpdatedAt =
-          patch.profile_updated_at_ms !== undefined
-            ? patch.profile_updated_at_ms
-            : opts?.skipCloudSync
-              ? prev.profile_updated_at_ms
-              : Date.now();
-        const next: UiPersonalization = {
-          ...prev,
-          ...patch,
-          profile_updated_at_ms: nextUpdatedAt,
-        };
-        if (saveUiTimerRef.current !== null) {
-          window.clearTimeout(saveUiTimerRef.current);
-        }
-        saveUiTimerRef.current = window.setTimeout(() => {
-          saveUiTimerRef.current = null;
-          void saveStoredState({ connection: connectionRef.current, personalization: next });
-        }, 220);
+      const nowMs = Date.now();
+      const nonAvatarCloudDirty = !opts?.skipCloudSync && hasCloudSyncedNonAvatarChanges(patch);
+      const avatarChanged = !opts?.skipCloudSync && patch.entity_avatars !== undefined;
+      const prev = personalizationRef.current;
 
-        if (opts?.skipCloudSync) {
-          if (patch.profile_updated_at_ms !== undefined && profileSyncTimerRef.current !== null) {
-            window.clearTimeout(profileSyncTimerRef.current);
-            profileSyncTimerRef.current = null;
+      // Compute next state and side effects synchronously outside setState updater
+      // so React 19 automatic batching & <StrictMode> never duplicate network PUTs or read stale refs.
+      const avatarUpserts: Array<{ entity_id: string; data_url: string; updated_at_ms: number }> = [];
+      const avatarDeletes: Array<{ entity_id: string; updated_at_ms: number }> = [];
+      if (avatarChanged && patch.entity_avatars) {
+        const prevAv = prev.entity_avatars || {};
+        const nextAv = patch.entity_avatars;
+        const nextMeta: LocalAvatarSyncMetaMap = { ...avatarSyncMetaRef.current };
+        for (const [eid, url] of Object.entries(nextAv)) {
+          if (typeof url === "string" && url.startsWith("data:image/") && prevAv[eid] !== url) {
+            avatarUpserts.push({ entity_id: eid, data_url: url, updated_at_ms: nowMs });
+            nextMeta[eid] = {
+              updated_at_ms: nowMs,
+              local_digest: computeLocalAvatarFingerprint(url),
+              dirty: true,
+            };
           }
+        }
+        for (const eid of Object.keys(prevAv)) {
+          if (!(eid in nextAv)) {
+            avatarDeletes.push({ entity_id: eid, updated_at_ms: nowMs });
+            nextMeta[eid] = {
+              updated_at_ms: nowMs,
+              dirty: true,
+              deleted: true,
+            };
+          }
+        }
+        if (avatarUpserts.length > 0 || avatarDeletes.length > 0) {
+          avatarSyncMetaRef.current = nextMeta;
+          saveLocalAvatarSyncMeta(nextMeta);
+        }
+      }
+
+      const shouldBumpProfileTs =
+        patch.profile_updated_at_ms === undefined &&
+        !opts?.skipCloudSync &&
+        (nonAvatarCloudDirty || (avatarChanged && !profileAvatarsV1SupportedRef.current));
+
+      const nextUpdatedAt =
+        patch.profile_updated_at_ms !== undefined
+          ? patch.profile_updated_at_ms
+          : shouldBumpProfileTs
+            ? nowMs
+            : prev.profile_updated_at_ms;
+      const next: UiPersonalization = {
+        ...prev,
+        ...patch,
+        profile_updated_at_ms: nextUpdatedAt,
+      };
+      personalizationRef.current = next;
+      setPersonalization(next);
+
+      if (saveUiTimerRef.current !== null) {
+        window.clearTimeout(saveUiTimerRef.current);
+      }
+      saveUiTimerRef.current = window.setTimeout(() => {
+        saveUiTimerRef.current = null;
+        void saveStoredState({ connection: connectionRef.current, personalization: personalizationRef.current });
+      }, 220);
+
+      if (opts?.skipCloudSync) {
+        if (patch.profile_updated_at_ms !== undefined && profileSyncTimerRef.current !== null) {
+          window.clearTimeout(profileSyncTimerRef.current);
+          profileSyncTimerRef.current = null;
+        }
+      } else if (nonAvatarCloudDirty) {
+        profileSyncDirtyRef.current = true;
+        saveProfileSyncDirtyFlag(true);
+        if (profileSyncTimerRef.current !== null) {
+          window.clearTimeout(profileSyncTimerRef.current);
+        }
+        profileSyncTimerRef.current = window.setTimeout(() => {
+          profileSyncTimerRef.current = null;
+          void pushProfileSyncNow(personalizationRef.current);
+        }, 900);
+      } else if (avatarChanged && (avatarUpserts.length > 0 || avatarDeletes.length > 0)) {
+        if (profileAvatarsV1SupportedRef.current) {
+          // Fast incremental single-avatar push (~10 KiB) without touching the full profile JSON
+          const up = [...avatarUpserts];
+          const del = [...avatarDeletes];
+          window.setTimeout(() => {
+            void pushAvatarDeltaNow(up, del);
+          }, 120);
         } else {
+          profileSyncDirtyRef.current = true;
+          saveProfileSyncDirtyFlag(true);
           if (profileSyncTimerRef.current !== null) {
             window.clearTimeout(profileSyncTimerRef.current);
           }
           profileSyncTimerRef.current = window.setTimeout(() => {
             profileSyncTimerRef.current = null;
-            void pushProfileSyncNow(next);
+            void pushProfileSyncNow(personalizationRef.current, { notifyOnFailure: true });
           }, 900);
         }
-        return next;
-      });
+      }
     },
-    [pushProfileSyncNow]
+    [pushAvatarDeltaNow, pushProfileSyncNow]
   );
+
+  // Flush pending debounced local config & profile sync right before page hide/unload so rapid exits never drop edits
+  useEffect(() => {
+    const flushPending = () => {
+      if (saveUiTimerRef.current !== null) {
+        window.clearTimeout(saveUiTimerRef.current);
+        saveUiTimerRef.current = null;
+        void saveStoredState({
+          connection: connectionRef.current,
+          personalization: personalizationRef.current,
+        });
+      }
+      if (profileSyncTimerRef.current !== null) {
+        window.clearTimeout(profileSyncTimerRef.current);
+        profileSyncTimerRef.current = null;
+        void pushProfileSyncNow(personalizationRef.current);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        flushPending();
+      }
+    };
+    window.addEventListener("pagehide", flushPending);
+    window.addEventListener("beforeunload", flushPending);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flushPending);
+      window.removeEventListener("beforeunload", flushPending);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [pushProfileSyncNow]);
 
   const refreshSolarLocation = useCallback(
     async (options?: { force?: boolean }): Promise<{ ok: boolean; label?: string; error?: string }> => {
@@ -1623,14 +2159,24 @@ export function App() {
   );
 
   const clearAllCaches = useCallback(
-    async (options?: { clearUploads?: boolean; clearOfflineMedia?: boolean }) => {
+    async (options?: {
+      clearUploads?: boolean;
+      clearOfflineMedia?: boolean;
+    }): Promise<{ backendCleared?: boolean; backendError?: string }> => {
       const clearOffline = Boolean(options?.clearOfflineMedia);
       await invalidateLocalMediaCaches(false, clearOffline);
       if (!clearOffline && clientRef.current?.hasCredentials()) {
-        await clientRef.current.clearBackendCache({ clearUploads: Boolean(options?.clearUploads) });
+        const cleared = await clientRef.current.clearBackendCache({
+          clearUploads: Boolean(options?.clearUploads),
+        });
+        if (!cleared) {
+          return { backendCleared: false, backendError: "电脑网关当前离线或响应超时" };
+        }
         const nextStats = await clientRef.current.fetchStorageStats();
         if (nextStats) setBackendStorage(nextStats);
+        return { backendCleared: true };
       }
+      return { backendCleared: true };
     },
     [invalidateLocalMediaCaches]
   );
@@ -1873,8 +2419,13 @@ export function App() {
         setActiveTab("settings");
         setMobileInChat(false);
       } else if (action === "clear_cache") {
-        void clearAllCaches().then(() => {
-          void pushDesktopNotification("猫猫连线", "已清理图片与临时附件缓存");
+        void clearAllCaches().then((res) => {
+          void pushDesktopNotification(
+            "猫猫连线",
+            res.backendCleared
+              ? "已清理前后端图片与临时附件缓存"
+              : `已清理本机缓存（网关暂不可达：${res.backendError || "已跳过"}）`
+          );
         });
       }
     }).then((fn) => {
@@ -2157,6 +2708,7 @@ export function App() {
       const transportChanged =
         identityChanged || JSON.stringify(prev.endpoints) !== JSON.stringify(next.endpoints);
       if (transportChanged) {
+        profileAvatarsV1SupportedRef.current = false;
         setGatewayBootstrap(null);
         setGatewayCapabilities({});
         setRunStateByEntity({});
@@ -2184,51 +2736,148 @@ export function App() {
   );
 
   const applyRemoteProfile = useCallback(
-    (remote: OwnerProfileSyncPayload) => {
+    (
+      remote: OwnerProfileSyncPayload,
+      options?: { forceAvatarsSeparate?: boolean }
+    ): "applied" | "merged_dirty" | "skipped" => {
       const cur = personalizationRef.current;
-      const guard = evaluateRemoteProfileSync(cur, remote);
+      const avatarsSeparate = Boolean(
+        options?.forceAvatarsSeparate ||
+          remote.avatars_managed_separately ||
+          profileAvatarsV1SupportedRef.current
+      );
+      const guard = evaluateRemoteProfileSync(cur, remote, {
+        avatarsManagedSeparately: avatarsSeparate,
+      });
       if (!guard.accept) {
         if (guard.reason === "incomplete_schema" || guard.reason === "destructive_wipe_guard") {
           appendDiagLog("WARN", "PROFILE_SYNC_GUARD", `Rejected remote profile overwrite (${guard.reason})`);
         }
-        return;
+        return "skipped";
       }
       const remoteTs = Number(remote.updated_at_ms || 0);
       const localTs = Number(cur.profile_updated_at_ms || 0);
 
-      const safeRemoteAvatars = sanitizeAvatarMap(remote.entity_avatars);
+      const safeRemoteAvatars = avatarsSeparate
+        ? cur.entity_avatars || {}
+        : sanitizeAvatarMap(remote.entity_avatars);
       const safeRemoteOwnerAvatar = sanitizeRasterImageDataUrl(remote.owner_avatar_data_url);
       const safeRemoteStickers = sanitizeStickers(remote.custom_stickers);
 
-      // If migrating from unversioned v0.1 with existing local edits, union once and push back
-      const hasLocalMigrationData =
-        localTs === 0 &&
-        (Object.keys(cur.entity_aliases).length > 0 ||
-          Object.keys(cur.entity_avatars).length > 0 ||
-          cur.my_contact_ids.length > 0 ||
-          cur.custom_stickers.length > 0);
+      // Protect local presets whenever the sender is on a local-only "custom" asset or this device has a custom asset
+      const hasLocalCustomWp = Boolean(
+        cur.wallpaper_preset === "custom" && sanitizeRasterImageDataUrl(cur.custom_wallpaper_data_url)
+      );
+      const nextWallpaperPreset =
+        remote.wallpaper_preset_is_custom === true || remote.wallpaper_preset === "custom"
+          ? cur.wallpaper_preset
+          : hasLocalCustomWp && remote.wallpaper_preset === "sky-mist"
+            ? "custom"
+            : (remote.wallpaper_preset ?? cur.wallpaper_preset);
 
-      if (hasLocalMigrationData) {
+      const hasLocalCustomSound = Boolean(cur.sound_preset === "custom" && cur.custom_sound_data_url);
+      const nextSoundPreset =
+        remote.sound_preset_is_custom === true || remote.sound_preset === "custom"
+          ? cur.sound_preset
+          : hasLocalCustomSound && remote.sound_preset === "classic"
+            ? "custom"
+            : (remote.sound_preset ?? cur.sound_preset);
+
+      const mergedFolderOrder =
+        Array.isArray(remote.folder_order) ? remote.folder_order : cur.folder_order;
+      const mergedFolderItemOrder =
+        remote.folder_item_order && typeof remote.folder_item_order === "object"
+          ? remote.folder_item_order
+          : cur.folder_item_order;
+      const mergedCustomFolders =
+        remote.custom_entity_folders && typeof remote.custom_entity_folders === "object"
+          ? remote.custom_entity_folders
+          : cur.custom_entity_folders;
+      const mergedArchived =
+        Array.isArray(remote.archived_entities) ? remote.archived_entities : cur.archived_entities;
+      const mergedUnarchived =
+        Array.isArray(remote.unarchived_entities) ? remote.unarchived_entities : cur.unarchived_entities;
+      const mergedSlashCmds =
+        Array.isArray(remote.custom_slash_commands) ? remote.custom_slash_commands : cur.custom_slash_commands;
+
+      // If migrating from unversioned v0.1 OR local has unsynced dirty edits (e.g. previous 413/offline),
+      // union key-level maps/sets instead of clobbering local work and push the merged result back up!
+      const hasLocalMigrationOrDirtyData =
+        profileSyncDirtyRef.current ||
+        (localTs === 0 &&
+          (Object.keys(cur.entity_aliases).length > 0 ||
+            Object.keys(cur.entity_avatars).length > 0 ||
+            cur.my_contact_ids.length > 0 ||
+            cur.custom_stickers.length > 0));
+
+      if (hasLocalMigrationOrDirtyData) {
+        const localRemovedSet = new Set(cur.removed_contact_ids || []);
+        const localAddedSet = new Set(cur.my_contact_ids || []);
+        const localArchivedSet = new Set(cur.archived_entities || []);
+        const localUnarchivedSet = new Set(cur.unarchived_entities || []);
+        const mergedContactsList = Array.from(
+          new Set([
+            ...(remote.my_contact_ids || []).filter((id) => !localRemovedSet.has(id)),
+            ...cur.my_contact_ids,
+          ])
+        );
+        const mergedRemovedList = Array.from(
+          new Set([
+            ...(remote.removed_contact_ids || []).filter((id) => !localAddedSet.has(id)),
+            ...cur.removed_contact_ids,
+          ])
+        );
+        const mergedArchivedList = Array.from(
+          new Set([
+            ...(mergedArchived || []).filter((id) => !localUnarchivedSet.has(id)),
+            ...(cur.archived_entities || []),
+          ])
+        );
+        const mergedUnarchivedList = Array.from(
+          new Set([
+            ...(mergedUnarchived || []).filter((id) => !localArchivedSet.has(id)),
+            ...(cur.unarchived_entities || []),
+          ])
+        );
         updatePersonalization({
           owner_display_name: cur.owner_display_name || remote.owner_display_name,
           owner_avatar_data_url: sanitizeRasterImageDataUrl(cur.owner_avatar_data_url) ?? safeRemoteOwnerAvatar,
           entity_aliases: { ...(remote.entity_aliases || {}), ...cur.entity_aliases },
-          entity_avatars: { ...safeRemoteAvatars, ...sanitizeAvatarMap(cur.entity_avatars) },
+          entity_avatars: avatarsSeparate
+            ? cur.entity_avatars
+            : { ...safeRemoteAvatars, ...sanitizeAvatarMap(cur.entity_avatars) },
           entity_notify_modes: { ...(remote.entity_notify_modes || {}), ...cur.entity_notify_modes },
           resolved_titles: sanitizeResolvedTitles(cur.resolved_titles),
           pinned_entities: Array.from(new Set([...(remote.pinned_entities || []), ...cur.pinned_entities])),
-          my_contact_ids: Array.from(new Set([...(remote.my_contact_ids || []), ...cur.my_contact_ids])),
-          removed_contact_ids: Array.from(new Set([...(remote.removed_contact_ids || []), ...cur.removed_contact_ids])),
+          my_contact_ids: mergedContactsList,
+          removed_contact_ids: mergedRemovedList,
           hidden_from_messages: Array.from(new Set([...(remote.hidden_from_messages || []), ...cur.hidden_from_messages])),
           custom_stickers: sanitizeStickers([...cur.custom_stickers, ...safeRemoteStickers]),
+          folder_order: Array.from(new Set([...(mergedFolderOrder || []), ...(cur.folder_order || [])])),
+          folder_item_order: { ...(mergedFolderItemOrder || {}), ...(cur.folder_item_order || {}) },
+          folder_split_by_host:
+            typeof cur.folder_split_by_host === "boolean"
+              ? cur.folder_split_by_host
+              : typeof remote.folder_split_by_host === "boolean"
+                ? remote.folder_split_by_host
+                : true,
+          custom_entity_folders: { ...(mergedCustomFolders || {}), ...(cur.custom_entity_folders || {}) },
+          archived_entities: mergedArchivedList,
+          unarchived_entities: mergedUnarchivedList,
+          custom_slash_commands:
+            (cur.custom_slash_commands && cur.custom_slash_commands.length > 0)
+              ? cur.custom_slash_commands
+              : mergedSlashCmds,
           theme_auto_solar:
             typeof cur.theme_auto_solar === "boolean"
               ? cur.theme_auto_solar
               : typeof remote.theme_auto_solar === "boolean"
                 ? remote.theme_auto_solar
                 : true,
+          // Ensure merged dirty timestamp strictly dominates remoteTs even if local clock lags
+          profile_updated_at_ms: Math.max(Date.now(), remoteTs + 1),
         });
-        return;
+        return "merged_dirty";
       }
 
       // Authoritative remote snapshot replacement prevents deleted aliases/avatars from resurrecting
@@ -2254,7 +2903,7 @@ export function App() {
             typeof remote.theme_auto_solar === "boolean"
               ? remote.theme_auto_solar
               : cur.theme_auto_solar ?? true,
-          wallpaper_preset: remote.wallpaper_preset ?? cur.wallpaper_preset,
+          wallpaper_preset: nextWallpaperPreset,
           chrome_opacity: remote.chrome_opacity ?? cur.chrome_opacity,
           sidebar_opacity: remote.sidebar_opacity ?? cur.sidebar_opacity,
           bubble_opacity: remote.bubble_opacity ?? cur.bubble_opacity,
@@ -2265,14 +2914,25 @@ export function App() {
           compact_bubbles: remote.compact_bubbles ?? cur.compact_bubbles,
           global_notify_mode: remote.global_notify_mode ?? cur.global_notify_mode,
           sound_enabled: remote.sound_enabled ?? cur.sound_enabled,
-          sound_preset: remote.sound_preset ?? cur.sound_preset,
+          sound_preset: nextSoundPreset,
           send_on_enter: remote.send_on_enter ?? cur.send_on_enter,
           burst_merge_ms: remote.burst_merge_ms ?? cur.burst_merge_ms,
+          folder_order: mergedFolderOrder,
+          folder_item_order: mergedFolderItemOrder,
+          folder_split_by_host:
+            typeof remote.folder_split_by_host === "boolean"
+              ? remote.folder_split_by_host
+              : cur.folder_split_by_host,
+          custom_entity_folders: mergedCustomFolders,
+          archived_entities: mergedArchived,
+          unarchived_entities: mergedUnarchived,
+          custom_slash_commands: mergedSlashCmds,
           profile_updated_at_ms: remoteTs,
         },
         { skipCloudSync: true }
       );
       setLastProfileSyncedAtMs(remoteTs);
+      return "applied";
     },
     [updatePersonalization]
   );
@@ -2289,6 +2949,7 @@ export function App() {
       socialToastTimerRef.current = null;
     }, 3600);
   }, []);
+  showSocialToastRef.current = showSocialToast;
 
   const hasGatewayCreds = Boolean(
     connection.auth_token?.trim() && connection.endpoints.length > 0
@@ -2730,9 +3391,21 @@ export function App() {
           })
           .catch(() => {});
 
-        void client
-          .fetchOwnerProfileSync({ signal: abortController.signal })
-          .then((syncRes) => {
+        void (async () => {
+          try {
+            const avatarRes = await syncIncrementalAvatars({ signal: abortController.signal });
+            if (
+              !appMountedRef.current ||
+              clientRef.current !== client ||
+              abortController.signal.aborted
+            ) {
+              return;
+            }
+            const avatarsSupported = avatarRes.probedSupport === "supported";
+            const syncRes = await client.fetchOwnerProfileSync({
+              signal: abortController.signal,
+              omitAvatars: avatarsSupported,
+            });
             if (
               !appMountedRef.current ||
               clientRef.current !== client ||
@@ -2742,18 +3415,40 @@ export function App() {
               return;
             }
             if (syncRes.supported) {
-              setProfileSyncStatus("synced");
+              let applyOutcome: "applied" | "merged_dirty" | "skipped" = "skipped";
               if (syncRes.profile) {
-                applyRemoteProfile(syncRes.profile);
+                applyOutcome = applyRemoteProfile(syncRes.profile, {
+                  forceAvatarsSeparate: avatarsSupported,
+                });
                 if (!lastProfileSyncedAtRef.current && syncRes.profile.updated_at_ms) {
                   setLastProfileSyncedAtMs(syncRes.profile.updated_at_ms);
                 }
               }
+              const localTs = Number(personalizationRef.current.profile_updated_at_ms || 0);
+              const remoteTs = Number(syncRes.profile?.updated_at_ms || 0);
+              const needsAutoRepush =
+                profileSyncDirtyRef.current || (localTs > 0 && localTs > remoteTs);
+              if (applyOutcome === "merged_dirty") {
+                // updatePersonalization already scheduled debounced push of the merged snapshot
+                return;
+              }
+              if (needsAutoRepush) {
+                // Never wash an unsynced local state green; automatically push back up instead
+                void pushProfileSyncNow(personalizationRef.current);
+              } else if (avatarRes.probedSupport === "unsupported" || avatarRes.ok) {
+                setProfileSyncStatus("synced");
+                setProfileSyncError(null);
+              } else {
+                setProfileSyncStatus("error");
+                setProfileSyncError(avatarRes.errorMessage || "部分头像同步暂未完成，稍后自动重试");
+              }
             } else {
               setProfileSyncStatus("local_only");
             }
-          })
-          .catch(() => {});
+          } catch {
+            // aborted or offline
+          }
+        })();
 
         void client
           .fetchBootstrapCapabilities(false, { signal: abortController.signal })
@@ -2764,6 +3459,9 @@ export function App() {
               clientRef.current === client &&
               !abortController.signal.aborted
             ) {
+              if (typeof bootRes.capabilities?.profile_avatars_v1 === "boolean") {
+                profileAvatarsV1SupportedRef.current = bootRes.capabilities.profile_avatars_v1;
+              }
               setGatewayBootstrap(bootRes);
               setGatewayCapabilities(bootRes.capabilities || {});
             }
@@ -4714,6 +5412,99 @@ export function App() {
         if (payload && typeof payload === "object") {
           applyRemoteProfile(payload);
         }
+      } else if (ev.type === "profile_sync_invalidated") {
+        // Lightweight folded signal from Android BackgroundEventBuffer when an oversized profile_sync arrived in bg
+        const activeClient = clientRef.current;
+        if (activeClient && activeClient.hasCredentials()) {
+          void syncIncrementalAvatars().then((avRes) => {
+            const avatarsSupported = avRes.probedSupport === "supported";
+            return activeClient
+              .fetchOwnerProfileSync({ omitAvatars: avatarsSupported })
+              .then((res) => {
+                if (res.supported && res.profile) {
+                  applyRemoteProfile(res.profile, { forceAvatarsSeparate: avatarsSupported });
+                }
+              })
+              .catch(() => {});
+          });
+        }
+      } else if (ev.type === "profile_avatars_updated" && ev.data) {
+        const d = ev.data as {
+          bg_oversized_folded?: boolean;
+          items?: Array<{
+            entity_id?: string;
+            data_url?: string;
+            sha256?: string;
+            updated_at_ms?: number;
+            deleted?: boolean;
+          }>;
+        };
+        const items = Array.isArray(d.items) ? d.items : [];
+        if (d.bg_oversized_folded && items.length === 0) {
+          profileAvatarsV1SupportedRef.current = true;
+          if (clientRef.current?.hasCredentials()) {
+            void syncIncrementalAvatars();
+          }
+        } else if (items.length > 0) {
+          profileAvatarsV1SupportedRef.current = true;
+          const nextMeta: LocalAvatarSyncMetaMap = { ...avatarSyncMetaRef.current };
+          const toPullKeys: string[] = [];
+          const applyItems: Array<{ entity_id: string; data_url?: string; deleted: boolean; updated_at_ms: number; sha256: string }> = [];
+          for (const rawItem of items) {
+            const eid = typeof rawItem?.entity_id === "string" ? rawItem.entity_id.trim() : "";
+            if (!eid) continue;
+            const ts = Number(rawItem.updated_at_ms || Date.now());
+            const sha = typeof rawItem.sha256 === "string" ? rawItem.sha256 : "";
+            const del = Boolean(rawItem.deleted);
+            const localEntry = nextMeta[eid];
+            if (localEntry && localEntry.dirty && localEntry.updated_at_ms > ts) {
+              continue;
+            }
+            if (del) {
+              applyItems.push({ entity_id: eid, deleted: true, updated_at_ms: ts, sha256: "" });
+              nextMeta[eid] = { updated_at_ms: ts, deleted: true };
+            } else if (typeof rawItem.data_url === "string" && rawItem.data_url.startsWith("data:image/")) {
+              const safeUrl = sanitizeRasterImageDataUrl(rawItem.data_url);
+              if (safeUrl) {
+                applyItems.push({ entity_id: eid, data_url: safeUrl, deleted: false, updated_at_ms: ts, sha256: sha });
+                nextMeta[eid] = {
+                  updated_at_ms: ts,
+                  local_digest: computeLocalAvatarFingerprint(safeUrl),
+                  ...(sha ? { remote_sha256: sha } : {}),
+                };
+              }
+            } else {
+              toPullKeys.push(eid);
+            }
+          }
+          avatarSyncMetaRef.current = nextMeta;
+          saveLocalAvatarSyncMeta(nextMeta);
+          if (applyItems.length > 0) {
+            setPersonalization((prev) => {
+              const nextAv = { ...(prev.entity_avatars || {}) };
+              let changed = false;
+              for (const it of applyItems) {
+                if (it.deleted) {
+                  if (it.entity_id in nextAv) {
+                    delete nextAv[it.entity_id];
+                    changed = true;
+                  }
+                } else if (it.data_url && nextAv[it.entity_id] !== it.data_url) {
+                  nextAv[it.entity_id] = it.data_url;
+                  changed = true;
+                }
+              }
+              if (!changed) return prev;
+              const nextState: UiPersonalization = { ...prev, entity_avatars: nextAv };
+              personalizationRef.current = nextState;
+              void saveStoredState({ connection: connectionRef.current, personalization: nextState });
+              return nextState;
+            });
+          }
+          if (toPullKeys.length > 0 && clientRef.current?.hasCredentials()) {
+            void syncIncrementalAvatars();
+          }
+        }
       } else if (ev.type === "read_sync" && ev.data) {
         const d = ev.data as { entity_id?: string };
         const eid = d.entity_id === "P_owner" ? "owner:inbox" : d.entity_id;
@@ -4753,6 +5544,18 @@ export function App() {
             } else if (d.muted && (!curMode || curMode === "notify")) {
               updatePersonalization(
                 { entity_notify_modes: { ...personalizationRef.current.entity_notify_modes, [eid]: "quiet" } },
+                { skipCloudSync: true }
+              );
+            }
+          }
+          if (typeof d.pinned === "boolean") {
+            const curPinned = personalizationRef.current.pinned_entities || [];
+            const hasPinned = curPinned.includes(eid);
+            if (d.pinned && !hasPinned) {
+              updatePersonalization({ pinned_entities: [eid, ...curPinned] }, { skipCloudSync: true });
+            } else if (!d.pinned && hasPinned) {
+              updatePersonalization(
+                { pinned_entities: curPinned.filter((id) => id !== eid) },
                 { skipCloudSync: true }
               );
             }
@@ -6980,7 +7783,6 @@ export function App() {
   handleSelectMainTabRef.current = handleSelectMainTab;
   const handleExitMobileChatRef = useRef(handleExitMobileChat);
   handleExitMobileChatRef.current = handleExitMobileChat;
-  const showSocialToastRef = useRef(showSocialToast);
   showSocialToastRef.current = showSocialToast;
 
   // Android hardware/gesture back button handling (single stable priority-0 handler reading latest refs)
@@ -7209,10 +8011,15 @@ export function App() {
           entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
           parseDmPeerUid(eid, social.selfUid);
         if (peerUid) {
-          void social.socialClient.updateFriendPref(peerUid, { muted: willMute }, eid).catch(() => {});
+          void social.socialClient.updateFriendPref(peerUid, { muted: willMute }, eid).catch(() => {
+            showSocialToastRef.current("提醒偏好已保存本机，同步好友端暂未完成");
+          });
         }
       } else {
-        await clientRef.current?.updateConversationPref(eid, { muted: willMute });
+        const res = await clientRef.current?.updateConversationPref(eid, { muted: willMute });
+        if (res && !res.ok) {
+          appendDiagLog("WARN", "PREF_SYNC", `updateConversationPref(muted) failed: ${res.error || "unknown"}`);
+        }
       }
     },
     [handleSaveConnection, social.selfUid, social.socialClient, updatePersonalization]
@@ -7239,7 +8046,9 @@ export function App() {
           entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
           parseDmPeerUid(eid, social.selfUid);
         if (peerUid) {
-          void social.socialClient.updateFriendPref(peerUid, { pinned: !exists }, eid).catch(() => {});
+          void social.socialClient.updateFriendPref(peerUid, { pinned: !exists }, eid).catch(() => {
+            showSocialToastRef.current("置顶已保存本机，同步好友端暂未完成");
+          });
         }
       } else {
         void clientRef.current?.updateConversationPref(eid, { pinned: !exists });
@@ -7249,7 +8058,7 @@ export function App() {
   );
 
   const handleRenameAlias = useCallback(
-    (eid: string, alias: string) => {
+    (eid: string, alias: string, opts?: { skipFriendSync?: boolean }) => {
       const trimmed = alias.trim();
       if (trimmed) {
         const currentEnt = entitiesRef.current.find((e) => e.entity_id === eid);
@@ -7265,12 +8074,14 @@ export function App() {
       if (trimmed) nextMap[eid] = trimmed;
       else delete nextMap[eid];
       updatePersonalization({ entity_aliases: nextMap });
-      if (isFriendEntityId(eid)) {
+      if (!opts?.skipFriendSync && isFriendEntityId(eid)) {
         const peerUid =
           entitiesRef.current.find((e) => e.entity_id === eid)?.peer_uid ||
           parseDmPeerUid(eid, social.selfUid);
         if (peerUid) {
-          void social.handleUpdateFriendAlias(peerUid, trimmed).catch(() => {});
+          void social.handleUpdateFriendAlias(peerUid, trimmed).catch(() => {
+            showSocialToastRef.current("备注已保存本机，同步好友备注失败，请稍后重试");
+          });
         }
       }
     },
@@ -8868,7 +9679,7 @@ export function App() {
     const client = clientRef.current;
     if (client && client.hasCredentials()) {
       const res = await client.fetchTransferItemsResult(50);
-      if (res.supported) return res.items;
+      if (res.supported && !res.transientError) return res.items;
     }
     const localMsgs = messagesByEntityRef.current[TRANSFER_ENTITY_ID] || [];
     const derived: TransferItem[] = [];
@@ -9091,11 +9902,13 @@ export function App() {
 
       const batches: MessageSearchResponse["hits"][] = [];
       let anySupported = false;
+      let anyTransientError = false;
       const perReqLimit = Math.max(80, Math.min(200, params.limit ?? 160));
       const supplementalTargets = new Map<string, { entityId: string; targetMachine?: string; latestAt: number }>();
 
       const collectGlobalScanResult = (res: MessageSearchResponse, targetMachine?: string) => {
         if (res.supported) anySupported = true;
+        if (res.transientError) anyTransientError = true;
         const boardHits = (res.hits || []).filter((h) => isBoardEntityId(h.entity_id));
         batches.push(boardHits);
         const hitCountByBoard = new Map<string, number>();
@@ -9227,6 +10040,7 @@ export function App() {
       }));
       return {
         supported: anySupported,
+        ...(anyTransientError ? { transientError: true } : {}),
         q: trimmed,
         total_hits: allHits.length,
         groups,
@@ -10997,7 +11811,7 @@ export function App() {
                   onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
                   onRenameAlias={handleRenameAlias}
                   onHideFromMessages={handleHideFromMessages}
-                  onUpdatePersonalization={(patch) => {
+                  onUpdatePersonalization={(patch, opts) => {
                     if (
                       (patch.entity_avatars || patch.entity_wallpapers) &&
                       selectedEntity &&
@@ -11009,7 +11823,7 @@ export function App() {
                         return next;
                       });
                     }
-                    updatePersonalization(patch);
+                    updatePersonalization(patch, opts);
                   }}
                   onOpenFeedback={() => setFeedbackModalOpen(true)}
                   socialConnected={social.socialConnected}
@@ -11168,8 +11982,12 @@ export function App() {
                   }}
                   onRemoveCustomSticker={(stickerId: string) => {
                     const current = personalizationRef.current.custom_stickers || [];
+                    const remaining = current.filter((s) => s.id !== stickerId);
+                    if (current.length > 0 && remaining.length === 0) {
+                      pendingAllowedEmptyCategoriesRef.current.add("custom_stickers");
+                    }
                     updatePersonalization({
-                      custom_stickers: current.filter((s) => s.id !== stickerId),
+                      custom_stickers: remaining,
                     });
                   }}
                   onBackMobile={handleExitMobileChat}
@@ -11285,7 +12103,7 @@ export function App() {
                   imageCacheBytes={imageCacheBytes}
                   backendStorage={backendStorage}
                   onChangeMode={setRightDrawerMode}
-                  onUpdatePersonalization={(patch) => {
+                  onUpdatePersonalization={(patch, opts) => {
                     if (
                       (patch.entity_avatars || patch.entity_wallpapers) &&
                       selectedEntity &&
@@ -11297,7 +12115,7 @@ export function App() {
                         return next;
                       });
                     }
-                    updatePersonalization(patch);
+                    updatePersonalization(patch, opts);
                   }}
                   onRenameAlias={handleRenameAlias}
                   onChangeNotifyMode={(eid, mode) => void handleChangeNotifyMode(eid, mode)}
@@ -11547,6 +12365,7 @@ export function App() {
               outboxItemCount={outbox.items.length}
               localOfflineCache={localOfflineCacheStats}
               profileSyncStatus={profileSyncStatus}
+              profileSyncError={profileSyncError}
               lastProfileSyncedAtMs={lastProfileSyncedAtMs}
               appRuntimeInfo={appRuntimeInfo}
               updateCheckResult={updateCheckResult}
@@ -11608,9 +12427,9 @@ export function App() {
                 return res.latest ? (res.latest as unknown as PhoneDiagProbeReport) : null;
               }}
               onUpdatePersonalization={updatePersonalization}
-              onTriggerProfileSync={async () => {
-                await pushProfileSyncNow(personalizationRef.current);
-              }}
+              onTriggerProfileSync={async () =>
+                pushProfileSyncNow(personalizationRef.current, { notifyOnFailure: true })
+              }
               onClearMemoryCache={clearAllCaches}
               onClearAllLocalMessages={() => {
                 setMessagesByEntity({});

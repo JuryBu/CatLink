@@ -133,6 +133,7 @@ export interface SettingsPageProps {
   outboxItemCount?: number;
   localOfflineCache?: LocalOfflineCacheSummary | null;
   profileSyncStatus: "synced" | "syncing" | "local_only" | "error";
+  profileSyncError?: string | null;
   lastProfileSyncedAtMs?: number | null;
   appRuntimeInfo: AppRuntimeInfo;
   updateCheckResult: UpdateCheckResult | null;
@@ -157,8 +158,11 @@ export interface SettingsPageProps {
     patch: Partial<UiPersonalization>,
     opts?: { skipCloudSync?: boolean }
   ) => void;
-  onTriggerProfileSync: () => Promise<void>;
-  onClearMemoryCache: (options?: { clearUploads?: boolean; clearOfflineMedia?: boolean }) => Promise<void>;
+  onTriggerProfileSync: () => Promise<{ ok: boolean; message?: string } | void>;
+  onClearMemoryCache: (options?: {
+    clearUploads?: boolean;
+    clearOfflineMedia?: boolean;
+  }) => Promise<{ backendCleared?: boolean; backendError?: string } | void>;
   onClearAllLocalMessages: () => void;
   onFetchPairingQr: () => Promise<PairingQrPayload | null>;
   onCheckForUpdates: (mirrorPrefixOverride?: string) => Promise<void>;
@@ -381,6 +385,7 @@ export function SettingsPage({
   outboxItemCount = 0,
   localOfflineCache = null,
   profileSyncStatus,
+  profileSyncError = null,
   lastProfileSyncedAtMs = null,
   appRuntimeInfo,
   updateCheckResult,
@@ -779,7 +784,7 @@ export function SettingsPage({
   };
 
   const handleSelectSoundPreset = (preset: NotificationSoundPreset) => {
-    onUpdatePersonalization({ sound_preset: preset });
+    onUpdatePersonalization({ sound_preset: preset }, preset === "custom" ? { skipCloudSync: true } : undefined);
     syncAndroidNotificationSound(preset);
     if (preset !== "system") {
       handleTestChime(preset);
@@ -845,8 +850,12 @@ export function SettingsPage({
   const handleTriggerSync = async () => {
     setSyncingProfile(true);
     try {
-      await onTriggerProfileSync();
-      setTip("已触发备注名、头像与跨端偏好同步");
+      const res = await onTriggerProfileSync();
+      if (res && res.ok === false) {
+        setTip(res.message || "跨端同步未完成，请稍后重试");
+      } else {
+        setTip(res?.message || "已完成备注名、头像与跨端偏好同步");
+      }
     } catch (err) {
       setTip(err instanceof Error ? err.message : "跨端同步暂未完成，请稍后重试");
     } finally {
@@ -892,7 +901,7 @@ export function SettingsPage({
     },
     error: {
       label: "同步异常",
-      detail: "上次同步未能完成，请检查网关连通性后点击下方按钮重试",
+      detail: profileSyncError || "上次同步未能完成，请检查网关连通性后点击下方按钮重试",
       color: "var(--danger)",
       bg: "rgba(229, 72, 77, 0.14)",
     },
@@ -927,14 +936,25 @@ export function SettingsPage({
         <AvatarCropModal
           file={pendingAvatarFile}
           title="裁剪我的气泡头像"
+          maxBytes={22 * 1024}
           onConfirm={(res) => {
             onUpdatePersonalization({ owner_avatar_data_url: res.dataUrl });
-            if (socialClient && socialIdentity?.initialized && res.dataUrl && res.approxBytes <= 24 * 1024) {
-              const rawB64 = res.dataUrl.includes(",") ? res.dataUrl.split(",")[1] : res.dataUrl;
-              void socialClient
-                .updateSettings({ avatar_webp_b64: rawB64 })
-                .then(() => onRefreshSocial?.())
-                .catch(() => {});
+            if (socialClient && socialIdentity?.initialized && res.dataUrl) {
+              if (res.dataUrl.startsWith("data:image/webp") && res.approxBytes <= 24 * 1024) {
+                const rawB64 = res.dataUrl.includes(",") ? res.dataUrl.split(",")[1] : res.dataUrl;
+                void socialClient
+                  .updateSettings({ avatar_webp_b64: rawB64 })
+                  .then(() => onRefreshSocial?.())
+                  .catch((err) => {
+                    setTip(
+                      `气泡头像已更新，但同步到好友名片失败：${err instanceof Error ? err.message : "请稍后在名片页重试"}`
+                    );
+                  });
+              } else {
+                setTip("气泡头像已更新（好友名片仅支持 ≤24 KB 的 WebP 头像，可在好友名片页单独裁剪）");
+                setPendingAvatarFile(null);
+                return;
+              }
             }
             setPendingAvatarFile(null);
             setTip(`我的气泡头像已更新（裁剪压缩后仅占 ${formatBytes(res.approxBytes)}）`);

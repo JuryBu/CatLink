@@ -80,6 +80,8 @@ export interface GlobalChatSearchPanelProps {
   remoteSearching?: boolean;
   /** Whether the connected gateway supports `/api/v1/messages/search` */
   remoteSearchSupported?: boolean;
+  /** Whether the latest remote search attempt failed transiently (timeout/503/offline) */
+  remoteSearchTransientError?: boolean;
   /** User personalization (remarks, entity avatars, owner avatar & name, resolved titles) */
   personalization: UiPersonalization;
   /** Owner peer ID for accurate sender attribution */
@@ -117,6 +119,7 @@ interface ScopedFetchCache {
   hits: MessageSearchHit[];
   groups: MessageSearchGroup[];
   supported?: boolean;
+  transientError?: boolean;
 }
 
 function isTransferEntityId(entityId: string, kind?: DirectoryEntity["kind"]): boolean {
@@ -393,6 +396,7 @@ export function GlobalChatSearchPanel({
   remoteGroups,
   remoteSearching = false,
   remoteSearchSupported,
+  remoteSearchTransientError = false,
   personalization,
   ownerPeerId,
   selfUid,
@@ -499,11 +503,21 @@ export function GlobalChatSearchPanel({
               hits: Array.isArray(res.hits) ? res.hits : [],
               groups: Array.isArray(res.groups) ? res.groups : [],
               supported: typeof res.supported === "boolean" ? res.supported : undefined,
+              transientError: Boolean(res.transientError),
             });
           }
         })
         .catch(() => {
-          // Graceful fallback to local in-memory results
+          if (scopedRequestSeqRef.current === reqId) {
+            setScopedFetchCache({
+              entityId,
+              query: q,
+              hits: [],
+              groups: [],
+              supported: true,
+              transientError: true,
+            });
+          }
         })
         .finally(() => {
           if (scopedRequestSeqRef.current === reqId) {
@@ -745,6 +759,13 @@ export function GlobalChatSearchPanel({
     return undefined;
   }, [scopedFetchCache, trimmedQuery, remoteSearchSupported, effectiveRemoteHits.length, effectiveRemoteGroups.length]);
 
+  const effectiveRemoteTransientError = useMemo(() => {
+    if (scopedFetchCache && scopedFetchCache.query === trimmedQuery) {
+      return Boolean(scopedFetchCache.transientError);
+    }
+    return Boolean(remoteSearchTransientError);
+  }, [scopedFetchCache, trimmedQuery, remoteSearchTransientError]);
+
   const isAnyRemoteLoading = remoteSearching || scopedFetchLoading;
   const isScopedFriend = Boolean(
     normalizedScopedEntityId &&
@@ -824,6 +845,20 @@ export function GlobalChatSearchPanel({
         >
           <Lock className="w-2.5 h-2.5 shrink-0" />
           <span className="truncate">已搜本机加密记录</span>
+        </span>
+      );
+    }
+    if (effectiveRemoteTransientError) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 max-w-full"
+          style={{
+            background: "rgba(229, 153, 24, 0.16)",
+            color: "var(--warn)",
+          }}
+        >
+          <Database className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">全机检索暂不可达 · 仅显示本地</span>
         </span>
       );
     }

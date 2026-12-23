@@ -1246,7 +1246,7 @@ export class CatLinkGatewayClient {
     host?: string;
     workspace?: string;
     limit?: number;
-  }): Promise<{ supported: boolean; hits: ConversationSearchHit[] }> {
+  }): Promise<{ supported: boolean; hits: ConversationSearchHit[]; transientError?: boolean }> {
     try {
       const qs = new URLSearchParams();
       if (params.q.trim()) {
@@ -1266,8 +1266,12 @@ export class CatLinkGatewayClient {
         supported: true,
         hits: Array.isArray(data.hits) ? data.hits : Array.isArray(data.items) ? data.items : [],
       };
-    } catch {
-      return { supported: false, hits: [] };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, hits: [] };
+      }
+      return { supported: true, hits: [], transientError: true };
     }
   }
 
@@ -1278,12 +1282,14 @@ export class CatLinkGatewayClient {
   async fetchOwnerProfileSync(options?: {
     signal?: AbortSignal;
     timeoutMs?: number;
+    omitAvatars?: boolean;
   }): Promise<{ supported: boolean; profile: OwnerProfileSyncPayload | null; transientError?: boolean }> {
     try {
+      const path = options?.omitAvatars ? "/api/v1/profile/sync?omit_avatars=1" : "/api/v1/profile/sync";
       const data = await this.requestJson<{ profile?: OwnerProfileSyncPayload } & Partial<OwnerProfileSyncPayload>>(
-        "/api/v1/profile/sync",
+        path,
         {
-          timeoutMs: options?.timeoutMs ?? 8000,
+          timeoutMs: options?.timeoutMs ?? 12000,
           signal: options?.signal,
         }
       );
@@ -1304,7 +1310,8 @@ export class CatLinkGatewayClient {
   }
 
   async pushOwnerProfileSync(
-    payload: OwnerProfileSyncPayload
+    payload: OwnerProfileSyncPayload,
+    options?: { avatarsManagedSeparately?: boolean; allowedEmptyCategories?: string[] }
   ): Promise<{
     supported: boolean;
     synced: boolean;
@@ -1313,10 +1320,18 @@ export class CatLinkGatewayClient {
     errorMessage?: string;
   }> {
     try {
+      const bodyPayload: Record<string, unknown> = { ...payload };
+      if (options?.avatarsManagedSeparately) {
+        bodyPayload.avatars_managed_separately = true;
+        bodyPayload.entity_avatars = {};
+      }
+      if (options?.allowedEmptyCategories && options.allowedEmptyCategories.length > 0) {
+        bodyPayload.allowed_empty_categories = options.allowedEmptyCategories;
+      }
       await this.requestJson("/api/v1/profile/sync", {
         method: "PUT",
-        body: payload,
-        timeoutMs: 10000,
+        body: bodyPayload,
+        timeoutMs: 15000,
       });
       return { supported: true, synced: true };
     } catch (err) {
@@ -1332,6 +1347,227 @@ export class CatLinkGatewayClient {
         return { supported: false, synced: false, errorMessage: msg };
       }
       return { supported: true, synced: false, errorMessage: msg };
+    }
+  }
+
+  /**
+   * Independent incremental entity avatar catalog (`profile_avatars_v1`, Bridge v3.1.5+).
+   * Gracefully reports `supported: false` on older gateways (404/405/501) so the caller falls back cleanly.
+   */
+  async fetchProfileAvatarManifest(options?: {
+    includeDeleted?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{
+    supported?: boolean;
+    transientError?: boolean;
+    errorMessage?: string;
+    max_avatars: number;
+    max_avatar_bytes: number;
+    max_batch_items: number;
+    count: number;
+    updated_at_ms: number;
+    manifest: Record<string, { sha256: string; bytes: number; updated_at_ms: number; deleted: boolean }>;
+  }> {
+    try {
+      const qs = options?.includeDeleted ? "?manifest=1&include_deleted=1" : "?manifest=1";
+      const data = await this.requestJson<{
+        max_avatars?: number;
+        max_avatar_bytes?: number;
+        max_batch_items?: number;
+        count?: number;
+        updated_at_ms?: number;
+        manifest?: Record<string, { sha256?: string; bytes?: number; updated_at_ms?: number; deleted?: boolean }>;
+      }>(`/api/v1/profile/avatars${qs}`, {
+        timeoutMs: options?.timeoutMs ?? 12000,
+        signal: options?.signal,
+      });
+      const manifest: Record<string, { sha256: string; bytes: number; updated_at_ms: number; deleted: boolean }> = {};
+      if (data?.manifest && typeof data.manifest === "object" && !Array.isArray(data.manifest)) {
+        for (const [eid, entry] of Object.entries(data.manifest)) {
+          if (!eid || !entry || typeof entry !== "object") continue;
+          manifest[eid] = {
+            sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+            bytes: Number(entry.bytes || 0),
+            updated_at_ms: Number(entry.updated_at_ms || 0),
+            deleted: Boolean(entry.deleted),
+          };
+        }
+      }
+      return {
+        supported: true,
+        max_avatars: Number(data?.max_avatars || 1024),
+        max_avatar_bytes: Number(data?.max_avatar_bytes || 32 * 1024),
+        max_batch_items: Number(data?.max_batch_items || 32),
+        count: Number(data?.count ?? Object.keys(manifest).length),
+        updated_at_ms: Number(data?.updated_at_ms || 0),
+        manifest,
+      };
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) throw err;
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (status === 404 || status === 405 || status === 501) {
+        return {
+          supported: false,
+          max_avatars: 64,
+          max_avatar_bytes: 32 * 1024,
+          max_batch_items: 32,
+          count: 0,
+          updated_at_ms: 0,
+          manifest: {},
+        };
+      }
+      return {
+        supported: undefined,
+        transientError: true,
+        errorMessage: msg,
+        max_avatars: 1024,
+        max_avatar_bytes: 32 * 1024,
+        max_batch_items: 32,
+        count: 0,
+        updated_at_ms: 0,
+        manifest: {},
+      };
+    }
+  }
+
+  async fetchProfileAvatarsByKeys(
+    keys: string[],
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<{
+    supported: boolean;
+    transientError?: boolean;
+    items: Record<string, { data_url?: string; sha256: string; bytes: number; updated_at_ms: number; deleted: boolean }>;
+    missing: string[];
+  }> {
+    const cleanKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean)));
+    if (cleanKeys.length === 0) {
+      return { supported: true, items: {}, missing: [] };
+    }
+    try {
+      const data = await this.requestJson<{
+        items?: Record<string, { data_url?: string; sha256?: string; bytes?: number; updated_at_ms?: number; deleted?: boolean }>;
+        missing?: string[];
+      }>("/api/v1/profile/avatars/fetch", {
+        method: "POST",
+        body: { keys: cleanKeys },
+        timeoutMs: options?.timeoutMs ?? 15000,
+        signal: options?.signal,
+      });
+      const items: Record<
+        string,
+        { data_url?: string; sha256: string; bytes: number; updated_at_ms: number; deleted: boolean }
+      > = {};
+      if (data?.items && typeof data.items === "object" && !Array.isArray(data.items)) {
+        for (const [eid, entry] of Object.entries(data.items)) {
+          if (!eid || !entry || typeof entry !== "object") continue;
+          items[eid] = {
+            ...(typeof entry.data_url === "string" ? { data_url: entry.data_url } : {}),
+            sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+            bytes: Number(entry.bytes || 0),
+            updated_at_ms: Number(entry.updated_at_ms || 0),
+            deleted: Boolean(entry.deleted),
+          };
+        }
+      }
+      return {
+        supported: true,
+        items,
+        missing: Array.isArray(data?.missing) ? data.missing.map(String) : [],
+      };
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) throw err;
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, items: {}, missing: cleanKeys };
+      }
+      return { supported: true, transientError: true, items: {}, missing: [] };
+    }
+  }
+
+  async upsertProfileAvatars(
+    items: Array<{ entity_id: string; data_url: string; updated_at_ms?: number }>
+  ): Promise<{
+    supported: boolean;
+    ok: boolean;
+    rejected413?: boolean;
+    errorMessage?: string;
+    saved: Array<{ entity_id: string; sha256: string; bytes: number; updated_at_ms: number }>;
+    skipped: Array<{ entity_id: string; reason?: string }>;
+  }> {
+    if (items.length === 0) return { supported: true, ok: true, saved: [], skipped: [] };
+    try {
+      const data = await this.requestJson<{
+        applied?: Array<{ entity_id?: string; sha256?: string; bytes?: number; updated_at_ms?: number }>;
+        items?:
+          | Array<{ entity_id?: string; sha256?: string; bytes?: number; updated_at_ms?: number }>
+          | Record<string, { entity_id?: string; sha256?: string; bytes?: number; updated_at_ms?: number }>;
+        saved?: Array<{ entity_id?: string; sha256?: string; bytes?: number; updated_at_ms?: number }>;
+        skipped?: Array<{ entity_id?: string; reason?: string }>;
+      }>("/api/v1/profile/avatars", {
+        method: "PUT",
+        body: { items },
+        timeoutMs: 15000,
+      });
+      const rawSaved = Array.isArray(data?.applied)
+        ? data.applied
+        : Array.isArray(data?.items)
+          ? data.items
+          : Array.isArray(data?.saved)
+            ? data.saved
+            : data?.items && typeof data.items === "object"
+              ? Object.entries(data.items).map(([eid, v]) => ({ entity_id: eid, ...(v || {}) }))
+              : [];
+      const saved = rawSaved
+        .filter((x) => x && typeof x.entity_id === "string" && x.entity_id.trim())
+        .map((x) => ({
+          entity_id: String(x.entity_id).trim(),
+          sha256: typeof x.sha256 === "string" ? x.sha256 : "",
+          bytes: Number(x.bytes || 0),
+          updated_at_ms: Number(x.updated_at_ms || Date.now()),
+        }));
+      const skipped = Array.isArray(data?.skipped)
+        ? data.skipped
+            .filter((x) => x && typeof x.entity_id === "string" && x.entity_id.trim())
+            .map((x) => ({
+              entity_id: String(x.entity_id).trim(),
+              reason: typeof x.reason === "string" ? x.reason : undefined,
+            }))
+        : [];
+      return { supported: true, ok: true, saved, skipped };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, ok: false, errorMessage: msg, saved: [], skipped: [] };
+      }
+      if (status === 413 || msg.includes("413") || msg.includes("TOO_LARGE")) {
+        return { supported: true, ok: false, rejected413: true, errorMessage: msg, saved: [], skipped: [] };
+      }
+      return { supported: true, ok: false, errorMessage: msg, saved: [], skipped: [] };
+    }
+  }
+
+  async deleteProfileAvatars(
+    entityIds: string[]
+  ): Promise<{ supported: boolean; ok: boolean; errorMessage?: string }> {
+    const cleanIds = Array.from(new Set(entityIds.map((id) => id.trim()).filter(Boolean)));
+    if (cleanIds.length === 0) return { supported: true, ok: true };
+    try {
+      await this.requestJson("/api/v1/profile/avatars", {
+        method: "DELETE",
+        body: { entity_ids: cleanIds },
+        timeoutMs: 12000,
+      });
+      return { supported: true, ok: true };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, ok: false, errorMessage: msg };
+      }
+      return { supported: true, ok: false, errorMessage: msg };
     }
   }
 
@@ -1412,7 +1648,7 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async fetchTransferItemsResult(limit = 50): Promise<{ supported: boolean; items: TransferItem[] }> {
+  async fetchTransferItemsResult(limit = 50): Promise<{ supported: boolean; items: TransferItem[]; transientError?: boolean }> {
     try {
       const data = await this.requestJson<{ items?: TransferItem[]; files?: TransferItem[] }>(
         `/api/v1/transfer/items?limit=${Math.max(1, Math.min(200, limit))}`,
@@ -1427,8 +1663,12 @@ export class CatLinkGatewayClient {
         .filter((it): it is TransferItem => Boolean(it && typeof it === "object"))
         .map((it) => normalizeTransferItem(it as TransferItem & Record<string, unknown>));
       return { supported: true, items };
-    } catch {
-      return { supported: false, items: [] };
+    } catch (err) {
+      const status = err instanceof GatewayHttpError ? err.status : undefined;
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, items: [] };
+      }
+      return { supported: true, items: [], transientError: true };
     }
   }
 
@@ -1587,10 +1827,10 @@ export class CatLinkGatewayClient {
       if (isAbortError(err)) throw err;
       const status = err instanceof GatewayHttpError ? err.status : undefined;
       const msg = err instanceof Error ? err.message : "";
-      if (status === 404 || status === 405 || status === 501 || /404|NOT_FOUND/i.test(msg)) {
+      if (status === 404 || status === 405 || status === 501) {
         return { supported: false, q: trimmed, total_hits: 0, groups: [], hits: [] };
       }
-      return { supported: false, q: trimmed, total_hits: 0, groups: [], hits: [] };
+      return { supported: true, transientError: true, errorMessage: msg, q: trimmed, total_hits: 0, groups: [], hits: [] };
     }
   }
 
@@ -1979,15 +2219,16 @@ export class CatLinkGatewayClient {
   async updateConversationPref(
     entityId: string,
     patch: { muted?: boolean; pinned?: boolean }
-  ): Promise<void> {
+  ): Promise<{ ok: boolean; error?: string }> {
     try {
       await this.requestJson(`/api/v1/conversations/${encodeURIComponent(entityId)}/mute`, {
         method: "POST",
         body: patch,
         timeoutMs: 6000,
       });
-    } catch {
-      // gracefully ignore if offline
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err || "request_failed") };
     }
   }
 

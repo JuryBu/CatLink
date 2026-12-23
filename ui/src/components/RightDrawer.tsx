@@ -96,8 +96,11 @@ export interface RightDrawerProps {
   imageCacheBytes: number;
   backendStorage: BackendStorageStats | null;
   onChangeMode: (mode: "session" | "cloud") => void;
-  onUpdatePersonalization: (patch: Partial<UiPersonalization>) => void;
-  onRenameAlias: (entityId: string, alias: string) => void;
+  onUpdatePersonalization: (
+    patch: Partial<UiPersonalization>,
+    opts?: { skipCloudSync?: boolean }
+  ) => void;
+  onRenameAlias: (entityId: string, alias: string, opts?: { skipFriendSync?: boolean }) => void;
   onChangeNotifyMode: (entityId: string, mode: NotifyMode) => void;
   onTogglePin: (entityId: string) => void;
   onToggleMyContact: (entityId: string, add: boolean) => void;
@@ -109,7 +112,7 @@ export interface RightDrawerProps {
   onSearchInConversation?: (entityId: string) => void;
   onTriggerSync: () => Promise<void>;
   onDrainNode: (nodeId: string) => Promise<void>;
-  onClearMemoryCache: () => Promise<void>;
+  onClearMemoryCache: () => Promise<{ backendCleared?: boolean; backendError?: string } | void>;
   onClose: () => void;
   pureSocialMode?: boolean;
   socialConnected?: boolean;
@@ -278,6 +281,9 @@ export function RightDrawer({
 
   useEffect(() => {
     setAliasInput(savedAlias);
+  }, [entityId, savedAlias]);
+
+  useEffect(() => {
     setNotice(null);
     setMembersExpanded(false);
     setEditingMemberId(null);
@@ -285,9 +291,6 @@ export function RightDrawer({
     setConfirmFriendAction(null);
     setFriendActionBusy(false);
     setCopiedSafetyCode(false);
-  }, [entityId, savedAlias]);
-
-  useEffect(() => {
     setPendingAvatarFile(null);
     setPendingWallpaperFile(null);
   }, [entityId]);
@@ -405,8 +408,9 @@ export function RightDrawer({
   const handleSaveAlias = async () => {
     if (!entityId) return;
     const trimmed = aliasInput.trim();
-    onRenameAlias(entityId, trimmed);
     if (isFriend && friendPeerUid && onUpdateFriendAlias) {
+      // Update local alias without triggering a duplicate friend PATCH; perform authoritative friend PATCH below
+      onRenameAlias(entityId, trimmed, { skipFriendSync: true });
       setSavingFriendAlias(true);
       try {
         await onUpdateFriendAlias(friendPeerUid, trimmed);
@@ -418,6 +422,7 @@ export function RightDrawer({
       }
       return;
     }
+    onRenameAlias(entityId, trimmed);
     setNotice(trimmed ? `已保存备注名「${trimmed}」` : "已恢复默认显示名称");
   };
 
@@ -1692,7 +1697,7 @@ export function RightDrawer({
                         onClick={() => {
                           const nextMap = { ...(personalization.entity_wallpapers || {}) };
                           delete nextMap[entity.entity_id];
-                          onUpdatePersonalization({ entity_wallpapers: nextMap });
+                          onUpdatePersonalization({ entity_wallpapers: nextMap }, { skipCloudSync: true });
                           setNotice("已恢复跟随全局壁纸");
                         }}
                         className="text-[11px] opacity-75 hover:opacity-100 underline cursor-pointer"
@@ -1758,12 +1763,16 @@ export function RightDrawer({
                     <button
                       type="button"
                       onClick={async () => {
-                        await onClearMemoryCache();
-                        setNotice(
-                          isTransfer
-                            ? "已清理临时预览缓存（传输助手独立空间已保护）"
-                            : "已清理前后端图片与附件缓存"
-                        );
+                        const res = await onClearMemoryCache();
+                        if (res && res.backendCleared === false) {
+                          setNotice(`已清理本机缓存；电脑端网关暂不可达（${res.backendError || "已跳过"}）`);
+                        } else {
+                          setNotice(
+                            isTransfer
+                              ? "已清理临时预览缓存（传输助手独立空间已保护）"
+                              : "已清理前后端图片与附件缓存"
+                          );
+                        }
                       }}
                       title="一键清理缓存"
                       className="spring-btn px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
@@ -1968,7 +1977,18 @@ export function RightDrawer({
                           {node.state === "ACTIVE" && (status?.nodes.length || 0) > 1 && (
                             <button
                               type="button"
-                              onClick={() => void onDrainNode(node.node_id)}
+                              onClick={() => {
+                                void (async () => {
+                                  try {
+                                    await onDrainNode(node.node_id);
+                                    setNotice(`已触发节点「${node.node_id}」安全排空`);
+                                  } catch (err) {
+                                    setNotice(
+                                      `节点排空失败：${err instanceof Error ? err.message : "请检查网关连接后重试"}`
+                                    );
+                                  }
+                                })();
+                              }}
                               className="underline hover:opacity-100 cursor-pointer"
                             >
                               安全排空
@@ -2036,8 +2056,12 @@ export function RightDrawer({
                   <button
                     type="button"
                     onClick={async () => {
-                      await onClearMemoryCache();
-                      setNotice("已清理前后端临时缓存（传输助手独立空间已保护）");
+                      const res = await onClearMemoryCache();
+                      if (res && res.backendCleared === false) {
+                        setNotice(`已清理本机临时缓存；电脑端网关暂不可达（${res.backendError || "已跳过"}）`);
+                      } else {
+                        setNotice("已清理前后端临时缓存（传输助手独立空间已保护）");
+                      }
                     }}
                     className="underline hover:opacity-100 cursor-pointer"
                   >
@@ -2092,12 +2116,15 @@ export function RightDrawer({
           targetAspect={chatWallpaperAspect}
           previewMode="chat"
           onConfirm={({ dataUrl, approxBytes }) => {
-            onUpdatePersonalization({
-              entity_wallpapers: {
-                ...(personalization.entity_wallpapers || {}),
-                [entity.entity_id]: dataUrl,
+            onUpdatePersonalization(
+              {
+                entity_wallpapers: {
+                  ...(personalization.entity_wallpapers || {}),
+                  [entity.entity_id]: dataUrl,
+                },
               },
-            });
+              { skipCloudSync: true }
+            );
             setPendingWallpaperFile(null);
             setNotice(`已设当前会话专属壁纸（${formatBytes(approxBytes)}）`);
           }}

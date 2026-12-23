@@ -175,4 +175,23 @@ class BackgroundEventBufferTest {
         assertEquals(0, buf.size())
         assertEquals(0, buf.bufferedBytes())
     }
+
+    @Test
+    fun foldsOversizedProfileSyncAndAvatarUpdatesIntoLightweightInvalidationMarkers() {
+        val buf = BackgroundEventBuffer(maxEvents = 16, maxTotalBytes = 4096, maxSingleEventBytes = 256)
+        val bigProfile = """{"type":"profile_sync","data":{"blob":"${"A".repeat(400)}"}}"""
+        assertEquals(BackgroundEventDisposition.BUFFER_REPLAY, buf.record(bigProfile))
+        val bigAvatarUpdate = """{"type":"profile_avatars_updated","data":{"updated_at_ms":1798000000000,"items":[{"entity_id":"conv:a","data_url":"data:image/webp;base64,${"B".repeat(300)}"}]}}"""
+        assertEquals(BackgroundEventDisposition.BUFFER_REPLAY, buf.record(bigAvatarUpdate))
+        val smallAvatarUpdate = """{"type":"profile_avatars_updated","data":{"items":[{"entity_id":"conv:b"}]}}"""
+        assertEquals(BackgroundEventDisposition.BUFFER_REPLAY, buf.record(smallAvatarUpdate))
+
+        val drained = buf.drain()
+        assertTrue(drained.overflowed)
+        assertTrue(drained.needsDirectoryRefresh)
+        assertEquals(3, drained.events.size)
+        assertTrue(drained.events[0].contains("\"type\":\"profile_sync_invalidated\""))
+        assertTrue(drained.events[1].contains("\"bg_oversized_folded\":true"))
+        assertEquals(smallAvatarUpdate, drained.events[2])
+    }
 }

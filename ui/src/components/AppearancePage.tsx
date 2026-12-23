@@ -57,8 +57,8 @@ export interface AppearancePageProps {
   entities: DirectoryEntity[];
   imageCacheBytes: number;
   backendStorage: BackendStorageStats | null;
-  onUpdate: (patch: Partial<UiPersonalization>) => void;
-  onClearMemoryCache: () => Promise<void>;
+  onUpdate: (patch: Partial<UiPersonalization>, opts?: { skipCloudSync?: boolean }) => void;
+  onClearMemoryCache: () => Promise<{ backendCleared?: boolean; backendError?: string } | void>;
   onRefreshSolarLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
 }
 
@@ -266,6 +266,7 @@ export function AppearancePage({
   const [mobilePreviewSticky, setMobilePreviewSticky] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [refreshingSolar, setRefreshingSolar] = useState(false);
+  const [showAllAvatarEntities, setShowAllAvatarEntities] = useState(false);
 
   const pendingTargetRef = useRef<{ id: string; label: string }>({ id: "__owner__", label: "我的头像" });
   const pendingWallpaperTargetRef = useRef<{
@@ -276,21 +277,26 @@ export function AppearancePage({
   const wallpaperInput = useRef<HTMLInputElement | null>(null);
   const avatarInput = useRef<HTMLInputElement | null>(null);
 
-  const filteredEntities = useMemo(() => {
+  const matchedAvatarEntities = useMemo(() => {
     const q = avatarSearch.trim().toLowerCase();
-    return entities
-      .filter((e) => {
-        if (!q) return true;
-        const displayTitle = getFriendlyDisplayTitle(e, personalization).toLowerCase();
-        return (
-          displayTitle.includes(q) ||
-          e.title.toLowerCase().includes(q) ||
-          (e.machine_id || "").toLowerCase().includes(q) ||
-          (e.host || "").toLowerCase().includes(q)
-        );
-      })
-      .slice(0, 48);
+    return entities.filter((e) => {
+      if (!q) return true;
+      const displayTitle = getFriendlyDisplayTitle(e, personalization).toLowerCase();
+      return (
+        displayTitle.includes(q) ||
+        e.title.toLowerCase().includes(q) ||
+        (e.machine_id || "").toLowerCase().includes(q) ||
+        (e.host || "").toLowerCase().includes(q)
+      );
+    });
   }, [entities, avatarSearch, personalization]);
+
+  const filteredEntities = useMemo(() => {
+    if (avatarSearch.trim() || showAllAvatarEntities) {
+      return matchedAvatarEntities;
+    }
+    return matchedAvatarEntities.slice(0, 60);
+  }, [matchedAvatarEntities, avatarSearch, showAllAvatarEntities]);
 
   const triggerAvatarPick = (targetId: string, targetLabel: string) => {
     pendingTargetRef.current = { id: targetId, label: targetLabel };
@@ -356,18 +362,24 @@ export function AppearancePage({
     if (!pendingWallpaperCrop) return;
     const { target, file } = pendingWallpaperCrop;
     if (target === "global") {
-      onUpdate({
-        wallpaper_preset: "custom",
-        custom_wallpaper_data_url: res.dataUrl,
-        custom_wallpaper_name: file.name,
-      });
+      onUpdate(
+        {
+          wallpaper_preset: "custom",
+          custom_wallpaper_data_url: res.dataUrl,
+          custom_wallpaper_name: file.name,
+        },
+        { skipCloudSync: true }
+      );
       setTip(`已应用裁剪后的全屏壁纸（${res.width}×${res.height}，仅占 ${formatBytes(res.approxBytes)}）`);
     } else {
       const nextPages = { ...(personalization.page_wallpapers || {}), [target]: res.dataUrl };
-      onUpdate({
-        page_wallpapers: nextPages,
-        ...(target === "messages" ? { list_wallpaper_data_url: res.dataUrl } : {}),
-      });
+      onUpdate(
+        {
+          page_wallpapers: nextPages,
+          ...(target === "messages" ? { list_wallpaper_data_url: null } : {}),
+        },
+        { skipCloudSync: true }
+      );
       const slotName = PAGE_WALLPAPER_SLOTS.find((s) => s.slot === target)?.label || "页面";
       setTip(`已更新「${slotName}」独立壁纸（${res.width}×${res.height}，仅占 ${formatBytes(res.approxBytes)}）`);
     }
@@ -377,22 +389,28 @@ export function AppearancePage({
   const clearPageWallpaper = (slot: PageWallpaperSlot) => {
     const nextPages = { ...(personalization.page_wallpapers || {}) };
     delete nextPages[slot];
-    onUpdate({
-      page_wallpapers: nextPages,
-      ...(slot === "messages" ? { list_wallpaper_data_url: null } : {}),
-    });
+    onUpdate(
+      {
+        page_wallpapers: nextPages,
+        ...(slot === "messages" ? { list_wallpaper_data_url: null } : {}),
+      },
+      { skipCloudSync: true }
+    );
     const slotName = PAGE_WALLPAPER_SLOTS.find((s) => s.slot === slot)?.label || "该页面";
     setTip(`已清除「${slotName}」独立壁纸，恢复跟随全局壁纸`);
   };
 
   const applyWallpaperToAllPages = (dataUrl: string, sourceLabel: string) => {
-    onUpdate({
-      wallpaper_preset: "custom",
-      custom_wallpaper_data_url: dataUrl,
-      custom_wallpaper_name: sourceLabel,
-      list_wallpaper_data_url: null,
-      page_wallpapers: {},
-    });
+    onUpdate(
+      {
+        wallpaper_preset: "custom",
+        custom_wallpaper_data_url: dataUrl,
+        custom_wallpaper_name: sourceLabel,
+        list_wallpaper_data_url: null,
+        page_wallpapers: {},
+      },
+      { skipCloudSync: true }
+    );
     setTip(`已将「${sourceLabel}」同步应用为全部页面统一壁纸`);
   };
 
@@ -980,7 +998,7 @@ export function AppearancePage({
                 >
                   <button
                     type="button"
-                    onClick={() => onUpdate({ wallpaper_preset: "custom" })}
+                    onClick={() => onUpdate({ wallpaper_preset: "custom" }, { skipCloudSync: true })}
                     className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <img
@@ -1409,6 +1427,22 @@ export function AppearancePage({
                   />
                 </div>
 
+                {!avatarSearch.trim() && matchedAvatarEntities.length > 60 && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] px-0.5">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      当前显示 {filteredEntities.length} / 共 {matchedAvatarEntities.length} 个对话与交流板
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllAvatarEntities((v) => !v)}
+                      className="font-medium underline cursor-pointer"
+                      style={{ color: "var(--accent-strong)" }}
+                    >
+                      {showAllAvatarEntities ? "收起至前 60 个" : `展开全部 ${matchedAvatarEntities.length} 个`}
+                    </button>
+                  </div>
+                )}
+
                 {filteredEntities.length === 0 ? (
                   <div className="text-[11.5px] opacity-65 py-3 text-center">
                     {entities.length === 0
@@ -1485,6 +1519,19 @@ export function AppearancePage({
                         </div>
                       );
                     })}
+                    {!avatarSearch.trim() && !showAllAvatarEntities && matchedAvatarEntities.length > filteredEntities.length && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllAvatarEntities(true)}
+                        className="sm:col-span-2 py-2 rounded-xl text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-95"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-strong)",
+                        }}
+                      >
+                        展开全部对话（共 {matchedAvatarEntities.length} 个，已显示前 {filteredEntities.length} 个）
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1508,8 +1555,12 @@ export function AppearancePage({
                 onClick={async () => {
                   setClearingCache(true);
                   try {
-                    await onClearMemoryCache();
-                    setTip("已同步释放前后端图片与临时附件缓存（传输助手独立空间已保护）");
+                    const res = await onClearMemoryCache();
+                    if (res && res.backendCleared === false) {
+                      setTip(`已清理本机内存与预览缓存；电脑端网关暂不可达（${res.backendError || "已跳过"}）`);
+                    } else {
+                      setTip("已同步释放前后端图片与临时附件缓存（传输助手独立空间已保护）");
+                    }
                   } finally {
                     setClearingCache(false);
                   }

@@ -217,6 +217,16 @@ test("sanitizeResolvedTitles strips polluted host/placeholder/raw entries and pr
     "conv:development:antigravity:44444444-5555-6666-7777-888888888888": "[开发机系统巡查] 联调",
   });
   assert.deepEqual(sanitizeResolvedTitles(undefined), {});
+
+  // Caps resolved_titles map at MAX_RESOLVED_TITLES (400) keeping the most recent entries
+  const oversized: Record<string, string> = {};
+  for (let i = 0; i < 450; i++) {
+    oversized[`conv:development:antigravity:conv-${i}`] = `对话标题 ${i}`;
+  }
+  const bounded = sanitizeResolvedTitles(oversized);
+  assert.equal(Object.keys(bounded).length, 400);
+  assert.equal("conv:development:antigravity:conv-0" in bounded, false);
+  assert.equal(bounded["conv:development:antigravity:conv-449"], "对话标题 449");
 });
 
 test("getDisplayTitle and getFriendlyDisplayTitle ignore generic/raw fields and recover or fall back cleanly", () => {

@@ -177,4 +177,211 @@ class RelayConfigTest {
         assertTrue(domOnly.computeAttachmentCacheScope() != csOnly.computeAttachmentCacheScope())
         assertTrue(csOnly.computeAttachmentCacheScope() != tokOnly.computeAttachmentCacheScope())
     }
+
+    @Test
+    fun atomicUiPrefsFileWriteMaintainsBackupAndRecoversFromCorruption() {
+        val dir = java.io.File.createTempFile("catlink_uiprefs_test_", "").let { f ->
+            f.delete()
+            f.mkdirs()
+            f
+        }
+        try {
+            val primary = java.io.File(dir, "ui_prefs_v2.json")
+            val backup = java.io.File(dir, "ui_prefs_v2.json.bak")
+
+            // Reject invalid JSON
+            assertFalse(RelayConfigStore.writeUiPrefsAtomic(primary, backup, "not-json"))
+            assertFalse(RelayConfigStore.writeUiPrefsAtomic(primary, backup, "[1,2]"))
+
+            val v1 = """{"theme_mode":"light","entity_avatars":{"conv:a":"data:image/webp;base64,AAA"}}"""
+            assertTrue(RelayConfigStore.writeUiPrefsAtomic(primary, backup, v1))
+            assertEquals(v1, RelayConfigStore.readUiPrefsAtomic(primary, backup))
+
+            val v2 = """{"theme_mode":"dark","entity_avatars":{"conv:b":"data:image/webp;base64,BBB"}}"""
+            assertTrue(RelayConfigStore.writeUiPrefsAtomic(primary, backup, v2))
+            assertEquals(v2, RelayConfigStore.readUiPrefsAtomic(primary, backup))
+            assertTrue(backup.isFile)
+            assertEquals(v1, backup.readText(Charsets.UTF_8))
+
+            // Corrupt primary -> recovers from backup and self-heals primary
+            primary.writeText("{broken", Charsets.UTF_8)
+            assertEquals(v1, RelayConfigStore.readUiPrefsAtomic(primary, backup))
+            assertEquals(v1, primary.readText(Charsets.UTF_8))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifiesProfileSyncProofWithAndWithoutAllowedEmptyCategories() {
+        val token = "test-auth-token-v0910"
+        val ts = 1797999999000L
+        val profile = org.json.JSONObject().put("owner_display_name", "星尘").put("custom_stickers", org.json.JSONArray())
+
+        // Without allowed_empty_categories
+        val proofBasic = CatLinkRelayCrypto.computeSyncProofV2(
+            authToken = token,
+            op = "catlink_profile_sync",
+            entityId = "profile",
+            versionToken = ts.toString(),
+            payloadFields = mapOf("profile" to profile, "replace" to true),
+        )
+        assertTrue(
+            CloudRelay5gTransport.verifyProfileSyncProof(
+                authToken = token,
+                updatedAtMs = ts,
+                profileJson = profile,
+                replaceFlag = true,
+                allowedEmptyCategories = emptyList(),
+                proofProvided = proofBasic,
+            )
+        )
+
+        // With allowed_empty_categories = ["custom_stickers"]
+        val allowed = listOf("custom_stickers")
+        val proofWithAllowed = CatLinkRelayCrypto.computeSyncProofV2(
+            authToken = token,
+            op = "catlink_profile_sync",
+            entityId = "profile",
+            versionToken = ts.toString(),
+            payloadFields = mapOf(
+                "profile" to profile,
+                "replace" to true,
+                "allowed_empty_categories" to allowed,
+            ),
+        )
+        assertTrue(
+            CloudRelay5gTransport.verifyProfileSyncProof(
+                authToken = token,
+                updatedAtMs = ts,
+                profileJson = profile,
+                replaceFlag = true,
+                allowedEmptyCategories = allowed,
+                proofProvided = proofWithAllowed,
+            )
+        )
+        // Must reject mismatched proof when allowed_empty_categories differs
+        assertFalse(
+            CloudRelay5gTransport.verifyProfileSyncProof(
+                authToken = token,
+                updatedAtMs = ts,
+                profileJson = profile,
+                replaceFlag = true,
+                allowedEmptyCategories = emptyList(),
+                proofProvided = proofWithAllowed,
+            )
+        )
+    }
+
+    @Test
+    fun verifiesBatchAvatarSyncProofMatchesBridgeV315AndRejectsTampering() {
+        val token = "test-auth-token-avatar-v315"
+        val batchTs = 1798000123000L
+        val dataUrl = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+        val dataBytes = dataUrl.toByteArray(Charsets.UTF_8)
+        val sha = CatLinkRelayCrypto.sha256Hex(dataBytes)
+
+        val itemActive = org.json.JSONObject()
+            .put("entity_id", "conv:development:antigravity:diff-65")
+            .put("data_url", dataUrl)
+            .put("sha256", sha)
+            .put("bytes", dataBytes.size)
+            .put("updated_at_ms", batchTs)
+            .put("deleted", false)
+        val itemDeleted = org.json.JSONObject()
+            .put("entity_id", "conv:development:antigravity:old-deleted")
+            .put("data_url", "")
+            .put("sha256", "")
+            .put("bytes", 0)
+            .put("updated_at_ms", batchTs - 100L)
+            .put("deleted", true)
+
+        val bodyStr = org.json.JSONObject()
+            .put("items", org.json.JSONArray().put(itemActive).put(itemDeleted))
+            .toString()
+
+        val proofPayload = mapOf(
+            "items" to listOf(
+                mapOf(
+                    "entity_id" to "conv:development:antigravity:diff-65",
+                    "sha256" to sha,
+                    "bytes" to dataBytes.size,
+                    "updated_at_ms" to batchTs,
+                    "deleted" to false,
+                ),
+                mapOf(
+                    "entity_id" to "conv:development:antigravity:old-deleted",
+                    "sha256" to "",
+                    "bytes" to 0,
+                    "updated_at_ms" to (batchTs - 100L),
+                    "deleted" to true,
+                ),
+            )
+        )
+        val validProof = CatLinkRelayCrypto.computeSyncProofV2(
+            authToken = token,
+            op = "catlink_avatar_sync",
+            entityId = "avatars",
+            versionToken = batchTs.toString(),
+            payloadFields = proofPayload,
+        )
+
+        val verified = CloudRelay5gTransport.verifyAndExtractAvatarSyncItems(
+            authToken = token,
+            updatedAtMs = batchTs,
+            rawBody = bodyStr,
+            proofProvided = validProof,
+        )
+        assertTrue(verified != null && verified.length() == 2)
+        assertEquals("conv:development:antigravity:diff-65", verified!!.getJSONObject(0).getString("entity_id"))
+        assertEquals(dataUrl, verified.getJSONObject(0).getString("data_url"))
+        assertTrue(verified.getJSONObject(1).getBoolean("deleted"))
+
+        // Tampered data_url must fail digest verification even with valid HMAC over original metadata
+        val tamperedBody = bodyStr.replace("AAA=", "AAB=")
+        assertEquals(
+            null,
+            CloudRelay5gTransport.verifyAndExtractAvatarSyncItems(
+                authToken = token,
+                updatedAtMs = batchTs,
+                rawBody = tamperedBody,
+                proofProvided = validProof,
+            )
+        )
+        // Wrong proof must be rejected
+        assertEquals(
+            null,
+            CloudRelay5gTransport.verifyAndExtractAvatarSyncItems(
+                authToken = token,
+                updatedAtMs = batchTs,
+                rawBody = bodyStr,
+                proofProvided = "0".repeat(64),
+            )
+        )
+    }
+
+    @Test
+    fun corruptedPrimaryNeverOverwritesHealthyBackupDuringAtomicWrite() {
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"), "catlink_prefs_bak_guard_${System.nanoTime()}")
+        dir.mkdirs()
+        try {
+            val primary = java.io.File(dir, "ui_prefs_v2.json")
+            val backup = java.io.File(dir, "ui_prefs_v2.json.bak")
+            val goodV1 = """{"owner_display_name":"v1"}"""
+            val goodV2 = """{"owner_display_name":"v2"}"""
+            assertTrue(RelayConfigStore.writeUiPrefsAtomic(primary, backup, goodV1))
+            assertTrue(RelayConfigStore.writeUiPrefsAtomic(primary, backup, goodV2))
+            assertEquals(goodV1, backup.readText(Charsets.UTF_8))
+
+            // Corrupt primary without triggering read self-heal first, then write goodV3
+            primary.writeText("{corrupted-primary", Charsets.UTF_8)
+            val goodV3 = """{"owner_display_name":"v3"}"""
+            assertTrue(RelayConfigStore.writeUiPrefsAtomic(primary, backup, goodV3))
+            // Backup must still hold healthy goodV1 rather than the corrupted primary
+            assertEquals(goodV1, backup.readText(Charsets.UTF_8))
+            assertEquals(goodV3, primary.readText(Charsets.UTF_8))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

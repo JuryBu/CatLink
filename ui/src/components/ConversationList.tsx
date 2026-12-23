@@ -368,7 +368,7 @@ export function ConversationList({
   const toggleFolderSplitByHost = useCallback(() => {
     const next = !folderSplitByHost;
     if (onUpdatePersonalization) {
-      onUpdatePersonalization({ folder_split_by_host: next }, { skipCloudSync: true });
+      onUpdatePersonalization({ folder_split_by_host: next });
     } else {
       setLocalFolderSplitByHost(next);
     }
@@ -472,6 +472,7 @@ export function ConversationList({
   const [remoteSearchGroups, setRemoteSearchGroups] = useState<MessageSearchGroup[]>([]);
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [remoteSearchSupported, setRemoteSearchSupported] = useState<boolean | undefined>(undefined);
+  const [remoteSearchTransientError, setRemoteSearchTransientError] = useState(false);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
@@ -785,6 +786,7 @@ export function ConversationList({
     const controller = new AbortController();
     setRemoteSearchHits([]);
     setRemoteSearchGroups([]);
+    setRemoteSearchTransientError(false);
     setRemoteSearching(true);
     const timer = window.setTimeout(() => {
       const reqPromise = useBoardsRemote
@@ -799,11 +801,13 @@ export function ConversationList({
         .then((res) => {
           if (controller.signal.aborted) return;
           setRemoteSearchSupported(res.supported);
+          setRemoteSearchTransientError(Boolean(res.transientError));
           setRemoteSearchHits(res.hits || []);
           setRemoteSearchGroups(res.groups || []);
         })
         .catch(() => {
           if (!controller.signal.aborted) {
+            setRemoteSearchTransientError(true);
             setRemoteSearchHits([]);
             setRemoteSearchGroups([]);
           }
@@ -1409,7 +1413,7 @@ export function ConversationList({
     } else {
       delete nextMap[folderAssignTarget.entity_id];
     }
-    onUpdatePersonalization({ custom_entity_folders: nextMap }, { skipCloudSync: true });
+    onUpdatePersonalization({ custom_entity_folders: nextMap });
     setFolderAssignTarget(null);
   };
 
@@ -1433,13 +1437,10 @@ export function ConversationList({
       } else if (!serverArchived) {
         nextArchived = [...nextArchived, entity.entity_id];
       }
-      onUpdatePersonalization(
-        {
-          archived_entities: nextArchived,
-          unarchived_entities: nextUnarchived,
-        },
-        { skipCloudSync: true }
-      );
+      onUpdatePersonalization({
+        archived_entities: nextArchived,
+        unarchived_entities: nextUnarchived,
+      });
     },
     [onUpdatePersonalization, personalization]
   );
@@ -1488,10 +1489,7 @@ export function ConversationList({
 
   const handleResetFolderOrders = useCallback(() => {
     if (!onUpdatePersonalization) return;
-    onUpdatePersonalization(
-      { folder_order: [], folder_item_order: {} },
-      { skipCloudSync: true }
-    );
+    onUpdatePersonalization({ folder_order: [], folder_item_order: {} });
     setFolderReorderMode(false);
   }, [onUpdatePersonalization]);
 
@@ -1505,7 +1503,7 @@ export function ConversationList({
         folderKey,
         direction
       );
-      onUpdatePersonalization({ folder_order: nextOrder }, { skipCloudSync: true });
+      onUpdatePersonalization({ folder_order: nextOrder });
     },
     [folderPartition, onUpdatePersonalization, personalization.folder_order]
   );
@@ -1520,15 +1518,12 @@ export function ConversationList({
       if (!onUpdatePersonalization) return;
       const curMap = personalization.folder_item_order || {};
       const nextIds = reorderOrderedKeys(itemIds, curMap[folderKey], targetEntityId, direction);
-      onUpdatePersonalization(
-        {
-          folder_item_order: {
-            ...curMap,
-            [folderKey]: nextIds,
-          },
+      onUpdatePersonalization({
+        folder_item_order: {
+          ...curMap,
+          [folderKey]: nextIds,
         },
-        { skipCloudSync: true }
-      );
+      });
     },
     [onUpdatePersonalization, personalization.folder_item_order]
   );
@@ -1544,7 +1539,7 @@ export function ConversationList({
         targetKey,
         position
       );
-      onUpdatePersonalization({ folder_order: nextOrder }, { skipCloudSync: true });
+      onUpdatePersonalization({ folder_order: nextOrder });
     },
     [folderPartition, onUpdatePersonalization, personalization.folder_order]
   );
@@ -1566,15 +1561,12 @@ export function ConversationList({
         targetId,
         position
       );
-      onUpdatePersonalization(
-        {
-          folder_item_order: {
-            ...curMap,
-            [folderKey]: nextIds,
-          },
+      onUpdatePersonalization({
+        folder_item_order: {
+          ...curMap,
+          [folderKey]: nextIds,
         },
-        { skipCloudSync: true }
-      );
+      });
     },
     [onUpdatePersonalization, personalization.folder_item_order]
   );
@@ -3177,6 +3169,7 @@ export function ConversationList({
             remoteGroups={searchPanelRemoteGroups}
             remoteSearching={remoteSearching}
             remoteSearchSupported={remoteSearchSupported}
+            remoteSearchTransientError={remoteSearchTransientError}
             personalization={personalization}
             ownerPeerId={ownerPeerId}
             pureSocialMode={pureSocialMode}

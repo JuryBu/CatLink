@@ -334,6 +334,8 @@ export interface MessageSearchHit {
 
 export interface MessageSearchResponse {
   supported: boolean;
+  transientError?: boolean;
+  errorMessage?: string;
   q: string;
   total_hits: number;
   groups: MessageSearchGroup[];
@@ -617,6 +619,8 @@ export interface UiPersonalization {
 export interface OwnerProfileSyncPayload {
   version: 2;
   updated_at_ms: number;
+  /** True when entity_avatars are synced independently via /api/v1/profile/avatars (Bridge v3.1.5+) */
+  avatars_managed_separately?: boolean;
   owner_display_name: string;
   owner_avatar_data_url: string | null;
   entity_aliases: Record<string, string>;
@@ -631,6 +635,8 @@ export interface OwnerProfileSyncPayload {
   theme_schedule: ThemeSchedule;
   theme_auto_solar?: boolean;
   wallpaper_preset: WallpaperPresetId;
+  /** True when the sender uses a local-only custom wallpaper (receivers must keep their own preset) */
+  wallpaper_preset_is_custom?: boolean;
   chrome_opacity: number;
   sidebar_opacity: number;
   bubble_opacity: number;
@@ -642,8 +648,18 @@ export interface OwnerProfileSyncPayload {
   global_notify_mode: "normal" | "dnd";
   sound_enabled: boolean;
   sound_preset?: NotificationSoundPreset;
+  /** True when the sender uses a local-only custom sound (receivers must keep their own preset) */
+  sound_preset_is_custom?: boolean;
   send_on_enter: boolean;
   burst_merge_ms: number;
+  /** Synced conversation organization (archives & custom workspace folders; view mode & collapse stay per-device) */
+  folder_order?: string[];
+  folder_item_order?: Record<string, string[]>;
+  folder_split_by_host?: boolean;
+  custom_entity_folders?: Record<string, string>;
+  archived_entities?: string[];
+  unarchived_entities?: string[];
+  custom_slash_commands?: Array<{ command: string; description: string }>;
 }
 
 export interface StoredAppState {

@@ -78,6 +78,47 @@ test("evaluateRemoteProfileSync blocks sudden all-zero wipe of rich local assets
     accept: true,
     reason: "ok",
   });
+
+  // Slim profile payload when avatars are managed independently via /api/v1/profile/avatars
+  const localAvatarsOnly = {
+    profile_updated_at_ms: 1000,
+    owner_avatar_data_url: null,
+    entity_avatars: {
+      "conv:development:antigravity:a": "data:image/webp;base64,AAAA",
+      "conv:development:antigravity:b": "data:image/webp;base64,BBBB",
+    },
+    entity_aliases: {},
+    custom_stickers: [],
+  };
+  assert.deepEqual(
+    evaluateRemoteProfileSync(
+      localAvatarsOnly,
+      { ...emptyCanonical, avatars_managed_separately: true },
+      { avatarsManagedSeparately: true }
+    ),
+    { accept: true, reason: "ok" }
+  );
+});
+
+test("isInternalControlOrStagingLeakMessage blocks catlink_avatar_sync and catlink_thumb_sync frames", () => {
+  assert.equal(
+    isInternalControlOrStagingLeakMessage({
+      op: "catlink_avatar_sync",
+      origin_kind: "human_owner",
+      body: '{"items":[]}',
+      meta: {},
+    }),
+    true
+  );
+  assert.equal(
+    isInternalControlOrStagingLeakMessage({
+      op: "catlink_thumb_sync",
+      origin_kind: "human_owner",
+      body: '{"file_id":"f_1"}',
+      meta: {},
+    }),
+    true
+  );
 });
 
 test("isInternalControlOrStagingLeakMessage filters raw device presence JSON & system_control", () => {

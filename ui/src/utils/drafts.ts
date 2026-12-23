@@ -2,7 +2,7 @@ const DRAFTS_STORAGE_KEY = "catlink.drafts.v1";
 const MSG_NOTES_STORAGE_KEY = "catlink.msg_notes.v1";
 const DONE_BANNER_COLLAPSED_KEY = "catlink.done_banner_collapsed.v1";
 const MAX_DRAFT_ENTRIES = 50;
-const MAX_DRAFT_CHARS = 8000;
+export const MAX_DRAFT_CHARS = 64_000;
 const MAX_MSG_NOTES = 120;
 const MAX_MSG_NOTE_CHARS = 400;
 const MAX_COLLAPSED_BANNERS = 60;
@@ -47,21 +47,22 @@ export function savePersistedDrafts(map: Record<string, string>): void {
   }
 }
 
-export function updateDraftMapEntry(
+export function updateDraftMapEntryWithInfo(
   prev: Record<string, string>,
   entityId: string,
   updater: string | ((current: string) => string)
-): Record<string, string> {
-  if (!entityId) return prev;
+): { nextMap: Record<string, string>; truncated: boolean } {
+  if (!entityId) return { nextMap: prev, truncated: false };
   const current = prev[entityId] || "";
   const rawNext = typeof updater === "function" ? updater(current) : updater;
-  const next = rawNext.length > MAX_DRAFT_CHARS ? rawNext.slice(0, MAX_DRAFT_CHARS) : rawNext;
-  if (next === current) return prev;
+  const truncated = rawNext.length > MAX_DRAFT_CHARS;
+  const next = truncated ? rawNext.slice(0, MAX_DRAFT_CHARS) : rawNext;
+  if (next === current) return { nextMap: prev, truncated };
   if (!next) {
-    if (!(entityId in prev)) return prev;
+    if (!(entityId in prev)) return { nextMap: prev, truncated: false };
     const copy = { ...prev };
     delete copy[entityId];
-    return copy;
+    return { nextMap: copy, truncated: false };
   }
   const nextMap: Record<string, string> = { ...prev, [entityId]: next };
   const keys = Object.keys(nextMap);
@@ -70,7 +71,15 @@ export function updateDraftMapEntry(
       if (oldKey !== entityId) delete nextMap[oldKey];
     }
   }
-  return nextMap;
+  return { nextMap, truncated };
+}
+
+export function updateDraftMapEntry(
+  prev: Record<string, string>,
+  entityId: string,
+  updater: string | ((current: string) => string)
+): Record<string, string> {
+  return updateDraftMapEntryWithInfo(prev, entityId, updater).nextMap;
 }
 
 export function formatDraftPreview(raw: string | undefined | null): string {

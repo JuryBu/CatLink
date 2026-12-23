@@ -137,34 +137,73 @@ export async function compressImageFileToWallpaperDataUrl(
   }
 }
 
+/** Safe single-avatar ceiling below backend 32 KiB limit (leaving margin for JSON escaping). */
+export const MAX_AVATAR_DATA_URL_BYTES = 28 * 1024;
+/** Safe social-card avatar ceiling below social 24 KiB limit. */
+export const MAX_SOCIAL_AVATAR_DATA_URL_BYTES = 22 * 1024;
+
 /**
  * Interactive crop exporter used by AvatarCropModal:
- * Draws an exact source rectangle (sx, sy, sw, sh in natural pixels) into a crisp square WebP/JPEG (~6-12 KB).
+ * Draws an exact source rectangle (sx, sy, sw, sh in natural pixels) into a crisp square WebP/JPEG (~6-14 KB)
+ * and adaptively steps down quality/dimension if a complex texture or JPEG fallback exceeds `maxBytes`.
  */
 export function exportCroppedAvatarDataUrl(
   img: HTMLImageElement,
   crop: { sx: number; sy: number; sw: number; sh: number },
   size = 160,
-  quality = 0.86
+  quality = 0.86,
+  maxBytes = MAX_AVATAR_DATA_URL_BYTES
 ): { dataUrl: string; approxBytes: number } {
   const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
     throw new Error("浏览器不支持 Canvas 裁剪");
   }
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.clearRect(0, 0, size, size);
-  ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, size, size);
+  const sizeCandidates = Array.from(
+    new Set([size, 144, 128, 112, 96, 80, 64].map((d) => Math.min(size, Math.max(64, d))))
+  ).sort((a, b) => b - a);
+  const qualityCandidates = Array.from(
+    new Set([quality, 0.78, 0.68, 0.56, 0.44, 0.34].map((q) => Math.min(quality, q)))
+  ).sort((a, b) => b - a);
 
-  let dataUrl = canvas.toDataURL("image/webp", quality);
-  if (!dataUrl.startsWith("data:image/webp")) {
-    dataUrl = canvas.toDataURL("image/jpeg", quality);
+  let bestDataUrl = "";
+  let bestBytes = Number.POSITIVE_INFINITY;
+
+  for (const dim of sizeCandidates) {
+    canvas.width = dim;
+    canvas.height = dim;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.clearRect(0, 0, dim, dim);
+    ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, dim, dim);
+
+    let drewWhiteBgForJpeg = false;
+    for (const q of qualityCandidates) {
+      let dataUrl = canvas.toDataURL("image/webp", q);
+      if (!dataUrl.startsWith("data:image/webp")) {
+        if (!drewWhiteBgForJpeg) {
+          // Fill white background before JPEG fallback so transparent PNG avatars never turn black
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, dim, dim);
+          ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, dim, dim);
+          drewWhiteBgForJpeg = true;
+        }
+        dataUrl = canvas.toDataURL("image/jpeg", q);
+      }
+      const utf8Bytes = utf8ByteLength(dataUrl);
+      if (utf8Bytes < bestBytes) {
+        bestDataUrl = dataUrl;
+        bestBytes = utf8Bytes;
+      }
+      if (utf8Bytes <= maxBytes) {
+        return { dataUrl, approxBytes: Math.round((dataUrl.length * 3) / 4) };
+      }
+    }
   }
-  const approxBytes = Math.round((dataUrl.length * 3) / 4);
-  return { dataUrl, approxBytes };
+  if (bestBytes > maxBytes) {
+    throw new Error(`图片细节较复杂，压缩后仍超过 ${Math.floor(maxBytes / 1024)} KB，请换一张或放大裁剪`);
+  }
+  return { dataUrl: bestDataUrl, approxBytes: Math.round((bestDataUrl.length * 3) / 4) };
 }
 
 export async function compressImageFileToAvatarDataUrl(

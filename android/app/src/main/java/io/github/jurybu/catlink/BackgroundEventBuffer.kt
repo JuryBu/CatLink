@@ -70,6 +70,52 @@ class BackgroundEventBuffer(
             if (byteLen > effectiveSingleEventCap) {
                 overflowed = true
                 needsDirectoryRefresh = true
+                // Fold oversized profile_sync or profile_avatars_updated into a tiny invalidation
+                // signal so foreground resume always triggers a fresh pull without silent drop.
+                if (evType == "profile_sync") {
+                    val foldedJson = """{"type":"profile_sync_invalidated","data":{"reason":"bg_oversized_folded"}}"""
+                    val foldedBytes = foldedJson.toByteArray(Charsets.UTF_8).size
+                    if (foldedBytes <= effectiveSingleEventCap) {
+                        val foldedKey = "profile_sync_invalidated"
+                        val iter = queue.iterator()
+                        while (iter.hasNext()) {
+                            val existing = iter.next()
+                            if (existing.dedupeKey == foldedKey || existing.dedupeKey == "profile_sync") {
+                                totalBytes -= existing.bytes
+                                iter.remove()
+                            }
+                        }
+                        while (queue.isNotEmpty() && (queue.size >= maxEvents || totalBytes + foldedBytes > maxTotalBytes)) {
+                            val evicted = queue.removeFirst()
+                            totalBytes -= evicted.bytes
+                        }
+                        queue.addLast(BufferedItem(rawJson = foldedJson, bytes = foldedBytes, dedupeKey = foldedKey))
+                        totalBytes += foldedBytes
+                    }
+                } else if (evType == "profile_avatars_updated") {
+                    val dataObj = root.optJSONObject("data")
+                    val updatedAtMs = dataObj?.optLong("updated_at_ms", 0L) ?: 0L
+                    val foldedJson =
+                        """{"type":"profile_avatars_updated","data":{"items":[],"updated_at_ms":$updatedAtMs,"bg_oversized_folded":true}}"""
+                    val foldedBytes = foldedJson.toByteArray(Charsets.UTF_8).size
+                    if (foldedBytes <= effectiveSingleEventCap) {
+                        val foldedKey = "profile_avatars_updated_folded"
+                        val iter = queue.iterator()
+                        while (iter.hasNext()) {
+                            val existing = iter.next()
+                            if (existing.dedupeKey == foldedKey) {
+                                totalBytes -= existing.bytes
+                                iter.remove()
+                            }
+                        }
+                        while (queue.isNotEmpty() && (queue.size >= maxEvents || totalBytes + foldedBytes > maxTotalBytes)) {
+                            val evicted = queue.removeFirst()
+                            totalBytes -= evicted.bytes
+                        }
+                        queue.addLast(BufferedItem(rawJson = foldedJson, bytes = foldedBytes, dedupeKey = foldedKey))
+                        totalBytes += foldedBytes
+                    }
+                }
                 return disposition
             }
             val key = extractDedupeKey(evType, root)
@@ -77,10 +123,12 @@ class BackgroundEventBuffer(
                 val iter = queue.iterator()
                 while (iter.hasNext()) {
                     val existing = iter.next()
-                    if (existing.dedupeKey == key) {
+                    if (
+                        existing.dedupeKey == key ||
+                        (evType == "profile_sync" && existing.dedupeKey == "profile_sync_invalidated")
+                    ) {
                         totalBytes -= existing.bytes
                         iter.remove()
-                        break
                     }
                 }
             }
@@ -151,6 +199,8 @@ class BackgroundEventBuffer(
             "read_sync",
             "conversation_pref_updated",
             "profile_sync",
+            "profile_sync_invalidated",
+            "profile_avatars_updated",
             "social_read_receipt",
             "social_receipt_updated",
             "social_message_recalled",
@@ -202,6 +252,8 @@ class BackgroundEventBuffer(
             "read_sync",
             "conversation_pref_updated",
             "profile_sync",
+            "profile_sync_invalidated",
+            "profile_avatars_updated",
             "social_friend_updated",
             "social_friend_removed",
             "social_room_updated",
@@ -260,6 +312,7 @@ class BackgroundEventBuffer(
                     if (eid.isNotEmpty()) "conversation_pref_updated:$eid" else null
                 }
                 "profile_sync",
+                "profile_sync_invalidated",
                 "social_identity_updated",
                 "social_profile_updated",
                 "array_status_updated",

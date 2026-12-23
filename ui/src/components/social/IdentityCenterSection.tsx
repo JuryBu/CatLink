@@ -303,31 +303,42 @@ export function IdentityCenterSection({
       setSavingAvatar(true);
       setIdentityError(null);
       try {
-        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const el = new Image();
-          el.onload = () => resolve(el);
-          el.onerror = () => reject(new Error("头像图片读取失败"));
-          el.src = dataUrl;
-        });
-        const compressToLimit = (size: number, quality: number): string | null => {
-          const canvas = document.createElement("canvas");
-          canvas.width = size;
-          canvas.height = size;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) throw new Error("浏览器不支持画布压缩");
-          ctx.drawImage(img, 0, 0, size, size);
-          let out = canvas.toDataURL("image/webp", quality);
-          if (!out.startsWith("data:image/webp")) {
-            out = canvas.toDataURL("image/jpeg", quality);
+        // Fast path: reuse already-cropped WebP dataUrl within 24 KiB to avoid double compression loss
+        let fittedB64: string | null = null;
+        if (dataUrl.startsWith("data:image/webp;base64,")) {
+          const directB64 = dataUrl.slice("data:image/webp;base64,".length);
+          if (Math.ceil((directB64.length * 3) / 4) <= 24 * 1024) {
+            fittedB64 = directB64;
           }
-          const b64 = out.includes(",") ? out.split(",")[1] : out;
-          return Math.ceil((b64.length * 3) / 4) <= 24 * 1024 ? b64 : null;
-        };
-        const fittedB64 =
-          compressToLimit(128, 0.82) ??
-          compressToLimit(128, 0.62) ??
-          compressToLimit(96, 0.6) ??
-          compressToLimit(80, 0.52);
+        }
+        if (!fittedB64) {
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error("头像图片读取失败"));
+            el.src = dataUrl;
+          });
+          const compressToLimit = (size: number, quality: number): string | null => {
+            const canvas = document.createElement("canvas");
+            canvas.width = size;
+            canvas.height = size;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) throw new Error("浏览器不支持画布压缩");
+            ctx.drawImage(img, 0, 0, size, size);
+            const out = canvas.toDataURL("image/webp", quality);
+            if (!out.startsWith("data:image/webp;base64,")) {
+              throw new Error("当前浏览器暂不支持导出 WebP 好友名片头像，请在桌面端或新版系统 WebView 中更换");
+            }
+            const b64 = out.slice("data:image/webp;base64,".length);
+            return Math.ceil((b64.length * 3) / 4) <= 24 * 1024 ? b64 : null;
+          };
+          fittedB64 =
+            compressToLimit(128, 0.82) ??
+            compressToLimit(128, 0.62) ??
+            compressToLimit(96, 0.6) ??
+            compressToLimit(80, 0.52) ??
+            compressToLimit(64, 0.45);
+        }
         if (!fittedB64) {
           throw new Error("图片压缩后仍超过 24 KB，请换一张更简洁的头像");
         }
@@ -1926,6 +1937,7 @@ export function IdentityCenterSection({
         <AvatarCropModal
           file={cropAvatarFile}
           title="裁剪好友展示头像"
+          maxBytes={22 * 1024}
           onCancel={() => setCropAvatarFile(null)}
           onConfirm={({ dataUrl }) => {
             setCropAvatarFile(null);

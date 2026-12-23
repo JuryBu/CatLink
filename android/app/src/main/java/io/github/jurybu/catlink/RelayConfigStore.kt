@@ -3,8 +3,11 @@ package io.github.jurybu.catlink
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 data class RelayEndpoint(
     val url: String,
@@ -216,6 +219,8 @@ data class ConnectionConfig(
 class RelayConfigStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val uiPrefsFile = File(appContext.filesDir, UI_PREFS_FILE_NAME)
+    private val uiPrefsBackupFile = File(appContext.filesDir, UI_PREFS_BACKUP_FILE_NAME)
 
     data class CloudConfigUpdateResult(
         val applied: Boolean,
@@ -383,19 +388,97 @@ class RelayConfigStore(context: Context) {
         )
     }
 
-    fun loadUiPrefs(): String = prefs.getString(KEY_UI_PREFS, "") ?: ""
+    fun loadUiPrefs(): String = synchronized(uiPrefsLock) {
+        val cached = cachedUiPrefsJson
+        if (cached != null && cachedUiPrefsPath == uiPrefsFile.absolutePath) {
+            return@synchronized cached
+        }
+        val fromFile = readUiPrefsAtomic(uiPrefsFile, uiPrefsBackupFile)
+        if (fromFile.isNotEmpty()) {
+            cachedUiPrefsPath = uiPrefsFile.absolutePath
+            cachedUiPrefsJson = fromFile
+            // Clean up legacy SharedPreferences copy if still present so credential XML stays tiny
+            if (prefs.contains(KEY_UI_PREFS)) {
+                prefs.edit().remove(KEY_UI_PREFS).apply()
+            }
+            return@synchronized fromFile
+        }
+        // Seamless one-time migration from legacy SharedPreferences single-key storage
+        val legacy = prefs.getString(KEY_UI_PREFS, "") ?: ""
+        if (legacy.isNotEmpty()) {
+            if (writeUiPrefsAtomic(uiPrefsFile, uiPrefsBackupFile, legacy)) {
+                prefs.edit().remove(KEY_UI_PREFS).apply()
+            }
+            cachedUiPrefsPath = uiPrefsFile.absolutePath
+            cachedUiPrefsJson = legacy
+            return@synchronized legacy
+        }
+        cachedUiPrefsPath = uiPrefsFile.absolutePath
+        cachedUiPrefsJson = ""
+        ""
+    }
 
-    fun saveUiPrefs(json: String) {
-        val extracted = extractLightNotifyPrefsFromUiJson(json)
+    fun saveUiPrefs(json: String) = synchronized(uiPrefsLock) {
+        val safeJson = json
+        if (safeJson.isNotBlank() && !isValidJsonObjectString(safeJson)) {
+            return@synchronized
+        }
+        val wrote = writeUiPrefsAtomic(uiPrefsFile, uiPrefsBackupFile, safeJson)
+        if (wrote) {
+            cachedUiPrefsPath = uiPrefsFile.absolutePath
+            cachedUiPrefsJson = safeJson
+        } else {
+            // Emergency fallback only if internal filesDir write somehow failed:
+            // remove any stale primary/backup files so next cold start does not roll back to old data
+            try {
+                if (uiPrefsFile.exists()) uiPrefsFile.delete()
+                if (uiPrefsBackupFile.exists()) uiPrefsBackupFile.delete()
+            } catch (_: Exception) {
+            }
+            prefs.edit().putString(KEY_UI_PREFS, safeJson).apply()
+            cachedUiPrefsPath = uiPrefsFile.absolutePath
+            cachedUiPrefsJson = safeJson
+        }
+
+        val extracted = extractLightNotifyPrefsFromUiJson(safeJson)
         val cleanMode = normalizeGlobalNotifyMode(extracted.globalNotifyMode)
         val cleanEntityModes = extracted.entityNotifyModesJson.trim().ifBlank { "{}" }
+        val spNeedsUpdate =
+            prefs.contains(KEY_UI_PREFS) ||
+                !prefs.getBoolean(KEY_LIGHT_NOTIFY_SYNCED, false) ||
+                prefs.getString(KEY_LIGHT_GLOBAL_NOTIFY_MODE, null) != cleanMode ||
+                prefs.getBoolean(KEY_LIGHT_SOUND_ENABLED, true) != extracted.soundEnabled ||
+                prefs.getBoolean(KEY_LIGHT_SHOW_PREVIEW, true) != extracted.showPreview ||
+                (prefs.getString(KEY_LIGHT_ENTITY_NOTIFY_MODES, "{}") ?: "{}") != cleanEntityModes
+        if (spNeedsUpdate) {
+            val ed = prefs.edit()
+                .putBoolean(KEY_LIGHT_NOTIFY_SYNCED, true)
+                .putString(KEY_LIGHT_GLOBAL_NOTIFY_MODE, cleanMode)
+                .putBoolean(KEY_LIGHT_SOUND_ENABLED, extracted.soundEnabled)
+                .putBoolean(KEY_LIGHT_SHOW_PREVIEW, extracted.showPreview)
+                .putString(KEY_LIGHT_ENTITY_NOTIFY_MODES, cleanEntityModes)
+            if (wrote) {
+                ed.remove(KEY_UI_PREFS)
+            }
+            ed.apply()
+        }
+    }
+
+    fun clearUiPrefs() = synchronized(uiPrefsLock) {
+        try {
+            if (uiPrefsFile.exists()) uiPrefsFile.delete()
+            if (uiPrefsBackupFile.exists()) uiPrefsBackupFile.delete()
+        } catch (_: Exception) {
+        }
+        cachedUiPrefsPath = uiPrefsFile.absolutePath
+        cachedUiPrefsJson = ""
         prefs.edit()
-            .putString(KEY_UI_PREFS, json)
-            .putBoolean(KEY_LIGHT_NOTIFY_SYNCED, true)
-            .putString(KEY_LIGHT_GLOBAL_NOTIFY_MODE, cleanMode)
-            .putBoolean(KEY_LIGHT_SOUND_ENABLED, extracted.soundEnabled)
-            .putBoolean(KEY_LIGHT_SHOW_PREVIEW, extracted.showPreview)
-            .putString(KEY_LIGHT_ENTITY_NOTIFY_MODES, cleanEntityModes)
+            .remove(KEY_UI_PREFS)
+            .remove(KEY_LIGHT_NOTIFY_SYNCED)
+            .remove(KEY_LIGHT_GLOBAL_NOTIFY_MODE)
+            .remove(KEY_LIGHT_SOUND_ENABLED)
+            .remove(KEY_LIGHT_SHOW_PREVIEW)
+            .remove(KEY_LIGHT_ENTITY_NOTIFY_MODES)
             .apply()
     }
 
@@ -404,7 +487,7 @@ class RelayConfigStore(context: Context) {
         soundEnabled: Boolean,
         showPreview: Boolean,
         entityNotifyModesJson: String,
-    ) {
+    ) = synchronized(uiPrefsLock) {
         val cleanMode = normalizeGlobalNotifyMode(globalNotifyMode)
         val cleanEntityModes = entityNotifyModesJson.trim().ifBlank { "{}" }
         prefs.edit()
@@ -416,7 +499,7 @@ class RelayConfigStore(context: Context) {
             .apply()
     }
 
-    fun loadLightNotifyPrefs(): LightNotifyPrefs {
+    fun loadLightNotifyPrefs(): LightNotifyPrefs = synchronized(uiPrefsLock) {
         if (!prefs.getBoolean(KEY_LIGHT_NOTIFY_SYNCED, false)) {
             val extracted = extractLightNotifyPrefsFromUiJson(loadUiPrefs())
             saveLightNotifyPrefs(
@@ -425,9 +508,9 @@ class RelayConfigStore(context: Context) {
                 showPreview = extracted.showPreview,
                 entityNotifyModesJson = extracted.entityNotifyModesJson,
             )
-            return extracted
+            return@synchronized extracted
         }
-        return LightNotifyPrefs(
+        LightNotifyPrefs(
             globalNotifyMode = normalizeGlobalNotifyMode(prefs.getString(KEY_LIGHT_GLOBAL_NOTIFY_MODE, "normal")),
             soundEnabled = prefs.getBoolean(KEY_LIGHT_SOUND_ENABLED, true),
             showPreview = prefs.getBoolean(KEY_LIGHT_SHOW_PREVIEW, true),
@@ -453,9 +536,125 @@ class RelayConfigStore(context: Context) {
 
     companion object {
         private val configWriteLock = Any()
+        private val uiPrefsLock = Any()
+        private val uiPrefsTmpSeq = AtomicLong(0L)
+        @Volatile
+        private var cachedUiPrefsPath: String? = null
+        @Volatile
+        private var cachedUiPrefsJson: String? = null
         private const val PREFS_NAME = "catlink_native_store_v1"
+        private const val UI_PREFS_FILE_NAME = "ui_prefs_v2.json"
+        private const val UI_PREFS_BACKUP_FILE_NAME = "ui_prefs_v2.json.bak"
         private const val KEY_CONN_JSON = "connection_config_json"
         private const val KEY_UI_PREFS = "ui_prefs_json"
+
+        internal fun isValidJsonObjectString(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.length < 2 || trimmed.first() != '{' || trimmed.last() != '}') return false
+            return try {
+                JSONObject(trimmed)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        internal fun readUiPrefsAtomic(primary: File, backup: File): String {
+            for (candidate in arrayOf(primary, backup)) {
+                if (!candidate.isFile || candidate.length() <= 0L) continue
+                try {
+                    val raw = candidate.readText(Charsets.UTF_8)
+                    if (isValidJsonObjectString(raw)) {
+                        if (candidate === backup) {
+                            // Self-heal primary file from valid backup
+                            try {
+                                writeUiPrefsAtomic(primary, backup, raw)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        return raw
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return ""
+        }
+
+        internal fun writeUiPrefsAtomic(primary: File, backup: File, json: String): Boolean {
+            val parent = primary.parentFile ?: return false
+            if (!parent.exists()) {
+                parent.mkdirs()
+            }
+            if (json.isBlank()) {
+                try {
+                    if (primary.exists()) primary.delete()
+                    if (backup.exists()) backup.delete()
+                    return true
+                } catch (_: Exception) {
+                    return false
+                }
+            }
+            if (!isValidJsonObjectString(json)) {
+                return false
+            }
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            val tmp = File(parent, "${primary.name}.tmp.${uiPrefsTmpSeq.incrementAndGet()}")
+            return try {
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (primary.isFile && primary.length() > 0L) {
+                    val bakTmp = File(parent, "${backup.name}.tmp.${uiPrefsTmpSeq.incrementAndGet()}")
+                    try {
+                        val existingBytes = primary.readBytes()
+                        if (
+                            existingBytes.isNotEmpty() &&
+                            !existingBytes.contentEquals(bytes) &&
+                            isValidJsonObjectString(String(existingBytes, Charsets.UTF_8))
+                        ) {
+                            FileOutputStream(bakTmp).use { fos ->
+                                fos.write(existingBytes)
+                                fos.flush()
+                                try {
+                                    fos.fd.sync()
+                                } catch (_: Exception) {
+                                }
+                            }
+                            if (!bakTmp.renameTo(backup)) {
+                                if (backup.exists()) backup.delete()
+                                bakTmp.renameTo(backup)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        if (bakTmp.exists()) bakTmp.delete()
+                    }
+                }
+                if (!tmp.renameTo(primary)) {
+                    if (primary.exists()) primary.delete()
+                    if (!tmp.renameTo(primary)) {
+                        FileOutputStream(primary).use { fos ->
+                            fos.write(bytes)
+                            fos.flush()
+                            try {
+                                fos.fd.sync()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
         private const val KEY_SOUND_STYLE = "notification_sound_style"
         private const val KEY_BG_KEEP_ALIVE = "background_keep_alive"
         private const val KEY_LIGHT_NOTIFY_SYNCED = "light_notify_synced"

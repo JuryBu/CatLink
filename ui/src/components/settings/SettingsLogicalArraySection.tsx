@@ -135,15 +135,20 @@ export function SettingsLogicalArraySection({
           setOverview(ov);
           if (ov.initialized && ov.admin_role !== "none") {
             const [pList, tList, dList] = await Promise.all([
-              arrayClient.listPasses().catch(() => []),
-              arrayClient.listTenants().catch(() => []),
+              arrayClient.listPasses().catch(() => null),
+              arrayClient.listTenants().catch(() => null),
               ov.admin_role === "domain_root"
-                ? arrayClient.listDelegations().catch(() => [])
+                ? arrayClient.listDelegations().catch(() => null)
                 : Promise.resolve([]),
             ]);
-            setPasses(pList);
-            setTenants(tList);
-            setDelegations(dList);
+            if (pList !== null) setPasses(pList);
+            if (tList !== null) setTenants(tList);
+            if (dList !== null) setDelegations(dList);
+            if (pList === null || tList === null || dList === null) {
+              if (!options?.silent) {
+                onNotifyTipRef.current("部分逻辑阵列清单拉取超时，已保留当前列表，请稍后刷新");
+              }
+            }
           }
         } catch {
           // Non-admin or pre-v3 bridge: cleanly keep overview hidden

@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -67,7 +67,7 @@ struct TraySnapshot {
 
 struct TrayRuntimeState {
     snapshot: Mutex<TraySnapshot>,
-    config_write_lock: Mutex<()>,
+    config_write_lock: Arc<Mutex<()>>,
 }
 
 impl Default for TrayRuntimeState {
@@ -80,7 +80,7 @@ impl Default for TrayRuntimeState {
                 sound_enabled: true,
                 theme_mode: "auto".to_string(),
             }),
-            config_write_lock: Mutex::new(()),
+            config_write_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -416,35 +416,146 @@ fn set_tray_state<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
-fn load_user_config<R: Runtime>(app: AppHandle<R>) -> Result<Option<String>, String> {
-    let path = config_file_path(&app)?;
-    if !path.exists() {
-        return Ok(None);
+fn config_backup_path(primary: &Path) -> PathBuf {
+    let name = primary
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("catlink-ui-config.json");
+    primary.with_file_name(format!("{name}.bak"))
+}
+
+fn is_valid_json_object_str(raw: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(raw),
+        Ok(serde_json::Value::Object(_))
+    )
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    let mut last_err: Option<std::io::Error> = None;
+    let backoff_ms = [30u64, 80, 160];
+    for attempt in 0..=backoff_ms.len() {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                ) || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33));
+                last_err = Some(e);
+                if retryable && attempt < backoff_ms.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms[attempt]));
+                    continue;
+                }
+                break;
+            }
+        }
     }
-    let content = fs::read_to_string(&path).map_err(|e| format!("failed to read config: {e}"))?;
-    Ok(Some(content))
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
+fn read_user_config_with_backup(path: &Path) -> Result<Option<String>, String> {
+    let bak = config_backup_path(path);
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(path) {
+            if is_valid_json_object_str(&content) {
+                return Ok(Some(content));
+            }
+        }
+    }
+    if bak.exists() {
+        if let Ok(content) = fs::read_to_string(&bak) {
+            if is_valid_json_object_str(&content) {
+                let _ = write_user_config_atomic(path, &content);
+                return Ok(Some(content));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn write_user_config_atomic(path: &Path, config_json: &str) -> Result<(), String> {
+    if !is_valid_json_object_str(config_json) {
+        return Err("refusing to persist invalid non-object JSON config".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
+    }
+    let seq = CONFIG_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("catlink-ui-config.json");
+    let tmp = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+    let bytes = config_json.as_bytes();
+    {
+        let mut f =
+            fs::File::create(&tmp).map_err(|e| format!("failed to create tmp config: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("failed to write tmp config: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to fsync tmp config: {e}"))?;
+    }
+    if path.exists() {
+        if let Ok(prev) = fs::read(path) {
+            if !prev.is_empty() && prev.as_slice() != bytes {
+                if let Ok(prev_str) = std::str::from_utf8(&prev) {
+                    if is_valid_json_object_str(prev_str) {
+                        let bak = config_backup_path(path);
+                        let bak_tmp = path.with_file_name(format!(
+                            "{base_name}.bak.tmp.{}.{seq}",
+                            std::process::id()
+                        ));
+                        if let Ok(mut bf) = fs::File::create(&bak_tmp) {
+                            if bf.write_all(&prev).is_ok() && bf.sync_all().is_ok() {
+                                drop(bf);
+                                let _ = rename_with_retry(&bak_tmp, &bak);
+                            }
+                        }
+                        let _ = fs::remove_file(&bak_tmp);
+                    }
+                }
+            }
+        }
+    }
+    match rename_with_retry(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("failed to commit config: {e}"))
+        }
+    }
 }
 
 #[tauri::command]
-fn save_user_config<R: Runtime>(
+async fn load_user_config<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, TrayRuntimeState>,
+) -> Result<Option<String>, String> {
+    let path = config_file_path(&app)?;
+    let lock = Arc::clone(&state.config_write_lock);
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        read_user_config_with_backup(&path)
+    })
+    .await
+    .map_err(|e| format!("config load task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn save_user_config<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, TrayRuntimeState>,
     config_json: String,
 ) -> Result<(), String> {
-    let _guard = state
-        .config_write_lock
-        .lock()
-        .map_err(|_| "config write lock poisoned".to_string())?;
     let path = config_file_path(&app)?;
-    let seq = CONFIG_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!("catlink-ui-config.json.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, config_json.as_bytes()).map_err(|e| format!("failed to write tmp config: {e}"))?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed to commit config: {e}"));
-    }
-    Ok(())
+    let lock = Arc::clone(&state.config_write_lock);
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        write_user_config_atomic(&path, &config_json)
+    })
+    .await
+    .map_err(|e| format!("config save task failed: {e}"))?
 }
 
 fn parse_bootstrap_json(raw: &str, source_label: &str) -> Option<LocalGatewayBootstrap> {
@@ -2951,5 +3062,46 @@ mod tests {
         let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not a zip archive at all!!");
         assert!(decode_and_validate_feedback_zip_base64(&bad_b64).is_err());
         assert!(decode_and_validate_feedback_zip_base64("").is_err());
+    }
+
+    #[test]
+    fn user_config_atomic_write_creates_backup_and_recovers_from_corrupt_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "catlink_cfg_atomic_test_{}_{}",
+            std::process::id(),
+            CONFIG_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let primary = dir.join("catlink-ui-config.json");
+
+        // Reject invalid non-object JSON
+        assert!(write_user_config_atomic(&primary, "not-json").is_err());
+        assert!(write_user_config_atomic(&primary, "[1,2,3]").is_err());
+
+        // First write succeeds
+        let v1 = r#"{"connection":{"endpoints":[]},"personalization":{"theme_mode":"light"}}"#;
+        write_user_config_atomic(&primary, v1).expect("write v1");
+        assert_eq!(read_user_config_with_backup(&primary).unwrap().as_deref(), Some(v1));
+
+        // Second write creates .bak holding v1
+        let v2 = r#"{"connection":{"endpoints":[]},"personalization":{"theme_mode":"dark"}}"#;
+        write_user_config_atomic(&primary, v2).expect("write v2");
+        assert_eq!(read_user_config_with_backup(&primary).unwrap().as_deref(), Some(v2));
+        let bak = config_backup_path(&primary);
+        assert!(bak.exists(), ".bak file must exist after overwrite");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), v1);
+
+        // Corrupt primary -> read automatically recovers from .bak and self-heals primary
+        fs::write(&primary, b"{truncated").expect("corrupt primary");
+        assert_eq!(read_user_config_with_backup(&primary).unwrap().as_deref(), Some(v1));
+        assert_eq!(fs::read_to_string(&primary).unwrap(), v1);
+
+        // Non-object primary with no valid backup must return Ok(None) so UI falls back cleanly
+        let _ = fs::remove_file(&bak);
+        fs::write(&primary, b"[1,2,3]").expect("write non-object primary");
+        assert_eq!(read_user_config_with_backup(&primary).unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

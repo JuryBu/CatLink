@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_DRAFT_CHARS,
   formatDraftPreview,
   persistMsgNote,
   sanitizeDraftMap,
   saveCollapsedDoneBanner,
   updateDraftMapEntry,
+  updateDraftMapEntryWithInfo,
 } from "./drafts.ts";
 
 test("updateDraftMapEntry stores non-empty drafts and removes cleared keys cleanly", () => {
@@ -20,16 +22,28 @@ test("updateDraftMapEntry stores non-empty drafts and removes cleared keys clean
   assert.equal("conv:1" in map, false);
 });
 
-test("sanitizeDraftMap drops whitespace-only drafts and caps length", () => {
+test("sanitizeDraftMap drops whitespace-only drafts and caps length at MAX_DRAFT_CHARS (64000)", () => {
   const clean = sanitizeDraftMap({
     "conv:empty": "   \n  ",
     "conv:ok": "正在打字一半",
-    "conv:long": "a".repeat(9000),
+    "conv:medium": "m".repeat(12000),
+    "conv:long": "a".repeat(MAX_DRAFT_CHARS + 5000),
     "": "bad-key",
   });
   assert.equal("conv:empty" in clean, false);
   assert.equal(clean["conv:ok"], "正在打字一半");
-  assert.equal(clean["conv:long"].length, 8000);
+  assert.equal(clean["conv:medium"].length, 12000);
+  assert.equal(clean["conv:long"].length, MAX_DRAFT_CHARS);
+});
+
+test("updateDraftMapEntryWithInfo reports truncation cleanly when exceeding MAX_DRAFT_CHARS", () => {
+  const okRes = updateDraftMapEntryWithInfo({}, "conv:1", "短文本");
+  assert.equal(okRes.truncated, false);
+  assert.equal(okRes.nextMap["conv:1"], "短文本");
+
+  const overRes = updateDraftMapEntryWithInfo({}, "conv:1", "x".repeat(MAX_DRAFT_CHARS + 123));
+  assert.equal(overRes.truncated, true);
+  assert.equal(overRes.nextMap["conv:1"].length, MAX_DRAFT_CHARS);
 });
 
 test("formatDraftPreview collapses newlines and extra spaces for conversation list row", () => {

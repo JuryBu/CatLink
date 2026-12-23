@@ -92,10 +92,10 @@ export function useSocialController({
         if (idRes.supported && idRes.profile) {
           setSocialIdentity(idRes.profile);
           const [friends, quota] = await Promise.all([
-            socialClient.listFriends(true).catch(() => []),
+            socialClient.listFriends(true).catch(() => null),
             socialClient.getQuota().catch(() => null),
           ]);
-          setSocialFriends(friends);
+          if (friends !== null) setSocialFriends(friends);
           if (quota) setSocialQuota(quota);
         }
       } finally {

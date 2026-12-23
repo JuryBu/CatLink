@@ -16,6 +16,8 @@ import { formatBytes } from "../utils/themeSchedule";
 export interface AvatarCropModalProps {
   file: File;
   title?: string;
+  /** Optional strict UTF-8 data URL byte cap (defaults to 28 KiB; social card passes 22 KiB) */
+  maxBytes?: number;
   onConfirm: (result: { dataUrl: string; approxBytes: number }) => void;
   onCancel: () => void;
 }
@@ -32,6 +34,7 @@ function clamp(v: number, min: number, max: number): number {
 export function AvatarCropModal({
   file,
   title = "裁剪头像",
+  maxBytes,
   onConfirm,
   onCancel,
 }: AvatarCropModalProps): JSX.Element {
@@ -165,8 +168,8 @@ export function AvatarCropModal({
     const sh = Math.min(naturalSize.h, CROP_DIAMETER / totalScale);
     const sx = clamp(cropLeftInDisp / totalScale, 0, Math.max(0, naturalSize.w - sw));
     const sy = clamp(cropTopInDisp / totalScale, 0, Math.max(0, naturalSize.h - sh));
-    return exportCroppedAvatarDataUrl(img, { sx, sy, sw, sh }, 160, 0.86);
-  }, [baseScale, naturalSize, offset.x, offset.y, zoom]);
+    return exportCroppedAvatarDataUrl(img, { sx, sy, sw, sh }, 160, 0.86, maxBytes);
+  }, [baseScale, maxBytes, naturalSize, offset.x, offset.y, zoom]);
 
   const handleTogglePreview = () => {
     if (previewMode) {
@@ -477,7 +480,7 @@ export function AvatarCropModal({
                 />
               )}
               <div className="text-[11.5px] space-y-0.5">
-                <div className="font-semibold">160×160 轻量化 WebP</div>
+                <div className="font-semibold">自适应压缩方图头像</div>
                 <div style={{ color: "var(--text-secondary)" }}>
                   输出体积约 {previewData ? formatBytes(previewData.approxBytes) : "—"}
                 </div>
