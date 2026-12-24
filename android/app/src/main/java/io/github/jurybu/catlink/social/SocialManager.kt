@@ -2316,7 +2316,24 @@ object SocialManager {
             .put("host", "catlink_social")
             .put("machine_id", "")
 
-        val cleanMeta = buildCleanMetaFromPlain(plain, JSONObject())
+        // Security hardening: never trust remote peer's plaintext `reply_preview` (could spoof owner quotes);
+        // derive authoritative reply_preview solely from local decrypted SocialDatabase when `inReplyTo` exists.
+        val localReplyPreview = if (inReplyTo != null) {
+            db.getMessageById(inReplyTo)
+                ?.takeIf { ref -> ref.entityId == targetEntity && !ref.recalled }
+                ?.let { ref ->
+                    JSONObject()
+                        .put("msg_id", ref.msgId)
+                        .put("sender_uid", ref.fromUid)
+                        .put("excerpt", ref.body.take(120))
+                }
+        } else {
+            null
+        }
+        val cleanMeta = buildCleanMetaFromPlain(plain, JSONObject(), includePlainReplyPreview = false)
+        if (localReplyPreview != null) {
+            cleanMeta.put("reply_preview", localReplyPreview)
+        }
         val normalizedOrigin = if (isSelf) "human_owner" else "human_peer"
 
         val row = SocialMessageRow(
@@ -3137,7 +3154,11 @@ object SocialManager {
         return if (clean.length() > 0) clean else null
     }
 
-    private fun buildCleanMetaFromPlain(plain: JSONObject, extraMeta: JSONObject): JSONObject {
+    private fun buildCleanMetaFromPlain(
+        plain: JSONObject,
+        extraMeta: JSONObject,
+        includePlainReplyPreview: Boolean = true,
+    ): JSONObject {
         val out = JSONObject()
         // Allowlist only safe UI metadata keys (never forward arbitrary/internal keys like context_refs)
         extraMeta.optJSONObject("sticker")?.let { sanitizeStickerObject(it, strict = false) }?.let {
@@ -3146,7 +3167,9 @@ object SocialManager {
         extraMeta.optJSONObject("voice")?.let { sanitizeVoiceMetaObject(it) }?.let {
             out.put("voice", it)
         }
-        plain.optJSONObject("reply_preview")?.let { out.put("reply_preview", it) }
+        if (includePlainReplyPreview) {
+            plain.optJSONObject("reply_preview")?.let { out.put("reply_preview", it) }
+        }
         plain.optJSONObject("sticker")?.let { sanitizeStickerObject(it, strict = false) }?.let {
             out.put("sticker", it)
         }

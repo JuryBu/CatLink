@@ -200,6 +200,32 @@ describe("messageHistoryCache", () => {
     assert.equal(merged[eid][1].body, "fresh live message");
   });
 
+  it("preserves compact reply_preview metadata across offline history snapshots", () => {
+    const store = createMemStorage();
+    const eid = "conv:development:ag:reply_cache";
+    const msg = {
+      ...makeMsg("m_reply", eid, 2000, "回复一条更早的消息"),
+      in_reply_to: "m_ancient_001",
+      meta: {
+        reply_preview: {
+          msg_id: "m_ancient_001",
+          sender: "主人",
+          excerpt: "很久之前我自己发的消息",
+          is_owner: true,
+        },
+      },
+    };
+    saveCachedMessagesForEntity("dom:d1:u1", eid, [msg], store, 3000);
+    const loaded = loadCachedMessagesForScope("dom:d1:u1", store);
+    assert.equal(loaded[eid]?.[0]?.in_reply_to, "m_ancient_001");
+    assert.deepEqual(loaded[eid]?.[0]?.meta?.reply_preview, {
+      msg_id: "m_ancient_001",
+      sender: "主人",
+      excerpt: "很久之前我自己发的消息",
+      is_owner: true,
+    });
+  });
+
   it("formats clear Chinese recovery messages for timeout, offline, 502 proxy, and auth errors", () => {
     assert.match(
       formatHistoryLoadErrorMessage(new Error("5G RPC GET /api/v1/messages 超时 (15000ms)")),

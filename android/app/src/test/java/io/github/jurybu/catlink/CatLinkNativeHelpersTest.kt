@@ -1043,4 +1043,112 @@ class CatLinkNativeHelpersTest {
             )
         )
     }
+
+    @Test
+    fun buildCleanRelayMessageJsonPreservesInReplyToAndFallsBackToReplyPreview() {
+        val payloadWithReply = JSONObject()
+            .put("op", "message")
+            .put("source", "P_dev_catlink_bridge")
+            .put("recipients", org.json.JSONArray().put("conv:dev:antigravity:demo-1"))
+            .put("in_reply_to", "msg_self_orig_1")
+            .put("body", "补充回复自己上一条消息")
+            .put(
+                "meta",
+                JSONObject().put(
+                    "reply_preview",
+                    JSONObject()
+                        .put("msg_id", "msg_self_orig_1")
+                        .put("sender", "主人")
+                        .put("excerpt", "第一条消息")
+                )
+            )
+            .put("sender_display", JSONObject().put("title", "主人"))
+
+        val clean = CloudRelay5gTransport.buildCleanRelayMessageJson(
+            msgId = "msg_self_reply_2",
+            dedupeKey = "catlink_demo_2",
+            targetEntity = "conv:dev:antigravity:demo-1",
+            fromPeer = "P_dev_catlink_bridge",
+            fromMachine = "dev",
+            originKind = "human_owner",
+            createdAtMs = 1_760_000_005_000L,
+            op = "message",
+            payloadObj = payloadWithReply,
+        )
+        assertEquals("msg_self_orig_1", clean.optString("in_reply_to", ""))
+        assertEquals("P_dev_catlink_bridge", clean.optString("source", ""))
+        assertEquals(1, clean.optJSONArray("recipients")?.length())
+
+        // Fallback when top-level in_reply_to is absent/null but meta.reply_preview.msg_id is present
+        val payloadPreviewOnly = JSONObject()
+            .put("op", "message")
+            .put("in_reply_to", JSONObject.NULL)
+            .put("body", "仅带 preview")
+            .put(
+                "meta",
+                JSONObject().put(
+                    "reply_preview",
+                    JSONObject().put("msg_id", "msg_preview_origin").put("excerpt", "原文")
+                )
+            )
+        val cleanFallback = CloudRelay5gTransport.buildCleanRelayMessageJson(
+            msgId = "msg_reply_3",
+            dedupeKey = "catlink_demo_3",
+            targetEntity = "conv:dev:antigravity:demo-1",
+            fromPeer = "P_dev_catlink_bridge",
+            fromMachine = "dev",
+            originKind = "human_owner",
+            createdAtMs = 1_760_000_006_000L,
+            op = "message",
+            payloadObj = payloadPreviewOnly,
+        )
+        assertEquals("msg_preview_origin", cleanFallback.optString("in_reply_to", ""))
+
+        // No reply target at all -> explicit JSONObject.NULL
+        val payloadNoReply = JSONObject().put("op", "message").put("body", "普通消息")
+        val cleanPlain = CloudRelay5gTransport.buildCleanRelayMessageJson(
+            msgId = "msg_plain_4",
+            dedupeKey = "catlink_demo_4",
+            targetEntity = "conv:dev:antigravity:demo-1",
+            fromPeer = "P_dev_catlink_bridge",
+            fromMachine = "dev",
+            originKind = "human_owner",
+            createdAtMs = 1_760_000_007_000L,
+            op = "message",
+            payloadObj = payloadNoReply,
+        )
+        assertTrue(cleanPlain.isNull("in_reply_to"))
+
+        // Literal "null" / non-string in_reply_to falls back cleanly, bad floor_number omitted, JSON null body safe
+        val payloadDirty = JSONObject()
+            .put("op", "message")
+            .put("source", JSONObject.NULL)
+            .put("in_reply_to", "null")
+            .put("floor_number", "not_a_number")
+            .put("recipients", org.json.JSONArray().put("conv:dev:antigravity:demo-1").put(123).put(JSONObject.NULL))
+            .put("body", JSONObject.NULL)
+            .put(
+                "meta",
+                JSONObject().put(
+                    "reply_preview",
+                    JSONObject().put("msg_id", "msg_safe_fallback").put("excerpt", "安全摘要")
+                )
+            )
+        val cleanDirty = CloudRelay5gTransport.buildCleanRelayMessageJson(
+            msgId = "msg_dirty_5",
+            dedupeKey = "catlink_demo_5",
+            targetEntity = "conv:dev:antigravity:demo-1",
+            fromPeer = "P_dev_catlink_bridge",
+            fromMachine = "dev",
+            originKind = "human_owner",
+            createdAtMs = 1_760_000_008_000L,
+            op = "message",
+            payloadObj = payloadDirty,
+        )
+        assertEquals("msg_safe_fallback", cleanDirty.optString("in_reply_to", ""))
+        assertEquals("P_dev_catlink_bridge", cleanDirty.optString("source", ""))
+        assertEquals("", cleanDirty.optString("body", "BAD"))
+        assertFalse(cleanDirty.has("floor_number"))
+        assertEquals(1, cleanDirty.optJSONArray("recipients")?.length())
+    }
 }

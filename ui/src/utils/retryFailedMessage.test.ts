@@ -202,10 +202,12 @@ test("buildRetryPayloadFromFailedMessage enforces friend privacy redline on pure
     target_entity: "dm:u_1:u_2",
     social_receipt: "failed",
     states: [],
+    in_reply_to: null,
     body: "你好呀",
     meta: {
       context_refs: [{ kind: "conversation", title: "secret" }],
       mentions: ["internal_agent"],
+      reply_preview: { msg_id: "msg_prev_dm", sender: "我", excerpt: "上一条" },
     },
   });
   const okRes = buildRetryPayloadFromFailedMessage(friendMsg, "dm:u_1:u_2", { isFriendChat: true });
@@ -217,6 +219,8 @@ test("buildRetryPayloadFromFailedMessage enforces friend privacy redline on pure
     assert.equal(okRes.payload.mentions, undefined);
     assert.equal(okRes.payload.meta?.context_refs, undefined);
     assert.equal(okRes.payload.meta?.mentions, undefined);
+    assert.equal(okRes.payload.meta?.reply_preview, undefined);
+    assert.equal(okRes.payload.in_reply_to, "msg_prev_dm");
   }
 });
 

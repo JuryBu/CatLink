@@ -171,6 +171,17 @@ test("stripMatchingQuotePrefixFromBody removes matching prefix without touching 
   // Unrelated manual blockquote must stay intact
   const manualBody = "> 手写普通引用内容\n\n正常正文";
   assert.equal(stripMatchingQuotePrefixFromBody(manualBody, items), manualBody);
+
+  // Combined whole-message replyTarget + partial excerpt from another message
+  const combinedBody = `> 回复 主人：我上一条说的话\n${prefix}\n\n同意这个方案`;
+  assert.equal(
+    stripMatchingQuotePrefixFromBody(combinedBody, items, { stripLeadingFullReplyLine: true }),
+    "同意这个方案"
+  );
+  assert.equal(
+    stripMatchingQuotePrefixFromBody(combinedBody, items, { stripLeadingFullReplyLine: false }),
+    "> 回复 主人：我上一条说的话\n\n同意这个方案"
+  );
 });
 
 test("extractQuoteExcerptsFromMeta validates, deduplicates, and ignores malformed entries", () => {

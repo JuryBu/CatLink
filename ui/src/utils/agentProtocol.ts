@@ -8,6 +8,7 @@ import {
   mergeRawAgentBlocks,
   type AgentBlockUpsertEvent,
 } from "./agentBlocks.ts";
+import { mergeCleanMessages, normalizeIncomingCleanMessage } from "./messageMerge.ts";
 
 /**
  * Open capability flags declared by either the gateway (`/api/v1/bootstrap`, `/api/v1/health`)
@@ -555,26 +556,25 @@ export function applyAgentBlockUpsertToList(
 }
 
 /**
- * Applies a full `message_upsert` event (replaces existing message with same `msg_id`, or appends if new).
+ * Applies a full `message_upsert` event (merges into existing message with same `msg_id`, or appends if new).
  */
 export function applyMessageUpsertToList(
   list: CleanMessageView[],
-  incoming: CleanMessageView
+  rawIncoming: CleanMessageView
 ): CleanMessageView[] {
+  const incoming = normalizeIncomingCleanMessage(rawIncoming);
   const idx = list.findIndex((m) => m.msg_id === incoming.msg_id);
   if (idx < 0) {
     return [...list, incoming].sort((a, b) => a.created_at_ms - b.created_at_ms);
   }
   const prev = list[idx];
+  const baseMerged = mergeCleanMessages(prev, incoming);
   const merged: CleanMessageView = {
-    ...prev,
-    ...incoming,
+    ...baseMerged,
     meta: {
-      ...(prev.meta || {}),
-      ...(incoming.meta || {}),
+      ...(baseMerged.meta || {}),
       ...(incoming.meta?.stream_status ? {} : { stream_status: "final" }),
     },
-    states: incoming.states && incoming.states.length > 0 ? incoming.states : prev.states,
   };
   const next = [...list];
   next[idx] = merged;

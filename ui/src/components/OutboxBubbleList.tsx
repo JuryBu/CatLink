@@ -19,6 +19,8 @@ import {
   formatMachineDisplayName,
 } from "../utils/machinePresence";
 import type { OutboxAttachmentRef, OutboxItem } from "../utils/outboxStore";
+import { extractReplyPreviewMeta } from "../utils/messageMerge";
+import { extractQuoteExcerptsFromMeta, stripMatchingQuotePrefixFromBody } from "../utils/quoteExcerpt";
 import { formatBytes } from "../utils/themeSchedule";
 
 export interface OutboxBubbleListProps {
@@ -278,7 +280,19 @@ export function OutboxBubbleList({
         const fileAttachments = attachments.filter(
           (att) => att.role !== "voice" && !isImageAttachment(att)
         );
-        const bodyText = (item.body || "").trim();
+        const rawBodyText = (item.body || "").trim();
+        const replyPreview = extractReplyPreviewMeta(item.meta);
+        const quoteExcerpts = extractQuoteExcerptsFromMeta(item.meta);
+        const showOutboxReplyCard = Boolean(
+          replyPreview &&
+            (!replyPreview.msg_id || !quoteExcerpts.some((q) => q.msg_id === replyPreview.msg_id))
+        );
+        const bodyText =
+          quoteExcerpts.length > 0
+            ? stripMatchingQuotePrefixFromBody(rawBodyText, quoteExcerpts, {
+                stripLeadingFullReplyLine: showOutboxReplyCard,
+              }).trim()
+            : rawBodyText;
         const mentions = Array.isArray(item.mentions)
           ? item.mentions.filter((m) => typeof m === "string" && m.trim().length > 0)
           : [];
@@ -300,6 +314,57 @@ export function OutboxBubbleList({
                   boxShadow,
                 }}
               >
+                {/* Reply reference preview inside queued outbox bubble */}
+                {showOutboxReplyCard && replyPreview && (
+                  <div
+                    data-outbox-reply-preview="1"
+                    className="mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
+                    style={{
+                      background: "rgba(var(--surface-rgb), 0.36)",
+                      borderColor: "var(--accent)",
+                    }}
+                  >
+                    <div
+                      className="font-semibold text-[0.92em] truncate min-w-0"
+                      style={{ color: "var(--accent-strong)" }}
+                    >
+                      {replyPreview.is_owner ? ownerDisplayName || "主人" : replyPreview.sender || "回复"}
+                    </div>
+                    <div className="truncate opacity-80">
+                      {replyPreview.excerpt || "[附件]"}
+                    </div>
+                  </div>
+                )}
+
+                {/* Quote excerpts inside queued outbox bubble */}
+                {quoteExcerpts.length > 0 && (
+                  <div className="mb-1.5 space-y-1 max-w-full min-w-0">
+                    {quoteExcerpts.map((q) => (
+                      <div
+                        key={q.id}
+                        className="px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.36)",
+                          borderColor: "var(--accent)",
+                        }}
+                      >
+                        <div
+                          className="font-semibold text-[0.9em] truncate min-w-0"
+                          style={{ color: "var(--accent-strong)" }}
+                        >
+                          {q.is_owner ? ownerDisplayName || "主人" : q.sender_title || "引用"}
+                        </div>
+                        <div className="truncate opacity-80">{q.text}</div>
+                        {q.comment?.trim() && (
+                          <div className="mt-0.5 text-[0.92em] opacity-90 whitespace-pre-wrap break-words">
+                            批注：{q.comment.trim()}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Mentions preview for board posts */}
                 {mentions.length > 0 && (
                   <div className="mb-1.5 flex flex-wrap items-center gap-1 max-w-full">

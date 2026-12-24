@@ -218,13 +218,15 @@ export function formatQuoteExcerptsPrefix(items: QuoteExcerptItem[]): string {
 }
 
 /**
- * Strips the auto-prepended `> 引用 ...（片段）：...` prefix from a message body
- * when rendering a bubble that already displays structured `meta.quote_excerpts` cards,
+ * Strips the auto-prepended `> 引用 ...（片段）：...` prefix (and an optional leading single-line
+ * `> 回复 ...：...` summary generated when combining a full-message reply with partial excerpts)
+ * from a message body when rendering a bubble that already displays structured quote/reply cards,
  * preventing duplicate visual presentation while leaving unrelated user blockquotes intact.
  */
 export function stripMatchingQuotePrefixFromBody(
   body: string,
-  items: QuoteExcerptItem[]
+  items: QuoteExcerptItem[],
+  options?: { stripLeadingFullReplyLine?: boolean }
 ): string {
   if (typeof body !== "string" || !body) return body || "";
   if (!Array.isArray(items) || items.length === 0) return body;
@@ -233,36 +235,62 @@ export function stripMatchingQuotePrefixFromBody(
   const leadingTrimmed = normalizedBody.replace(/^\s+/, "");
   if (!leadingTrimmed) return body;
 
-  const exactPrefix = formatQuoteExcerptsPrefix(items);
-  if (exactPrefix) {
-    if (leadingTrimmed === exactPrefix) {
-      return "";
-    }
-    if (leadingTrimmed.startsWith(`${exactPrefix}\n`)) {
-      return leadingTrimmed.slice(exactPrefix.length).replace(/^\n+/, "");
-    }
-  }
-
-  // Also tolerate blank lines between individual excerpt blocks (e.g. "\n\n" joined)
-  const blocks = items
-    .map((item) => formatSingleQuoteExcerptBlock(item))
-    .filter(Boolean);
-  if (blocks.length > 1) {
-    let cursor = leadingTrimmed;
-    let matchedAll = true;
-    for (let i = 0; i < blocks.length; i++) {
-      const blk = blocks[i];
-      if (cursor === blk) {
-        cursor = "";
-      } else if (cursor.startsWith(`${blk}\n`)) {
-        cursor = cursor.slice(blk.length).replace(/^\n+/, "");
-      } else {
-        matchedAll = false;
-        break;
+  const tryStripQuotePrefix = (candidate: string): string | null => {
+    const exactPrefix = formatQuoteExcerptsPrefix(items);
+    if (exactPrefix) {
+      if (candidate === exactPrefix) {
+        return "";
+      }
+      if (candidate.startsWith(`${exactPrefix}\n`)) {
+        return candidate.slice(exactPrefix.length).replace(/^\n+/, "");
       }
     }
-    if (matchedAll) {
-      return cursor;
+
+    // Also tolerate blank lines between individual excerpt blocks (e.g. "\n\n" joined)
+    const blocks = items
+      .map((item) => formatSingleQuoteExcerptBlock(item))
+      .filter(Boolean);
+    if (blocks.length > 1) {
+      let cursor = candidate;
+      let matchedAll = true;
+      for (let i = 0; i < blocks.length; i++) {
+        const blk = blocks[i];
+        if (cursor === blk) {
+          cursor = "";
+        } else if (cursor.startsWith(`${blk}\n`)) {
+          cursor = cursor.slice(blk.length).replace(/^\n+/, "");
+        } else {
+          matchedAll = false;
+          break;
+        }
+      }
+      if (matchedAll) {
+        return cursor;
+      }
+    }
+
+    return null;
+  };
+
+  const directStripped = tryStripQuotePrefix(leadingTrimmed);
+  if (directStripped !== null) {
+    return directStripped;
+  }
+
+  // When a full-message replyTarget was combined with partial quote excerpts from another message,
+  // ChatView prepends a single `> 回复 <sender>：<snippet>` line immediately above the quote prefix.
+  const firstNl = leadingTrimmed.indexOf("\n");
+  if (firstNl > 0) {
+    const firstLine = leadingTrimmed.slice(0, firstNl);
+    if (/^>\s*回复\s+.+：/.test(firstLine)) {
+      const afterFirstLine = leadingTrimmed.slice(firstNl + 1).replace(/^\n+/, "");
+      const strippedAfterReply = tryStripQuotePrefix(afterFirstLine);
+      if (strippedAfterReply !== null) {
+        if (options?.stripLeadingFullReplyLine !== false) {
+          return strippedAfterReply;
+        }
+        return strippedAfterReply ? `${firstLine}\n\n${strippedAfterReply}` : firstLine;
+      }
     }
   }
 

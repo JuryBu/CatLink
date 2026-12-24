@@ -3036,20 +3036,18 @@ class CloudRelay5gTransport(
                             ?.ifBlank { targetEntity } ?: targetEntity
                         val histMeta = payloadObj.optJSONObject("meta")?.let { JSONObject(it.toString()) } ?: JSONObject()
                         histMeta.put("historical_revoked_sender", true)
-                        val cleanHist = JSONObject()
-                            .put("msg_id", msgId)
-                            .put("dedupe_key", io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "dedupe_key").ifBlank { msgId })
-                            .put("target_entity", logicalTarget)
-                            .put("from_peer", fromPeer)
-                            .put("from_machine", io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_machine"))
-                            .put("origin_kind", originKind)
-                            .put("created_at_ms", createdAt)
-                            .put("op", op)
-                            .put("body", payloadObj.optString("body", ""))
-                            .put("meta", histMeta)
-                            .put("bundle_ref", payloadObj.opt("bundle_ref") ?: JSONObject.NULL)
-                            .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
-                            .put("states", JSONArray())
+                        val cleanHist = buildCleanRelayMessageJson(
+                            msgId = msgId,
+                            dedupeKey = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "dedupe_key").ifBlank { msgId },
+                            targetEntity = logicalTarget,
+                            fromPeer = fromPeer,
+                            fromMachine = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_machine"),
+                            originKind = originKind,
+                            createdAtMs = createdAt,
+                            op = op,
+                            payloadObj = payloadObj,
+                            metaOverride = histMeta,
+                        )
                         onRealtimeEvent(JSONObject().put("type", "message").put("data", cleanHist).toString())
                         return
                     }
@@ -3341,23 +3339,21 @@ class CloudRelay5gTransport(
                         return
                     }
 
-                    val logicalTarget = payloadObj.optJSONObject("meta")?.optString("conversation_entity", targetEntity)
+                    val logicalTarget = payloadObj.optJSONObject("meta")
+                        ?.let { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(it, "conversation_entity") }
                         ?.ifBlank { targetEntity } ?: targetEntity
 
-                    val clean = JSONObject()
-                        .put("msg_id", msgId)
-                        .put("dedupe_key", env.optString("dedupe_key", msgId))
-                        .put("target_entity", logicalTarget)
-                        .put("from_peer", fromPeer)
-                        .put("from_machine", env.optString("from_machine", ""))
-                        .put("origin_kind", originKind)
-                        .put("created_at_ms", createdAt)
-                        .put("op", op)
-                        .put("body", payloadObj.optString("body", ""))
-                        .put("meta", payloadObj.optJSONObject("meta") ?: JSONObject())
-                        .put("bundle_ref", payloadObj.opt("bundle_ref") ?: JSONObject.NULL)
-                        .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
-                        .put("states", JSONArray())
+                    val clean = buildCleanRelayMessageJson(
+                        msgId = msgId,
+                        dedupeKey = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "dedupe_key").ifBlank { msgId },
+                        targetEntity = logicalTarget,
+                        fromPeer = fromPeer,
+                        fromMachine = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(env, "from_machine"),
+                        originKind = originKind,
+                        createdAtMs = createdAt,
+                        op = op,
+                        payloadObj = payloadObj,
+                    )
 
                     if (op == "owner_outbound" && (logicalTarget == "owner:inbox" || logicalTarget == "P_owner")) {
                         onRealtimeEvent(JSONObject().put("type", "owner_notification").put("data", clean).toString())
@@ -3930,6 +3926,93 @@ class CloudRelay5gTransport(
             )
             return CatLinkRelayCrypto.constantTimeHexEquals(proofProvided, expectedV2)
         }
+        internal fun buildCleanRelayMessageJson(
+            msgId: String,
+            dedupeKey: String,
+            targetEntity: String,
+            fromPeer: String,
+            fromMachine: String,
+            originKind: String,
+            createdAtMs: Long,
+            op: String,
+            payloadObj: JSONObject,
+            metaOverride: JSONObject? = null,
+        ): JSONObject {
+            fun extractCleanStringField(obj: JSONObject?, key: String): String {
+                if (obj == null || !obj.has(key) || obj.isNull(key)) return ""
+                val rawVal = obj.opt(key)
+                if (rawVal !is String) return ""
+                return rawVal.trim()
+            }
+            fun extractCleanIdField(obj: JSONObject?, key: String): String {
+                val s = extractCleanStringField(obj, key)
+                if (s.isEmpty()) return ""
+                val low = s.lowercase()
+                if (low == "null" || low == "undefined") return ""
+                return s
+            }
+
+            val metaObj = metaOverride ?: (payloadObj.optJSONObject("meta") ?: JSONObject())
+            val rawReply = extractCleanIdField(payloadObj, "in_reply_to")
+            val fallbackReply = if (rawReply.isEmpty()) {
+                extractCleanIdField(metaObj.optJSONObject("reply_preview"), "msg_id")
+            } else {
+                ""
+            }
+            val resolvedReply = rawReply.ifEmpty { fallbackReply }
+            val sourceVal = extractCleanStringField(payloadObj, "source").ifEmpty { fromPeer }
+            val recipientsArr = JSONArray()
+            val rawRecipients = payloadObj.optJSONArray("recipients")
+            if (rawRecipients != null) {
+                for (i in 0 until rawRecipients.length()) {
+                    val item = rawRecipients.opt(i)
+                    if (item is String && item.trim().isNotEmpty()) {
+                        recipientsArr.put(item.trim())
+                    }
+                }
+            }
+            val cleanBody = extractCleanStringField(payloadObj, "body")
+                .ifEmpty {
+                    val rawBody = if (payloadObj.has("body") && !payloadObj.isNull("body")) {
+                        payloadObj.opt("body") as? String ?: ""
+                    } else {
+                        ""
+                    }
+                    rawBody
+                }
+
+            val clean = JSONObject()
+                .put("msg_id", msgId)
+                .put("dedupe_key", dedupeKey.ifBlank { msgId })
+                .put("target_entity", targetEntity)
+                .put("from_peer", fromPeer)
+                .put("from_machine", fromMachine)
+                .put("origin_kind", originKind)
+                .put("created_at_ms", createdAtMs)
+                .put("op", op)
+                .put("source", sourceVal)
+                .put("recipients", recipientsArr)
+                .put("in_reply_to", if (resolvedReply.isNotEmpty()) resolvedReply else JSONObject.NULL)
+                .put("body", cleanBody)
+                .put("meta", metaObj)
+                .put("bundle_ref", payloadObj.opt("bundle_ref") ?: JSONObject.NULL)
+                .put("sender_display", payloadObj.optJSONObject("sender_display") ?: JSONObject().put("title", fromPeer))
+                .put("states", JSONArray())
+
+            if (payloadObj.has("floor_number") && !payloadObj.isNull("floor_number")) {
+                val rawFloor = payloadObj.opt("floor_number")
+                val parsedFloor = when (rawFloor) {
+                    is Number -> rawFloor.toInt()
+                    is String -> rawFloor.trim().toIntOrNull()
+                    else -> null
+                }
+                if (parsedFloor != null && parsedFloor > 0) {
+                    clean.put("floor_number", parsedFloor)
+                }
+            }
+            return clean
+        }
+
         internal fun evaluateRevokedDeviceEnvelope(
             revokedAtMs: Long?,
             createdAtMs: Long,

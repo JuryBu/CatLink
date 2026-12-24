@@ -1,6 +1,12 @@
 import type { CleanMessageView, SafeAttachmentMeta, StateTrackEntry } from "../api/types.ts";
 import { isFriendEntityId } from "./entityHelpers.ts";
+import { normalizeIncomingCleanMessage } from "./messageMerge.ts";
 import { normalizeThumbCacheScope } from "./thumbDiskCache.ts";
+
+function sliceCodePointsSafe(text: string, maxLen: number): string {
+  const chars = Array.from(text);
+  return chars.length <= maxLen ? text : chars.slice(0, maxLen).join("");
+}
 
 export type HistoryLoadStatus = "idle" | "loading" | "loaded" | "error";
 
@@ -134,6 +140,19 @@ function compactMeta(rawMeta: Record<string, unknown> | undefined): Record<strin
     }
   }
 
+  if (rawMeta.reply_preview && typeof rawMeta.reply_preview === "object" && !Array.isArray(rawMeta.reply_preview)) {
+    const rp = rawMeta.reply_preview as Record<string, unknown>;
+    const rpOut: Record<string, unknown> = {};
+    if (typeof rp.msg_id === "string" && rp.msg_id.trim()) rpOut.msg_id = sliceCodePointsSafe(rp.msg_id.trim(), 128);
+    if (typeof rp.sender === "string" && rp.sender.trim()) rpOut.sender = sliceCodePointsSafe(rp.sender.trim(), 80);
+    if (typeof rp.sender_uid === "string" && rp.sender_uid.trim()) rpOut.sender_uid = sliceCodePointsSafe(rp.sender_uid.trim(), 80);
+    if (typeof rp.excerpt === "string" && rp.excerpt.trim()) rpOut.excerpt = sliceCodePointsSafe(rp.excerpt.trim(), 160);
+    if (typeof rp.is_owner === "boolean") rpOut.is_owner = rp.is_owner;
+    if (Object.keys(rpOut).length > 0) {
+      out.reply_preview = rpOut;
+    }
+  }
+
   if (Array.isArray(rawMeta.quote_excerpts) && rawMeta.quote_excerpts.length > 0) {
     out.quote_excerpts = rawMeta.quote_excerpts.slice(0, 5).map((q) => {
       if (!q || typeof q !== "object") return q;
@@ -255,10 +274,12 @@ export function loadCachedMessagesForScope(
   for (const [entityId, entry] of Object.entries(blob.entries)) {
     if (!isCacheableHistoryEntityId(entityId)) continue;
     if (!entry || !Array.isArray(entry.messages) || entry.messages.length === 0) continue;
-    const valid = entry.messages.filter(
-      (m): m is CleanMessageView =>
-        Boolean(m && typeof m.msg_id === "string" && typeof m.created_at_ms === "number")
-    );
+    const valid = entry.messages
+      .filter(
+        (m): m is CleanMessageView =>
+          Boolean(m && typeof m.msg_id === "string" && typeof m.created_at_ms === "number")
+      )
+      .map(normalizeIncomingCleanMessage);
     if (valid.length > 0) {
       out[entityId] = valid;
     }

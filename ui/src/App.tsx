@@ -289,6 +289,7 @@ import {
 } from "./utils/drafts";
 import { mergePairingIntoConnection, parseCatLinkPairingInput } from "./utils/pairing";
 import {
+  mergeMessageWithCachedNote,
   CUSTOM_NOTE_GUARD_MS,
   DONE_BANNER_IDLE_GUARD_MS,
   deriveTrailingProcessingNote,
@@ -297,10 +298,17 @@ import {
   isLatestMessageFromAgent,
   isMeaningfulStateNote,
   isReplyClearedDoneState,
-  mergeMessageWithCachedNote,
   reducePresenceFromPresenceUpdate,
   reducePresenceFromStateUpdate,
 } from "./utils/presence";
+import {
+  buildClientReplyPreview,
+  extractReplyPreviewMeta,
+  mergeCleanMessageMeta,
+  mergeCleanMessages,
+  normalizeIncomingCleanMessage,
+  upsertCleanMessageInList,
+} from "./utils/messageMerge";
 import { resolveBoardPostAuthor } from "./utils/boardHelpers";
 import {
   BoundedObjectUrlCache,
@@ -572,6 +580,20 @@ export function App() {
   const historyLoadStateRef = useRef<Record<string, HistoryLoadStatus>>(historyLoadStateByEntity);
   historyLoadStateRef.current = historyLoadStateByEntity;
   const historyLoadSeqByEntityRef = useRef<Record<string, number>>({});
+  // Monotonic per-entity observed msg_id set (only cleared on account/domain reset) so concurrent
+  // React 18 renders cannot regress `messagesByEntityRef` and cause duplicate sound/unread alerts.
+  const seenMsgIdsByEntityRef = useRef<Record<string, Set<string>>>({});
+  const markMsgIdsObserved = useCallback((eid: string, ids: string[]) => {
+    if (!eid || ids.length === 0) return;
+    let set = seenMsgIdsByEntityRef.current[eid];
+    if (!set) {
+      set = new Set<string>();
+      seenMsgIdsByEntityRef.current[eid] = set;
+    }
+    for (const id of ids) {
+      if (id) set.add(id);
+    }
+  }, []);
   const historyAbortRetryTimerRef = useRef<number | null>(null);
   const historyCacheSaveTimerRef = useRef<number | null>(null);
   const lastPersistedHistorySigRef = useRef<Record<string, string>>({});
@@ -978,7 +1000,9 @@ export function App() {
         }
         const cleaned =
           itemQuotes.length > 0
-            ? stripMatchingQuotePrefixFromBody(it.body, itemQuotes).trim()
+            ? stripMatchingQuotePrefixFromBody(it.body, itemQuotes, {
+                stripLeadingFullReplyLine: true,
+              }).trim()
             : it.body.trim();
         if (cleaned) {
           plainBodies.push(cleaned);
@@ -2134,6 +2158,11 @@ export function App() {
             }
           }
           messagesByEntityRef.current = next;
+          const nextSeen: Record<string, Set<string>> = {};
+          for (const [eid, list] of Object.entries(next)) {
+            nextSeen[eid] = new Set(list.map((m) => m.msg_id));
+          }
+          seenMsgIdsByEntityRef.current = nextSeen;
           return next;
         });
         historyLoadStateRef.current = {};
@@ -3105,11 +3134,15 @@ export function App() {
           return {
             ...m,
             op: "dm_recall",
+            in_reply_to: null,
             body: payload.body || "[消息已撤回]",
             meta: {},
+            bundle_ref: null,
           };
         });
-        return changed ? { ...prev, [eid]: updated } : prev;
+        if (!changed) return prev;
+        messagesByEntityRef.current = { ...messagesByEntityRef.current, [eid]: updated };
+        return { ...prev, [eid]: updated };
       });
     },
     []
@@ -3139,24 +3172,46 @@ export function App() {
                     body: msg.body,
                   });
                 } else {
+                  const normalizedSocialMsg = normalizeIncomingCleanMessage(msg);
+                  const socialEid = normalizedSocialMsg.target_entity;
+                  const alreadyObserved = Boolean(
+                    seenMsgIdsByEntityRef.current[socialEid]?.has(normalizedSocialMsg.msg_id)
+                  );
+                  markMsgIdsObserved(socialEid, [normalizedSocialMsg.msg_id]);
+                  const curSnap = messagesByEntityRef.current[socialEid] || [];
+                  const snapRes = upsertCleanMessageInList(curSnap, normalizedSocialMsg);
+                  if (snapRes.changed) {
+                    messagesByEntityRef.current = {
+                      ...messagesByEntityRef.current,
+                      [socialEid]: snapRes.list,
+                    };
+                  }
                   setMessagesByEntity((prev) => {
-                    const list = prev[msg.target_entity] || [];
-                    if (list.some((m) => m.msg_id === msg.msg_id)) return prev;
+                    const list = prev[socialEid] || [];
+                    const upRes = upsertCleanMessageInList(list, normalizedSocialMsg);
+                    if (!upRes.changed) return prev;
                     return {
                       ...prev,
-                      [msg.target_entity]: [...list, msg].sort(
-                        (a, b) => a.created_at_ms - b.created_at_ms
-                      ),
+                      [socialEid]: upRes.list,
                     };
                   });
                   const isSelfMsg = isOwnerMessage(
-                    msg,
+                    normalizedSocialMsg,
                     connectionRef.current.owner_peer_id,
                     social.selfUid
                   );
-                  if (!isSelfMsg && isActivelyViewingEntity(msg.target_entity)) {
+                  if (
+                    !alreadyObserved &&
+                    snapRes.inserted &&
+                    !isSelfMsg &&
+                    isActivelyViewingEntity(socialEid)
+                  ) {
                     void social.socialClient
-                      .markFriendRead(msg.target_entity, msg.created_at_ms, msg.msg_id)
+                      .markFriendRead(
+                        socialEid,
+                        normalizedSocialMsg.created_at_ms,
+                        normalizedSocialMsg.msg_id
+                      )
                       .catch(() => {});
                   }
                 }
@@ -3804,15 +3859,25 @@ export function App() {
           isInitialFetch && historyLoadSeqByEntityRef.current[entityId] === reqSeq;
         if (beforeCursor !== undefined) setLoadingMore(true);
         try {
-          const list = await social.socialClient.fetchFriendMessages(entityId, 60, beforeCursor);
+          const rawList = await social.socialClient.fetchFriendMessages(entityId, 60, beforeCursor);
+          const list = rawList.map(normalizeIncomingCleanMessage);
+          markMsgIdsObserved(
+            entityId,
+            list.map((m) => m.msg_id)
+          );
           setMessagesByEntity((prev) => {
-            if (beforeCursor !== undefined) {
-              const existing = prev[entityId] || [];
-              const seen = new Set(existing.map((m) => m.msg_id));
-              const older = list.filter((m) => !seen.has(m.msg_id));
-              return { ...prev, [entityId]: [...older, ...existing] };
+            const existing = prev[entityId] || [];
+            const mergedMap = new Map<string, CleanMessageView>();
+            const ordered = beforeCursor !== undefined ? [...list, ...existing] : [...existing, ...list];
+            for (const m of ordered) {
+              const cur = mergedMap.get(m.msg_id);
+              mergedMap.set(m.msg_id, cur ? mergeCleanMessages(cur, m) : m);
             }
-            return { ...prev, [entityId]: list };
+            const sorted = Array.from(mergedMap.values()).sort(
+              (a, b) => a.created_at_ms - b.created_at_ms
+            );
+            messagesByEntityRef.current = { ...messagesByEntityRef.current, [entityId]: sorted };
+            return { ...prev, [entityId]: sorted };
           });
           if (isLatestFriendReq()) {
             setEntityHistoryLoadState(entityId, "loaded");
@@ -4000,10 +4065,11 @@ export function App() {
           entityMessageSourceMachineRef.current[entityId] = res.handled_by_machine;
         }
         const rawFetched = (res.messages || []).filter((m) => !isInternalControlOrStagingLeakMessage(m));
-        const fetched =
+        const fetched = (
           entityId === "owner:inbox"
             ? rawFetched.filter((m) => !shouldFilterOutOfInbox(m))
-            : rawFetched;
+            : rawFetched
+        ).map(normalizeIncomingCleanMessage);
         const extractMessageDedupeKey = (m: CleanMessageView): string | null => {
           if (typeof m.dedupe_key === "string" && m.dedupe_key.trim()) return m.dedupe_key.trim();
           const metaObj = m.meta && typeof m.meta === "object" ? m.meta : null;
@@ -4036,6 +4102,10 @@ export function App() {
           }
         }
 
+        markMsgIdsObserved(
+          entityId,
+          fetched.map((m) => m.msg_id)
+        );
         setHasMoreByEntity((prev) => ({
           ...prev,
           [entityId]: res.has_more !== undefined ? Boolean(res.has_more) : rawFetched.length >= 50,
@@ -4047,9 +4117,11 @@ export function App() {
 
           const mergedMap = new Map<string, CleanMessageView>();
           for (const m of beforeCursor !== undefined ? [...fetched, ...existing] : [...existing, ...fetched]) {
+            const prevMerged = mergedMap.get(m.msg_id);
+            const combined = prevMerged ? mergeCleanMessages(prevMerged, m) : m;
             const enriched = mergeMessageWithCachedNote(
               existingById.get(m.msg_id),
-              m,
+              combined,
               msgNotesRef.current[m.msg_id],
               msgDoneNotesRef.current[m.msg_id] ?? null
             );
@@ -4082,6 +4154,7 @@ export function App() {
             })
             .filter((msg): msg is CleanMessageView => msg !== null)
             .sort((a, b) => a.created_at_ms - b.created_at_ms);
+          messagesByEntityRef.current = { ...messagesByEntityRef.current, [entityId]: sorted };
           return { ...prev, [entityId]: sorted };
         });
         if (isLatestInitialReq()) {
@@ -4098,11 +4171,13 @@ export function App() {
             for (const em of snapExisting) existingById.set(em.msg_id, em);
             const cacheMap = new Map<string, CleanMessageView>();
             for (const m of [...snapExisting, ...fetched]) {
+              const prevMerged = cacheMap.get(m.msg_id);
+              const combined = prevMerged ? mergeCleanMessages(prevMerged, m) : m;
               cacheMap.set(
                 m.msg_id,
                 mergeMessageWithCachedNote(
                   existingById.get(m.msg_id),
-                  m,
+                  combined,
                   msgNotesRef.current[m.msg_id],
                   msgDoneNotesRef.current[m.msg_id] ?? null
                 )
@@ -4367,10 +4442,10 @@ export function App() {
       if (ev.message) {
         const itemMeta = ev.item.meta && typeof ev.item.meta === "object" ? ev.item.meta : {};
         const serverMeta = ev.message.meta && typeof ev.message.meta === "object" ? ev.message.meta : {};
-        const mergedDeliveredMeta: Record<string, unknown> = {
-          ...itemMeta,
-          ...serverMeta,
-        };
+        const mergedDeliveredMeta: Record<string, unknown> = mergeCleanMessageMeta(
+          itemMeta,
+          serverMeta
+        );
         // Fallback for older Bridges that don't echo `client_created_at_ms` back from POST /messages
         const validatedDeliveredClientTs = resolveValidClientCreatedAtMs(
           mergedDeliveredMeta,
@@ -4405,16 +4480,29 @@ export function App() {
           }
           mergedDeliveredMeta.voice = mergedVoice;
         }
-        const finalMsg: CleanMessageView = {
+        const finalMsg: CleanMessageView = normalizeIncomingCleanMessage({
           ...ev.message,
+          in_reply_to: ev.message.in_reply_to || ev.item.inReplyTo || null,
           meta: mergedDeliveredMeta,
-        };
+        });
+        markMsgIdsObserved(eid, [finalMsg.msg_id]);
+        {
+          const curSnap = messagesByEntityRef.current[eid] || [];
+          const snapRes = upsertCleanMessageInList(curSnap, finalMsg);
+          if (snapRes.changed) {
+            messagesByEntityRef.current = {
+              ...messagesByEntityRef.current,
+              [eid]: snapRes.list,
+            };
+          }
+        }
         setMessagesByEntity((prev) => {
           const list = prev[eid] || [];
-          if (list.some((m) => m.msg_id === finalMsg.msg_id)) return prev;
+          const upRes = upsertCleanMessageInList(list, finalMsg);
+          if (!upRes.changed) return prev;
           return {
             ...prev,
-            [eid]: [...list, finalMsg].sort((a, b) => a.created_at_ms - b.created_at_ms),
+            [eid]: upRes.list,
           };
         });
         setEntities((prev) =>
@@ -4752,7 +4840,7 @@ export function App() {
           void refreshDirectoryAndStatus(client, false);
         }
       } else if ((ev.type === "message" || ev.type === "owner_notification") && ev.data) {
-        const msg = ev.data as CleanMessageView;
+        const msg = normalizeIncomingCleanMessage(ev.data as CleanMessageView);
         if (isInternalControlOrStagingLeakMessage(msg)) {
           return;
         }
@@ -4794,29 +4882,26 @@ export function App() {
           });
           return;
         }
-        let duplicateMsg = false;
+        const alreadyObserved = Boolean(seenMsgIdsByEntityRef.current[eid]?.has(msg.msg_id));
+        markMsgIdsObserved(eid, [msg.msg_id]);
         const curListSnap = messagesByEntityRef.current[eid] || [];
-        if (curListSnap.some((m) => m.msg_id === msg.msg_id)) {
-          duplicateMsg = true;
-        } else {
-          const nextListSnap = [...curListSnap, msg].sort((a, b) => a.created_at_ms - b.created_at_ms);
+        const snapUpsert = upsertCleanMessageInList(curListSnap, msg);
+        if (snapUpsert.changed) {
           messagesByEntityRef.current = {
             ...messagesByEntityRef.current,
-            [eid]: nextListSnap,
+            [eid]: snapUpsert.list,
           };
         }
         setMessagesByEntity((prev) => {
           const list = prev[eid] || [];
-          if (list.some((m) => m.msg_id === msg.msg_id)) {
-            duplicateMsg = true;
-            return prev;
-          }
+          const upRes = upsertCleanMessageInList(list, msg);
+          if (!upRes.changed) return prev;
           return {
             ...prev,
-            [eid]: [...list, msg].sort((a, b) => a.created_at_ms - b.created_at_ms),
+            [eid]: upRes.list,
           };
         });
-        if (duplicateMsg) return;
+        if (alreadyObserved || !snapUpsert.inserted) return;
         {
           const wsMeta = msg.meta && typeof msg.meta === "object" ? msg.meta : null;
           const wsDedupeKey =
@@ -6388,7 +6473,9 @@ export function App() {
         const lastAtts = Array.isArray((last?.meta as { attachments?: unknown[] } | undefined)?.attachments)
           ? ((last?.meta as { attachments: unknown[] }).attachments.length)
           : 0;
-        const sig = `${curScope}|${list.length}|${last?.msg_id || ""}|${last?.body?.length || 0}|${lastAtts}`;
+        const lastReplyId = typeof last?.in_reply_to === "string" ? last.in_reply_to : "";
+        const hasLastReplyPreview = extractReplyPreviewMeta(last?.meta) ? 1 : 0;
+        const sig = `${curScope}|${list.length}|${last?.msg_id || ""}|${last?.body?.length || 0}|${lastAtts}|${lastReplyId}|${hasLastReplyPreview}`;
         if (lastPersistedHistorySigRef.current[eid] === sig) continue;
         lastPersistedHistorySigRef.current[eid] = sig;
         saveCachedMessagesForEntity(curScope, eid, list);
@@ -8241,9 +8328,18 @@ export function App() {
     (entityId: string, items: QueuedBurstItem[]): { mergedMeta: Record<string, unknown>; mergedBody: string } => {
       const mergedMeta: Record<string, unknown> = {};
       let mergedQuoteExcerpts: QuoteExcerptItem[] = [];
+      const firstBatchReplyId = items.find((i) => i.in_reply_to)?.in_reply_to ?? null;
+      let pinnedReplyPreview: unknown = undefined;
       for (const it of items) {
         if (!it.meta) continue;
-        Object.assign(mergedMeta, it.meta);
+        const { reply_preview: itemReplyPreview, ...restMeta } = it.meta;
+        Object.assign(mergedMeta, restMeta);
+        if (itemReplyPreview !== undefined && pinnedReplyPreview === undefined) {
+          const parsedRp = extractReplyPreviewMeta({ reply_preview: itemReplyPreview });
+          if (!firstBatchReplyId || !parsedRp?.msg_id || parsedRp.msg_id === firstBatchReplyId) {
+            pinnedReplyPreview = itemReplyPreview;
+          }
+        }
         const itemQuotes = extractQuoteExcerptsFromMeta(it.meta);
         for (const q of itemQuotes) {
           mergedQuoteExcerpts = addQuoteExcerptItem(
@@ -8252,6 +8348,9 @@ export function App() {
             DEFAULT_QUOTE_EXCERPT_MAX_ITEMS
           );
         }
+      }
+      if (pinnedReplyPreview !== undefined) {
+        mergedMeta.reply_preview = pinnedReplyPreview;
       }
       if (mergedQuoteExcerpts.length > 0) {
         mergedMeta.quote_excerpts = mergedQuoteExcerpts;
@@ -8272,7 +8371,9 @@ export function App() {
           .map((it) => {
             const itemQuotes = extractQuoteExcerptsFromMeta(it.meta);
             return itemQuotes.length > 0
-              ? stripMatchingQuotePrefixFromBody(it.body, itemQuotes).trim()
+              ? stripMatchingQuotePrefixFromBody(it.body, itemQuotes, {
+                  stripLeadingFullReplyLine: true,
+                }).trim()
               : it.body.trim();
           })
           .filter(Boolean);
@@ -8377,32 +8478,51 @@ export function App() {
             voice: voiceMeta ?? null,
             dedupe_key: generateOutboxDedupeKey("catlink_dm"),
           });
-          const optimisticMsg: CleanMessageView = res.message || {
-            msg_id: res.msg_id,
-            target_entity: entityId,
-            from_peer: social.selfUid || "self",
-            from_machine: detectPlatform(),
-            origin_kind: "human_owner",
-            is_self: true,
-            sender_uid: social.selfUid || undefined,
-            social_receipt: "sent",
-            created_at_ms: Date.now(),
-            op: "dm_msg",
-            recipients: [],
-            in_reply_to: firstReply,
-            body: mergedBody,
-            meta: mergedMeta,
-            sender_display: {
-              title: personalizationRef.current.owner_display_name || "我",
-              host: "social",
-              machine_id: "",
-            },
-            states: [],
-          };
+          const optimisticMsg: CleanMessageView = normalizeIncomingCleanMessage(
+            res.message
+              ? {
+                  ...res.message,
+                  in_reply_to: res.message.in_reply_to || firstReply || null,
+                }
+              : {
+                  msg_id: res.msg_id,
+                  target_entity: entityId,
+                  from_peer: social.selfUid || "self",
+                  from_machine: detectPlatform(),
+                  origin_kind: "human_owner",
+                  is_self: true,
+                  sender_uid: social.selfUid || undefined,
+                  social_receipt: "sent",
+                  created_at_ms: Date.now(),
+                  op: "dm_msg",
+                  recipients: [],
+                  in_reply_to: firstReply,
+                  body: mergedBody,
+                  meta: mergedMeta,
+                  sender_display: {
+                    title: personalizationRef.current.owner_display_name || "我",
+                    host: "social",
+                    machine_id: "",
+                  },
+                  states: [],
+                }
+          );
+          markMsgIdsObserved(entityId, [optimisticMsg.msg_id]);
+          {
+            const curSnap = messagesByEntityRef.current[entityId] || [];
+            const snapRes = upsertCleanMessageInList(curSnap, optimisticMsg);
+            if (snapRes.changed) {
+              messagesByEntityRef.current = {
+                ...messagesByEntityRef.current,
+                [entityId]: snapRes.list,
+              };
+            }
+          }
           setMessagesByEntity((prev) => {
             const list = prev[entityId] || [];
-            if (list.some((m) => m.msg_id === optimisticMsg.msg_id)) return prev;
-            return { ...prev, [entityId]: [...list, optimisticMsg] };
+            const upRes = upsertCleanMessageInList(list, optimisticMsg);
+            if (!upRes.changed) return prev;
+            return { ...prev, [entityId]: upRes.list };
           });
           setEntities((prev) =>
             prev.map((e) =>
@@ -8550,14 +8670,27 @@ export function App() {
           });
         }
         if (res.message) {
-          const finalMsg: CleanMessageView = {
+          const finalMsg: CleanMessageView = normalizeIncomingCleanMessage({
             ...res.message,
-            meta: { ...(res.message.meta || {}), ...mergedMeta },
-          };
+            in_reply_to: res.message.in_reply_to || firstReply || null,
+            meta: mergeCleanMessageMeta(mergedMeta, res.message.meta),
+          });
+          markMsgIdsObserved(entityId, [finalMsg.msg_id]);
+          {
+            const curSnap = messagesByEntityRef.current[entityId] || [];
+            const snapRes = upsertCleanMessageInList(curSnap, finalMsg);
+            if (snapRes.changed) {
+              messagesByEntityRef.current = {
+                ...messagesByEntityRef.current,
+                [entityId]: snapRes.list,
+              };
+            }
+          }
           setMessagesByEntity((prev) => {
             const list = prev[entityId] || [];
-            if (list.some((m) => m.msg_id === finalMsg.msg_id)) return prev;
-            return { ...prev, [entityId]: [...list, finalMsg] };
+            const upRes = upsertCleanMessageInList(list, finalMsg);
+            if (!upRes.changed) return prev;
+            return { ...prev, [entityId]: upRes.list };
           });
           setEntities((prev) =>
             prev.map((e) =>
@@ -8881,8 +9014,15 @@ export function App() {
         );
       }
       const mergeMs = personalizationRef.current.burst_merge_ms;
+      const hasStandaloneReplyOrQuote = Boolean(
+        payload.in_reply_to ||
+          payload.meta?.reply_preview ||
+          (Array.isArray(payload.meta?.quote_excerpts) &&
+            (payload.meta.quote_excerpts as unknown[]).length > 0)
+      );
       const hasImmediateMedia =
         Boolean(options?.immediate) ||
+        hasStandaloneReplyOrQuote ||
         Boolean(payload.delivery_mode) ||
         payload.file_ids.length > 0 ||
         Boolean(payload.pending_uploads && payload.pending_uploads.length > 0) ||
@@ -8898,7 +9038,6 @@ export function App() {
         if (existingQueue && existingQueue.items.length > 0) {
           if (existingQueue.timer !== null) window.clearTimeout(existingQueue.timer);
           const queuedPrefix = [...existingQueue.items];
-          const flushed = [...queuedPrefix, payload];
           burstQueuesRef.current.delete(eid);
           setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
           setQueuedBurstDeadlineByEntity((prev) => {
@@ -8913,6 +9052,20 @@ export function App() {
             delete copy[eid];
             return copy;
           });
+          const queueHasReplyOrQuote = queuedPrefix.some(
+            (q) =>
+              Boolean(q.in_reply_to) ||
+              Boolean(q.meta?.reply_preview) ||
+              (Array.isArray(q.meta?.quote_excerpts) &&
+                (q.meta.quote_excerpts as unknown[]).length > 0)
+          );
+          // Never coalesce a reply/quote message with unrelated prior burst items (prevents
+          // mismatched `in_reply_to` vs `reply_preview` and swallowed reply reference cards).
+          if (hasStandaloneReplyOrQuote || queueHasReplyOrQuote) {
+            await dispatchSendBatch(eid, queuedPrefix, true, false, allowOutbox, options?.signal);
+            return await dispatchSendBatch(eid, [payload], false, false, allowOutbox, options?.signal);
+          }
+          const flushed = [...queuedPrefix, payload];
           try {
             return await dispatchSendBatch(eid, flushed, false, false, allowOutbox, options?.signal);
           } catch (err) {
@@ -10614,6 +10767,25 @@ export function App() {
       if (params.isTransfer) {
         meta.logical_entity = TRANSFER_ENTITY_ID;
         meta.conversation_entity = TRANSFER_ENTITY_ID;
+      }
+      if (params.replyTargetSnapshot && !params.targetEntityId.startsWith("board:")) {
+        const isOwnerReply = isOwnerMessage(
+          params.replyTargetSnapshot,
+          connectionRef.current.owner_peer_id,
+          social.selfUid
+        );
+        const senderLabel = isOwnerReply
+          ? personalizationRef.current.owner_display_name || "主人"
+          : (ent ? getFriendlyDisplayTitle(ent, personalizationRef.current) : "") ||
+            params.replyTargetSnapshot.sender_display?.title ||
+            "对方";
+        const preview = buildClientReplyPreview(params.replyTargetSnapshot, {
+          isOwnerTarget: isOwnerReply,
+          senderLabel,
+        });
+        if (preview) {
+          meta.reply_preview = preview;
+        }
       }
       await outboxRef.current.enqueueMessage({
         targetEntityId: params.targetEntityId,

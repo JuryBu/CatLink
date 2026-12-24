@@ -8,6 +8,7 @@ import {
   sanitizeOutgoingMetaContextRefs,
   stripContextRefPreviewItems,
 } from "./messagePreview.ts";
+import { extractReplyPreviewMeta } from "./messageMerge.ts";
 import type { OutboxItem } from "./outboxStore.ts";
 import { summarizeMessageStage, type StageSummary } from "./themeSchedule.ts";
 
@@ -272,7 +273,7 @@ export function buildRetryPayloadFromFailedMessage(
     // Always omit stale meta.attachments so Bridge rebuilds authoritative metadata from real file_ids
     // (prevents phantom image/file cards if an attachment is missing or offline-queued).
     if (k === "attachments") continue;
-    if (isFriendChat && (k === "context_refs" || k === "mentions" || k === "voice")) {
+    if (isFriendChat && (k === "context_refs" || k === "mentions" || k === "voice" || k === "reply_preview")) {
       continue;
     }
     cleanedMeta[k] = v;
@@ -316,12 +317,17 @@ export function buildRetryPayloadFromFailedMessage(
     }
   }
 
+  const resolvedInReplyTo =
+    (typeof msg.in_reply_to === "string" && msg.in_reply_to.trim()) ||
+    extractReplyPreviewMeta(rawMeta)?.msg_id ||
+    null;
+
   return {
     ok: true,
     payload: {
       target_entity_id: cleanTargetId,
       body,
-      in_reply_to: typeof msg.in_reply_to === "string" && msg.in_reply_to.trim() ? msg.in_reply_to.trim() : null,
+      in_reply_to: resolvedInReplyTo,
       file_ids: fileIds,
       ...(uploadSeeds.length > 0 ? { pending_uploads: uploadSeeds } : {}),
       bundle_ref: bundleRef,

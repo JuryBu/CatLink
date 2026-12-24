@@ -76,7 +76,11 @@ import {
 import type { ActiveQuoteHighlight } from "../utils/quoteHighlight";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatFullTimestamp, formatMessageBubbleTime } from "../utils/dateFormat";
-import { resolveValidClientCreatedAtMs } from "../utils/messagePreview";
+import { deriveLastMessagePreview, resolveValidClientCreatedAtMs } from "../utils/messagePreview";
+import {
+  extractReplyPreviewMeta,
+  resolveReplyPreviewSenderLabel,
+} from "../utils/messageMerge";
 import {
   STAGE_LABELS,
   formatBytes,
@@ -677,6 +681,58 @@ export function MessageBubble({
     [isFriendMessage, message.meta]
   );
   const quoteExcerpts = useMemo(() => extractQuoteExcerptsFromMeta(message.meta), [message.meta]);
+  // Security redline: external friend chats must never render unverified remote `meta.reply_preview`
+  // fallbacks (prevents forged "replied to Owner" cards); only render locally decrypted `repliedMessage`.
+  const replyPreviewFallback = useMemo(
+    () => (isFriendMessage ? null : extractReplyPreviewMeta(message.meta)),
+    [isFriendMessage, message.meta]
+  );
+  const wholeReplyTargetMsgId =
+    repliedMessage?.msg_id ||
+    replyPreviewFallback?.msg_id ||
+    (typeof message.in_reply_to === "string" && message.in_reply_to.trim()
+      ? message.in_reply_to.trim()
+      : "");
+  const showWholeReplyCard = Boolean(
+    (repliedMessage || replyPreviewFallback) &&
+      (!wholeReplyTargetMsgId || !quoteExcerpts.some((q) => q.msg_id === wholeReplyTargetMsgId))
+  );
+  const wholeReplySenderLabel = useMemo(() => {
+    if (repliedMessage) {
+      return isOwnerMessage(repliedMessage, ownerPeerId, selfUid)
+        ? ownerDisplayName
+        : resolveSafeMessageSenderTitle(repliedMessage, entityTitle, entityConversationId);
+    }
+    if (replyPreviewFallback) {
+      return resolveReplyPreviewSenderLabel(replyPreviewFallback, {
+        ownerDisplayName,
+        ownerPeerId,
+        selfUid,
+        entityTitle,
+        isFriendChat: isFriendMessage,
+      });
+    }
+    return "";
+  }, [
+    entityConversationId,
+    entityTitle,
+    isFriendMessage,
+    ownerDisplayName,
+    ownerPeerId,
+    repliedMessage,
+    replyPreviewFallback,
+    selfUid,
+  ]);
+  const wholeReplyExcerptText = useMemo(() => {
+    if (repliedMessage) {
+      const safeBody = typeof repliedMessage.body === "string" ? repliedMessage.body.trim() : "";
+      return safeBody || deriveLastMessagePreview(repliedMessage) || "[附件]";
+    }
+    if (replyPreviewFallback) {
+      return replyPreviewFallback.excerpt || "[附件]";
+    }
+    return "";
+  }, [repliedMessage, replyPreviewFallback]);
 
   const clearStickerLongPress = useCallback(() => {
     if (stickerLongPressTimerRef.current !== null) {
@@ -871,7 +927,11 @@ export function MessageBubble({
     if (!raw.trim()) return "";
 
     const bodyWithoutQuotePrefix =
-      quoteExcerpts.length > 0 ? stripMatchingQuotePrefixFromBody(raw, quoteExcerpts) : raw;
+      quoteExcerpts.length > 0
+        ? stripMatchingQuotePrefixFromBody(raw, quoteExcerpts, {
+            stripLeadingFullReplyLine: showWholeReplyCard,
+          })
+        : raw;
     if (!bodyWithoutQuotePrefix.trim()) return "";
 
     const lines = bodyWithoutQuotePrefix.split(/\r?\n/);
@@ -894,7 +954,7 @@ export function MessageBubble({
     });
 
     return filtered.join("\n").trim();
-  }, [message.body, quoteExcerpts, sticker, voices.length]);
+  }, [message.body, quoteExcerpts, showWholeReplyCard, sticker, voices.length]);
 
   const nativeParsed = useMemo(
     () =>
@@ -994,6 +1054,7 @@ export function MessageBubble({
   const isPureSticker =
     Boolean(sticker) &&
     !repliedMessage &&
+    !showWholeReplyCard &&
     quoteExcerpts.length === 0 &&
     !hasEffectiveBody &&
     !hasNativeCards &&
@@ -1007,6 +1068,7 @@ export function MessageBubble({
   const isPureFileCard =
     !sticker &&
     !repliedMessage &&
+    !showWholeReplyCard &&
     quoteExcerpts.length === 0 &&
     !hasEffectiveBody &&
     !hasNativeCards &&
@@ -1172,9 +1234,6 @@ export function MessageBubble({
   const displayTimestampTitle = hasPreservedClientTime
     ? `发送于 ${formatFullTimestamp(validatedClientCreatedAt)} · 同步于 ${formatFullTimestamp(message.created_at_ms)}`
     : formatFullTimestamp(message.created_at_ms);
-  const showWholeReplyCard = Boolean(
-    repliedMessage && !quoteExcerpts.some((q) => q.msg_id === repliedMessage.msg_id)
-  );
   const triggerQuoteJump = useCallback(
     (target: { msgId?: string; quoteText?: string }) => {
       if (!onJumpToQuote) return;
@@ -1383,29 +1442,33 @@ export function MessageBubble({
                 }`
           }`}
         >
-          {/* Quote / Reply reference block (omitted when superseded by structured excerpt quote of the same message) */}
-          {showWholeReplyCard && repliedMessage && (
+          {/* Quote / Reply reference block (uses live repliedMessage, falling back to meta.reply_preview when target is outside loaded window or mid-sync) */}
+          {showWholeReplyCard && (
             <div
-              role={onJumpToQuote ? "button" : undefined}
-              tabIndex={onJumpToQuote ? 0 : undefined}
-              title={onJumpToQuote ? "点击定位到原消息" : undefined}
+              role={onJumpToQuote && wholeReplyTargetMsgId ? "button" : undefined}
+              tabIndex={onJumpToQuote && wholeReplyTargetMsgId ? 0 : undefined}
+              title={onJumpToQuote && wholeReplyTargetMsgId ? "点击定位到原消息" : undefined}
+              data-reply-reference-card="1"
+              data-reply-target-msg-id={wholeReplyTargetMsgId || undefined}
               onClick={
-                onJumpToQuote
-                  ? () => triggerQuoteJump({ msgId: repliedMessage.msg_id })
+                onJumpToQuote && wholeReplyTargetMsgId
+                  ? () => triggerQuoteJump({ msgId: wholeReplyTargetMsgId })
                   : undefined
               }
               onKeyDown={
-                onJumpToQuote
+                onJumpToQuote && wholeReplyTargetMsgId
                   ? (e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        triggerQuoteJump({ msgId: repliedMessage.msg_id });
+                        triggerQuoteJump({ msgId: wholeReplyTargetMsgId });
                       }
                     }
                   : undefined
               }
               className={`mb-1.5 px-2.5 py-1 rounded-xl catlink-scaled-preview border-l-2 max-w-full min-w-0 overflow-hidden ${
-                onJumpToQuote ? "cursor-pointer transition-all hover:brightness-110 active:scale-[0.99]" : ""
+                onJumpToQuote && wholeReplyTargetMsgId
+                  ? "cursor-pointer transition-all hover:brightness-110 active:scale-[0.99]"
+                  : ""
               }`}
               style={{
                 background: "rgba(var(--surface-rgb), 0.36)",
@@ -1414,15 +1477,13 @@ export function MessageBubble({
             >
               <div className="flex items-center justify-between gap-1.5 min-w-0">
                 <div className="font-semibold text-[0.92em] truncate min-w-0" style={{ color: "var(--accent-strong)" }}>
-                  {isOwnerMessage(repliedMessage, ownerPeerId, selfUid)
-                    ? ownerDisplayName
-                    : resolveSafeMessageSenderTitle(repliedMessage, entityTitle, entityConversationId)}
+                  {wholeReplySenderLabel}
                 </div>
-                {onJumpToQuote && (
+                {onJumpToQuote && wholeReplyTargetMsgId && (
                   <CornerUpLeft className="w-3 h-3 opacity-55 shrink-0" aria-hidden="true" />
                 )}
               </div>
-              <div className="truncate opacity-80">{repliedMessage.body || "[附件]"}</div>
+              <div className="truncate opacity-80">{wholeReplyExcerptText}</div>
             </div>
           )}
 

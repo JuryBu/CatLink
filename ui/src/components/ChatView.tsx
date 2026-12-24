@@ -125,9 +125,14 @@ import {
   sortSelectedMessagesChronologically,
 } from "../utils/multiSelectForward";
 import {
+  deriveLastMessagePreview,
   resolveValidClientCreatedAtMs,
   stripContextRefPreviewItems,
 } from "../utils/messagePreview";
+import {
+  buildClientReplyPreview,
+  extractReplyPreviewMeta,
+} from "../utils/messageMerge";
 import type { HistoryLoadStatus } from "../utils/messageHistoryCache";
 import {
   MAX_CUSTOM_STICKERS,
@@ -141,7 +146,12 @@ import {
   isGenericPresenceText,
   isLatestMessageFromAgent,
 } from "../utils/presence";
-import { isOwnerSubscribedToBoard, resolveBoardMemberDisplay, type ResolvedBoardActor } from "../utils/boardHelpers";
+import {
+  isOwnerSubscribedToBoard,
+  resolveBoardMemberDisplay,
+  resolveBoardPostAuthor,
+  type ResolvedBoardActor,
+} from "../utils/boardHelpers";
 import {
   DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
   addQuoteExcerptItem,
@@ -2887,23 +2897,63 @@ export function ChatView({
     const fileIds = submittedUploads.map((u) => u.file_id).filter(Boolean);
     const mentionAliases = submittedMentions.map((m) => m.alias);
 
+    const resolveReplyTargetSenderLabel = (target: CleanMessageView): string => {
+      if (isOwnerMessage(target, ownerPeerId, selfUid)) {
+        return ownerDisplayName;
+      }
+      if (isBoardEntity) {
+        return (
+          resolveBoardPostAuthor(target, activeBoardMembers, {
+            entities: allEntities,
+            personalization: personalization || {
+              entity_aliases: {},
+              resolved_titles: {},
+              entity_avatars: {},
+              owner_display_name: ownerDisplayName,
+              owner_avatar_data_url: ownerAvatarDataUrl,
+            },
+            ownerPeerId,
+          }).displayName ||
+          resolveSafeMessageSenderTitle(target, resolvedTitle, entity.conversation_id)
+        );
+      }
+      return resolveSafeMessageSenderTitle(target, resolvedTitle, entity.conversation_id);
+    };
+
     const quotePrefix = formatQuoteExcerptsPrefix(submittedQuoteExcerpts);
-    // When both a full-message replyTarget and partial excerpts from another message are attached,
-    // prepend the full-message summary explicitly because backend skips auto-prepending when body starts with "> ".
+    // Prepend explicit full-message summary when:
+    // 1. Both a full-message replyTarget and partial excerpts from another message are attached
+    //    (backend skips auto-prepending when body already starts with "> "), OR
+    // 2. Posting to a collaboration board (board posts carry quote context inside body markdown).
     let fullReplyPrefix = "";
+    const replyTargetIsOwner = submittedReplyTarget
+      ? isOwnerMessage(submittedReplyTarget, ownerPeerId, selfUid)
+      : false;
+    const replyTargetSenderLabel = submittedReplyTarget
+      ? resolveReplyTargetSenderLabel(submittedReplyTarget)
+      : "";
     if (
       submittedReplyTarget &&
-      submittedQuoteExcerpts.length > 0 &&
+      (submittedQuoteExcerpts.length > 0 || isBoardEntity) &&
       !submittedQuoteExcerpts.some((q) => q.msg_id === submittedReplyTarget.msg_id)
     ) {
-      const replySender = isOwnerMessage(submittedReplyTarget, ownerPeerId, selfUid)
-        ? ownerDisplayName
-        : resolveSafeMessageSenderTitle(submittedReplyTarget, resolvedTitle, entity.conversation_id);
-      const replySnippet = (submittedReplyTarget.body || "[附件]")
+      const safeTargetBody =
+        typeof submittedReplyTarget.body === "string" ? submittedReplyTarget.body.trim() : "";
+      const replySnippet = (
+        safeTargetBody ||
+        deriveLastMessagePreview(submittedReplyTarget) ||
+        "[附件]"
+      )
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 140);
-      fullReplyPrefix = `> 回复 ${replySender}：${replySnippet}`;
+      const floorTag =
+        isBoardEntity &&
+        typeof submittedReplyTarget.floor_number === "number" &&
+        submittedReplyTarget.floor_number > 0
+          ? ` #${submittedReplyTarget.floor_number}`
+          : "";
+      fullReplyPrefix = `> 回复 ${replyTargetSenderLabel}${floorTag}：${replySnippet}`;
     }
     const combinedPrefix = [fullReplyPrefix, quotePrefix].filter(Boolean).join("\n");
     const finalBody = combinedPrefix
@@ -2924,6 +2974,15 @@ export function ChatView({
     }
     if (submittedQuoteExcerpts.length > 0) {
       payloadMeta.quote_excerpts = submittedQuoteExcerpts;
+    }
+    if (!isTargetFriend && !isBoardEntity && submittedReplyTarget) {
+      const clientReplyPreview = buildClientReplyPreview(submittedReplyTarget, {
+        isOwnerTarget: replyTargetIsOwner,
+        senderLabel: replyTargetSenderLabel,
+      });
+      if (clientReplyPreview) {
+        payloadMeta.reply_preview = clientReplyPreview;
+      }
     }
 
     setEntityErrorTip(targetEntityId, null);
@@ -3103,13 +3162,60 @@ export function ChatView({
     }
     const submittedReplyTarget = replyTargetByEntityRef.current[targetEntityId] ?? null;
     const submittedReplyId = submittedReplyTarget?.msg_id ?? null;
+    const stickerReplyIsOwner = submittedReplyTarget
+      ? isOwnerMessage(submittedReplyTarget, ownerPeerId, selfUid)
+      : false;
+    const stickerReplySender = submittedReplyTarget
+      ? stickerReplyIsOwner
+        ? ownerDisplayName
+        : isBoardEntity
+          ? resolveBoardPostAuthor(submittedReplyTarget, activeBoardMembers, {
+              entities: allEntities,
+              personalization: personalization || {
+                entity_aliases: {},
+                resolved_titles: {},
+                entity_avatars: {},
+                owner_display_name: ownerDisplayName,
+                owner_avatar_data_url: ownerAvatarDataUrl,
+              },
+              ownerPeerId,
+            }).displayName ||
+            resolveSafeMessageSenderTitle(submittedReplyTarget, resolvedTitle, entity.conversation_id)
+          : resolveSafeMessageSenderTitle(submittedReplyTarget, resolvedTitle, entity.conversation_id)
+      : "";
+    const stickerReplyPreview =
+      !isFriendEntity(entity) && !isBoardEntity && submittedReplyTarget
+        ? buildClientReplyPreview(submittedReplyTarget, {
+            isOwnerTarget: stickerReplyIsOwner,
+            senderLabel: stickerReplySender,
+          })
+        : null;
+    const stickerBoardReplyPrefix =
+      isBoardEntity && submittedReplyTarget
+        ? (() => {
+            const safeBody =
+              typeof submittedReplyTarget.body === "string" ? submittedReplyTarget.body.trim() : "";
+            const snippet = (safeBody || deriveLastMessagePreview(submittedReplyTarget) || "[附件]")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 140);
+            const floorTag =
+              typeof submittedReplyTarget.floor_number === "number" &&
+              submittedReplyTarget.floor_number > 0
+                ? ` #${submittedReplyTarget.floor_number}`
+                : "";
+            return `> 回复 ${stickerReplySender}${floorTag}：${snippet}`;
+          })()
+        : "";
     setEntityErrorTip(targetEntityId, null);
     onClearSendError?.(targetEntityId);
     setStickerPanelOpen(false);
     try {
       await onSendMessage({
         target_entity_id: targetEntityId,
-        body: `[表情包: ${sticker.label}]`,
+        body: stickerBoardReplyPrefix
+          ? `${stickerBoardReplyPrefix}\n\n[表情包: ${sticker.label}]`
+          : `[表情包: ${sticker.label}]`,
         in_reply_to: submittedReplyId,
         reply_target: submittedReplyTarget,
         file_ids: [],
@@ -3120,6 +3226,7 @@ export function ChatView({
             label: sticker.label,
             data_url: sticker.data_url,
           },
+          ...(stickerReplyPreview ? { reply_preview: stickerReplyPreview } : {}),
         },
       });
       if (submittedReplyId) {
@@ -3194,9 +3301,63 @@ export function ChatView({
             ? { scope: "transfer", targetEntityId }
             : { targetEntityId }
         );
+        const isVoiceTargetBoard = targetEntityId.startsWith("board:");
+        const voiceReplyIsOwner = replyTargetSnapshot
+          ? isOwnerMessage(replyTargetSnapshot, ownerPeerId, selfUid)
+          : false;
+        const voiceReplySender = replyTargetSnapshot
+          ? voiceReplyIsOwner
+            ? ownerDisplayName
+            : isVoiceTargetBoard
+              ? resolveBoardPostAuthor(replyTargetSnapshot, activeBoardMembers, {
+                  entities: allEntities,
+                  personalization: personalization || {
+                    entity_aliases: {},
+                    resolved_titles: {},
+                    entity_avatars: {},
+                    owner_display_name: ownerDisplayName,
+                    owner_avatar_data_url: ownerAvatarDataUrl,
+                  },
+                  ownerPeerId,
+                }).displayName ||
+                resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
+              : resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
+          : "";
+        const voiceReplyPreview =
+          !isFriendChat && !isVoiceTargetBoard && replyTargetSnapshot
+            ? buildClientReplyPreview(replyTargetSnapshot, {
+                isOwnerTarget: voiceReplyIsOwner,
+                senderLabel: voiceReplySender,
+              })
+            : null;
+        const voiceBoardReplyPrefix =
+          isVoiceTargetBoard && replyTargetSnapshot
+            ? (() => {
+                const safeBody =
+                  typeof replyTargetSnapshot.body === "string"
+                    ? replyTargetSnapshot.body.trim()
+                    : "";
+                const snippet = (
+                  safeBody ||
+                  deriveLastMessagePreview(replyTargetSnapshot) ||
+                  "[附件]"
+                )
+                  .replace(/\s+/g, " ")
+                  .trim()
+                  .slice(0, 140);
+                const floorTag =
+                  typeof replyTargetSnapshot.floor_number === "number" &&
+                  replyTargetSnapshot.floor_number > 0
+                    ? ` #${replyTargetSnapshot.floor_number}`
+                    : "";
+                return `> 回复 ${voiceReplySender}${floorTag}：${snippet}`;
+              })()
+            : "";
         await onSendMessage({
           target_entity_id: targetEntityId,
-          body: "[语音消息]",
+          body: voiceBoardReplyPrefix
+            ? `${voiceBoardReplyPrefix}\n\n[语音消息]`
+            : "[语音消息]",
           in_reply_to: replyMsgId,
           reply_target: replyTargetSnapshot,
           file_ids: [uploaded.file_id],
@@ -3219,6 +3380,7 @@ export function ChatView({
               mime_type: uploaded.mime_type || mimeType,
               name: uploaded.name || fileName,
             },
+            ...(voiceReplyPreview ? { reply_preview: voiceReplyPreview } : {}),
           },
         });
         if (replyMsgId) {
@@ -5502,7 +5664,11 @@ export function ChatView({
         ) : (
           messages.map((msg, idx) => {
             const isOut = isOwnerMessage(msg, ownerPeerId, selfUid);
-            const replied = msg.in_reply_to ? msgMap.get(msg.in_reply_to) : undefined;
+            const effectiveReplyTargetId =
+              (typeof msg.in_reply_to === "string" && msg.in_reply_to.trim()) ||
+              (!isFriendChat ? extractReplyPreviewMeta(msg.meta)?.msg_id : "") ||
+              "";
+            const replied = effectiveReplyTargetId ? msgMap.get(effectiveReplyTargetId) : undefined;
             const expanded = expandedTrackMsgId === msg.msg_id;
             const effectiveMsgTs = resolveValidClientCreatedAtMs(
               msg.meta,
@@ -6293,10 +6459,27 @@ export function ChatView({
                   回复{" "}
                   {isOwnerMessage(replyTarget, ownerPeerId, selfUid)
                     ? ownerDisplayName
-                    : resolveSafeMessageSenderTitle(replyTarget, resolvedTitle, entity.conversation_id)}
+                    : isBoardEntity
+                      ? resolveBoardPostAuthor(replyTarget, activeBoardMembers, {
+                          entities: allEntities,
+                          personalization: personalization || {
+                            entity_aliases: {},
+                            resolved_titles: {},
+                            entity_avatars: {},
+                            owner_display_name: ownerDisplayName,
+                            owner_avatar_data_url: ownerAvatarDataUrl,
+                          },
+                          ownerPeerId,
+                        }).displayName ||
+                        resolveSafeMessageSenderTitle(replyTarget, resolvedTitle, entity.conversation_id)
+                      : resolveSafeMessageSenderTitle(replyTarget, resolvedTitle, entity.conversation_id)}
                   :
                 </span>
-                <span className="opacity-85">{replyTarget.body || "[附件]"}</span>
+                <span className="opacity-85">
+                  {(typeof replyTarget.body === "string" ? replyTarget.body.trim() : "") ||
+                    deriveLastMessagePreview(replyTarget) ||
+                    "[附件]"}
+                </span>
               </button>
               <button
                 type="button"
