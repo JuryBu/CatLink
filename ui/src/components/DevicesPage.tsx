@@ -33,6 +33,10 @@ import {
 import { isDeviceRemoteExplicitlyDisabled, isDeviceRemoteReady } from "../utils/multiMachineSync";
 import { canDeviceOpenTerminal } from "../utils/remoteTerminal";
 import { partitionDevicesForPlatform } from "../utils/profileSyncGuard";
+import {
+  countExpectedOtherOnlineMachines,
+  deriveDevicesEmptyBannerState,
+} from "../utils/remoteDeviceList";
 import { MOBILE_FLOATING_NAV_SAFE_PB_CLASS } from "../utils/navigationStack";
 import { DeviceDetailPanel } from "./DeviceDetailPanel";
 
@@ -40,9 +44,13 @@ interface DevicesPageProps {
   connected: boolean;
   platform?: "tauri" | "android" | "web";
   status: GatewayStatusSnapshot | null;
+  onlineMachines?: readonly string[];
   onSyncNow: () => Promise<void>;
   remoteDevices?: RemoteDeviceCard[];
   remoteDevicesLoading?: boolean;
+  remoteDevicesSupported?: boolean;
+  remoteDevicesError?: string | null;
+  onRetryFetchDevices?: () => Promise<void> | void;
   remoteBusy?: boolean;
   remoteLaunchElapsedSec?: number;
   remoteWarmupState?: RemoteWarmupState;
@@ -97,9 +105,13 @@ export function DevicesPage({
   connected,
   platform = "web",
   status,
+  onlineMachines,
   onSyncNow,
   remoteDevices = [],
   remoteDevicesLoading = false,
+  remoteDevicesSupported = true,
+  remoteDevicesError = null,
+  onRetryFetchDevices,
   remoteBusy = false,
   remoteLaunchElapsedSec = 0,
   remoteWarmupState = "idle",
@@ -158,6 +170,35 @@ export function DevicesPage({
   );
 
   const grouped = useMemo(() => groupRemoteDevices(remoteTargets), [remoteTargets]);
+  const expectedOtherOnlineCount = useMemo(
+    () =>
+      connected
+        ? countExpectedOtherOnlineMachines(onlineMachines ?? status?.online_machines, {
+            platform,
+            localMachineId: status?.machine_id,
+          })
+        : 0,
+    [connected, onlineMachines, status?.online_machines, platform, status?.machine_id]
+  );
+  const emptyBannerState = useMemo(
+    () =>
+      deriveDevicesEmptyBannerState({
+        connected,
+        supported: remoteDevicesSupported,
+        loading: remoteDevicesLoading,
+        loadError: remoteDevicesError,
+        hasLocalHost: Boolean(localHost),
+        expectedOtherOnlineCount,
+      }),
+    [
+      connected,
+      remoteDevicesSupported,
+      remoteDevicesLoading,
+      remoteDevicesError,
+      localHost,
+      expectedOtherOnlineCount,
+    ]
+  );
   const selectedDevice = useMemo(
     () => findEffectiveRemoteDevice(remoteTargets, selectedDeviceId),
     [remoteTargets, selectedDeviceId]
@@ -397,11 +438,12 @@ export function DevicesPage({
           </div>
           <button
             type="button"
+            disabled={remoteDevicesLoading}
             onClick={() => void onSyncNow()}
-            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] flex items-center gap-1.5 cursor-pointer shrink-0"
+            className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-70"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>立即对账</span>
+            <RefreshCw className={remoteDevicesLoading ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
+            <span>{remoteDevicesLoading ? "对账中…" : "立即对账"}</span>
           </button>
         </div>
 
@@ -416,6 +458,25 @@ export function DevicesPage({
             }}
           >
             {remoteError}
+          </div>
+        ) : remoteDevicesError && (grouped.online.length > 0 || !showOnline) ? (
+          <div
+            className="glass-panel rounded-2xl px-4 py-2.5 text-[12px] flex items-center justify-between gap-2.5 flex-wrap"
+            style={{
+              border: "1px solid rgba(245, 158, 11, 0.35)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span className="min-w-0 flex-1 break-words">设备列表刷新遇到波动：{remoteDevicesError}</span>
+            <button
+              type="button"
+              disabled={remoteDevicesLoading}
+              onClick={() => void (onRetryFetchDevices ? onRetryFetchDevices() : onSyncNow())}
+              className="glass-chrome spring-btn px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer shrink-0 disabled:opacity-60"
+              style={{ color: "var(--accent-strong)" }}
+            >
+              重新获取
+            </button>
           </div>
         ) : Object.keys(remoteReleaseNoticeByDevice).length > 0 ? (
           <div
@@ -437,30 +498,44 @@ export function DevicesPage({
         {/* Compact local host status bar on desktop (excludes self from remote target cards) */}
         {localHost ? (
           <div className="glass-panel rounded-[20px] px-4 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
               <span
                 className="w-2 h-2 rounded-full shrink-0"
                 style={{ background: localHost.online ? "var(--ok)" : "var(--text-secondary)" }}
               />
-              <span className="text-[12.5px] font-semibold truncate">
+              <span className="text-[12.5px] font-semibold truncate max-w-full">
                 当前本机 · {localHost.name}
               </span>
-              <span
-                className="text-[11px] px-2 py-0.5 rounded-full shrink-0"
-                style={{
-                  background: isDeviceRemoteReady(localHost)
-                    ? "rgba(18, 184, 134, 0.14)"
-                    : "rgba(var(--surface-rgb), 0.65)",
-                  color: isDeviceRemoteReady(localHost) ? "var(--ok)" : "var(--text-secondary)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                {isDeviceRemoteReady(localHost)
-                  ? localHost.apollo_running
-                    ? "被控高刷运行中"
-                    : "被控端待命 · 手机/电脑可直连"
-                  : "仅消息与文件同步"}
-              </span>
+              {localHost.is_fallback && remoteDevicesLoading ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[10.5px] px-2 py-0.5 rounded-full shrink-0"
+                  style={{
+                    background: "rgba(var(--surface-rgb), 0.65)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                  <span>同步中</span>
+                </span>
+              ) : (
+                <span
+                  className="text-[11px] px-2 py-0.5 rounded-full shrink-0"
+                  style={{
+                    background: isDeviceRemoteReady(localHost)
+                      ? "rgba(18, 184, 134, 0.14)"
+                      : "rgba(var(--surface-rgb), 0.65)",
+                    color: isDeviceRemoteReady(localHost) ? "var(--ok)" : "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {isDeviceRemoteReady(localHost)
+                    ? localHost.apollo_running
+                      ? "被控高刷运行中"
+                      : "被控端待命 · 手机/电脑可直连"
+                    : "仅消息与文件同步"}
+                </span>
+              )}
               {localHost.uac_service_installed ? (
                 <span
                   className="text-[10.5px] px-2 py-0.5 rounded-full shrink-0"
@@ -530,7 +605,15 @@ export function DevicesPage({
             onClick={() => setShowOnline((v) => !v)}
             className="glass-chrome px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer"
           >
-            <span>{localHost ? "其他在线设备" : "在线设备"} {grouped.online.length}</span>
+            <span>
+              {localHost ? "其他在线设备" : "在线设备"}
+              {grouped.online.length > 0 || emptyBannerState.kind === "empty"
+                ? ` ${grouped.online.length}`
+                : ""}
+            </span>
+            {grouped.online.length === 0 && remoteDevicesLoading ? (
+              <Loader2 className="w-3 h-3 animate-spin" style={{ color: "var(--accent)" }} />
+            ) : null}
             {showOnline ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
 
@@ -538,10 +621,37 @@ export function DevicesPage({
             grouped.online.length > 0 ? (
               <div className="space-y-2.5">{grouped.online.map(renderDeviceCard)}</div>
             ) : (
-              <div className="glass-panel rounded-[22px] p-4 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-                {localHost
-                  ? "暂未检测到其他在线设备，确认对端网关已上线后点击右上角「立即对账」。"
-                  : "暂未检测到在线远控设备，确认网关已连线后点击右上角「立即对账」。"}
+              <div
+                className="glass-panel rounded-[22px] p-4 text-[12px] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+                style={{
+                  color:
+                    emptyBannerState.kind === "error"
+                      ? "var(--danger)"
+                      : "var(--text-secondary)",
+                }}
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {emptyBannerState.kind === "loading" ? (
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin shrink-0"
+                      style={{ color: "var(--accent)" }}
+                    />
+                  ) : null}
+                  <span className="min-w-0 break-words leading-relaxed">{emptyBannerState.message}</span>
+                </div>
+                {emptyBannerState.showRetry ? (
+                  <button
+                    type="button"
+                    disabled={remoteDevicesLoading}
+                    onClick={() =>
+                      void (onRetryFetchDevices ? onRetryFetchDevices() : onSyncNow())
+                    }
+                    className="glass-chrome spring-btn px-3 py-1 rounded-full text-[11.5px] font-semibold cursor-pointer shrink-0 self-start sm:self-center disabled:opacity-60"
+                    style={{ color: "var(--accent-strong)" }}
+                  >
+                    重新获取
+                  </button>
+                ) : null}
               </div>
             )
           ) : null}

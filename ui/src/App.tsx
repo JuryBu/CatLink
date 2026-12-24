@@ -117,6 +117,14 @@ import {
   sanitizeRemotePrefs,
   saveRemotePrefs,
 } from "./utils/remotePrefs";
+import {
+  computeWallpaperHydrationSignature,
+  mergeRemoteDeviceLists,
+  mergeRemoteDeviceWallpapers,
+  needsInlineWallpaperHydration,
+  normalizeOnlineMachinesKey,
+  type FetchRemoteDevicesResult,
+} from "./utils/remoteDeviceList";
 import { AppearancePage } from "./components/AppearancePage";
 import { ChatView, type PendingUpload, type SelectedMention } from "./components/ChatView";
 import { ContactsView, type ContactsPersistedViewState } from "./components/ContactsView";
@@ -670,7 +678,23 @@ export function App() {
   const [adbActionBusy, setAdbActionBusy] = useState(false);
   const [adbToastError, setAdbToastError] = useState<string | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
+  const remoteDevicesRef = useRef<RemoteDeviceCard[]>([]);
+  remoteDevicesRef.current = remoteDevices;
   const [remoteDevicesLoading, setRemoteDevicesLoading] = useState(false);
+  const [remoteDevicesSupported, setRemoteDevicesSupported] = useState(true);
+  const [remoteDevicesError, setRemoteDevicesError] = useState<string | null>(null);
+  const remoteDevicesReqSeqRef = useRef(0);
+  const remoteDevicesAppliedSeqRef = useRef(0);
+  const remoteDevicesInFlightForceSeqRef = useRef(0);
+  const remoteDevicesAppliedForceSeqRef = useRef(0);
+  const remoteDevicesPendingNonSilentRef = useRef(false);
+  const remoteDevicesLoadingEpochRef = useRef(0);
+  const remoteDevicesLoadingCountRef = useRef(0);
+  const remoteDevicesFetchControllersRef = useRef<Set<AbortController>>(new Set());
+  const remoteDevicesHydrateEpochRef = useRef(0);
+  const remoteDevicesHydrateAbortRef = useRef<AbortController | null>(null);
+  const remoteDevicesHydrateRetryTimerRef = useRef<number | null>(null);
+  const lastWallpaperHydrateRef = useRef<{ sig: string; atMs: number }>({ sig: "", atMs: 0 });
   const [transferSyncVersion, setTransferSyncVersion] = useState(0);
   const deletedTransferFileIdsRef = useRef<Set<string>>(new Set());
   const [selectedRemoteDeviceId, setSelectedRemoteDeviceId] = useState<string | null>(null);
@@ -2119,6 +2143,49 @@ export function App() {
     }
   }, []);
 
+  const resetRemoteDevicesRuntimeState = useCallback(
+    (opts?: { clearDevices?: boolean; clearGatewayAndTerminal?: boolean }) => {
+      remoteDevicesReqSeqRef.current += 1;
+      remoteDevicesAppliedSeqRef.current = remoteDevicesReqSeqRef.current;
+      remoteDevicesInFlightForceSeqRef.current = 0;
+      remoteDevicesAppliedForceSeqRef.current = 0;
+      remoteDevicesPendingNonSilentRef.current = false;
+      remoteDevicesLoadingEpochRef.current += 1;
+      remoteDevicesLoadingCountRef.current = 0;
+      for (const ctrl of remoteDevicesFetchControllersRef.current) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      remoteDevicesFetchControllersRef.current.clear();
+      remoteDevicesHydrateEpochRef.current += 1;
+      remoteDevicesHydrateAbortRef.current?.abort();
+      remoteDevicesHydrateAbortRef.current = null;
+      if (remoteDevicesHydrateRetryTimerRef.current !== null) {
+        window.clearTimeout(remoteDevicesHydrateRetryTimerRef.current);
+        remoteDevicesHydrateRetryTimerRef.current = null;
+      }
+      lastWallpaperHydrateRef.current = { sig: "", atMs: 0 };
+      setRemoteDevicesLoading(false);
+      setRemoteDevicesError(null);
+      setRemoteDevicesSupported(true);
+      if (opts?.clearDevices) {
+        remoteDevicesRef.current = [];
+        setRemoteDevices([]);
+      }
+      if (opts?.clearGatewayAndTerminal) {
+        setGatewayStatus(null);
+        setSelectedRemoteDeviceId(null);
+        setActiveTerminalDeviceId(null);
+        lastActiveTerminalDeviceRef.current = null;
+        setRemoteError(null);
+      }
+    },
+    []
+  );
+
   const invalidateLocalMediaCaches = useCallback(
     async (clearScopeHint = false, clearPersistentOffline = false) => {
       cacheEpochRef.current += 1;
@@ -2168,6 +2235,7 @@ export function App() {
         historyLoadStateRef.current = {};
         setHistoryLoadStateByEntity({});
         setHistoryLoadErrorByEntity({});
+        resetRemoteDevicesRuntimeState({ clearDevices: true, clearGatewayAndTerminal: true });
       }
       if (clearScopeHint || clearPersistentOffline) {
         prefetchedThumbStateRef.current.clear();
@@ -2184,7 +2252,7 @@ export function App() {
       }
       await refreshLocalOfflineCacheStats();
     },
-    [refreshLocalOfflineCacheStats]
+    [refreshLocalOfflineCacheStats, resetRemoteDevicesRuntimeState]
   );
 
   const clearAllCaches = useCallback(
@@ -2742,6 +2810,7 @@ export function App() {
         setGatewayCapabilities({});
         setRunStateByEntity({});
         setSlashCommandsByEntity({});
+        resetRemoteDevicesRuntimeState({ clearDevices: true, clearGatewayAndTerminal: true });
         if (identityChanged) {
           void invalidateLocalMediaCaches(true);
         }
@@ -3289,6 +3358,235 @@ export function App() {
     if (Date.now() - lastNativeResumedAtRef.current < 450) return false;
     return isPageHidden();
   }, []);
+
+  const scheduleAndroidWallpaperHydration = useCallback(
+    (
+      client: CatLinkGatewayClient,
+      devices: readonly RemoteDeviceCard[],
+      opts?: { bypassCooldown?: boolean; retryAttempt?: number }
+    ) => {
+      const plat = detectPlatform();
+      if (plat !== "android") return;
+      if (activeTabRef.current !== "devices" || isPageEffectivelyHidden()) return;
+      const androidLanConnected = Boolean(getAndroidConnectionState()?.lan_connected);
+      if (!needsInlineWallpaperHydration(devices, plat, { androidLanConnected })) return;
+
+      const sig = computeWallpaperHydrationSignature(devices);
+      if (!sig) return;
+      const nowMs = Date.now();
+      const prevHydrate = lastWallpaperHydrateRef.current;
+      const retryAttempt = opts?.retryAttempt ?? 0;
+      if (
+        !opts?.bypassCooldown &&
+        retryAttempt === 0 &&
+        prevHydrate.sig === sig &&
+        nowMs - prevHydrate.atMs < 30_000
+      ) {
+        return;
+      }
+
+      if (remoteDevicesHydrateRetryTimerRef.current !== null) {
+        window.clearTimeout(remoteDevicesHydrateRetryTimerRef.current);
+        remoteDevicesHydrateRetryTimerRef.current = null;
+      }
+      remoteDevicesHydrateAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      remoteDevicesHydrateAbortRef.current = ctrl;
+      const hydrateEpoch = ++remoteDevicesHydrateEpochRef.current;
+      lastWallpaperHydrateRef.current = { sig, atMs: nowMs };
+
+      void client
+        .fetchRemoteDevices({
+          forceRefresh: false,
+          includeWallpaperB64: true,
+          signal: ctrl.signal,
+        })
+        .then((wpRes) => {
+          if (
+            !appMountedRef.current ||
+            clientRef.current !== client ||
+            hydrateEpoch !== remoteDevicesHydrateEpochRef.current
+          ) {
+            return;
+          }
+          if (!wpRes.supported || !wpRes.ok || wpRes.aborted) {
+            // Never lock out future retries for 30s when hydration failed or was aborted
+            if (lastWallpaperHydrateRef.current.sig === sig) {
+              lastWallpaperHydrateRef.current = { sig: "", atMs: 0 };
+            }
+            return;
+          }
+          let mergedAfterWp: RemoteDeviceCard[] = remoteDevicesRef.current;
+          if (wpRes.devices.length > 0) {
+            setRemoteDevices((prev) => {
+              const next = mergeRemoteDeviceWallpapers(prev, wpRes.devices);
+              remoteDevicesRef.current = next;
+              mergedAfterWp = next;
+              return next;
+            });
+          }
+          // If the bridge downgraded inline wallpaper due to its short 1.8s budget while warming cache,
+          // schedule up to 2 short retries so 5G cards still populate automatically without user tapping refresh.
+          const stillMissing = needsInlineWallpaperHydration(mergedAfterWp, "android", {
+            androidLanConnected: Boolean(getAndroidConnectionState()?.lan_connected),
+          });
+          if (stillMissing && retryAttempt < 2 && activeTabRef.current === "devices" && !isPageEffectivelyHidden()) {
+            if (lastWallpaperHydrateRef.current.sig === sig) {
+              lastWallpaperHydrateRef.current = { sig: "", atMs: 0 };
+            }
+            remoteDevicesHydrateRetryTimerRef.current = window.setTimeout(() => {
+              remoteDevicesHydrateRetryTimerRef.current = null;
+              if (
+                !appMountedRef.current ||
+                clientRef.current !== client ||
+                hydrateEpoch !== remoteDevicesHydrateEpochRef.current
+              ) {
+                return;
+              }
+              scheduleAndroidWallpaperHydration(client, remoteDevicesRef.current, {
+                bypassCooldown: true,
+                retryAttempt: retryAttempt + 1,
+              });
+            }, 2_500);
+          } else if (stillMissing) {
+            // Cap retries reached; clear cooldown so manual refresh or next entry can try again cleanly
+            if (lastWallpaperHydrateRef.current.sig === sig) {
+              lastWallpaperHydrateRef.current = { sig: "", atMs: 0 };
+            }
+          }
+        })
+        .catch(() => {
+          if (
+            hydrateEpoch === remoteDevicesHydrateEpochRef.current &&
+            lastWallpaperHydrateRef.current.sig === sig
+          ) {
+            lastWallpaperHydrateRef.current = { sig: "", atMs: 0 };
+          }
+        })
+        .finally(() => {
+          if (remoteDevicesHydrateAbortRef.current === ctrl) {
+            remoteDevicesHydrateAbortRef.current = null;
+          }
+        });
+    },
+    [isPageEffectivelyHidden]
+  );
+
+  const refreshRemoteDevicesNow = useCallback(
+    async (
+      client: CatLinkGatewayClient,
+      opts?: { forceRefresh?: boolean; showLoading?: boolean; silent?: boolean }
+    ): Promise<FetchRemoteDevicesResult> => {
+      if (!client || !client.hasCredentials()) {
+        return { supported: true, ok: false, devices: [], error: "尚未连接网关" };
+      }
+      const isForce = Boolean(opts?.forceRefresh);
+      const seq = ++remoteDevicesReqSeqRef.current;
+      if (isForce) {
+        remoteDevicesInFlightForceSeqRef.current = Math.max(
+          remoteDevicesInFlightForceSeqRef.current,
+          seq
+        );
+      }
+      if (!opts?.silent) {
+        remoteDevicesPendingNonSilentRef.current = true;
+      }
+      const loadingEpoch = remoteDevicesLoadingEpochRef.current;
+      const trackLoading = Boolean(opts?.showLoading);
+      if (trackLoading) {
+        remoteDevicesLoadingCountRef.current += 1;
+        setRemoteDevicesLoading(true);
+      }
+      const fetchCtrl = new AbortController();
+      remoteDevicesFetchControllersRef.current.add(fetchCtrl);
+      try {
+        const res = await client.fetchRemoteDevices({
+          forceRefresh: isForce,
+          includeWallpaperB64: false,
+          signal: fetchCtrl.signal,
+        });
+        if (
+          !appMountedRef.current ||
+          clientRef.current !== client ||
+          loadingEpoch !== remoteDevicesLoadingEpochRef.current
+        ) {
+          return res;
+        }
+        // Prevent a fast cached non-force response from discarding an in-flight/fresher forceRefresh,
+        // and prevent genuinely stale responses from overwriting newer applied snapshots.
+        const supersededByNewerForce = isForce
+          ? seq < remoteDevicesAppliedForceSeqRef.current
+          : seq < remoteDevicesAppliedForceSeqRef.current ||
+            remoteDevicesInFlightForceSeqRef.current > seq;
+        const supersededByNewerSameTier = !isForce && seq < remoteDevicesAppliedSeqRef.current;
+        if (supersededByNewerForce || supersededByNewerSameTier) {
+          return res;
+        }
+
+        if (res.supported === false) {
+          remoteDevicesAppliedSeqRef.current = Math.max(remoteDevicesAppliedSeqRef.current, seq);
+          if (isForce) {
+            remoteDevicesAppliedForceSeqRef.current = Math.max(
+              remoteDevicesAppliedForceSeqRef.current,
+              seq
+            );
+          }
+          remoteDevicesPendingNonSilentRef.current = false;
+          setRemoteDevicesSupported(false);
+          setRemoteDevicesError(null);
+          return res;
+        }
+
+        if (res.supported && res.ok) {
+          remoteDevicesAppliedSeqRef.current = Math.max(remoteDevicesAppliedSeqRef.current, seq);
+          if (isForce) {
+            remoteDevicesAppliedForceSeqRef.current = Math.max(
+              remoteDevicesAppliedForceSeqRef.current,
+              seq
+            );
+          }
+          remoteDevicesPendingNonSilentRef.current = false;
+          setRemoteDevicesSupported(true);
+          let nextMerged: RemoteDeviceCard[] = res.devices;
+          setRemoteDevices((prev) => {
+            const merged = mergeRemoteDeviceLists(prev, res.devices);
+            remoteDevicesRef.current = merged;
+            nextMerged = merged;
+            return merged;
+          });
+          setRemoteDevicesError(null);
+          scheduleAndroidWallpaperHydration(client, nextMerged, {
+            bypassCooldown: isForce,
+          });
+        } else if (!res.aborted && res.supported && !res.ok) {
+          const shouldSurfaceError =
+            !opts?.silent ||
+            remoteDevicesPendingNonSilentRef.current ||
+            (activeTabRef.current === "devices" && remoteDevicesRef.current.length === 0);
+          if (shouldSurfaceError) {
+            remoteDevicesPendingNonSilentRef.current = false;
+            setRemoteDevicesError(res.error || "获取设备列表失败，请重试");
+          }
+        }
+        return res;
+      } finally {
+        remoteDevicesFetchControllersRef.current.delete(fetchCtrl);
+        if (isForce && remoteDevicesInFlightForceSeqRef.current === seq) {
+          remoteDevicesInFlightForceSeqRef.current = 0;
+        }
+        if (trackLoading && loadingEpoch === remoteDevicesLoadingEpochRef.current) {
+          remoteDevicesLoadingCountRef.current = Math.max(
+            0,
+            remoteDevicesLoadingCountRef.current - 1
+          );
+          if (appMountedRef.current && remoteDevicesLoadingCountRef.current === 0) {
+            setRemoteDevicesLoading(false);
+          }
+        }
+      }
+    },
+    [scheduleAndroidWallpaperHydration]
+  );
 
   const clearDirRetryTimer = useCallback(() => {
     if (dirRetryTimerRef.current !== null) {
@@ -4694,6 +4992,7 @@ export function App() {
       setConnected(false);
       setConnectionDetail(detailText);
       connectedGatewayMachineRef.current = "";
+      setRemoteDevicesError(null);
       setMachinePresence((prev) => resetMachinePresenceOnDisconnect(prev));
       setPresenceByEntity((prev) => retainCustomPresenceOnDisconnect(prev));
       setRunStateByEntity((prev) => {
@@ -4828,6 +5127,9 @@ export function App() {
         setGatewayStatus(st);
         setMachinePresence((prev) => applyStatusToMachinePresence(prev, st, "lan_ws"));
         void refreshDirectoryAndStatus(client);
+        if (!isPageHiddenRef.current && !isPageHidden() && client.hasCredentials()) {
+          void refreshRemoteDevicesNow(client, { silent: true });
+        }
       } else if (ev.type === "machine_presence" && ev.data) {
         const payload = ev.data as MachinePresenceEventPayload;
         const prevPresence = machinePresenceRef.current;
@@ -4835,9 +5137,19 @@ export function App() {
         const hasNewlyOnlineMachine = nextPresence.onlineMachines.some(
           (m) => !prevPresence.onlineMachines.includes(m)
         );
+        const presenceChanged =
+          normalizeOnlineMachinesKey(prevPresence.onlineMachines) !==
+          normalizeOnlineMachinesKey(nextPresence.onlineMachines);
         setMachinePresence(nextPresence);
         if ((payload.online === true || hasNewlyOnlineMachine) && client.hasCredentials()) {
           void refreshDirectoryAndStatus(client, false);
+        }
+        if (presenceChanged && client.hasCredentials()) {
+          if (isPageEffectivelyHidden()) {
+            pendingResumeSyncRef.current = true;
+          } else {
+            void refreshRemoteDevicesNow(client, { silent: true });
+          }
         }
       } else if ((ev.type === "message" || ev.type === "owner_notification") && ev.data) {
         const msg = normalizeIncomingCleanMessage(ev.data as CleanMessageView);
@@ -5746,9 +6058,7 @@ export function App() {
         if (isPageHiddenRef.current || isPageHidden()) {
           pendingResumeSyncRef.current = true;
         } else {
-          void client.fetchRemoteDevices(true).then((res) => {
-            if (res.supported && res.ok) setRemoteDevices(res.devices);
-          });
+          void refreshRemoteDevicesNow(client, { forceRefresh: true, silent: true });
         }
       } else if (ev.type === "remote_privacy_state" && ev.data) {
         const p = ev.data as Partial<RemotePrivacyStateEvent> & {
@@ -5843,9 +6153,7 @@ export function App() {
           if (isPageHiddenRef.current || isPageHidden()) {
             pendingResumeSyncRef.current = true;
           } else {
-            void client.fetchRemoteDevices().then((res) => {
-              if (res.supported && res.ok) setRemoteDevices(res.devices);
-            });
+            void refreshRemoteDevicesNow(client, { silent: true });
           }
         }
       } else if (
@@ -6104,10 +6412,10 @@ export function App() {
             void loadMessagesForEntity(curEid);
           }
           if (activeTabRef.current === "devices" && clientRef.current?.hasCredentials()) {
-            void clientRef.current.fetchRemoteDevices().then((res) => {
-              if (appMountedRef.current && res.supported && res.ok) {
-                setRemoteDevices(res.devices);
-              }
+            const hasExisting = remoteDevicesRef.current.length > 0;
+            void refreshRemoteDevicesNow(clientRef.current, {
+              showLoading: !hasExisting,
+              silent: hasExisting,
             });
           }
         }
@@ -6149,7 +6457,11 @@ export function App() {
     if (client.hasCredentials()) {
       client.connectRealtime();
       void refreshDirectoryAndStatus(client);
+      if (!isPageEffectivelyHidden()) {
+        void refreshRemoteDevicesNow(client, { silent: true });
+      }
     } else {
+      resetRemoteDevicesRuntimeState({ clearDevices: true, clearGatewayAndTerminal: false });
       if (detectPlatform() === "android") {
         // Ensure Android native event bridge (update_progress / pairing URI) is mounted even before pairing
         client.connectRealtime();
@@ -6164,6 +6476,7 @@ export function App() {
       dirRefreshAbortRef.current?.abort();
       dirRefreshAbortRef.current = null;
       refreshInFlightRef.current = null;
+      resetRemoteDevicesRuntimeState({ clearDevices: false, clearGatewayAndTerminal: false });
       offConn();
       offEv();
       client.dispose();
@@ -6174,6 +6487,9 @@ export function App() {
     connection.endpoints,
     connection.auth_token,
     refreshDirectoryAndStatus,
+    refreshRemoteDevicesNow,
+    resetRemoteDevicesRuntimeState,
+    isPageEffectivelyHidden,
     clearDirRetryTimer,
     markEntityNotRunning,
     loadMessagesForEntity,
@@ -6304,6 +6620,10 @@ export function App() {
       pendingResumeSyncRef.current = false;
       lastForegroundSyncRef.current = now;
       void refreshDirectoryAndStatus(client, false, { reason: "resume" });
+      if (activeTabRef.current === "devices" && client.hasCredentials()) {
+        const hasExisting = remoteDevicesRef.current.length > 0;
+        void refreshRemoteDevicesNow(client, { showLoading: !hasExisting, silent: hasExisting });
+      }
       const curEid = selectedEntityRef.current;
       if (curEid) {
         if (isActivelyViewingEntity(curEid)) {
@@ -6378,6 +6698,10 @@ export function App() {
             void refreshDirectoryAndStatus(client, false, { reason: "normal" });
             const curEid = selectedEntityRef.current;
             if (curEid) void loadMessagesForEntity(curEid);
+            if (activeTabRef.current === "devices" && client.hasCredentials()) {
+              const hasExisting = remoteDevicesRef.current.length > 0;
+              void refreshRemoteDevicesNow(client, { showLoading: !hasExisting, silent: hasExisting });
+            }
           }
         }, 1500);
         return;
@@ -6392,6 +6716,10 @@ export function App() {
           void refreshDirectoryAndStatus(client, false, { reason: "normal" });
           const curEid = selectedEntityRef.current;
           if (curEid) void loadMessagesForEntity(curEid);
+          if (activeTabRef.current === "devices" && client.hasCredentials()) {
+            const hasExisting = remoteDevicesRef.current.length > 0;
+            void refreshRemoteDevicesNow(client, { showLoading: !hasExisting, silent: hasExisting });
+          }
         }
       }, 900);
     };
@@ -6411,7 +6739,7 @@ export function App() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [booted, clearDirRetryTimer, loadMessagesForEntity, refreshDirectoryAndStatus, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue, refreshSolarLocation]);
+  }, [booted, clearDirRetryTimer, loadMessagesForEntity, refreshDirectoryAndStatus, refreshRemoteDevicesNow, isActivelyViewingEntity, triggerSilentUpdateCheckIfDue, refreshSolarLocation]);
 
   // Load messages and mark read ONLY when the user genuinely enters/views the conversation
   useEffect(() => {
@@ -6490,7 +6818,7 @@ export function App() {
   }, [booted, messagesByEntity, getThumbCacheScope]);
 
   // Auto-retry failed or unconfirmed current conversation history when transport or target machine recovers
-  const onlineMachinesKey = machinePresence.onlineMachines.join(",");
+  const onlineMachinesKey = normalizeOnlineMachinesKey(machinePresence.onlineMachines);
   useEffect(() => {
     if (!booted || !connected || !selectedEntityId) return;
     if (isFriendEntityId(selectedEntityId)) return;
@@ -6525,33 +6853,32 @@ export function App() {
   // Refresh remote control device cards & sync native gesture prefs whenever entering the Devices tab
   useEffect(() => {
     if (activeTab !== "devices") {
-      setRemoteDevicesLoading(false);
       return;
     }
     pullNativeRemoteGesturePrefs();
-    const client = clientRef.current;
-    if (!client || !client.hasCredentials()) {
-      setRemoteDevicesLoading(false);
+    if (!connected) {
       return;
     }
-    let alive = true;
-    setRemoteDevicesLoading(true);
-    void client
-      .fetchRemoteDevices()
-      .then((res) => {
-        if (alive && res.supported && res.ok) {
-          setRemoteDevices(res.devices);
-        }
-      })
-      .finally(() => {
-        if (alive) {
-          setRemoteDevicesLoading(false);
-        }
-      });
-    return () => {
-      alive = false;
-    };
-  }, [activeTab, connected, pullNativeRemoteGesturePrefs]);
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) {
+      return;
+    }
+    const hasExisting = remoteDevicesRef.current.length > 0;
+    void refreshRemoteDevicesNow(client, {
+      showLoading: !hasExisting,
+      silent: hasExisting,
+    });
+  }, [activeTab, connected, pullNativeRemoteGesturePrefs, refreshRemoteDevicesNow]);
+
+  // If cloud presence reports online machines while the Devices list is still empty (e.g. cold boot race),
+  // automatically retry fetching once without disturbing active detail-panel GPU warmup.
+  useEffect(() => {
+    if (activeTab !== "devices" || !connected || !onlineMachinesKey) return;
+    if (selectedRemoteDeviceId || remoteDevicesRef.current.length > 0) return;
+    const client = clientRef.current;
+    if (!client || !client.hasCredentials()) return;
+    void refreshRemoteDevicesNow(client, { showLoading: true, silent: false });
+  }, [activeTab, connected, onlineMachinesKey, selectedRemoteDeviceId, refreshRemoteDevicesNow]);
 
   const effectiveRemoteDevices = useMemo(
     () => resolveEffectiveRemoteDevices(remoteDevices, gatewayStatus?.machine_id, connected),
@@ -6734,9 +7061,7 @@ export function App() {
               if (!appMountedRef.current) return;
               const c = clientRef.current;
               if (!c || !c.hasCredentials()) return;
-              void c.fetchRemoteDevices(true).then((r) => {
-                if (appMountedRef.current && r.supported && r.ok) setRemoteDevices(r.devices);
-              });
+              void refreshRemoteDevicesNow(c, { forceRefresh: true, silent: true });
             }, 1800);
           } else {
             const errText = res.error || "";
@@ -6752,9 +7077,8 @@ export function App() {
                   if (!appMountedRef.current) return;
                   const c = clientRef.current;
                   if (!c || !c.hasCredentials()) return;
-                  void c.fetchRemoteDevices(true).then((r) => {
+                  void refreshRemoteDevicesNow(c, { forceRefresh: true, silent: true }).then((r) => {
                     if (appMountedRef.current && r.supported && r.ok) {
-                      setRemoteDevices(r.devices);
                       const matched = r.devices.find((d) => d.device_id === deviceId);
                       if (matched && !matched.apollo_running) {
                         scheduleRemoteReleaseNotice(deviceId, "远端显存已释放", 4000);
@@ -7067,8 +7391,7 @@ export function App() {
           setRemoteWarmupState((prev) => (prev === "warming" ? "idle" : prev));
           return;
         }
-        void activeClient
-          .fetchRemoteDevices()
+        void refreshRemoteDevicesNow(activeClient, { silent: true })
           .then((listRes) => {
             if (disposed) return;
             const latestSession = remoteWarmupSessionRef.current;
@@ -7081,7 +7404,6 @@ export function App() {
               return;
             }
             if (listRes.supported && listRes.ok) {
-              setRemoteDevices(listRes.devices);
               const refreshedDev = listRes.devices.find((d) => d.device_id === targetDeviceId);
               if (refreshedDev?.apollo_running) {
                 setRemoteWarmupState("ready");
@@ -7595,8 +7917,7 @@ export function App() {
             cleanupOrphanSession(preparedSessionId);
             setRemoteError("启动电脑远控窗口失败，请检查网络连接后重试");
           }
-          const refreshedDesktop = await client.fetchRemoteDevices();
-          if (refreshedDesktop.supported && refreshedDesktop.ok) setRemoteDevices(refreshedDesktop.devices);
+          await refreshRemoteDevicesNow(client, { silent: true });
           return;
         }
 
@@ -7652,8 +7973,7 @@ export function App() {
           cleanupOrphanSession(preparedSessionId);
           setRemoteError(launchRes.error || "启动远控桌面失败，请稍后重试");
         }
-        const refreshed = await client.fetchRemoteDevices();
-        if (refreshed.supported && refreshed.ok) setRemoteDevices(refreshed.devices);
+        await refreshRemoteDevicesNow(client, { silent: true });
       } catch (err) {
         if (preparedSessionId && !launchedSuccessfully) {
           cleanupOrphanSession(preparedSessionId);
@@ -9393,18 +9713,15 @@ export function App() {
     }
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
-    const [bootRes, remoteRes] = await Promise.all([
+    const [bootRes] = await Promise.all([
       client.fetchBootstrapCapabilities(true).catch(() => null),
-      client.fetchRemoteDevices().catch(() => null),
+      refreshRemoteDevicesNow(client, { silent: true }).catch(() => null),
     ]);
     if (bootRes) {
       setGatewayBootstrap(bootRes);
       setGatewayCapabilities(bootRes.capabilities || {});
     }
-    if (remoteRes && remoteRes.supported && remoteRes.ok) {
-      setRemoteDevices(remoteRes.devices);
-    }
-  }, []);
+  }, [refreshRemoteDevicesNow]);
 
   const feedbackEnv = useMemo<FeedbackEnvironmentSummary>(() => {
     let diagLogsText: string | undefined;
@@ -12485,8 +12802,22 @@ export function App() {
                 connected={connected}
                 platform={detectPlatform()}
                 status={gatewayStatus}
+                onlineMachines={
+                  connected && machinePresence.known ? machinePresence.onlineMachines : []
+                }
                 remoteDevices={remoteDevices}
                 remoteDevicesLoading={remoteDevicesLoading}
+                remoteDevicesSupported={remoteDevicesSupported}
+                remoteDevicesError={remoteDevicesError}
+                onRetryFetchDevices={async () => {
+                  const c = clientRef.current;
+                  if (!c || !c.hasCredentials()) {
+                    setRemoteDevicesError("尚未连接网关，请检查连接配置");
+                    return;
+                  }
+                  setRemoteDevicesError(null);
+                  await refreshRemoteDevicesNow(c, { forceRefresh: true, showLoading: true });
+                }}
                 remoteBusy={remoteBusy}
                 remoteLaunchElapsedSec={remoteLaunchElapsedSec}
                 remoteWarmupState={remoteWarmupState}
@@ -12511,7 +12842,12 @@ export function App() {
                   setRemoteError(null);
                   setActiveTerminalDeviceId(dev.device_id);
                 }}
-                resolveWallpaperUrl={(dev) => clientRef.current?.buildRemoteWallpaperUrl(dev) || null}
+                resolveWallpaperUrl={(dev) => {
+                  if (detectPlatform() === "android" && !getAndroidConnectionState()?.lan_connected) {
+                    return null;
+                  }
+                  return clientRef.current?.buildRemoteWallpaperUrl(dev) || null;
+                }}
                 onLaunchRemoteDesktop={handleLaunchRemoteDesktop}
                 onCancelRemoteLaunch={handleCancelRemoteLaunch}
                 onStopRemoteSession={handleStopRemoteSession}
@@ -12525,15 +12861,35 @@ export function App() {
                   setMobileInChat(true);
                 }}
                 onSyncNow={async () => {
-                  if (clientRef.current) {
-                    setRemoteDevicesLoading(true);
-                    try {
-                      await clientRef.current.triggerSync();
-                      await refreshDirectoryAndStatus(clientRef.current, true);
-                      const r = await clientRef.current.fetchRemoteDevices();
-                      if (r.supported && r.ok) setRemoteDevices(r.devices);
-                    } finally {
-                      setRemoteDevicesLoading(false);
+                  const c = clientRef.current;
+                  if (!c || !c.hasCredentials()) {
+                    setRemoteDevicesError("尚未连接网关，请检查连接配置");
+                    return;
+                  }
+                  setRemoteDevicesError(null);
+                  const syncEpoch = remoteDevicesLoadingEpochRef.current;
+                  remoteDevicesLoadingCountRef.current += 1;
+                  setRemoteDevicesLoading(true);
+                  try {
+                    // Fast-path first when list is empty (~17-29ms) so remote peers appear immediately
+                    // before slower cross-WAN refresh/sync completes.
+                    if (remoteDevicesRef.current.length === 0) {
+                      await refreshRemoteDevicesNow(c, { forceRefresh: false, showLoading: false });
+                    }
+                    await Promise.allSettled([
+                      c.triggerSync(),
+                      refreshDirectoryAndStatus(c, true),
+                      refreshRemoteDevicesNow(c, { forceRefresh: true, showLoading: false }),
+                    ]);
+                  } finally {
+                    if (syncEpoch === remoteDevicesLoadingEpochRef.current) {
+                      remoteDevicesLoadingCountRef.current = Math.max(
+                        0,
+                        remoteDevicesLoadingCountRef.current - 1
+                      );
+                      if (appMountedRef.current && remoteDevicesLoadingCountRef.current === 0) {
+                        setRemoteDevicesLoading(false);
+                      }
                     }
                   }
                 }}

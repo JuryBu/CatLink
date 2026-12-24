@@ -49,6 +49,10 @@ import {
   normalizeRemotePrivacyMode,
   normalizeRemoteWarmupResponse,
 } from "../utils/remotePrefs";
+import type {
+  FetchRemoteDevicesOptions,
+  FetchRemoteDevicesResult,
+} from "../utils/remoteDeviceList";
 import { normalizeTransferItem } from "../utils/multiMachineSync";
 import {
   normalizeCapabilitiesMap,
@@ -2326,13 +2330,31 @@ export class CatLinkGatewayClient {
     }
   }
 
-  async fetchRemoteDevices(forceRefresh = false): Promise<{ supported: boolean; ok: boolean; devices: RemoteDeviceCard[] }> {
+  async fetchRemoteDevices(
+    optionsOrForceRefresh: boolean | FetchRemoteDevicesOptions = false
+  ): Promise<FetchRemoteDevicesResult> {
+    const opts: FetchRemoteDevicesOptions =
+      typeof optionsOrForceRefresh === "boolean"
+        ? { forceRefresh: optionsOrForceRefresh }
+        : optionsOrForceRefresh || {};
+    const forceRefresh = Boolean(opts.forceRefresh);
+    const includeWallpaperB64 = Boolean(opts.includeWallpaperB64);
+    const defaultTimeoutMs = includeWallpaperB64 ? 15_000 : forceRefresh ? 10_000 : 8_000;
+    const timeoutMs =
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : defaultTimeoutMs;
+    const qsParts: string[] = [];
+    if (includeWallpaperB64) qsParts.push("include_wallpaper_b64=1");
+    if (forceRefresh) qsParts.push("refresh=1");
+    const qs = qsParts.length > 0 ? `?${qsParts.join("&")}` : "";
+
     try {
-      const refreshQs = forceRefresh ? "&refresh=1" : "";
       const data = await this.requestJson<{ devices?: Array<Record<string, unknown>> }>(
-        `/api/v1/remote/devices?include_wallpaper_b64=1${refreshQs}`,
+        `/api/v1/remote/devices${qs}`,
         {
-          timeoutMs: 12_000,
+          timeoutMs,
+          signal: opts.signal,
         }
       );
       return {
@@ -2341,11 +2363,20 @@ export class CatLinkGatewayClient {
         devices: Array.isArray(data?.devices) ? data.devices.map((d) => normalizeRemoteDeviceCard(d)) : [],
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "";
-      if (/404|NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
-        return { supported: false, ok: false, devices: [] };
+      if (isAbortError(err) || opts.signal?.aborted) {
+        return { supported: true, ok: false, devices: [], aborted: true };
       }
-      return { supported: true, ok: false, devices: [] };
+      const msg = err instanceof Error ? err.message : String(err || "");
+      const isHttpUnsupported =
+        err instanceof GatewayHttpError &&
+        (err.status === 404 ||
+          err.status === 405 ||
+          err.status === 501 ||
+          /NOT_FOUND|NOT_ALLOWED|UNSUPPORTED/i.test(err.code || ""));
+      if (isHttpUnsupported || /\b404\b|NOT_FOUND|NOT_ALLOWED/i.test(msg)) {
+        return { supported: false, ok: false, devices: [], error: msg };
+      }
+      return { supported: true, ok: false, devices: [], error: msg || "获取设备列表失败" };
     }
   }
 
