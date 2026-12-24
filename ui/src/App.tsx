@@ -8298,10 +8298,10 @@ export function App() {
       suppressEntityError = false,
       allowOutbox = true,
       signal?: AbortSignal
-    ) => {
+    ): Promise<"sent" | "queued_outbox" | "failed_in_stream" | "skipped"> => {
       const client = clientRef.current;
       const isFriendTarget = isFriendEntityId(entityId);
-      if (items.length === 0) return;
+      if (items.length === 0) return "skipped";
       const { mergedMeta, mergedBody } = mergeOutgoingBatchMetaAndBody(entityId, items);
       if (!isFriendTarget && !client) {
         if (allowOutbox && outboxRef.current) {
@@ -8319,12 +8319,13 @@ export function App() {
               items.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
             ) as ContextReference[] | undefined,
             deliveryMode: [...items].reverse().find((i) => i.delivery_mode)?.delivery_mode,
+            bundleRef: items.find((i) => i.bundle_ref)?.bundle_ref ?? null,
             meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(allUploads, mergedMeta),
           });
-          return;
+          return "queued_outbox";
         }
-        return;
+        return "skipped";
       }
       const mergedPendingUploads = items.flatMap((i) => i.pending_uploads || []);
       const stickyMachineCandidates = Array.from(
@@ -8415,9 +8416,9 @@ export function App() {
                 : e
             )
           );
-          return;
+          return "sent";
         }
-        if (!client) return;
+        if (!client) return "skipped";
         if (entityId === TRANSFER_ENTITY_ID) {
           mergedMeta.logical_entity = TRANSFER_ENTITY_ID;
           mergedMeta.conversation_entity = TRANSFER_ENTITY_ID;
@@ -8522,7 +8523,7 @@ export function App() {
             }
           });
           void refreshDirectoryAndStatus(client, false);
-          return;
+          return "sent";
         }
 
         const explicitDeliveryMode = [...items]
@@ -8604,6 +8605,7 @@ export function App() {
             );
           }
         }
+        return "sent";
       } catch (err) {
         const classified = classifyOutboxError(err);
         const allMergedFileIds = items.flatMap((i) => i.file_ids).filter(Boolean);
@@ -8624,7 +8626,25 @@ export function App() {
         const hasMissingLocalFiles =
           allMergedFileIds.length > 0 &&
           mergedPendingUploads.length < allMergedFileIds.length;
-        if (canFallbackToOutbox && !hasMissingLocalFiles && outboxRef.current) {
+        const alreadyInMessageStreamWithNoLocalUpload =
+          !mergedPendingUploads.some((u) => Boolean(u.localFile || u.localVaultId)) &&
+          ((messagesByEntityRef.current[entityId] || []).some((m) => {
+            if (m.dedupe_key === stableDedupeKey) return true;
+            const mm = m.meta && typeof m.meta === "object" ? m.meta : null;
+            return Boolean(
+              mm &&
+                (mm.dedupe_key === stableDedupeKey ||
+                  mm.client_msg_id === stableDedupeKey ||
+                  mm.origin_client_post_id === stableDedupeKey)
+            );
+          }) ||
+            Boolean(outboxRef.current?.suppressedDedupeKeys.has(stableDedupeKey)));
+        if (
+          canFallbackToOutbox &&
+          !hasMissingLocalFiles &&
+          !alreadyInMessageStreamWithNoLocalUpload &&
+          outboxRef.current
+        ) {
           const isExplicitOffline =
             classified.kind === "target_machine_offline" ||
             classified.kind === "no_online_bridge" ||
@@ -8645,6 +8665,7 @@ export function App() {
               items.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
             ) as ContextReference[] | undefined,
             deliveryMode: [...items].reverse().find((i) => i.delivery_mode)?.delivery_mode,
+            bundleRef: items.find((i) => i.bundle_ref)?.bundle_ref ?? null,
             meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(fallbackUploads, mergedMeta),
             dedupeKey: stableDedupeKey,
@@ -8659,7 +8680,11 @@ export function App() {
                 ? "已暂存待发，电脑上线后自动发送"
                 : "网络波动，已放入待发箱，恢复后将自动确认"
           );
-          return;
+          return "queued_outbox";
+        }
+        if (canFallbackToOutbox && alreadyInMessageStreamWithNoLocalUpload) {
+          showSocialToast("连接本机交流核心异常，可点击消息下方「重试」重新发送或入待发列");
+          return "failed_in_stream";
         }
         const msg = err instanceof Error ? err.message : "消息发送失败，请检查网络连接";
         if (!suppressEntityError) {
@@ -8671,6 +8696,7 @@ export function App() {
         if (!recoverOnError) {
           throw err;
         }
+        return "skipped";
       } finally {
         setSendingCountByEntity((prev) => ({
           ...prev,
@@ -8781,26 +8807,29 @@ export function App() {
         (!clientRef.current || !availability.canSendOnline || hasUnuploadedLocalAttachment);
 
       if (shouldDirectOutbox && outboxRef.current) {
-        // Bypass burst merge countdown and drain any in-memory burst items into durable Outbox
-        const existingQueue = burstQueuesRef.current.get(eid);
+        // Only drain/merge in-memory burst queue when not explicitly skipping burst flush
+        // (e.g. retrying an older failed message must never absorb an unrelated newly-typed burst).
         const queuedPrefix: QueuedBurstItem[] = [];
-        if (existingQueue && existingQueue.items.length > 0) {
-          if (existingQueue.timer !== null) window.clearTimeout(existingQueue.timer);
-          queuedPrefix.push(...existingQueue.items);
-          burstQueuesRef.current.delete(eid);
-          setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
-          setQueuedBurstDeadlineByEntity((prev) => {
-            if (!(eid in prev)) return prev;
-            const copy = { ...prev };
-            delete copy[eid];
-            return copy;
-          });
-          setQueuedBurstPreviewByEntity((prev) => {
-            if (!(eid in prev)) return prev;
-            const copy = { ...prev };
-            delete copy[eid];
-            return copy;
-          });
+        if (!options?.skipBurstFlush) {
+          const existingQueue = burstQueuesRef.current.get(eid);
+          if (existingQueue && existingQueue.items.length > 0) {
+            if (existingQueue.timer !== null) window.clearTimeout(existingQueue.timer);
+            queuedPrefix.push(...existingQueue.items);
+            burstQueuesRef.current.delete(eid);
+            setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+            setQueuedBurstDeadlineByEntity((prev) => {
+              if (!(eid in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[eid];
+              return copy;
+            });
+            setQueuedBurstPreviewByEntity((prev) => {
+              if (!(eid in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[eid];
+              return copy;
+            });
+          }
         }
         const batchItems = [...queuedPrefix, payload];
         const { mergedMeta: mergedMetaOffline, mergedBody: mergedBodyOffline } =
@@ -8821,6 +8850,7 @@ export function App() {
               batchItems.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
             ) as ContextReference[] | undefined,
             deliveryMode: [...batchItems].reverse().find((i) => i.delivery_mode)?.delivery_mode,
+            bundleRef: batchItems.find((i) => i.bundle_ref)?.bundle_ref ?? null,
             meta: Object.keys(mergedMetaOffline).length > 0 ? mergedMetaOffline : undefined,
             attachments: buildOutboxAttachmentsFromPendingUploads(allPendingUploads, mergedMetaOffline),
             ...(availability.kind === "network_offline"
@@ -8836,12 +8866,12 @@ export function App() {
           }
           throw enqueueErr;
         }
-        return;
+        return "queued_outbox" as const;
       }
 
-      if (!isFriend && !clientRef.current) return;
+      if (!isFriend && !clientRef.current) return "skipped" as const;
       if (options?.skipBurstFlush) {
-        await dispatchSendBatch(
+        return await dispatchSendBatch(
           eid,
           [payload],
           false,
@@ -8849,7 +8879,6 @@ export function App() {
           allowOutbox,
           options?.signal
         );
-        return;
       }
       const mergeMs = personalizationRef.current.burst_merge_ms;
       const hasImmediateMedia =
@@ -8885,15 +8914,14 @@ export function App() {
             return copy;
           });
           try {
-            await dispatchSendBatch(eid, flushed, false, false, allowOutbox, options?.signal);
+            return await dispatchSendBatch(eid, flushed, false, false, allowOutbox, options?.signal);
           } catch (err) {
             restoreBurstItemsToDraft(eid, queuedPrefix);
             throw err;
           }
         } else {
-          await dispatchSendBatch(eid, [payload], false, false, allowOutbox, options?.signal);
+          return await dispatchSendBatch(eid, [payload], false, false, allowOutbox, options?.signal);
         }
-        return;
       }
 
       const deadlineMs = Date.now() + mergeMs;
@@ -12048,7 +12076,9 @@ export function App() {
                   outboxItems={selectedEntityId ? outbox.itemsByEntity[selectedEntityId] : undefined}
                   suppressedOutboxDedupeKeys={outbox.suppressedDedupeKeys}
                   onRetryOutboxItem={(id) => void outbox.retryItem(id)}
+                  onRetryOutboxByDedupeKey={outbox.retryMatchingDedupeKey}
                   onCancelOutboxItem={(id) => void outbox.cancelItem(id)}
+                  onDismissOutboxByDedupeKey={outbox.dismissStaleByDedupeKey}
                   getOutboxBlobForPreview={outbox.getBlobForPreview}
                   onEnqueueOfflineVoice={handleEnqueueOfflineVoice}
                   capabilities={selectedEntityEffectiveCaps}

@@ -16,6 +16,7 @@ import {
 } from "../api/platform";
 import type {
   BoardPostItem,
+  BundleRef,
   ContextReference,
   DirectoryEntity,
 } from "../api/types";
@@ -83,6 +84,7 @@ export interface EnqueueOutboxMessageParams {
   mentions?: string[];
   contextRefs?: ContextReference[];
   deliveryMode?: "auto" | "interrupt" | "queue";
+  bundleRef?: BundleRef | null;
   meta?: Record<string, unknown>;
   attachments?: EnqueueOutboxAttachmentInput[];
   initialStatus?: "queued" | "uncertain";
@@ -100,9 +102,11 @@ export interface OutboxController {
   enqueueMessage: (params: EnqueueOutboxMessageParams) => Promise<OutboxItem>;
   flushAll: (reason?: string) => Promise<void>;
   flushEntity: (entityId: string) => Promise<void>;
-  retryItem: (id: string) => Promise<void>;
+  retryItem: (id: string, options?: { forceRotateDedupe?: boolean }) => Promise<void>;
+  retryMatchingDedupeKey: (entityId: string, dedupeKey?: string | null) => Promise<boolean>;
   cancelItem: (id: string) => Promise<void>;
   suppressDeliveredByMessage: (entityId: string, dedupeKey?: string | null) => void;
+  dismissStaleByDedupeKey: (entityId: string, dedupeKey?: string | null) => void;
   getBlobForPreview: (blobKey: string) => Promise<Blob | null>;
   suppressedDedupeKeys: Set<string>;
 }
@@ -290,6 +294,7 @@ export function useOutboxController({
         recipients,
         inReplyTo,
         fileIds,
+        bundleRef,
         contextRefs,
         deliveryMode,
         meta,
@@ -308,6 +313,7 @@ export function useOutboxController({
             recipients,
             in_reply_to: inReplyTo,
             file_ids: fileIds,
+            bundle_ref: bundleRef ?? null,
             context_refs: contextRefs,
             delivery_mode: deliveryMode,
             meta,
@@ -490,15 +496,54 @@ export function useOutboxController({
     await engine.flushEntity(entityId);
   }, []);
 
-  const retryItem = useCallback(async (id: string) => {
-    if (!id) return;
-    if (bootReadyPromiseRef.current) {
-      await bootReadyPromiseRef.current;
-    }
-    const engine = engineRef.current;
-    if (!engine) return;
-    await engine.retryItem(id);
-  }, []);
+  const retryItem = useCallback(
+    async (id: string, options?: { forceRotateDedupe?: boolean }) => {
+      if (!id) return;
+      if (bootReadyPromiseRef.current) {
+        await bootReadyPromiseRef.current;
+      }
+      const engine = engineRef.current;
+      if (!engine) return;
+      await engine.retryItem(id, options);
+    },
+    []
+  );
+
+  /**
+   * Look up any non-sending Outbox item (including items temporarily hidden by suppressedDedupeKeys)
+   * matching a failed message's dedupeKey. If found, un-suppress it and force-rotate its dedupeKey
+   * so a single tap immediately resends while preserving any durable local attachment copies.
+   */
+  const retryMatchingDedupeKey = useCallback(
+    async (entityId: string, dedupeKey?: string | null): Promise<boolean> => {
+      const cleanKey = typeof dedupeKey === "string" ? dedupeKey.trim() : "";
+      if (!cleanKey) return false;
+      if (bootReadyPromiseRef.current) {
+        await bootReadyPromiseRef.current;
+      }
+      const match = rawItemsRef.current.find(
+        (it) =>
+          it.dedupeKey === cleanKey &&
+          it.status !== "sending" &&
+          (!entityId || it.targetEntityId === entityId || entityId === "P_owner")
+      );
+      if (!match) return false;
+      if (suppressedSetRef.current.has(cleanKey)) {
+        setSuppressedDedupeKeys((prev) => {
+          if (!prev.has(cleanKey)) return prev;
+          const next = new Set(prev);
+          next.delete(cleanKey);
+          suppressedSetRef.current = next;
+          return next;
+        });
+      }
+      const engine = engineRef.current;
+      if (!engine) return false;
+      await engine.retryItem(match.id, { forceRotateDedupe: true });
+      return true;
+    },
+    []
+  );
 
   const cancelItem = useCallback(
     async (id: string) => {
@@ -657,6 +702,7 @@ export function useOutboxController({
         ...(params.mentions ? { mentions: [...params.mentions] } : {}),
         ...(sanitizedContextRefs ? { contextRefs: sanitizedContextRefs } : {}),
         ...(params.deliveryMode ? { deliveryMode: params.deliveryMode } : {}),
+        ...(params.bundleRef ? { bundleRef: params.bundleRef } : {}),
         ...(sanitizedMeta ? { meta: sanitizedMeta } : {}),
         attachments: stagedAttachments,
         status: initialStatus,
@@ -673,6 +719,16 @@ export function useOutboxController({
       };
 
       const engine = engineRef.current!;
+      // Ensure a freshly enqueued durable item is never masked by an early empty-state WS frame
+      if (suppressedSetRef.current.has(dedupeKey)) {
+        setSuppressedDedupeKeys((prev) => {
+          if (!prev.has(dedupeKey)) return prev;
+          const next = new Set(prev);
+          next.delete(dedupeKey);
+          suppressedSetRef.current = next;
+          return next;
+        });
+      }
       try {
         await engine.enqueueItem(item);
       } catch (err) {
@@ -738,6 +794,42 @@ export function useOutboxController({
           }
           for (const vid of vaultIds) {
             deleteAndroidOutboxVaultFile(vid);
+          }
+        }
+        try {
+          const latest = await outboxStore.listItems();
+          syncItemsFromStore(latest);
+        } catch {
+          // ignore refresh errors
+        }
+      })();
+    },
+    [syncItemsFromStore]
+  );
+
+  /**
+   * Remove stale/suppressed Outbox remnants matching an already-retried failed message's
+   * dedupeKey (only when no local durable attachment blobs/vault files would be lost).
+   */
+  const dismissStaleByDedupeKey = useCallback(
+    (entityId: string, dedupeKey?: string | null) => {
+      const cleanKey = typeof dedupeKey === "string" ? dedupeKey.trim() : "";
+      if (!cleanKey) return;
+      const matched = rawItemsRef.current.filter(
+        (it) =>
+          it.dedupeKey === cleanKey &&
+          (!entityId || it.targetEntityId === entityId) &&
+          it.status !== "sending" &&
+          !it.attachments.some((a) => Boolean(a.blobKey || a.vaultId))
+      );
+      if (matched.length === 0) return;
+
+      void (async () => {
+        for (const target of matched) {
+          try {
+            await outboxStore.deleteItem(target.id);
+          } catch {
+            // ignore delete races
           }
         }
         try {
@@ -871,8 +963,10 @@ export function useOutboxController({
     flushAll,
     flushEntity,
     retryItem,
+    retryMatchingDedupeKey,
     cancelItem,
     suppressDeliveredByMessage,
+    dismissStaleByDedupeKey,
     getBlobForPreview,
     suppressedDedupeKeys,
   };

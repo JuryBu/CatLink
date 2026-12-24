@@ -1,4 +1,9 @@
-import type { BoardPostItem, CleanMessageView, ContextReference } from "../api/types.ts";
+import type {
+  BoardPostItem,
+  BundleRef,
+  CleanMessageView,
+  ContextReference,
+} from "../api/types.ts";
 import { parseEntityCoordinates } from "./entityHelpers.ts";
 import {
   extractEntityMachineId,
@@ -68,6 +73,7 @@ export interface OutboxTransportAdapter {
     recipients?: string[];
     inReplyTo?: string | null;
     fileIds?: string[];
+    bundleRef?: BundleRef | null;
     contextRefs?: ContextReference[];
     deliveryMode?: "auto" | "interrupt" | "queue";
     meta?: Record<string, unknown>;
@@ -390,11 +396,15 @@ export function hasTerminalDeliveryFailureState(msg: CleanMessageView): boolean 
 
 function resetAttachmentsUploadedState(attachments: OutboxAttachmentRef[]): OutboxAttachmentRef[] {
   return attachments.map((att) => {
+    // Only clear uploadedFileId when a local durable copy (vaultId or blobKey) exists to re-upload;
+    // remote-only attachments from retried messages MUST preserve their uploadedFileId across offline waits.
+    const hasLocalCopy = Boolean(att.vaultId || att.blobKey);
+    if (!hasLocalCopy) {
+      return att;
+    }
     const restoredStorage: OutboxAttachmentRef["storageKind"] = att.vaultId
       ? "android_vault"
-      : att.blobKey
-        ? "idb_blob"
-        : att.storageKind;
+      : "idb_blob";
     const next: OutboxAttachmentRef = {
       ...att,
       storageKind: restoredStorage,
@@ -583,14 +593,16 @@ export class OutboxEngine {
    * Manually retries a queued, uncertain, or failed item.
    * For items confirmed as terminal server delivery failures, rotates `dedupeKey` safely before resending.
    */
-  async retryItem(id: string): Promise<void> {
+  async retryItem(id: string, options?: { forceRotateDedupe?: boolean }): Promise<void> {
     const existing = await this.store.getItem(id);
     if (!existing) return;
 
-    if (existing.status === "failed") {
-      const nextDedupeKey = existing.rotateDedupeOnRetry
-        ? generateOutboxDedupeKey()
-        : existing.dedupeKey;
+    const shouldForceRotate = Boolean(options?.forceRotateDedupe);
+    if (existing.status === "failed" || (shouldForceRotate && existing.status !== "sending")) {
+      const nextDedupeKey =
+        shouldForceRotate || existing.rotateDedupeOnRetry
+          ? generateOutboxDedupeKey()
+          : existing.dedupeKey;
       await this.store.patchItem(id, {
         dedupeKey: nextDedupeKey,
         status: "queued",
@@ -781,7 +793,7 @@ export class OutboxEngine {
         return "not_found";
       }
 
-      if (item.targetKind === "conversation" && hasTerminalDeliveryFailureState(matched)) {
+      if (hasTerminalDeliveryFailureState(matched)) {
         await this.markItemFailed(
           item.id,
           "电脑端投递失败，请点重试安全重发",
@@ -1192,6 +1204,7 @@ export class OutboxEngine {
           recipients: current.recipients,
           inReplyTo: current.inReplyTo,
           fileIds: fileIds.length > 0 ? fileIds : undefined,
+          bundleRef: current.bundleRef ?? undefined,
           contextRefs: current.contextRefs,
           deliveryMode: current.deliveryMode,
           meta: effectiveMeta,
@@ -1216,6 +1229,17 @@ export class OutboxEngine {
         }
 
         if (classified.kind === "uploaded_file_not_found") {
+          const hasUnrecoverableRemoteOnly = current.attachments.some(
+            (att) => !att.vaultId && !att.blobKey
+          );
+          if (hasUnrecoverableRemoteOnly) {
+            await this.markItemFailed(
+              current.id,
+              "原消息附件缓存已过期，请重新选择附件发送",
+              false
+            );
+            return "failed";
+          }
           await this.store.patchItem(current.id, (prev) => ({
             ...prev,
             attachments: resetAttachmentsUploadedState(prev.attachments),

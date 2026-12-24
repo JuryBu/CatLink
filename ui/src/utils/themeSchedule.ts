@@ -95,6 +95,8 @@ export function formatHumanElapsed(ms: number): string {
 
 export interface StageSummary {
   stage: DeliveryStage;
+  /** Exact failed stage (1..5) when tone === "danger", so 5-step pills highlight the true failing hop */
+  failedStage?: DeliveryStage;
   label: string;
   tone: "muted" | "info" | "success" | "working" | "danger";
   latencyMs: number | null;
@@ -154,6 +156,89 @@ export interface SummarizeMessageStageOptions {
   hasDirectReply?: boolean;
   isBoard?: boolean;
   nowMs?: number;
+}
+
+function parseExplicitFailedStage(meta: Record<string, unknown> | undefined): DeliveryStage | null {
+  if (!meta || typeof meta !== "object") return null;
+  const raw = meta.failed_stage;
+  if (raw === 1 || raw === 2 || raw === 3 || raw === 4 || raw === 5) return raw;
+  return null;
+}
+
+const CORE_INGEST_FAIL_RE =
+  /fetch failed|ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET|CORE_UNAVAILABLE|CORE_MCP_|CORE_BRIDGE_|communication-core|socket|endpoint/i;
+const HOST_DELIVERY_FAIL_RE =
+  /failed_before_send|unsupported|expired|timeout|timed out|未送达|离线/i;
+
+/**
+ * Determine which of the 5 delivery stages actually failed so the UI does not falsely color
+ * unreached steps blue (e.g. when CatLink-Bridge catches `fetch failed` before core ingestion
+ * yet reports stage=5 result="failed" on legacy v3.1.5 bridges).
+ */
+export function inferFailedDeliveryStage(
+  msg: Pick<CleanMessageView, "states">,
+  best: StateTrackEntry
+): DeliveryStage {
+  const explicit = parseExplicitFailedStage(best.meta);
+  if (explicit !== null) return explicit;
+  if (best.stage < 5) return best.stage;
+
+  const states = Array.isArray(msg.states) ? msg.states : [];
+  const hasStage4 = states.some((st) => st.stage === 4 && st.result !== "failed");
+  if (hasStage4) return 5;
+
+  const hasCoreMessageId =
+    Boolean(
+      best.meta &&
+        typeof best.meta.core_message_id === "string" &&
+        best.meta.core_message_id.trim().length > 0
+    ) ||
+    states.some(
+      (st) =>
+        st.stage === 3 && st.result !== "failed"
+    );
+  const note = (best.note || "").trim();
+
+  if (!hasCoreMessageId) {
+    if (CORE_INGEST_FAIL_RE.test(note)) {
+      return 3;
+    }
+    return 5;
+  }
+
+  if (HOST_DELIVERY_FAIL_RE.test(note)) {
+    return 4;
+  }
+  return 5;
+}
+
+/**
+ * Translate raw bridge/core transport error notes into clear, human-friendly Chinese guidance
+ * while retaining the compact technical code for troubleshooting.
+ */
+export function formatDeliveryFailureReason(
+  rawNote: string | null | undefined,
+  failedStage?: DeliveryStage
+): string | null {
+  const note = (rawNote || "").trim();
+  if (!note) {
+    if (failedStage === 3) return "未送入本机交流核心，消息尚未发出，请点击「重试」";
+    if (failedStage === 4) return "未能注入目标对话，请确认目标在线后点击「重试」";
+    return "消息未能正常处理，请点击「重试」重新发送";
+  }
+  if (/fetch failed|ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET|CORE_UNAVAILABLE/i.test(note)) {
+    return `连接本机交流核心失败（核心可能正在重启切换），消息未送达，点击「重试」即可重发（${note}）`;
+  }
+  if (/^failed_before_send$/i.test(note) || /failed_before_send/i.test(note)) {
+    return "目标对话当前离线或暂不可达，消息未送入，可点击「重试」重新发送或入待发列";
+  }
+  if (/^unsupported$/i.test(note)) {
+    return "目标对话当前不支持这种投递方式";
+  }
+  if (/^(timeout|timed out|expired)$/i.test(note)) {
+    return `等待投递超时，消息未确认送达，可点击「重试」（${note}）`;
+  }
+  return note;
 }
 
 export function summarizeMessageStage(
@@ -241,18 +326,29 @@ export function summarizeMessageStage(
     isAgedRealMsg ||
     (lastActivityMs >= REAL_EPOCH_MIN_MS && nowMs - lastActivityMs >= INFERRED_REPLY_GRACE_MS);
 
+  if (best.result === "failed") {
+    const failedStage = inferFailedDeliveryStage(msg, best);
+    const label =
+      best.stage < 5
+        ? failedStage === 3
+          ? "入核失败"
+          : failedStage === 4
+            ? "投递失败"
+            : "发送失败"
+        : "处理失败";
+    return {
+      stage: best.stage,
+      failedStage,
+      label,
+      tone: "danger",
+      latencyMs,
+      note: best.note,
+      isLiveTicking: false,
+      startedAtMs,
+    };
+  }
+
   if (best.stage === 5) {
-    if (best.result === "failed") {
-      return {
-        stage: 5,
-        label: "处理失败",
-        tone: "danger",
-        latencyMs,
-        note: best.note,
-        isLiveTicking: false,
-        startedAtMs,
-      };
-    }
     if (best.result === "processing") {
       if (hasDirectReply || (hasSubsequentReply && quietEnoughToInfer)) {
         return {

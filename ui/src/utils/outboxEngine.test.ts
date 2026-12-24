@@ -1078,3 +1078,117 @@ test("transient network error during sendMessage transitions to uncertain (fail-
   assert.equal(item.lastAttemptMachine, "development");
   assert.equal(item.attemptCount, 1);
 });
+
+test("v0.9.12 regressions: remote_uploaded attachments survive offline 503, unrecoverable 400 fails cleanly, and forceRotateDedupe resends uncertain in 1 tap", async () => {
+  let attempt = 0;
+  const sentPayloads: Array<{ dedupeKey: string; fileIds?: string[]; bundleId?: string }> = [];
+
+  const { store, engine, delivered } = createHarness({
+    adapterOverrides: {
+      async sendMessage(params) {
+        attempt += 1;
+        sentPayloads.push({
+          dedupeKey: params.dedupeKey,
+          fileIds: params.fileIds,
+          bundleId: params.bundleRef?.bundle_id,
+        });
+        if (attempt === 1) {
+          throw new MockGatewayHttpError("target offline", 503, "TARGET_MACHINE_OFFLINE");
+        }
+        return {
+          message: makeCleanMessage({
+            dedupe_key: params.dedupeKey,
+            target_entity: params.targetEntityId,
+            body: params.body,
+          }),
+          handledByMachine: "development",
+        };
+      },
+    },
+  });
+
+  // 1. Remote-only attachment (from retried failed message) survives 503 offline requeue without wiping uploadedFileId
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "remote_only_retry",
+      dedupeKey: "dk_remote_only_1",
+      targetEntityId: "conv:development:antigravity:c1",
+      targetKind: "conversation",
+      targetMachineId: "development",
+      body: "重发带图消息",
+      attachments: [
+        {
+          id: "att_ro_1",
+          role: "attachment",
+          name: "shot.png",
+          mimeType: "image/png",
+          sizeBytes: 2048,
+          storageKind: "remote_uploaded",
+          uploadedFileId: "f_existing_99",
+          uploadedByMachine: "development",
+        },
+      ],
+    })
+  );
+  await engine.flushAll();
+  const after503 = await store.getItem("remote_only_retry");
+  assert.ok(after503);
+  assert.equal(after503.status, "queued");
+  assert.equal(after503.attachments[0].uploadedFileId, "f_existing_99");
+
+  await engine.flushAll();
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(sentPayloads[1].fileIds, ["f_existing_99"]);
+
+  // 2. forceRotateDedupe immediately rotates dedupeKey on an uncertain item and resends in 1 tap without bouncing through reconcile
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "uncertain_force_retry",
+      dedupeKey: "dk_old_uncertain",
+      targetEntityId: "conv:development:antigravity:c1",
+      targetKind: "conversation",
+      targetMachineId: "development",
+      status: "uncertain",
+      body: "一键强制重发",
+      bundleRef: { bundle_id: "bnd_1", total_bytes: 100, entries: [] },
+    })
+  );
+  await engine.retryItem("uncertain_force_retry", { forceRotateDedupe: true });
+  assert.equal(delivered.length, 2);
+  const lastSent = sentPayloads[sentPayloads.length - 1];
+  assert.notEqual(lastSent.dedupeKey, "dk_old_uncertain");
+  assert.equal(lastSent.bundleId, "bnd_1");
+
+  // 3. Remote-only attachment getting 400 UPLOADED_FILE_NOT_FOUND fails cleanly with clear message (no blind re-upload loop)
+  const { store: store2, engine: engine2 } = createHarness({
+    adapterOverrides: {
+      async sendMessage() {
+        throw new MockGatewayHttpError("expired", 400, "UPLOADED_FILE_NOT_FOUND");
+      },
+    },
+  });
+  await engine2.enqueueItem(
+    makeBaseItem({
+      id: "remote_expired",
+      dedupeKey: "dk_remote_expired",
+      targetEntityId: "conv:development:antigravity:c1",
+      targetKind: "conversation",
+      attachments: [
+        {
+          id: "att_exp",
+          role: "attachment",
+          name: "old.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 100,
+          storageKind: "remote_uploaded",
+          uploadedFileId: "f_gone",
+        },
+      ],
+    })
+  );
+  await engine2.flushAll();
+  const expiredItem = await store2.getItem("remote_expired");
+  assert.ok(expiredItem);
+  assert.equal(expiredItem.status, "failed");
+  assert.match(expiredItem.lastError || "", /缓存已过期/);
+});

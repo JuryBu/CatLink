@@ -90,6 +90,11 @@ import {
   type MachinePresenceState,
 } from "../utils/machinePresence";
 import type { OutboxItem } from "../utils/outboxStore";
+import {
+  buildRetryPayloadFromFailedMessage,
+  extractMessageDedupeKeyForRetry,
+  findRetriableOutboxMatch,
+} from "../utils/retryFailedMessage";
 import { OutboxBubbleList } from "./OutboxBubbleList";
 import {
   NOTIFY_MODE_META,
@@ -97,6 +102,7 @@ import {
   formatHostName,
   formatMachineName,
   isFriendEntity,
+  isFriendEntityId,
   isOwnerMessage,
   isRoomEntity,
   resolveSafeMessageSenderTitle,
@@ -301,19 +307,27 @@ export interface ChatViewProps {
     sha256?: string;
     handled_by_machine?: string;
   }>;
-  onSendMessage: (payload: {
-    target_entity_id: string;
-    body: string;
-    in_reply_to: string | null;
-    reply_target?: CleanMessageView | null;
-    file_ids: string[];
-    pending_uploads?: PendingUpload[];
-    bundle_ref: BundleRef | null;
-    context_refs?: ContextReference[];
-    mentions?: string[];
-    delivery_mode?: "interrupt" | "queue";
-    meta?: Record<string, unknown>;
-  }) => Promise<void>;
+  onSendMessage: (
+    payload: {
+      target_entity_id: string;
+      body: string;
+      in_reply_to: string | null;
+      reply_target?: CleanMessageView | null;
+      file_ids: string[];
+      pending_uploads?: PendingUpload[];
+      bundle_ref: BundleRef | null;
+      context_refs?: ContextReference[];
+      mentions?: string[];
+      delivery_mode?: "interrupt" | "queue";
+      meta?: Record<string, unknown>;
+    },
+    options?: {
+      immediate?: boolean;
+      skipBurstFlush?: boolean;
+      suppressEntityError?: boolean;
+      allowOutbox?: boolean;
+    }
+  ) => Promise<"sent" | "queued_outbox" | "failed_in_stream" | "skipped" | void>;
   connected?: boolean;
   socialConnected?: boolean;
   machinePresence?: MachinePresenceState;
@@ -321,7 +335,9 @@ export interface ChatViewProps {
   outboxItems?: OutboxItem[];
   suppressedOutboxDedupeKeys?: Set<string>;
   onRetryOutboxItem?: (id: string) => void;
+  onRetryOutboxByDedupeKey?: (entityId: string, dedupeKey?: string | null) => Promise<boolean>;
   onCancelOutboxItem?: (id: string) => void;
+  onDismissOutboxByDedupeKey?: (entityId: string, dedupeKey?: string | null) => void;
   getOutboxBlobForPreview?: (blobKey: string) => Promise<Blob | null>;
   onEnqueueOfflineVoice?: (params: {
     targetEntityId: string;
@@ -875,7 +891,9 @@ export function ChatView({
   outboxItems,
   suppressedOutboxDedupeKeys,
   onRetryOutboxItem,
+  onRetryOutboxByDedupeKey,
   onCancelOutboxItem,
+  onDismissOutboxByDedupeKey,
   getOutboxBlobForPreview,
   onEnqueueOfflineVoice,
   capabilities,
@@ -943,6 +961,8 @@ export function ChatView({
 
   const [errorTipByEntity, setErrorTipByEntity] = useState<Record<string, string>>({});
   const [expandedTrackMsgId, setExpandedTrackMsgId] = useState<string | null>(null);
+  const [retryingMsgIds, setRetryingMsgIds] = useState<Set<string>>(() => new Set());
+  const retryingMsgIdsRef = useRef<Set<string>>(new Set());
   const [localDoneBannerCollapsed, setLocalDoneBannerCollapsed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isCompactComposer, setIsCompactComposer] = useState(true);
@@ -3761,6 +3781,114 @@ export function ChatView({
     [onOpenInAppForward, showFileToast]
   );
 
+  const handleRetryFailedMessage = useCallback(
+    async (target: CleanMessageView) => {
+      const targetEntityId = activeEntityIdRef.current || target.target_entity;
+      if (!targetEntityId) return;
+      if (retryingMsgIdsRef.current.has(target.msg_id)) return;
+
+      const targetIsFriend = isFriendEntity(entity) || isFriendEntityId(targetEntityId);
+      if (targetIsFriend && entity?.blocked) {
+        showFileToast("已屏蔽该好友，解除屏蔽后才可重新发送", "info");
+        return;
+      }
+
+      const oldDedupeKey = extractMessageDedupeKeyForRetry(target);
+
+      retryingMsgIdsRef.current.add(target.msg_id);
+      setRetryingMsgIds(new Set(retryingMsgIdsRef.current));
+      try {
+        // 1. Prefer waking any matching Outbox item (including temporarily suppressed items that still
+        // hold local durable blobs/vault files) with force-rotated dedupeKey so 1 tap really resends.
+        if (!targetIsFriend && oldDedupeKey && onRetryOutboxByDedupeKey) {
+          const retriedExisting = await onRetryOutboxByDedupeKey(targetEntityId, oldDedupeKey);
+          if (retriedExisting) {
+            setExpandedTrackMsgId((prev) => (prev === target.msg_id ? null : prev));
+            scrollToBottom("smooth");
+            showFileToast("正在重新发送该消息...", "info");
+            return;
+          }
+        } else {
+          const matchingOutbox = findRetriableOutboxMatch(target, outboxItems);
+          if (matchingOutbox && onRetryOutboxItem) {
+            onRetryOutboxItem(matchingOutbox.id);
+            setExpandedTrackMsgId((prev) => (prev === target.msg_id ? null : prev));
+            showFileToast("正在重新发送该消息...", "info");
+            return;
+          }
+        }
+
+        // 2. Build a clean, burst-isolated retry payload with fresh dedupeKey generated by onSendMessage.
+        const built = buildRetryPayloadFromFailedMessage(target, targetEntityId, {
+          isFriendChat: targetIsFriend,
+        });
+        if (!built.ok) {
+          showFileToast(built.reason, "info");
+          return;
+        }
+
+        if (oldDedupeKey && onDismissOutboxByDedupeKey) {
+          onDismissOutboxByDedupeKey(targetEntityId, oldDedupeKey);
+        }
+        const outcome = await onSendMessage(built.payload, {
+          immediate: true,
+          skipBurstFlush: true,
+          allowOutbox: true,
+        });
+        setExpandedTrackMsgId((prev) => (prev === target.msg_id ? null : prev));
+        scrollToBottom("smooth");
+        if (outcome === "failed_in_stream") {
+          // App already displayed a failure toast; never overwrite with a false green success toast.
+          return;
+        }
+        if (outcome === "queued_outbox") {
+          const liveAvailability = evaluateTargetAvailability({
+            entityId: targetEntityId,
+            entity,
+            connected,
+            socialConnected,
+            isAndroidNativeSocial: detectPlatform() === "android",
+            presence: machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE,
+            machineNames,
+          });
+          if (liveAvailability.kind === "network_offline") {
+            showFileToast("已加入待发队列，网络恢复后自动发送", "info");
+          } else {
+            showFileToast("已加入待发队列，电脑上线后自动发送", "info");
+          }
+          return;
+        }
+        if (outcome === "sent" || outcome === undefined) {
+          showFileToast("已重新发送", "success");
+        }
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err || "");
+        if (/UPLOADED_FILE_NOT_FOUND/i.test(rawMsg)) {
+          showFileToast("原消息的附件缓存已过期，请重新选择附件发送", "error");
+        } else {
+          showFileToast(rawMsg ? `重试发送失败：${rawMsg}` : "重试发送失败，请稍后再试", "error");
+        }
+      } finally {
+        retryingMsgIdsRef.current.delete(target.msg_id);
+        setRetryingMsgIds(new Set(retryingMsgIdsRef.current));
+      }
+    },
+    [
+      connected,
+      entity,
+      machineNames,
+      machinePresence,
+      onDismissOutboxByDedupeKey,
+      onRetryOutboxByDedupeKey,
+      onRetryOutboxItem,
+      onSendMessage,
+      outboxItems,
+      scrollToBottom,
+      showFileToast,
+      socialConnected,
+    ]
+  );
+
   const handleForwardFileInApp = useCallback(
     (file: FileAttachmentDescriptor) => {
       if (!onOpenInAppForward) return;
@@ -5448,6 +5576,8 @@ export function ChatView({
                   if (activeEntityId) setReplyTargetForEntity(activeEntityId, target);
                 }}
                 onForwardMessage={onOpenInAppForward ? handleForwardMessageInApp : undefined}
+                onRetryMessage={(target) => void handleRetryFailedMessage(target)}
+                retryingMessage={retryingMsgIds.has(msg.msg_id)}
                 multiSelectMode={multiSelectMode}
                 multiSelected={multiSelectMode && selectedMsgIdSet.has(msg.msg_id)}
                 onToggleMultiSelect={handleToggleMultiSelect}

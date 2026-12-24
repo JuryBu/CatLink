@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatBytes,
+  formatDeliveryFailureReason,
   formatHumanElapsed,
   formatLocalClock,
+  inferFailedDeliveryStage,
   mergeMessageStateUpdate,
   resolveThemeBySchedule,
   sanitizeStageLatencyMs,
@@ -369,4 +371,77 @@ test("summarizeMessageStage normalizes historical backfilled messages and filter
   assert.equal(sanitizeStageLatencyMs(5, createdMs, createdMs + 500, { isBackfill: true }), null);
   assert.equal(sanitizeStageLatencyMs(5, createdMs, createdMs + 45 * 60 * 1000), 45 * 60 * 1000);
   assert.equal(sanitizeStageLatencyMs(5, createdMs, createdMs + 7 * 60 * 60 * 1000), null);
+});
+
+test("inferFailedDeliveryStage & formatDeliveryFailureReason localize fetch failed and pinpoint failing stage", () => {
+  const nowMs = Date.UTC(2026, 11, 24, 6, 20, 0);
+  const baseMsg: CleanMessageView = {
+    msg_id: "msg_fetch_fail",
+    target_entity: "conv:development:antigravity:test",
+    from_peer: "P_dev_catlink_bridge",
+    from_machine: "development",
+    origin_kind: "human_owner",
+    created_at_ms: nowMs - 28,
+    op: "message",
+    recipients: [],
+    body: "test body",
+    meta: {},
+    sender_display: { title: "主人", host: "cloud_app", machine_id: "development" },
+    states: [
+      {
+        msg_id: "msg_fetch_fail",
+        target_entity: "conv:development:antigravity:test",
+        from_peer: "P_dev_catlink_bridge",
+        reporter_peer: "P_dev_catlink_bridge",
+        stage: 5,
+        stage_name: "PROCESSED",
+        ack_seq: 100,
+        result: "failed",
+        note: "fetch failed",
+        meta: {},
+        updated_at_ms: nowMs,
+      },
+    ],
+  };
+
+  // 1. Legacy v3.1.5 bridge reports stage=5 failed with no core_message_id and note="fetch failed" -> pinpoint stage 3 (入核)
+  const sum = summarizeMessageStage(baseMsg, { nowMs });
+  assert.equal(sum.tone, "danger");
+  assert.equal(sum.failedStage, 3);
+  assert.equal(inferFailedDeliveryStage(baseMsg, baseMsg.states[0]), 3);
+  const human = formatDeliveryFailureReason(sum.note, sum.failedStage);
+  assert.ok(human && human.includes("连接本机交流核心失败") && human.includes("fetch failed"));
+
+  // 2. Explicit meta.failed_stage overrides heuristics
+  const explicitMsg: CleanMessageView = {
+    ...baseMsg,
+    states: [{ ...baseMsg.states[0], meta: { failed_stage: 4 } }],
+  };
+  assert.equal(summarizeMessageStage(explicitMsg, { nowMs }).failedStage, 4);
+
+  // 3. Stage < 5 direct failed report (future bridge) reports precise label & failedStage
+  const stage3Direct: CleanMessageView = {
+    ...baseMsg,
+    states: [{ ...baseMsg.states[0], stage: 3, stage_name: "CORE_INGESTED", result: "failed" }],
+  };
+  const s3Sum = summarizeMessageStage(stage3Direct, { nowMs });
+  assert.equal(s3Sum.tone, "danger");
+  assert.equal(s3Sum.failedStage, 3);
+  assert.equal(s3Sum.label, "入核失败");
+
+  // 4. core_message_id present + failed_before_send -> pinpoint stage 4 (注入)
+  const beforeSendMsg: CleanMessageView = {
+    ...baseMsg,
+    states: [
+      {
+        ...baseMsg.states[0],
+        note: "failed_before_send",
+        meta: { core_message_id: "cm_1" },
+      },
+    ],
+  };
+  assert.equal(summarizeMessageStage(beforeSendMsg, { nowMs }).failedStage, 4);
+  assert.ok(
+    formatDeliveryFailureReason("failed_before_send", 4)?.includes("离线或暂不可达")
+  );
 });

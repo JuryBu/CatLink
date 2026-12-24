@@ -25,6 +25,7 @@ import {
   Pause,
   Play,
   Reply,
+  RotateCcw,
   Share2,
   ShieldCheck,
   SmilePlus,
@@ -79,12 +80,14 @@ import { resolveValidClientCreatedAtMs } from "../utils/messagePreview";
 import {
   STAGE_LABELS,
   formatBytes,
+  formatDeliveryFailureReason,
   formatHumanElapsed,
   isBackfilledMessage,
   sanitizeStageLatencyMs,
   summarizeMessageStage,
   type StageSummary,
 } from "../utils/themeSchedule";
+import { canRetryFailedMessage } from "../utils/retryFailedMessage";
 import type { LightboxImageItem } from "./ImageLightboxModal";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { InteractivePromptCard } from "./InteractivePromptCard";
@@ -132,6 +135,8 @@ export interface MessageBubbleProps {
   onClickEntityAvatar: () => void;
   onReply: (msg: CleanMessageView) => void;
   onForwardMessage?: (msg: CleanMessageView) => void;
+  onRetryMessage?: (msg: CleanMessageView) => void;
+  retryingMessage?: boolean;
   multiSelectMode?: boolean;
   multiSelected?: boolean;
   onToggleMultiSelect?: (msg: CleanMessageView) => void;
@@ -490,6 +495,8 @@ export function MessageBubble({
   onClickEntityAvatar,
   onReply,
   onForwardMessage,
+  onRetryMessage,
+  retryingMessage = false,
   multiSelectMode = false,
   multiSelected = false,
   onToggleMultiSelect,
@@ -552,6 +559,39 @@ export function MessageBubble({
       }),
     [hasDirectReply, hasSubsequentReply, isBoard, message]
   );
+
+  const canShowRetryAction = useMemo(
+    () =>
+      Boolean(
+        onRetryMessage &&
+          !multiSelectMode &&
+          canRetryFailedMessage(message, {
+            isOut,
+            isFriendChat: isFriendMessage,
+            stageSummary,
+          })
+      ),
+    [isFriendMessage, isOut, message, multiSelectMode, onRetryMessage, stageSummary]
+  );
+
+  const failedStep: DeliveryStage | null =
+    stageSummary.tone === "danger" ? (stageSummary.failedStage ?? stageSummary.stage) : null;
+
+  const displayStageLabel = useMemo(() => {
+    if (stageSummary.tone === "danger") {
+      if (failedStep === 3) return "入核失败";
+      if (failedStep === 4) return "投递失败";
+      if (failedStep === 1 || failedStep === 2) return "发送失败";
+    }
+    return stageSummary.label;
+  }, [failedStep, stageSummary.label, stageSummary.tone]);
+
+  const displayStageNote = useMemo(() => {
+    if (stageSummary.tone === "danger") {
+      return formatDeliveryFailureReason(stageSummary.note, failedStep ?? undefined);
+    }
+    return stageSummary.note;
+  }, [failedStep, stageSummary.note, stageSummary.tone]);
 
   const resolveGatewayAttachmentUrl = useCallback(
     (rawPath: string): string | null => {
@@ -995,20 +1035,24 @@ export function MessageBubble({
   const stageTooltipText = useMemo(() => {
     const lines: string[] = [];
     const lat = displayElapsedLabel ? ` (${displayElapsedLabel})` : "";
-    lines.push(`当前状态：${stageSummary.label}${lat}`);
-    if (stageSummary.note) {
-      lines.push(`备注：${stageSummary.note}`);
+    lines.push(`当前状态：${displayStageLabel}${lat}`);
+    if (displayStageNote) {
+      lines.push(`备注：${displayStageNote}`);
     }
     const detailedNotes = Array.from(stateByStage.entries())
       .sort((a, b) => a[0] - b[0])
       .filter(([, entry]) => Boolean(entry.note && entry.note.trim()))
-      .map(([step, entry]) => `[${STAGE_LABELS[step]}] ${entry.note}`);
+      .map(([step, entry]) => {
+        const displayStep =
+          entry.result === "failed" && failedStep !== null ? failedStep : step;
+        return `[${STAGE_LABELS[displayStep]}] ${entry.note}`;
+      });
     if (detailedNotes.length > 0) {
       lines.push(...detailedNotes);
     }
     lines.push("点击展开五段送达详情");
     return lines.join("\n");
-  }, [displayElapsedLabel, stageSummary, stateByStage]);
+  }, [displayElapsedLabel, displayStageLabel, displayStageNote, failedStep, stateByStage]);
 
   const boardResolveCtx = useMemo(
     () => ({
@@ -2427,95 +2471,178 @@ export function MessageBubble({
 
             {isOut &&
               (isTransferMessage ? (
-                <span
-                  className="inline-flex items-center gap-0.5 font-medium text-[0.92em]"
-                  title={
-                    stageSummary.tone === "danger"
-                      ? stageSummary.note || "传输同步异常"
-                      : "已同步至文件传输助手独立空间"
-                  }
-                  style={{ color: stageSummary.tone === "danger" ? "var(--danger)" : "var(--ok)" }}
-                >
-                  {stageSummary.tone === "danger" ? (
-                    <>
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>同步异常</span>
-                    </>
-                  ) : (
-                    <>
-                      <Check className="w-3.5 h-3.5 shrink-0" />
-                      <span>已同步</span>
-                    </>
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className="inline-flex items-center gap-0.5 font-medium text-[0.92em]"
+                    title={
+                      stageSummary.tone === "danger"
+                        ? displayStageNote || stageSummary.note || "传输同步异常"
+                        : "已同步至文件传输助手独立空间"
+                    }
+                    style={{ color: stageSummary.tone === "danger" ? "var(--danger)" : "var(--ok)" }}
+                  >
+                    {stageSummary.tone === "danger" ? (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>同步异常</span>
+                      </>
+                    ) : (
+                      <>
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                        <span>已同步</span>
+                      </>
+                    )}
+                  </span>
+                  {canShowRetryAction && onRetryMessage && (
+                    <button
+                      type="button"
+                      data-testid="retry-failed-message-btn"
+                      disabled={retryingMessage}
+                      aria-busy={retryingMessage}
+                      onClick={() => onRetryMessage(message)}
+                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[0.86em] font-semibold border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                      style={{
+                        background: "rgba(229, 72, 77, 0.14)",
+                        borderColor: "rgba(229, 72, 77, 0.42)",
+                        color: "var(--danger)",
+                      }}
+                      title="重新同步发送（离线时自动入待发列）"
+                    >
+                      {retryingMessage ? (
+                        <Loader2 className="w-2.5 h-2.5 shrink-0 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+                      )}
+                      <span>{retryingMessage ? "重发中" : "重试"}</span>
+                    </button>
                   )}
                 </span>
               ) : isFriendMessage ? (
-                <SocialReceiptIndicator receipt={socialReceipt} />
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onToggleExpandTrack(message.msg_id)}
-                  className="spring-btn inline-flex items-center gap-1 cursor-pointer font-medium text-[0.92em]"
-                  title={stageTooltipText}
-                  style={{
-                    color:
-                      stageSummary.tone === "success"
-                        ? "var(--ok)"
-                        : stageSummary.tone === "danger"
-                          ? "var(--danger)"
-                          : stageSummary.tone === "working" || stageSummary.tone === "info"
-                            ? "var(--accent-strong)"
-                            : undefined,
-                  }}
-                >
-                  <StageTickIcon summary={stageSummary} />
-                  <span className="tabular-nums">
-                    {stageSummary.label}
-                    {displayElapsedLabel ? ` ${displayElapsedLabel}` : ""}
-                  </span>
-                  {Boolean(
-                    stageSummary.note &&
-                      stageSummary.note.trim() &&
-                      stageSummary.note.trim() !== "对方已回复"
-                  ) && (
-                    <span className="text-[0.86em] opacity-85 ml-0.5">
-                      {expandedTrack ? "· 收起 ▴" : "· 备注 ▾"}
-                    </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <SocialReceiptIndicator receipt={socialReceipt} />
+                  {canShowRetryAction && onRetryMessage && (
+                    <button
+                      type="button"
+                      data-testid="retry-failed-message-btn"
+                      disabled={retryingMessage}
+                      aria-busy={retryingMessage}
+                      onClick={() => onRetryMessage(message)}
+                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[0.86em] font-semibold border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                      style={{
+                        background: "rgba(229, 72, 77, 0.14)",
+                        borderColor: "rgba(229, 72, 77, 0.42)",
+                        color: "var(--danger)",
+                      }}
+                      title="重新发送该消息"
+                    >
+                      {retryingMessage ? (
+                        <Loader2 className="w-2.5 h-2.5 shrink-0 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+                      )}
+                      <span>{retryingMessage ? "重发中" : "重试"}</span>
+                    </button>
                   )}
-                </button>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 flex-wrap justify-end">
+                  <button
+                    type="button"
+                    aria-expanded={expandedTrack}
+                    onClick={() => onToggleExpandTrack(message.msg_id)}
+                    className="spring-btn inline-flex items-center gap-1 cursor-pointer font-medium text-[0.92em]"
+                    title={stageTooltipText}
+                    style={{
+                      color:
+                        stageSummary.tone === "success"
+                          ? "var(--ok)"
+                          : stageSummary.tone === "danger"
+                            ? "var(--danger)"
+                            : stageSummary.tone === "working" || stageSummary.tone === "info"
+                              ? "var(--accent-strong)"
+                              : undefined,
+                    }}
+                  >
+                    <StageTickIcon summary={stageSummary} />
+                    <span className="tabular-nums">
+                      {displayStageLabel}
+                      {displayElapsedLabel ? ` ${displayElapsedLabel}` : ""}
+                    </span>
+                    {Boolean(
+                      stageSummary.note &&
+                        stageSummary.note.trim() &&
+                        stageSummary.note.trim() !== "对方已回复"
+                    ) && (
+                      <span className="text-[0.86em] opacity-85 ml-0.5">
+                        {expandedTrack ? "· 收起 ▴" : "· 备注 ▾"}
+                      </span>
+                    )}
+                  </button>
+                  {canShowRetryAction && onRetryMessage && (
+                    <button
+                      type="button"
+                      data-testid="retry-failed-message-btn"
+                      disabled={retryingMessage}
+                      aria-busy={retryingMessage}
+                      onClick={() => onRetryMessage(message)}
+                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[0.86em] font-semibold border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                      style={{
+                        background: "rgba(229, 72, 77, 0.14)",
+                        borderColor: "rgba(229, 72, 77, 0.42)",
+                        color: "var(--danger)",
+                      }}
+                      title="重新发送该消息（电脑或网络离线时将自动加入待发队列）"
+                    >
+                      {retryingMessage ? (
+                        <Loader2 className="w-2.5 h-2.5 shrink-0 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+                      )}
+                      <span>{retryingMessage ? "重发中" : "重试"}</span>
+                    </button>
+                  )}
+                </span>
               ))}
           </div>
         </div>
 
         {/* Expandable 5-stage progress pill with per-stage hover notes (strictly disabled in transfer & friend chats) */}
         {isOut && !isTransferMessage && !isFriendMessage && expandedTrack && (
-          <div className="anim-pop mt-1 glass-panel px-3 py-1.5 rounded-2xl flex flex-col gap-1 catlink-scaled-preview max-w-full">
+          <div className="anim-pop mt-1 glass-panel px-3 py-1.5 rounded-2xl flex flex-col gap-1.5 catlink-scaled-preview max-w-full">
             <div className="flex items-center gap-1 flex-wrap justify-end">
               {([1, 2, 3, 4, 5] as const).map((step, i) => {
                 const entry = stateByStage.get(step);
                 const isSyntheticMutedTerminal =
                   stageSummary.stage === 5 && stageSummary.tone === "muted";
-                const reached = stageSummary.stage >= step;
-                const failed = step === 5 && stageSummary.tone === "danger";
+                const failed = failedStep !== null && step === failedStep;
+                const reached =
+                  failedStep !== null ? step < failedStep : stageSummary.stage >= step;
                 const done = step === 5 && stageSummary.tone === "success";
                 const stepLatencyMs = entry
                   ? sanitizeStageLatencyMs(step, message.created_at_ms, entry.updated_at_ms, {
                       isBackfill,
                     })
                   : null;
-                const stepHover = entry
-                  ? `${STAGE_LABELS[step]} · ${entry.stage_name || ""}${
-                      entry.note ? `\n说明：${entry.note}` : ""
-                    }${stepLatencyMs !== null ? `\n耗时：${formatHumanElapsed(stepLatencyMs)}` : ""}`
-                  : isSyntheticMutedTerminal
-                    ? `${STAGE_LABELS[step]}（${stageSummary.label} · 历史记录无分步明细）`
-                    : reached
-                      ? `${STAGE_LABELS[step]} 已完成`
-                      : `${STAGE_LABELS[step]} 等待中`;
+                const stepHover = failed
+                  ? `${STAGE_LABELS[step]} 失败${displayStageNote ? `\n原因：${displayStageNote}` : ""}`
+                  : entry && !(failedStep !== null && step > failedStep)
+                    ? `${STAGE_LABELS[step]} · ${entry.stage_name || ""}${
+                        entry.note ? `\n说明：${entry.note}` : ""
+                      }${stepLatencyMs !== null ? `\n耗时：${formatHumanElapsed(stepLatencyMs)}` : ""}`
+                    : isSyntheticMutedTerminal
+                      ? `${STAGE_LABELS[step]}（${stageSummary.label} · 历史记录无分步明细）`
+                      : reached
+                        ? `${STAGE_LABELS[step]} 已完成`
+                        : failedStep !== null
+                          ? `${STAGE_LABELS[step]} 未到达`
+                          : `${STAGE_LABELS[step]} 等待中`;
 
                 return (
                   <span key={step} className="inline-flex items-center gap-1">
                     <span
                       title={stepHover}
+                      data-stage-step={step}
+                      data-stage-state={failed ? "failed" : done ? "done" : reached ? "reached" : "pending"}
                       className="px-1.5 py-0.5 rounded-full font-medium cursor-default"
                       style={{
                         background: failed
@@ -2539,7 +2666,7 @@ export function MessageBubble({
                       }}
                     >
                       {STAGE_LABELS[step]}
-                      {entry?.note ? " ·" : ""}
+                      {failed ? " ✕" : entry?.note && !(failedStep !== null && step > failedStep) ? " ·" : ""}
                     </span>
                     {i < 4 && <span className="opacity-45">→</span>}
                   </span>
@@ -2547,15 +2674,42 @@ export function MessageBubble({
               })}
             </div>
 
-            {stageSummary.note && (
+            {(displayStageNote || (stageSummary.tone === "danger" && canShowRetryAction)) && (
               <div
-                className="text-[11px] leading-relaxed text-left whitespace-pre-wrap break-words px-2 py-1.5 rounded-xl mt-0.5"
+                className="text-[11px] leading-relaxed text-left whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-2.5 py-1.5 rounded-xl flex flex-col gap-1.5"
                 style={{
-                  background: "rgba(var(--surface-rgb), 0.45)",
+                  background: "rgba(var(--surface-rgb), 0.52)",
                   color: "var(--text-primary)",
                 }}
               >
-                {stageSummary.note}
+                {displayStageNote && <div>{displayStageNote}</div>}
+                {stageSummary.tone === "danger" && canShowRetryAction && onRetryMessage && (
+                  <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                    <span className="text-[10.5px] opacity-75">
+                      在线立即重发，离线自动入待发列
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="retry-failed-message-panel-btn"
+                      disabled={retryingMessage}
+                      aria-busy={retryingMessage}
+                      onClick={() => onRetryMessage(message)}
+                      className="spring-btn ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                      style={{
+                        background: "var(--danger)",
+                        borderColor: "var(--danger)",
+                        color: "#ffffff",
+                      }}
+                    >
+                      {retryingMessage ? (
+                        <Loader2 className="w-3 h-3 shrink-0 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-3 h-3 shrink-0" />
+                      )}
+                      <span>{retryingMessage ? "正在重新发送..." : "重新发送"}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

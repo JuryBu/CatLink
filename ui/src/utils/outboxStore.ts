@@ -1,4 +1,4 @@
-import type { ContextReference } from "../api/types.ts";
+import type { BundleRef, ContextReference } from "../api/types.ts";
 
 export type OutboxAttachmentRole = "attachment" | "voice";
 export type OutboxAttachmentStorageKind = "idb_blob" | "android_vault" | "remote_uploaded";
@@ -49,6 +49,7 @@ export interface OutboxItem {
   mentions?: string[];
   contextRefs?: ContextReference[];
   deliveryMode?: "auto" | "interrupt" | "queue";
+  bundleRef?: BundleRef | null;
   meta?: Record<string, unknown>;
   attachments: OutboxAttachmentRef[];
   status: OutboxItemStatus;
