@@ -398,6 +398,22 @@ class WebOtaManagerTest {
                 ).isSuccess,
             )
             assertTrue(WebOtaManager.markBootHealthyInFilesDir(filesDir))
+            // Pure read-only peek returns slot only when healthy and required file exists, without mutating state
+            val peekMissingMd = WebOtaManager.peekHealthyActiveWebDirInFilesDir(
+                filesDir = filesDir,
+                apkVersionName = "0.3.2",
+                apkVersionCode = 5,
+                requiredFileName = "markdown-reader.html",
+            )
+            assertNull(peekMissingMd)
+            assertTrue(stateFile.exists())
+            val peekIndex = WebOtaManager.peekHealthyActiveWebDirInFilesDir(
+                filesDir = filesDir,
+                apkVersionName = "0.3.2",
+                apkVersionCode = 5,
+                requiredFileName = "index.html",
+            )
+            assertNotNull(peekIndex)
             assertNull(WebOtaManager.resolveActiveWebDirInFilesDir(filesDir, "0.3.3", 6))
             assertFalse(stateFile.exists())
         } finally {

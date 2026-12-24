@@ -780,7 +780,7 @@ export function FileAttachmentModal({
 
         {/* Right: Source toggle (html/svg), In-app forward, Share/Reveal external, External open, Save, More */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {(preview.status === "html" || preview.status === "svg") && (
+          {(preview.status === "html" || preview.status === "svg" || preview.status === "markdown") && (
             <button
               type="button"
               onClick={() => setShowRichSource((v) => !v)}
@@ -1305,7 +1305,7 @@ export function FileAttachmentModal({
                 }}
               >
                 <span style={{ color: "var(--text-secondary)" }}>
-                  Markdown 排版预览
+                  {showRichSource ? "Markdown 源码查看" : "Markdown 排版预览"}
                   {preview.truncated ? "（文件超过 4 MB，已展示前段内容）" : ""}
                 </span>
                 <button
@@ -1326,12 +1326,24 @@ export function FileAttachmentModal({
                 </button>
               </div>
 
-              <div
-                className="glass-panel rounded-[22px] p-5 sm:p-7 text-[14px] leading-relaxed"
-                style={{ background: "rgba(var(--surface-elevated-rgb), 0.90)" }}
-              >
-                <MarkdownMessage content={preview.text} />
-              </div>
+              {showRichSource ? (
+                <pre
+                  className="m-0 p-4 sm:p-5 rounded-[22px] font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] selectable-text"
+                  style={{
+                    background: "rgba(var(--surface-elevated-rgb), 0.90)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {preview.text}
+                </pre>
+              ) : (
+                <div
+                  className="glass-panel rounded-[22px] p-5 sm:p-7 text-[14px] leading-relaxed"
+                  style={{ background: "rgba(var(--surface-elevated-rgb), 0.90)" }}
+                >
+                  <MarkdownMessage content={preview.text} />
+                </div>
+              )}
             </div>
           </div>
         )}

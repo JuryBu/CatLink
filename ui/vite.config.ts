@@ -58,6 +58,10 @@ export default defineConfig({
     reportCompressedSize: true,
     chunkSizeWarningLimit: 260,
     rollupOptions: {
+      input: {
+        index: path.resolve(uiRoot, "index.html"),
+        "markdown-reader": path.resolve(uiRoot, "markdown-reader.html"),
+      },
       output: {
         manualChunks(id) {
           if (

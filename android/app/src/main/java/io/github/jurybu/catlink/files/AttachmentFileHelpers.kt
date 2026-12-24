@@ -32,6 +32,8 @@ object AttachmentFileHelpers {
     const val VIEWER_PATH_PREFIX = "/file/"
     const val READER_ENTRY_PATH = "/reader/index.html"
     const val READER_SVG_ASSET_PATH = "/reader/asset.svg"
+    const val READER_MD_PAYLOAD_PATH = "/reader/payload.json"
+    const val READER_ASSETS_PREFIX = "/reader/assets/"
     const val READER_ENTRY_URL = "https://$VIEWER_HOST$READER_ENTRY_PATH"
     const val READER_SVG_ASSET_URL = "https://$VIEWER_HOST$READER_SVG_ASSET_PATH"
 
@@ -55,6 +57,8 @@ object AttachmentFileHelpers {
     enum class ReaderRequestAction {
         SERVE_HTML,
         SERVE_EXTRA_ASSET,
+        SERVE_PAYLOAD_JSON,
+        SERVE_READER_STATIC_ASSET,
         ALLOW_INLINE_IMAGE,
         FORBID,
     }
@@ -587,10 +591,35 @@ object AttachmentFileHelpers {
         return s == "https" && h == VIEWER_HOST && p.startsWith(VIEWER_PATH_PREFIX) && !p.contains("..")
     }
 
+    private val SAFE_READER_STATIC_ASSET_RE = Regex("^[A-Za-z0-9._-]{1,160}$")
+
+    /**
+     * Validates a single-segment static asset filename served to the offline Markdown reader
+     * (strictly bundled JS / CSS / WOFF2 math fonts, zero whitespace/control chars, subdirectories, or traversal).
+     */
+    fun isSafeReaderStaticAssetName(name: String?): Boolean {
+        val raw = name ?: return false
+        if (raw.isEmpty() || raw.contains("..") || raw.startsWith('.')) return false
+        if (!SAFE_READER_STATIC_ASSET_RE.matches(raw)) return false
+        val ext = extractExtension(raw)
+        return ext == "js" || ext == "css" || ext == "woff2"
+    }
+
+    fun resolveReaderStaticAssetMime(name: String): Pair<String, String?> {
+        return when (extractExtension(name)) {
+            "js" -> "text/javascript" to "utf-8"
+            "css" -> "text/css" to "utf-8"
+            "woff2" -> "font/woff2" to null
+            else -> "application/octet-stream" to null
+        }
+    }
+
     /**
      * Offline reader WebView request gate:
      * - Serves the generated HTML document exclusively at https://viewer.catlink.local/reader/index.html
      * - Optionally serves a single in-memory local asset (e.g. /reader/asset.svg) when explicitly registered
+     * - Optionally serves in-memory payload.json & allowlisted local static JS/CSS/WOFF2 assets for the
+     *   bundled offline Markdown+KaTeX reader when `allowMarkdownReaderAssets` is enabled
      * - Permits pure inline data:image/ URIs for embedded images
      * - Rejects all external URLs, file://, content://, data:text/html, and unknown paths with 403 Forbidden
      */
@@ -600,6 +629,7 @@ object AttachmentFileHelpers {
         host: String?,
         path: String?,
         allowedExtraAssetPath: String? = null,
+        allowMarkdownReaderAssets: Boolean = false,
     ): ReaderRequestAction {
         val s = scheme?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
@@ -610,6 +640,17 @@ object AttachmentFileHelpers {
             }
             if (!allowedExtraAssetPath.isNullOrEmpty() && p == allowedExtraAssetPath) {
                 return ReaderRequestAction.SERVE_EXTRA_ASSET
+            }
+            if (allowMarkdownReaderAssets) {
+                if (p == READER_MD_PAYLOAD_PATH) {
+                    return ReaderRequestAction.SERVE_PAYLOAD_JSON
+                }
+                if (p.startsWith(READER_ASSETS_PREFIX)) {
+                    val assetName = p.removePrefix(READER_ASSETS_PREFIX)
+                    if (isSafeReaderStaticAssetName(assetName)) {
+                        return ReaderRequestAction.SERVE_READER_STATIC_ASSET
+                    }
+                }
             }
             return ReaderRequestAction.FORBID
         }

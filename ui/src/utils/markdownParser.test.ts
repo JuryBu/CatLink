@@ -441,3 +441,134 @@ test("parseLocalFileRef and parseInlineNodes safely decode Chinese file:/// path
     .join("");
   assert.ok(tailText.endsWith("。"));
 });
+
+test("parseMarkdown supports hr, table <br>, exact math integers/tuples, relative figure cards, task lists, nested indent, and blockquote display $$", () => {
+  const sample = [
+    "#### 第四级标题",
+    "---",
+    "精确结果 **$336$** 与 **$1400$**，混算实根 $4,2$；价格仍守住 $19.99 与 $1,000。",
+    "",
+    "| 项目 | 见证页 |",
+    "| --- | --- |",
+    "| **一、主题**<br>（5 页） | `P1-08-p001`<br/>`P1-13-p020` |",
+    "",
+    "- [x] 已完成任务",
+    "  - [ ] 缩进待办子项",
+    "",
+    "![图 3 · 架构总览](../05_charts/fig03_arch.png)",
+    "",
+    "> $$E_f(x) = e^x$$",
+  ].join("\n");
+
+  const blocks = parseMarkdown(sample);
+  assert.equal(blocks[0].type, "heading");
+  if (blocks[0].type === "heading") assert.equal(blocks[0].level, 4);
+  assert.equal(blocks[1].type, "hr");
+
+  // Exact integer & root-tuple math rendered while prices remain text
+  assert.equal(blocks[2].type, "paragraph");
+  if (blocks[2].type === "paragraph") {
+    const collectMath = (nodes: typeof blocks[2]["children"]): string[] =>
+      nodes.flatMap((n) =>
+        n.type === "math_inline"
+          ? [n.content]
+          : "children" in n && Array.isArray(n.children)
+            ? collectMath(n.children)
+            : []
+      );
+    assert.deepEqual(collectMath(blocks[2].children), ["336", "1400", "4,2"]);
+  }
+
+  // Table cell <br> & <br/> converted cleanly into br nodes
+  const tbl = blocks.find((b) => b.type === "table");
+  assert.ok(tbl && tbl.type === "table");
+  if (tbl && tbl.type === "table") {
+    assert.ok(tbl.rows[0][0].some((n) => n.type === "br"));
+    assert.ok(tbl.rows[0][1].some((n) => n.type === "br"));
+  }
+
+  // Task list & indentation metadata
+  const list = blocks.find((b) => b.type === "list");
+  assert.ok(list && list.type === "list");
+  if (list && list.type === "list") {
+    assert.deepEqual(list.itemMeta, [
+      { indent: 0, checked: true },
+      { indent: 1, checked: false },
+    ]);
+  }
+
+  // Relative image path becomes inert local_file_ref card (never executable href)
+  const figPara = blocks.find(
+    (b) => b.type === "paragraph" && b.children.some((n) => n.type === "local_file_ref")
+  );
+  assert.ok(figPara && figPara.type === "paragraph");
+  if (figPara && figPara.type === "paragraph") {
+    const ref = figPara.children.find((n) => n.type === "local_file_ref");
+    assert.ok(ref && ref.type === "local_file_ref");
+    if (ref && ref.type === "local_file_ref") {
+      assert.equal(ref.label, "图 3 · 架构总览");
+      assert.equal(ref.decodedPath, "../05_charts/fig03_arch.png");
+      assert.equal(ref.basename, "fig03_arch.png");
+      assert.equal(ref.mediaKind, "image");
+      assert.equal(ref.rawHref, "");
+    }
+  }
+
+  // Standalone $$ inside blockquote carries display: true
+  const bq = blocks.find((b) => b.type === "blockquote");
+  assert.ok(bq && bq.type === "blockquote");
+  if (bq && bq.type === "blockquote") {
+    const m = bq.children.find((n) => n.type === "math_inline");
+    assert.ok(m && m.type === "math_inline" && m.display === true && m.content === "E_f(x) = e^x");
+  }
+
+  // CommonMark multi-backtick inline code spans inside tables never swallow adjacent cells or formulas
+  const multiTickTable = parseMarkdown([
+    "| 记号 | 说明 | 见证 |",
+    "| --- | --- | --- |",
+    "| `` `~` ``（数学式记 $\\sim$） | 略去 $\\frac{1}{2\\pi i}$ | `P2-09-p027` |",
+  ].join("\n"));
+  assert.equal(multiTickTable.length, 1);
+  assert.equal(multiTickTable[0].type, "table");
+  if (multiTickTable[0].type === "table") {
+    assert.equal(multiTickTable[0].rows[0].length, 3);
+    assert.ok(multiTickTable[0].rows[0][0].some((n) => n.type === "code" && n.text === "`~`"));
+    assert.ok(multiTickTable[0].rows[0][0].some((n) => n.type === "math_inline" && n.content === "\\sim"));
+    assert.ok(multiTickTable[0].rows[0][1].some((n) => n.type === "math_inline" && n.content === "\\frac{1}{2\\pi i}"));
+    assert.ok(multiTickTable[0].rows[0][2].some((n) => n.type === "code" && n.text === "P2-09-p027"));
+  }
+
+  // In-document #anchor links produce inert anchor_link nodes without exposing href protocols
+  const anchorNodes = parseInlineNodes("跳转到 [第一章](#第一章-差分基础概念) 与 [恶意](#a b)");
+  const anchorLink = anchorNodes.find((n) => n.type === "anchor_link");
+  assert.deepEqual(anchorLink, {
+    type: "anchor_link",
+    label: "第一章",
+    anchor: "第一章-差分基础概念",
+  });
+
+  // Security & ReDoS regression guards from adversarial audit
+  const encodedBadImg = parseInlineNodes(
+    "![坏图](data%3atext/html,<script>alert(1)</script>) ![坏JS](javascript%3a//alert(1)) ![坏协议](%2f%2fevil.com/a.png)"
+  );
+  assert.equal(encodedBadImg.filter((n) => n.type === "local_file_ref").length, 0);
+  assert.equal(encodedBadImg.filter((n) => n.type === "image").length, 0);
+
+  // Heading/table inline $$ must NOT be promoted to display: true (only blockquote standalone $$ may)
+  const headingMath = parseMarkdown("## $$E=mc^2$$");
+  assert.equal(headingMath[0].type, "heading");
+  if (headingMath[0].type === "heading") {
+    const hm = headingMath[0].children.find((n) => n.type === "math_inline");
+    assert.ok(hm && hm.type === "math_inline" && !hm.display);
+  }
+
+  // Worst-case linear-time guard: 50k trailing spaces on HR + adversarial ** / $ / unmatched ticks finish fast
+  const t0 = performance.now();
+  parseMarkdown("***" + " ".repeat(50_000) + "x");
+  parseInlineNodes("**a ".repeat(400) + "$10,".repeat(400));
+  let tickTail = "";
+  for (let k = 1; k <= 120; k++) tickTail += "`".repeat(k) + "a ";
+  parseInlineNodes("**a ".repeat(300) + tickTail);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 250, `Adversarial ReDoS/complexity guard exceeded 250ms: ${elapsedMs.toFixed(1)}ms`);
+});

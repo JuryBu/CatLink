@@ -14,11 +14,12 @@ export type LinkMediaKind = "image" | "svg" | "video" | "audio" | "gateway_file"
 export type InlineNode =
   | { type: "text"; text: string }
   | { type: "code"; text: string }
-  | { type: "math_inline"; content: string }
+  | { type: "math_inline"; content: string; display?: boolean }
   | { type: "bold"; children: InlineNode[] }
   | { type: "italic"; children: InlineNode[] }
   | { type: "strike"; children: InlineNode[] }
   | { type: "link"; label: string; href: string }
+  | { type: "anchor_link"; label: string; anchor: string }
   | { type: "image"; alt: string; src: string }
   | {
       type: "local_file_ref";
@@ -30,13 +31,25 @@ export type InlineNode =
     }
   | { type: "br" };
 
+export interface MarkdownListItemMeta {
+  indent: number;
+  checked?: boolean;
+}
+
 export type MarkdownBlock =
-  | { type: "heading"; level: 1 | 2 | 3; children: InlineNode[] }
+  | { type: "heading"; level: 1 | 2 | 3 | 4 | 5 | 6; children: InlineNode[] }
+  | { type: "hr" }
   | { type: "paragraph"; children: InlineNode[] }
   | { type: "code"; lang: string; content: string }
   | { type: "math_block"; content: string }
   | { type: "blockquote"; children: InlineNode[] }
-  | { type: "list"; ordered: boolean; start: number; items: InlineNode[][] }
+  | {
+      type: "list";
+      ordered: boolean;
+      start: number;
+      items: InlineNode[][];
+      itemMeta?: MarkdownListItemMeta[];
+    }
   | {
       type: "table";
       headers: InlineNode[][];
@@ -269,6 +282,48 @@ export function parseLocalFileRef(
 }
 
 /**
+ * Parses a safe relative image path inside Markdown (e.g. `../05_charts/fig03.png`) into an inert
+ * read-only `local_file_ref` card so relative document figures render cleanly instead of raw syntax
+ * or bare text, while strictly rejecting all URI schemes (`javascript:`, `data:`, `file:`, etc.).
+ */
+export function parseRelativeImageRef(
+  rawSrc: string,
+  rawAlt?: string
+): ParsedLocalFileRef | null {
+  if (!rawSrc || typeof rawSrc !== "string") return null;
+  if (/[\u0000-\u001f\u007f]/.test(rawSrc)) return null;
+  const trimmed = stripOptionalMarkdownTitle(rawSrc);
+  if (!trimmed || trimmed.startsWith("//")) return null;
+  // Strictly reject any URI scheme (e.g. javascript:, data:, vbscript:, file:, http:)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;
+  const decoded = safeDecodeUriLoose(trimmed).trim();
+  if (!decoded || decoded.startsWith("//")) return null;
+  // Re-validate after percent-decoding to block encoded schemes (`javascript%3a`, `data%3a`, `%2f%2f`, `%0a`)
+  if (/[\u0000-\u001f\u007f]/.test(decoded)) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)) return null;
+  const withoutAnchor = decoded.split(/[?#]/)[0] ?? decoded;
+  const cleanTrimmed = withoutAnchor.replace(/[/\\]+$/, "");
+  const basename = (cleanTrimmed.split(/[/\\]/).pop() || decoded).trim();
+  if (!basename) return null;
+  const ext = extractExtLoose(basename);
+  const looksLikeRelativeAsset =
+    decoded.startsWith("./") ||
+    decoded.startsWith("../") ||
+    decoded.includes("/") ||
+    ext === "svg" ||
+    IMAGE_LINK_EXTS.has(ext);
+  if (!looksLikeRelativeAsset) return null;
+  const cleanAlt = typeof rawAlt === "string" ? rawAlt.trim() : "";
+  return {
+    label: cleanAlt || basename,
+    decodedPath: decoded,
+    basename,
+    mediaKind: "image",
+    rawHref: "",
+  };
+}
+
+/**
  * Classifies a safe Markdown link target (either http(s) URL or `/api/v1/(files|bundles)/...`)
  * by checking URL pathname extension first, then falling back to the visible link label extension.
  */
@@ -312,9 +367,15 @@ function isLikelyCurrencyText(inner: string): boolean {
   if (!trimmed) return true;
   // Reject shell env var names like `$HOME和$USER` or `$PATH`
   if (ENV_VAR_PREFIX_RE.test(trimmed)) return true;
-  // Monetary amounts with commas, decimals, or >=3 digits without math operators (allow short single/two-digit math constants like `$0$`, `$1$`)
+  // Reject monetary amounts formatted with thousands separators (`$1,000`, `$12,345.67`) or
+  // explicit 2-decimal currency prices (`$19.99`), while permitting exact math integers (`$336$`,
+  // `$1400$`) and compact mathematical tuples/root lists (`$4,2$`).
   if (/^\d[\d,.\s]*$/.test(trimmed)) {
-    if (/[,.]/.test(trimmed) || trimmed.replace(/\s+/g, "").length >= 3) {
+    const compact = trimmed.replace(/\s+/g, "");
+    if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(compact)) {
+      return true;
+    }
+    if (/^\d+\.\d{2}$/.test(compact)) {
       return true;
     }
     return false;
@@ -403,32 +464,132 @@ function findInlineParenMathClose(input: string, openIdx: number): number {
   return -1;
 }
 
+interface InlineScanState {
+  // Per-line failure caches keyed by line start index to guarantee linear O(N) worst-case scanning
+  failedTickLengthsByLine: Map<number, Set<number>>;
+  failedDollarLines: Set<number>;
+  failedDoubleDollarLines: Set<number>;
+  failedParenMathLines: Set<number>;
+  noBoldCloseAtOrAfter: number;
+  noStrikeCloseAtOrAfter: number;
+  noItalicCloseLines: Set<number>;
+}
+
+function createInlineScanState(): InlineScanState {
+  return {
+    failedTickLengthsByLine: new Map(),
+    failedDollarLines: new Set(),
+    failedDoubleDollarLines: new Set(),
+    failedParenMathLines: new Set(),
+    noBoldCloseAtOrAfter: Infinity,
+    noStrikeCloseAtOrAfter: Infinity,
+    noItalicCloseLines: new Set(),
+  };
+}
+
+function getLineKey(input: string, idx: number): number {
+  const nl = input.lastIndexOf("\n", idx - 1);
+  return nl + 1;
+}
+
+/**
+ * Matches a CommonMark-compliant inline code span starting with 1+ backticks at `openIdx`
+ * (e.g. `` `` `~` `` ``) without crossing newlines.
+ */
+function findInlineCodeSpan(
+  input: string,
+  openIdx: number,
+  state?: InlineScanState
+): { endIdx: number; content: string } | null {
+  const len = input.length;
+  if (input[openIdx] !== "`") return null;
+  let ticks = 0;
+  while (openIdx + ticks < len && input[openIdx + ticks] === "`") {
+    ticks += 1;
+  }
+  const lineKey = state ? getLineKey(input, openIdx) : 0;
+  if (state) {
+    const failedSet = state.failedTickLengthsByLine.get(lineKey);
+    if (failedSet && failedSet.has(ticks)) return null;
+  }
+  const contentStart = openIdx + ticks;
+  for (let j = contentStart; j < len; ) {
+    const c = input[j];
+    if (c === "\n") break;
+    if (c === "`") {
+      let closeTicks = 0;
+      while (j + closeTicks < len && input[j + closeTicks] === "`") {
+        closeTicks += 1;
+      }
+      if (closeTicks === ticks) {
+        let inner = input.slice(contentStart, j);
+        // CommonMark 6.1: strip one leading and one trailing space if both exist and content isn't all spaces
+        if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && /[^ ]/.test(inner)) {
+          inner = inner.slice(1, -1);
+        }
+        return { endIdx: j + closeTicks, content: inner };
+      }
+      j += closeTicks;
+      continue;
+    }
+    j += 1;
+  }
+  if (state) {
+    let failedSet = state.failedTickLengthsByLine.get(lineKey);
+    if (!failedSet) {
+      failedSet = new Set();
+      state.failedTickLengthsByLine.set(lineKey, failedSet);
+    }
+    failedSet.add(ticks);
+  }
+  return null;
+}
+
 /**
  * If `idx` starts a protected inline code or LaTeX math span, returns the index right after
  * that span so outer emphasis (`*`, `**`, `~~`) and table cell splitters never slice through it.
  */
-function skipProtectedInlineSpan(input: string, idx: number): number {
+function skipProtectedInlineSpan(input: string, idx: number, state?: InlineScanState): number {
   const ch = input[idx];
   if (ch === "`") {
-    const closeIdx = input.indexOf("`", idx + 1);
-    if (closeIdx > idx + 1 && !input.slice(idx + 1, closeIdx).includes("\n")) {
-      return closeIdx + 1;
+    const span = findInlineCodeSpan(input, idx, state);
+    if (span) {
+      return span.endIdx;
     }
+    // Skip the whole unmatched run of backticks so inner backticks aren't re-matched falsely
+    let end = idx;
+    while (end < input.length && input[end] === "`") end += 1;
+    return end;
   } else if (ch === "\\" && input[idx + 1] === "(") {
+    const lineKey = state ? getLineKey(input, idx) : 0;
+    if (state && state.failedParenMathLines.has(lineKey)) return -1;
     const closeIdx = findInlineParenMathClose(input, idx);
     if (closeIdx > idx + 2) {
       return closeIdx + 2;
     }
+    if (state) state.failedParenMathLines.add(lineKey);
   } else if (ch === "$") {
+    const lineKey = state ? getLineKey(input, idx) : 0;
     if (input[idx + 1] === "$") {
+      if (state && state.failedDoubleDollarLines.has(lineKey)) return -1;
       const closeIdx = findInlineDoubleDollarClose(input, idx);
       if (closeIdx > idx + 2) {
         return closeIdx + 2;
       }
+      if (state) state.failedDoubleDollarLines.add(lineKey);
     } else {
+      if (state && state.failedDollarLines.has(lineKey)) return -1;
       const closeIdx = findInlineDollarMathClose(input, idx);
       if (closeIdx > idx + 1) {
         return closeIdx + 1;
+      }
+      // If no closing `$` exists anywhere ahead on this line, cache failure for the line
+      if (state) {
+        const nextNl = input.indexOf("\n", idx + 1);
+        const lineEnd = nextNl === -1 ? input.length : nextNl;
+        if (input.indexOf("$", idx + 1) === -1 || input.indexOf("$", idx + 1) >= lineEnd) {
+          state.failedDollarLines.add(lineKey);
+        }
       }
     }
   }
@@ -576,9 +737,19 @@ function isLocalFileUrlStopChar(ch: string): boolean {
   return false;
 }
 
-export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
+export interface ParseInlineOptions {
+  allowStandaloneDisplayMath?: boolean;
+}
+
+export function parseInlineNodes(
+  input: string,
+  depth = 0,
+  options?: ParseInlineOptions
+): InlineNode[] {
   const nodes: InlineNode[] = [];
   const len = input.length;
+  const scanState = createInlineScanState();
+  const allowDisplayMath = Boolean(options?.allowStandaloneDisplayMath);
   let i = 0;
 
   while (i < len) {
@@ -591,19 +762,29 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
       continue;
     }
 
-    // 2. Inline code `...`
-    if (ch === "`") {
-      const closeIdx = input.indexOf("`", i + 1);
-      if (closeIdx > i + 1) {
-        const inner = input.slice(i + 1, closeIdx);
-        if (!inner.includes("\n")) {
-          nodes.push({ type: "code", text: inner });
-          i = closeIdx + 1;
-          continue;
-        }
+    // 1.5 Explicit safe HTML line break `<br>`, `<br/>`, `<br />` (common inside GFM table cells)
+    if (ch === "<") {
+      const brMatch = /^<br\s*\/?>/i.exec(input.slice(i, i + 10));
+      if (brMatch) {
+        nodes.push({ type: "br" });
+        i += brMatch[0].length;
+        continue;
       }
-      pushText(nodes, ch);
-      i += 1;
+    }
+
+    // 2. Inline code (`...` or CommonMark multi-backtick `` `~` ``)
+    if (ch === "`") {
+      const span = findInlineCodeSpan(input, i, scanState);
+      if (span) {
+        nodes.push({ type: "code", text: span.content });
+        i = span.endIdx;
+        continue;
+      }
+      // Emit entire unmatched run of backticks as literal text so inner ticks cannot mis-pair
+      let end = i;
+      while (end < len && input[end] === "`") end += 1;
+      pushText(nodes, input.slice(i, end));
+      i = end;
       continue;
     }
 
@@ -616,21 +797,9 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
 
     // 2.6 Inline LaTeX math `\(...\)`
     if (ch === "\\" && input[i + 1] === "(") {
-      const closeIdx = findInlineParenMathClose(input, i);
-      if (closeIdx > i + 2) {
-        const expr = input.slice(i + 2, closeIdx).trim();
-        if (expr) {
-          nodes.push({ type: "math_inline", content: expr });
-          i = closeIdx + 2;
-          continue;
-        }
-      }
-    }
-
-    // 2.7 Inline LaTeX math `$$...$$` (when embedded mid-line) or `$...$`
-    if (ch === "$") {
-      if (input[i + 1] === "$") {
-        const closeIdx = findInlineDoubleDollarClose(input, i);
+      const lineKey = getLineKey(input, i);
+      if (!scanState.failedParenMathLines.has(lineKey)) {
+        const closeIdx = findInlineParenMathClose(input, i);
         if (closeIdx > i + 2) {
           const expr = input.slice(i + 2, closeIdx).trim();
           if (expr) {
@@ -638,18 +807,64 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
             i = closeIdx + 2;
             continue;
           }
+        } else {
+          scanState.failedParenMathLines.add(lineKey);
+        }
+      }
+    }
+
+    // 2.7 Inline LaTeX math `$$...$$` (when embedded mid-line or standalone inside blockquotes) or `$...$`
+    if (ch === "$") {
+      const lineKey = getLineKey(input, i);
+      if (input[i + 1] === "$") {
+        if (!scanState.failedDoubleDollarLines.has(lineKey)) {
+          const closeIdx = findInlineDoubleDollarClose(input, i);
+          if (closeIdx > i + 2) {
+            const expr = input.slice(i + 2, closeIdx).trim();
+            if (expr) {
+              // Only promote standalone-line `$$...$$` to display mode in block contexts (e.g. blockquotes)
+              let isStandaloneDisplay = false;
+              if (allowDisplayMath) {
+                const prevLineStart = input.lastIndexOf("\n", i - 1) + 1;
+                const beforeOnLine = input.slice(prevLineStart, i).trim();
+                const nextNl = input.indexOf("\n", closeIdx + 2);
+                const afterOnLine = input
+                  .slice(closeIdx + 2, nextNl === -1 ? len : nextNl)
+                  .trim();
+                isStandaloneDisplay = beforeOnLine === "" && afterOnLine === "";
+              }
+              nodes.push(
+                isStandaloneDisplay
+                  ? { type: "math_inline", content: expr, display: true }
+                  : { type: "math_inline", content: expr }
+              );
+              i = closeIdx + 2;
+              continue;
+            }
+          } else {
+            scanState.failedDoubleDollarLines.add(lineKey);
+          }
         }
         pushText(nodes, "$$");
         i += 2;
         continue;
       }
-      const closeIdx = findInlineDollarMathClose(input, i);
-      if (closeIdx > i + 1) {
-        const expr = input.slice(i + 1, closeIdx).trim();
-        if (expr) {
-          nodes.push({ type: "math_inline", content: expr });
-          i = closeIdx + 1;
-          continue;
+      if (!scanState.failedDollarLines.has(lineKey)) {
+        const closeIdx = findInlineDollarMathClose(input, i);
+        if (closeIdx > i + 1) {
+          const expr = input.slice(i + 1, closeIdx).trim();
+          if (expr) {
+            nodes.push({ type: "math_inline", content: expr });
+            i = closeIdx + 1;
+            continue;
+          }
+        } else {
+          const nextNl = input.indexOf("\n", i + 1);
+          const lineEnd = nextNl === -1 ? len : nextNl;
+          const nextDollar = input.indexOf("$", i + 1);
+          if (nextDollar === -1 || nextDollar >= lineEnd) {
+            scanState.failedDollarLines.add(lineKey);
+          }
         }
       }
       pushText(nodes, ch);
@@ -657,13 +872,18 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
       continue;
     }
 
-    // 3. Bold **...** (skips inner inline code & LaTeX math spans so `**$2**n$**` stays intact)
-    if (depth < MAX_INLINE_DEPTH && ch === "*" && input[i + 1] === "*" && input[i + 2] !== "*") {
+    // 3. Bold **...** (skips inner inline code & LaTeX math spans; memoizes unmatched runs for O(N) safety)
+    if (
+      depth < MAX_INLINE_DEPTH &&
+      ch === "*" &&
+      input[i + 1] === "*" &&
+      input[i + 2] !== "*"
+    ) {
       const nextChar = input[i + 2];
-      if (nextChar && !/\s/.test(nextChar)) {
+      if (nextChar && !/\s/.test(nextChar) && i < scanState.noBoldCloseAtOrAfter) {
         let closeIdx = -1;
         for (let j = i + 2; j < len - 1; ) {
-          const skipped = skipProtectedInlineSpan(input, j);
+          const skipped = skipProtectedInlineSpan(input, j, scanState);
           if (skipped > j) {
             j = skipped;
             continue;
@@ -686,6 +906,7 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
           i = closeIdx + 2;
           continue;
         }
+        scanState.noBoldCloseAtOrAfter = Math.min(scanState.noBoldCloseAtOrAfter, i);
       }
       pushText(nodes, "**");
       i += 2;
@@ -701,10 +922,10 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
       (i === 0 || input[i - 1] !== "~")
     ) {
       const nextChar = input[i + 2];
-      if (nextChar && !/\s/.test(nextChar)) {
+      if (nextChar && !/\s/.test(nextChar) && i < scanState.noStrikeCloseAtOrAfter) {
         let closeIdx = -1;
         for (let j = i + 2; j < len - 1; ) {
-          const skipped = skipProtectedInlineSpan(input, j);
+          const skipped = skipProtectedInlineSpan(input, j, scanState);
           if (skipped > j) {
             j = skipped;
             continue;
@@ -728,6 +949,7 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
           i = closeIdx + 2;
           continue;
         }
+        scanState.noStrikeCloseAtOrAfter = Math.min(scanState.noStrikeCloseAtOrAfter, i);
       }
       pushText(nodes, "~~");
       i += 2;
@@ -737,11 +959,17 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
     // 5. Italic *...* (requires non-space boundaries and skips inner inline code & math spans)
     if (depth < MAX_INLINE_DEPTH && ch === "*" && input[i + 1] !== "*") {
       const nextChar = input[i + 1];
-      if (nextChar && !/\s/.test(nextChar) && nextChar !== "\n") {
+      const lineKey = getLineKey(input, i);
+      if (
+        nextChar &&
+        !/\s/.test(nextChar) &&
+        nextChar !== "\n" &&
+        !scanState.noItalicCloseLines.has(lineKey)
+      ) {
         let closeIdx = -1;
         for (let j = i + 1; j < len; ) {
           if (input[j] === "\n") break;
-          const skipped = skipProtectedInlineSpan(input, j);
+          const skipped = skipProtectedInlineSpan(input, j, scanState);
           if (skipped > j) {
             j = skipped;
             continue;
@@ -764,6 +992,7 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
           i = closeIdx + 1;
           continue;
         }
+        scanState.noItalicCloseLines.add(lineKey);
       }
       pushText(nodes, ch);
       i += 1;
@@ -782,7 +1011,7 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
           if (safeSrc) {
             nodes.push({ type: "image", alt, src: safeSrc });
           } else {
-            const localRef = parseLocalFileRef(rawSrc, alt);
+            const localRef = parseLocalFileRef(rawSrc, alt) || parseRelativeImageRef(rawSrc, alt);
             if (localRef) {
               nodes.push({
                 type: "local_file_ref",
@@ -813,6 +1042,17 @@ export function parseInlineNodes(input: string, depth = 0): InlineNode[] {
           const safeHref = sanitizeSafeMarkdownLinkHref(rawHref);
           if (safeHref) {
             nodes.push({ type: "link", label, href: safeHref });
+          } else if (
+            rawHref.startsWith("#") &&
+            rawHref.length > 1 &&
+            !/[\s\u0000-\u001f\u007f]/.test(rawHref)
+          ) {
+            const decodedAnchor = safeDecodeUriLoose(rawHref.slice(1)).trim();
+            if (decodedAnchor) {
+              nodes.push({ type: "anchor_link", label, anchor: decodedAnchor });
+            } else {
+              pushText(nodes, label);
+            }
           } else {
             const localRef = parseLocalFileRef(rawHref, label);
             if (localRef) {
@@ -884,12 +1124,23 @@ const MATH_DOLLAR_SINGLE_RE = /^\s*\$\$(.+?)\$\$\s*$/;
 const MATH_DOLLAR_OPEN_RE = /^\s*\$\$(.*)$/;
 const MATH_BRACKET_SINGLE_RE = /^\s*\\\[(.+?)\\\]\s*$/;
 const MATH_BRACKET_OPEN_RE = /^\s*\\\[(.*)$/;
+// Linear-time zero-backtracking horizontal rule matcher (no overlapping whitespace quantifiers)
+const HR_RE = /^[ \t]*(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/;
 const HEADING_RE = /^\s*(#{1,6})\s+(.+?)\s*#*$/;
 const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
-const UL_ITEM_RE = /^\s*[-*+]\s+(.+)$/;
-const OL_ITEM_RE = /^\s*(\d+)\.\s+(.+)$/;
+const UL_ITEM_RE = /^([ \t]*)[-*+]\s+(.+)$/;
+const OL_ITEM_RE = /^([ \t]*)(\d+)\.\s+(.+)$/;
+const TASK_LIST_PREFIX_RE = /^\[([ xX])\]\s+(.*)$/;
 const TABLE_SEP_MULTI_RE = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
 const TABLE_SEP_SINGLE_RE = /^\s*\|\s*:?-{2,}:?\s*\|\s*$/;
+
+function computeListIndentLevel(leadingWhitespace: string): number {
+  let spaces = 0;
+  for (let i = 0; i < leadingWhitespace.length; i++) {
+    spaces += leadingWhitespace[i] === "\t" ? 4 : 1;
+  }
+  return Math.min(4, Math.floor(spaces / 2));
+}
 
 function isTableSeparatorLine(line: string): boolean {
   return TABLE_SEP_MULTI_RE.test(line) || TABLE_SEP_SINGLE_RE.test(line);
@@ -901,9 +1152,10 @@ function splitTableCells(line: string): string[] {
   if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
 
   const cells: string[] = [];
+  const scanState = createInlineScanState();
   let buf = "";
   for (let i = 0; i < trimmed.length; ) {
-    const skipped = skipProtectedInlineSpan(trimmed, i);
+    const skipped = skipProtectedInlineSpan(trimmed, i, scanState);
     if (skipped > i) {
       buf += trimmed.slice(i, skipped);
       i = skipped;
@@ -1032,6 +1284,7 @@ function isBlockBoundaryStart(lines: string[], idx: number): boolean {
   if (!line.trim()) return true;
   if (FENCE_OPEN_RE.test(line)) return true;
   if (tryMatchMathBlock(lines, idx) !== null) return true;
+  if (HR_RE.test(line)) return true;
   if (HEADING_RE.test(line)) return true;
   if (BLOCKQUOTE_RE.test(line)) return true;
   if (UL_ITEM_RE.test(line)) return true;
@@ -1090,10 +1343,17 @@ export function parseMarkdown(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // 2. Heading (# ~ ###, clamping deeper levels to 3 for compact bubbles)
+    // 1.7 Horizontal rule (--- / *** / ___)
+    if (HR_RE.test(line)) {
+      blocks.push({ type: "hr" });
+      i += 1;
+      continue;
+    }
+
+    // 2. Heading (# ~ ######)
     const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
-      const level = Math.min(3, headingMatch[1].length) as 1 | 2 | 3;
+      const level = Math.min(6, Math.max(1, headingMatch[1].length)) as 1 | 2 | 3 | 4 | 5 | 6;
       blocks.push({
         type: "heading",
         level,
@@ -1114,7 +1374,9 @@ export function parseMarkdown(raw: string): MarkdownBlock[] {
       }
       blocks.push({
         type: "blockquote",
-        children: parseInlineNodes(quoteLines.join("\n")),
+        children: parseInlineNodes(quoteLines.join("\n"), 0, {
+          allowStandaloneDisplayMath: true,
+        }),
       });
       continue;
     }
@@ -1143,31 +1405,57 @@ export function parseMarkdown(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // 5. Unordered list (- / * / +)
+    // 5. Unordered list (- / * / +) with optional indent level & GFM task checkbox
     if (UL_ITEM_RE.test(line)) {
       const items: InlineNode[][] = [];
+      const meta: MarkdownListItemMeta[] = [];
+      let hasMeta = false;
       while (i < lines.length) {
+        if (HR_RE.test(lines[i])) break;
         const um = UL_ITEM_RE.exec(lines[i]);
         if (!um) break;
-        items.push(parseInlineNodes(um[1].trim()));
+        const indent = computeListIndentLevel(um[1]);
+        let itemText = um[2].trim();
+        let checked: boolean | undefined;
+        const taskMatch = TASK_LIST_PREFIX_RE.exec(itemText);
+        if (taskMatch) {
+          checked = taskMatch[1].toLowerCase() === "x";
+          itemText = taskMatch[2];
+        }
+        if (indent > 0 || checked !== undefined) hasMeta = true;
+        meta.push(checked !== undefined ? { indent, checked } : { indent });
+        items.push(parseInlineNodes(itemText));
         i += 1;
       }
-      blocks.push({ type: "list", ordered: false, start: 1, items });
+      blocks.push(
+        hasMeta
+          ? { type: "list", ordered: false, start: 1, items, itemMeta: meta }
+          : { type: "list", ordered: false, start: 1, items }
+      );
       continue;
     }
 
-    // 6. Ordered list (1. / 2. ...)
+    // 6. Ordered list (1. / 2. ...) with optional indent level
     const olFirst = OL_ITEM_RE.exec(line);
     if (olFirst) {
-      const start = Math.max(1, Number(olFirst[1]) || 1);
+      const start = Math.max(1, Number(olFirst[2]) || 1);
       const items: InlineNode[][] = [];
+      const meta: MarkdownListItemMeta[] = [];
+      let hasMeta = false;
       while (i < lines.length) {
         const om = OL_ITEM_RE.exec(lines[i]);
         if (!om) break;
-        items.push(parseInlineNodes(om[2].trim()));
+        const indent = computeListIndentLevel(om[1]);
+        if (indent > 0) hasMeta = true;
+        meta.push({ indent });
+        items.push(parseInlineNodes(om[3].trim()));
         i += 1;
       }
-      blocks.push({ type: "list", ordered: true, start, items });
+      blocks.push(
+        hasMeta
+          ? { type: "list", ordered: true, start, items, itemMeta: meta }
+          : { type: "list", ordered: true, start, items }
+      );
       continue;
     }
 

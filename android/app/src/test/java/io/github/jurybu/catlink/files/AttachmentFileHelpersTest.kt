@@ -311,6 +311,111 @@ class AttachmentFileHelpersTest {
     }
 
     @Test
+    fun markdownRichReaderRequestGateEnforcesStrictStaticAssetAndPayloadAllowlist() {
+        // Payload and allowlisted JS/CSS/WOFF2 assets are forbidden unless Markdown reader mode is enabled
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}${AttachmentFileHelpers.READER_MD_PAYLOAD_PATH}",
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = AttachmentFileHelpers.READER_MD_PAYLOAD_PATH,
+                allowMarkdownReaderAssets = false,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}/reader/assets/vendor-katex-abc123.js",
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = "/reader/assets/vendor-katex-abc123.js",
+                allowMarkdownReaderAssets = false,
+            ),
+        )
+
+        // When enabled, payload.json and flat JS/CSS/WOFF2 assets are served strictly
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.SERVE_PAYLOAD_JSON,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}${AttachmentFileHelpers.READER_MD_PAYLOAD_PATH}",
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = AttachmentFileHelpers.READER_MD_PAYLOAD_PATH,
+                allowMarkdownReaderAssets = true,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.SERVE_READER_STATIC_ASSET,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}/reader/assets/markdown-reader-C5g9VD6u.js",
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = "/reader/assets/markdown-reader-C5g9VD6u.js",
+                allowMarkdownReaderAssets = true,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.SERVE_READER_STATIC_ASSET,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}/reader/assets/vendor-katex-BYD9Ilf7.css",
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = "/reader/assets/vendor-katex-BYD9Ilf7.css",
+                allowMarkdownReaderAssets = true,
+            ),
+        )
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.SERVE_READER_STATIC_ASSET,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}/reader/assets/KaTeX_Main-Regular-B22Nviop.woff2",
+                scheme = "https",
+                host = AttachmentFileHelpers.VIEWER_HOST,
+                path = "/reader/assets/KaTeX_Main-Regular-B22Nviop.woff2",
+                allowMarkdownReaderAssets = true,
+            ),
+        )
+
+        // Strict rejections: traversal, subdirectories, disallowed extensions, external HTTPS, loopback
+        val forbiddenPaths = listOf(
+            "/reader/assets/../index.html",
+            "/reader/assets/sub/vendor-katex.js",
+            "/reader/assets/.hidden.js",
+            "/reader/assets/ a.js ",
+            "/reader/assets/a.js\u0000",
+            "/reader/assets/index.html",
+            "/reader/assets/secrets.json",
+            "/reader/assets/pic.png",
+            "/file/index.html",
+        )
+        for (badPath in forbiddenPaths) {
+            assertEquals(
+                AttachmentFileHelpers.ReaderRequestAction.FORBID,
+                AttachmentFileHelpers.classifyReaderRequest(
+                    rawUrl = "https://${AttachmentFileHelpers.VIEWER_HOST}$badPath",
+                    scheme = "https",
+                    host = AttachmentFileHelpers.VIEWER_HOST,
+                    path = badPath,
+                    allowMarkdownReaderAssets = true,
+                ),
+            )
+        }
+        assertEquals(
+            AttachmentFileHelpers.ReaderRequestAction.FORBID,
+            AttachmentFileHelpers.classifyReaderRequest(
+                rawUrl = "https://cdn.example.com/katex.min.js",
+                scheme = "https",
+                host = "cdn.example.com",
+                path = "/katex.min.js",
+                allowMarkdownReaderAssets = true,
+            ),
+        )
+        assertEquals("text/javascript" to "utf-8", AttachmentFileHelpers.resolveReaderStaticAssetMime("a.js"))
+        assertEquals("text/css" to "utf-8", AttachmentFileHelpers.resolveReaderStaticAssetMime("a.css"))
+        assertEquals("font/woff2" to null, AttachmentFileHelpers.resolveReaderStaticAssetMime("KaTeX_Main.woff2"))
+    }
+
+    @Test
     fun readBoundedTextWithFallbackDecodesGb18030WithoutMojibake() {
         val sample = "中文Windows报告：实验数据,准确率98.5%\n第二行公式测试"
         val gbBytes = sample.toByteArray(Charset.forName("GB18030"))

@@ -489,11 +489,13 @@ function InlineLocalFileRefChip({
   decodedPath,
   basename,
   mediaKind,
+  isRelativeRef = false,
 }: {
   label: string;
   decodedPath: string;
   basename: string;
   mediaKind: LocalFileMediaKind;
+  isRelativeRef?: boolean;
 }): JSX.Element {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -560,7 +562,7 @@ function InlineLocalFileRefChip({
             <span>已复制路径</span>
           </>
         ) : (
-          <span>本机路径</span>
+          <span>{isRelativeRef ? "文档插图" : "本机路径"}</span>
         )}
       </span>
     </button>
@@ -637,7 +639,30 @@ function renderInlineNodes(
           </code>
         );
       case "math_inline": {
-        const html = renderMath ? renderMath(node.content, false) : null;
+        const isDisplay = Boolean(node.display);
+        const html = renderMath ? renderMath(node.content, isDisplay) : null;
+        if (isDisplay) {
+          return (
+            <span
+              key={key}
+              className="catlink-math-block block w-full max-w-full overflow-x-auto rounded-lg my-1.5 px-2 py-1.5 text-center"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.28)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {html ? (
+                <span
+                  className="inline-block min-w-0"
+                  // Safe: generated offline by KaTeX with trust: false (no raw HTML/URL protocols allowed)
+                  dangerouslySetInnerHTML={{ __html: html }}
+                />
+              ) : (
+                <code className="font-mono text-[0.88em]">{node.content}</code>
+              )}
+            </span>
+          );
+        }
         if (html) {
           return (
             <span
@@ -699,6 +724,16 @@ function renderInlineNodes(
             onOpenFile={callbacks.onOpenFile}
           />
         );
+      case "anchor_link":
+        return (
+          <span
+            key={key}
+            className="underline decoration-dotted"
+            style={{ color: "var(--accent-strong)" }}
+          >
+            {node.label}
+          </span>
+        );
       case "local_file_ref":
         return (
           <InlineLocalFileRefChip
@@ -707,6 +742,7 @@ function renderInlineNodes(
             decodedPath={node.decodedPath}
             basename={node.basename}
             mediaKind={node.mediaKind}
+            isRelativeRef={node.rawHref === ""}
           />
         );
     }
@@ -719,10 +755,11 @@ function alignClass(align: TableAlign): string {
   return "text-left";
 }
 
-function headingClass(level: 1 | 2 | 3): string {
-  if (level === 1) return "text-[1.12em] font-bold leading-snug";
-  if (level === 2) return "text-[1.05em] font-semibold leading-snug";
-  return "text-[0.98em] font-semibold leading-snug opacity-95";
+function headingClass(level: 1 | 2 | 3 | 4 | 5 | 6): string {
+  if (level === 1) return "text-[1.14em] font-bold leading-snug";
+  if (level === 2) return "text-[1.06em] font-semibold leading-snug";
+  if (level === 3) return "text-[0.99em] font-semibold leading-snug opacity-95";
+  return "text-[0.95em] font-semibold leading-snug opacity-90";
 }
 
 export function MarkdownMessage({
@@ -820,8 +857,18 @@ export function MarkdownMessage({
         const inner = renderInlineNodes(block.children, `h-${idx}`, katexRenderer, inlineCallbacks);
         if (block.level === 1) return <h1 key={idx} className={cls}>{inner}</h1>;
         if (block.level === 2) return <h2 key={idx} className={cls}>{inner}</h2>;
-        return <h3 key={idx} className={cls}>{inner}</h3>;
+        if (block.level === 3) return <h3 key={idx} className={cls}>{inner}</h3>;
+        return <h4 key={idx} className={cls}>{inner}</h4>;
       }
+
+      case "hr":
+        return (
+          <hr
+            key={idx}
+            className="my-2.5 border-0"
+            style={{ borderTop: "1px solid var(--border-subtle)" }}
+          />
+        );
 
       case "paragraph":
         return (
@@ -1070,11 +1117,40 @@ export function MarkdownMessage({
       }
 
       case "list": {
-        const listItems = block.items.map((itemNodes, itemIdx) => (
-          <li key={itemIdx} className="break-words pl-0.5">
-            {renderInlineNodes(itemNodes, `li-${idx}-${itemIdx}`, katexRenderer, inlineCallbacks)}
-          </li>
-        ));
+        const listItems = block.items.map((itemNodes, itemIdx) => {
+          const meta = block.itemMeta?.[itemIdx];
+          const indentPx = meta && meta.indent > 0 ? Math.min(4, meta.indent) * 14 : 0;
+          const isTask = meta && typeof meta.checked === "boolean";
+          const taskOffsetPx = isTask ? indentPx - 16 : indentPx;
+          return (
+            <li
+              key={itemIdx}
+              className={`break-words pl-0.5 ${isTask ? "list-none flex items-start gap-1.5" : ""}`}
+              style={
+                isTask || indentPx > 0
+                  ? { marginLeft: `${taskOffsetPx}px` }
+                  : undefined
+              }
+            >
+              {isTask && (
+                <span
+                  aria-label={meta.checked ? "已完成" : "未完成"}
+                  className="inline-flex items-center justify-center w-3.5 h-3.5 mt-[3px] rounded-[4px] shrink-0 text-[10px] font-bold"
+                  style={{
+                    background: meta.checked ? "var(--accent)" : "transparent",
+                    border: meta.checked ? "1px solid var(--accent)" : "1.5px solid var(--border-strong, var(--border-subtle))",
+                    color: meta.checked ? "var(--accent-text)" : "transparent",
+                  }}
+                >
+                  {meta.checked ? "✓" : ""}
+                </span>
+              )}
+              <span className="min-w-0 flex-1">
+                {renderInlineNodes(itemNodes, `li-${idx}-${itemIdx}`, katexRenderer, inlineCallbacks)}
+              </span>
+            </li>
+          );
+        });
         if (block.ordered) {
           return (
             <ol

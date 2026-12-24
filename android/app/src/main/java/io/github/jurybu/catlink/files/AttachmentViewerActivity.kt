@@ -27,6 +27,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -50,7 +51,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import io.github.jurybu.catlink.BuildConfig
 import io.github.jurybu.catlink.CatLinkDiagLogger
+import io.github.jurybu.catlink.WebOtaManager
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -247,6 +251,8 @@ class AttachmentViewerActivity : ComponentActivity() {
     @Volatile
     private var blockedExternalCount: Int = 0
     private var externalCdnRowView: TextView? = null
+    @Volatile
+    private var lastMarkdownText: String? = null
 
     @Volatile
     private var cachedFile: File? = null
@@ -408,6 +414,7 @@ class AttachmentViewerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         destroyed.set(true)
+        lastMarkdownText = null
         loadGeneration.incrementAndGet()
         activeCancelHandle?.cancel()
         activeCancelHandle = null
@@ -860,6 +867,53 @@ class AttachmentViewerActivity : ComponentActivity() {
             sheetPanel.addView(cdnToggleRow)
         }
 
+        if (AttachmentFileHelpers.resolveViewerMode(fileName, mimeType) == AttachmentFileHelpers.ViewerMode.MARKDOWN) {
+            val copyContentRow = TextView(this).apply {
+                text = "📋  复制 Markdown 全文"
+                setTextColor(fgColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                background = GradientDrawable().apply {
+                    setColor(cardBg)
+                    cornerRadius = dp(14).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                    bottomMargin = dp(8)
+                }
+                setOnClickListener {
+                    hideActionSheet()
+                    val full = lastMarkdownText
+                    if (full == null) {
+                        Toast.makeText(this@AttachmentViewerActivity, "文档尚未加载完成，请稍后再试", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    if (full.isEmpty()) {
+                        Toast.makeText(this@AttachmentViewerActivity, "文档内容为空", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    try {
+                        // Guard Android Binder 1 MiB IPC ceiling to avoid TransactionTooLargeException
+                        val maxCopyChars = 240_000
+                        val clipText = if (full.length > maxCopyChars) full.substring(0, maxCopyChars) else full
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText(fileName, clipText))
+                        val tip = if (full.length > maxCopyChars) "文档较长，已复制前 24 万字" else "已复制 Markdown 全文"
+                        Toast.makeText(this@AttachmentViewerActivity, tip, Toast.LENGTH_SHORT).show()
+                    } catch (_: Throwable) {
+                        Toast.makeText(this@AttachmentViewerActivity, "复制失败，文档内容过大", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            sheetPanel.addView(copyContentRow)
+        }
+
         val copyNameRow = TextView(this).apply {
             text = "⧉  复制文件名"
             setTextColor(fgColor)
@@ -1095,6 +1149,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         if (forceRedownload) {
             cachedFile = null
         }
+        lastMarkdownText = null
 
         runOnUiThread {
             closePdfRendererAsync()
@@ -1169,10 +1224,40 @@ class AttachmentViewerActivity : ComponentActivity() {
                     }
                     AttachmentFileHelpers.ViewerMode.MARKDOWN -> {
                         val decoded = FileInputStream(file).use { AttachmentFileHelpers.readBoundedTextWithFallback(it) }
-                        val htmlDoc = AttachmentFileHelpers.renderMarkdownToHtmlDocument(file.name, decoded.text, darkCopy)
-                        act.runOnUiThread {
-                            if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
-                            act.renderReaderHtml(file, htmlDoc, "Markdown 预览")
+                        val richBundle = loadOfflineMarkdownReaderBundle(appCtx)
+                        if (richBundle != null) {
+                            val payloadBytes = JSONObject()
+                                .put("title", file.name)
+                                .put("markdown", decoded.text)
+                                .put("darkTheme", darkCopy)
+                                .put("truncated", decoded.truncated)
+                                .put(
+                                    "truncatedHint",
+                                    "文件较大，当前展示前 ${AttachmentFileHelpers.formatBytesReadable(AttachmentFileHelpers.MAX_TEXT_PREVIEW_BYTES.toLong())} 内容；可点右上角「外部」用其他应用查看全文。",
+                                )
+                                .put("encoding", decoded.charsetName)
+                                .put("bytes", file.length())
+                                .toString()
+                                .toByteArray(Charsets.UTF_8)
+                            act.lastMarkdownText = decoded.text
+                            act.runOnUiThread {
+                                if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                                act.renderMarkdownRichReader(
+                                    file = file,
+                                    markdownText = decoded.text,
+                                    darkTheme = darkCopy,
+                                    readerHtmlBytes = richBundle.htmlBytes,
+                                    payloadJsonBytes = payloadBytes,
+                                    otaWebDir = richBundle.otaWebDir,
+                                )
+                            }
+                        } else {
+                            act.lastMarkdownText = decoded.text
+                            val htmlDoc = AttachmentFileHelpers.renderMarkdownToHtmlDocument(file.name, decoded.text, darkCopy)
+                            act.runOnUiThread {
+                                if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                                act.renderReaderHtml(file, htmlDoc, "Markdown 预览")
+                            }
                         }
                     }
                     AttachmentFileHelpers.ViewerMode.DOCX,
@@ -1491,6 +1576,271 @@ class AttachmentViewerActivity : ComponentActivity() {
         wv.loadUrl(entryUrl)
     }
 
+    private data class OfflineMarkdownReaderBundle(
+        val htmlBytes: ByteArray,
+        val otaWebDir: File?,
+    )
+
+    private fun validateOtaMarkdownReaderAssets(otaDir: File, htmlBytes: ByteArray): Boolean {
+        val assetsDir = try {
+            File(otaDir, "assets").canonicalFile
+        } catch (_: Exception) {
+            return false
+        }
+        if (!assetsDir.isDirectory) return false
+        val htmlText = String(htmlBytes, Charsets.UTF_8)
+        val refRegex = Regex("""\./assets/([A-Za-z0-9._-]+)""")
+        var checked = 0
+        for (m in refRegex.findAll(htmlText)) {
+            val assetName = m.groupValues[1]
+            if (!AttachmentFileHelpers.isSafeReaderStaticAssetName(assetName)) return false
+            val cand = try {
+                File(assetsDir, assetName).canonicalFile
+            } catch (_: Exception) {
+                return false
+            }
+            if (!cand.path.startsWith(assetsDir.path + File.separator) || !cand.isFile || cand.length() <= 0L) {
+                return false
+            }
+            checked++
+        }
+        return checked > 0
+    }
+
+    private fun loadOfflineMarkdownReaderBundle(appCtx: Context): OfflineMarkdownReaderBundle? {
+        try {
+            val otaDir = WebOtaManager.peekHealthyActiveWebDir(
+                context = appCtx,
+                apkVersionName = BuildConfig.VERSION_NAME,
+                apkVersionCode = BuildConfig.VERSION_CODE,
+                requiredFileName = "markdown-reader.html",
+            )
+            if (otaDir != null) {
+                val htmlFile = File(otaDir, "markdown-reader.html")
+                if (htmlFile.isFile && htmlFile.length() in 1L..262_144L) {
+                    val bytes = htmlFile.readBytes()
+                    if (validateOtaMarkdownReaderAssets(otaDir, bytes)) {
+                        return OfflineMarkdownReaderBundle(bytes, otaDir)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return try {
+            val bytes = appCtx.assets.open("web/markdown-reader.html").use { it.readBytes() }
+            if (bytes.isNotEmpty()) OfflineMarkdownReaderBundle(bytes, null) else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun renderMarkdownRichReader(
+        file: File,
+        markdownText: String,
+        darkTheme: Boolean,
+        readerHtmlBytes: ByteArray,
+        payloadJsonBytes: ByteArray,
+        otaWebDir: File?,
+    ) {
+        val otaAssetsRoot = if (otaWebDir != null) {
+            try {
+                File(otaWebDir, "assets").canonicalFile.takeIf { it.isDirectory }
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        // Never mix OTA markdown-reader.html with APK built-in assets on hash/dir mismatch
+        if (otaWebDir != null && otaAssetsRoot == null) {
+            val fallbackHtml = AttachmentFileHelpers.renderMarkdownToHtmlDocument(file.name, markdownText, darkTheme)
+            renderReaderHtml(file, fallbackHtml, "Markdown 预览")
+            return
+        }
+
+        closePdfRendererAsync()
+        releaseVideoPlayer()
+        releaseAudioPlayer()
+        destroyViewerWebView()
+        contentHost.removeAllViews()
+
+        val appCtx = applicationContext
+        val fallbackTriggered = AtomicBoolean(false)
+        fun fallbackToStaticReader(reason: String) {
+            if (!fallbackTriggered.compareAndSet(false, true)) return
+            CatLinkDiagLogger.log("WARN", "MdViewer", "Fallback to static reader: $reason")
+            runOnUiThread {
+                if (destroyed.get() || isFinishing || isDestroyed) return@runOnUiThread
+                val fallbackHtml = AttachmentFileHelpers.renderMarkdownToHtmlDocument(file.name, markdownText, darkTheme)
+                renderReaderHtml(file, fallbackHtml, "Markdown 预览")
+            }
+        }
+
+        val viewerOrigin = "https://${AttachmentFileHelpers.VIEWER_HOST}"
+        // Strictly lock the isolated Markdown+KaTeX reader to self-hosted bundled scripts/fonts & in-memory payload.json
+        val readerCsp =
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';"
+
+        val wv = WebView(this).apply {
+            setBackgroundColor(if (darkTheme) Color.parseColor("#11151d") else Color.parseColor("#f7f9fc"))
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = false
+                databaseEnabled = false
+                allowFileAccess = false
+                allowContentAccess = false
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(true)
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                cacheMode = WebSettings.LOAD_NO_CACHE
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            // Deliberately ZERO addJavascriptInterface — strict sandbox isolation!
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): WebResourceResponse? {
+                    val u = request.url ?: return forbiddenResponse()
+                    return when (
+                        AttachmentFileHelpers.classifyReaderRequest(
+                            rawUrl = u.toString(),
+                            scheme = u.scheme,
+                            host = u.host,
+                            path = u.path,
+                            allowMarkdownReaderAssets = true,
+                        )
+                    ) {
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_HTML -> WebResourceResponse(
+                            "text/html",
+                            "utf-8",
+                            200,
+                            "OK",
+                            mapOf(
+                                "Cache-Control" to "no-store",
+                                "X-Content-Type-Options" to "nosniff",
+                                "Referrer-Policy" to "no-referrer",
+                                "Cross-Origin-Opener-Policy" to "same-origin",
+                                "Content-Security-Policy" to readerCsp,
+                            ),
+                            ByteArrayInputStream(readerHtmlBytes),
+                        )
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_PAYLOAD_JSON -> WebResourceResponse(
+                            "application/json",
+                            "utf-8",
+                            200,
+                            "OK",
+                            mapOf(
+                                "Cache-Control" to "no-store",
+                                "X-Content-Type-Options" to "nosniff",
+                                "Access-Control-Allow-Origin" to viewerOrigin,
+                            ),
+                            ByteArrayInputStream(payloadJsonBytes),
+                        )
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_READER_STATIC_ASSET -> {
+                            val assetName = u.path.orEmpty().removePrefix(AttachmentFileHelpers.READER_ASSETS_PREFIX)
+                            if (!AttachmentFileHelpers.isSafeReaderStaticAssetName(assetName)) {
+                                return forbiddenResponse()
+                            }
+                            val (mime, encoding) = AttachmentFileHelpers.resolveReaderStaticAssetMime(assetName)
+                            val headers = mapOf(
+                                "Cache-Control" to "no-store",
+                                "X-Content-Type-Options" to "nosniff",
+                                "Access-Control-Allow-Origin" to viewerOrigin,
+                            )
+                            val stream = try {
+                                if (otaAssetsRoot != null) {
+                                    val cand = File(otaAssetsRoot, assetName).canonicalFile
+                                    if (cand.path.startsWith(otaAssetsRoot.path + File.separator) && cand.isFile) {
+                                        FileInputStream(cand)
+                                    } else {
+                                        null
+                                    }
+                                } else {
+                                    appCtx.assets.open("web/assets/$assetName")
+                                }
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (stream != null) {
+                                WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
+                            } else {
+                                WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
+                        }
+                        AttachmentFileHelpers.ReaderRequestAction.ALLOW_INLINE_IMAGE -> null
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_EXTRA_ASSET,
+                        AttachmentFileHelpers.ReaderRequestAction.FORBID -> forbiddenResponse()
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?,
+                ) {
+                    val path = request?.url?.path.orEmpty()
+                    val code = errorResponse?.statusCode ?: 0
+                    if (code >= 400 && (path == AttachmentFileHelpers.READER_MD_PAYLOAD_PATH || (path.startsWith(AttachmentFileHelpers.READER_ASSETS_PREFIX) && path.endsWith(".js")))) {
+                        fallbackToStaticReader("HTTP $code on $path")
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    fallbackToStaticReader("renderProcessGone didCrash=${detail?.didCrash()}")
+                    return true
+                }
+
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val req = request ?: return true
+                    val u = req.url ?: return true
+                    val scheme = u.scheme?.lowercase(Locale.ROOT).orEmpty()
+                    if (AttachmentFileHelpers.isReaderEntryUrl(scheme, u.host, u.path)) {
+                        return false
+                    }
+                    if (req.hasGesture() && scheme == "https" && !AttachmentFileHelpers.isBlockedInternalHost(u.host)) {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, u))
+                        } catch (_: Exception) {
+                        }
+                    }
+                    return true
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean = false
+
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    if (consoleMessage != null && consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        CatLinkDiagLogger.log("WARN", "MdViewerJS", consoleMessage.message().take(240))
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        viewerWebView = wv
+        contentHost.addView(wv)
+        subtitleView.text = buildSubtitle(file.length(), "Markdown 渲染预览")
+        wv.loadUrl(AttachmentFileHelpers.READER_ENTRY_URL)
+    }
+
     private fun renderReaderHtml(
         file: File,
         htmlDocument: String,
@@ -1566,6 +1916,8 @@ class AttachmentViewerActivity : ComponentActivity() {
                             }
                         }
                         AttachmentFileHelpers.ReaderRequestAction.ALLOW_INLINE_IMAGE -> null
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_PAYLOAD_JSON,
+                        AttachmentFileHelpers.ReaderRequestAction.SERVE_READER_STATIC_ASSET,
                         AttachmentFileHelpers.ReaderRequestAction.FORBID -> forbiddenResponse()
                     }
                 }
@@ -2511,6 +2863,8 @@ class AttachmentViewerActivity : ComponentActivity() {
         try {
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
+            wv.webViewClient = WebViewClient()
+            wv.webChromeClient = null
             wv.loadUrl("about:blank")
             wv.destroy()
         } catch (_: Exception) {

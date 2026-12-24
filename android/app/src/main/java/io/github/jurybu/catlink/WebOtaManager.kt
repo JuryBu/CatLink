@@ -173,6 +173,53 @@ object WebOtaManager {
         )
     }
 
+    /**
+     * Pure read-only lookup of a healthy active Web OTA directory for auxiliary viewers
+     * (e.g. AttachmentViewerActivity Markdown reader). Never mutates bootAttempts or cleans slots.
+     */
+    fun peekHealthyActiveWebDir(
+        context: Context,
+        apkVersionName: String,
+        apkVersionCode: Int,
+        requiredFileName: String = "index.html",
+    ): File? {
+        return peekHealthyActiveWebDirInFilesDir(
+            filesDir = resolveFilesDir(context),
+            apkVersionName = apkVersionName,
+            apkVersionCode = apkVersionCode,
+            requiredFileName = requiredFileName,
+        )
+    }
+
+    internal fun peekHealthyActiveWebDirInFilesDir(
+        filesDir: File,
+        apkVersionName: String,
+        apkVersionCode: Int,
+        requiredFileName: String = "index.html",
+    ): File? = synchronized(stateLock) {
+        val otaRoot = File(filesDir, OTA_ROOT_DIR_NAME)
+        val stateFile = File(otaRoot, ACTIVE_STATE_FILE_NAME)
+        if (!stateFile.isFile) return@synchronized null
+        val state = readStateLocked(stateFile) ?: return@synchronized null
+        if (!state.healthy) return@synchronized null
+        if (state.slot != SLOT_A && state.slot != SLOT_B) return@synchronized null
+        val usable = shouldUseOtaSlot(
+            otaVersion = state.version,
+            otaBaseVersionCode = state.baseVersionCode,
+            apkVersionName = apkVersionName,
+            apkVersionCode = apkVersionCode,
+            bootAttempts = state.bootAttempts,
+            healthy = state.healthy,
+        )
+        if (!usable) return@synchronized null
+        val slotDir = File(otaRoot, state.slot)
+        val required = File(slotDir, requiredFileName)
+        if (!slotDir.isDirectory || !required.isFile || required.length() <= 0L) {
+            return@synchronized null
+        }
+        slotDir
+    }
+
     fun markBootHealthy(context: Context): Boolean {
         return markBootHealthyInFilesDir(resolveFilesDir(context))
     }
