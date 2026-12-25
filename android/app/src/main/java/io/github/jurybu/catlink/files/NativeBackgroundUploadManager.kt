@@ -289,6 +289,45 @@ class NativeBackgroundUploadManager(
             )
         }
 
+        // Fast-path idempotency BEFORE validating vault files: an already-delivered task has
+        // intentionally deleted its local vault files, and an already-running task must stay
+        // idempotent even if the caller replays dispatchTask() while files are in flight.
+        var fastDeliveredEvent: String? = null
+        var fastAlreadyRunning = false
+        var priorFailedUploadsById: Map<String, UploadedFileRecord> = emptyMap()
+        synchronized(stateLock) {
+            val existing = tasksById[taskId]
+            if (existing != null) {
+                when (existing.status) {
+                    STATUS_RUNNING -> fastAlreadyRunning = true
+                    STATUS_DELIVERED -> fastDeliveredEvent = buildTaskUpdateEventJsonLocked(existing)
+                    STATUS_FAILED -> {
+                        if (existing.uploadedFiles.isNotEmpty()) {
+                            priorFailedUploadsById = existing.uploadedFiles.associateBy { it.id }
+                        }
+                    }
+                }
+            }
+        }
+        if (fastAlreadyRunning) {
+            return DispatchResult(
+                httpStatus = 202,
+                ok = true,
+                taskId = taskId,
+                status = STATUS_RUNNING,
+            )
+        }
+        if (fastDeliveredEvent != null) {
+            safeEmitRealtime(fastDeliveredEvent!!)
+            return DispatchResult(
+                httpStatus = 200,
+                ok = true,
+                taskId = taskId,
+                status = STATUS_DELIVERED,
+                alreadyDelivered = true,
+            )
+        }
+
         val rawTargetKind = optCleanString(req, "target_kind").lowercase(Locale.ROOT)
         val targetKind = when {
             rawTargetKind in ALLOWED_TARGET_KINDS -> rawTargetKind
@@ -365,7 +404,12 @@ class NativeBackgroundUploadManager(
                     .takeIf { it.isNotEmpty() && RelayBridgeRouter.isValidMachineId(it) }
                 val voiceMetaJson = item.optJSONObject("voice_meta")?.toString()
 
-                if (uploadedFileId == null) {
+                val priorUploaded = if (uploadedFileId == null) priorFailedUploadsById[attId] else null
+                val effectiveUploadedFileId = uploadedFileId ?: priorUploaded?.fileId?.takeIf { it.isNotBlank() }
+                val effectiveUploadedByMachine = uploadedByMachine ?: priorUploaded?.handledByMachine
+                val effectiveSizeBytes = if (sizeBytes > 0L) sizeBytes else (priorUploaded?.bytes ?: 0L)
+
+                if (effectiveUploadedFileId == null) {
                     if (!NativeOutboxFileVault.isValidVaultId(vaultId)) {
                         return DispatchResult(
                             httpStatus = 400,
@@ -404,11 +448,11 @@ class NativeBackgroundUploadManager(
                             role = role,
                             name = name,
                             mimeType = mimeType,
-                            sizeBytes = sizeBytes,
+                            sizeBytes = effectiveSizeBytes,
                             vaultId = vaultId,
-                            uploadedFileId = uploadedFileId,
-                            uploadedByMachine = uploadedByMachine,
-                            uploadedBytes = sizeBytes,
+                            uploadedFileId = effectiveUploadedFileId,
+                            uploadedByMachine = effectiveUploadedByMachine,
+                            uploadedBytes = effectiveSizeBytes,
                             voiceMetaJson = voiceMetaJson,
                         )
                     )
