@@ -878,7 +878,7 @@ object CatLinkAttachmentManager {
                         if (nextPct > prev || (stage != "downloading" && now - prevEmitMs >= 160L) || (now - prevEmitMs >= 400L && gotBytes > 0L)) {
                             if (nextPct > prev) highestEmittedPct.set(nextPct)
                             lastNativeEmitMs.set(now)
-                            onProgress.invoke(
+                            onProgress?.invoke(
                                 DownloadProgress(
                                     url = cleanUrl,
                                     fileName = safeName,
