@@ -56,12 +56,45 @@ data class DownloadedFileResult(
     val tempFile: File? = null,
     val errorBodyJson: String? = null,
     val variant: String = "",
+    val handledByMachine: String? = null,
 ) : Closeable {
     override fun close() {
         val f = tempFile ?: return
         try {
             if (f.exists()) f.delete()
         } catch (_: Exception) {
+        }
+    }
+}
+
+/**
+ * Lightweight in-process progress bus bridging [CloudRelay5gTransport] 5G bundle downloads
+ * (which stream 0x24 frames before [LocalHttpProxyBridge] flushes the HTTP response) directly to
+ * [io.github.jurybu.catlink.files.CatLinkAttachmentManager] so users see smooth real-time
+ * percentages (e.g. 3% -> 30% -> 48% -> 95% -> 100%) instead of stalling at 1%.
+ */
+object NativeDownloadProgressBus {
+    private val listeners = ConcurrentHashMap<String, (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit>()
+
+    fun register(
+        downloadId: String,
+        listener: (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit,
+    ) {
+        if (downloadId.isBlank()) return
+        listeners[downloadId] = listener
+    }
+
+    fun unregister(downloadId: String?) {
+        if (downloadId.isNullOrBlank()) return
+        listeners.remove(downloadId)
+    }
+
+    fun report(downloadId: String?, downloadedBytes: Long, totalBytes: Long, stage: String) {
+        if (downloadId.isNullOrBlank()) return
+        val cb = listeners[downloadId] ?: return
+        try {
+            cb(downloadedBytes, totalBytes, stage)
+        } catch (_: Throwable) {
         }
     }
 }
@@ -1335,6 +1368,288 @@ class CloudRelay5gTransport(
     }
 
     /**
+     * Streams a single chunk part (<= 16 MiB) over 5G using existing CBIN-V1/V2 0x20..0x22 bundle frames,
+     * then notifies the home gateway via `/api/v1/files/uploads/:upload_id/import-part` so the gateway
+     * writes the slice at offset and immediately deletes the cloud bundle via 0x25.
+     */
+    fun uploadChunkPartOver5g(
+        uploadId: String,
+        partIndex: Int,
+        input: InputStream,
+        contentLength: Long,
+        partSha256: String?,
+        tempDir: File,
+        pinnedMachineId: String? = null,
+    ): RpcHttpResponse {
+        if (!connected.get()) {
+            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
+        }
+        if (!io.github.jurybu.catlink.files.ChunkedTransferEngine.isValidUploadId(uploadId) || partIndex < 0) {
+            return RpcHttpResponse(400, """{"ok":false,"error_code":"INVALID_UPLOAD_PART","error_message":"非法的分片会话参数"}""")
+        }
+        if (contentLength <= 0L || contentLength > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_PART_BYTES) {
+            return RpcHttpResponse(413, """{"ok":false,"error_code":"PART_TOO_LARGE","error_message":"单个分片大小必须在 1 B ~ 16 MiB 之间"}""")
+        }
+
+        val importPartPath = "/api/v1/files/uploads/$uploadId/import-part"
+        val routeDecision = bridgeRouter.resolveRoute(
+            method = "POST",
+            path = importPartPath,
+            query = emptyMap(),
+            bodyJson = null,
+            pinnedMachineHeader = pinnedMachineId,
+        )
+        when (routeDecision) {
+            is BridgeRouteDecision.OfflineTarget,
+            is BridgeRouteDecision.NoOnlineBridge,
+            is BridgeRouteDecision.InvalidTarget -> {
+                return RpcHttpResponse(
+                    status = bridgeRouter.httpStatusForDecision(routeDecision),
+                    bodyJson = bridgeRouter.buildOfflineEnvelopeJson(routeDecision),
+                )
+            }
+            is BridgeRouteDecision.RouteTo,
+            is BridgeRouteDecision.FallbackLegacy -> Unit
+        }
+
+        val selectedPeer = (routeDecision as? BridgeRouteDecision.RouteTo)?.peer
+        val expectedReceiverPeers = if (selectedPeer != null) {
+            bridgeRouter.findOnlinePeersForMachine(selectedPeer.machineId)
+                .map { it.peerId }
+                .distinct()
+                .ifEmpty { listOf(selectedPeer.peerId) }
+        } else {
+            listOf(gatewayPeerId)
+        }
+
+        val isTenantV3 = clusterSecret.isBlank()
+        val acquired = try {
+            bundleTransferSemaphore.tryAcquire(BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("等待 5G 分片上传通道时被中断", e)
+        }
+        if (!acquired) {
+            throw IllegalStateException("当前并发分片传输过多，请稍后重试")
+        }
+
+        val bundleId = "cp_${System.currentTimeMillis()}_${partIndex}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val tempEncFile = File(tempDir, "catlink_part_${bundleId}.cbin.tmp")
+        val dynamicTimeoutMs = maxOf(60_000L, computeBundleTimeoutMs(contentLength))
+
+        try {
+            if (!tempDir.exists()) {
+                tempDir.mkdirs()
+            }
+            val baseNonce = ByteArray(12).also { random.nextBytes(it) }
+            var tenantFileKeyHex: String? = null
+            val stats = if (!isTenantV3) {
+                val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+                BufferedOutputStream(FileOutputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                    CatLinkRelayCrypto.encryptCbinStream(
+                        input = input,
+                        output = fos,
+                        key = aeadKey,
+                        bundleId = bundleId,
+                        plainTotalBytes = contentLength,
+                        chunkPlainSize = CatLinkRelayCrypto.CBIN_DEFAULT_CHUNK_PLAIN_SIZE,
+                        baseNonce = baseNonce,
+                    )
+                }
+            } else {
+                tenantAuthProvider?.invoke()
+                    ?: throw IllegalStateException("无主密钥模式下缺少租户 v3 加密凭据")
+                val fileKey = io.github.jurybu.catlink.social.SocialCrypto.randomBytes(32)
+                tenantFileKeyHex = io.github.jurybu.catlink.social.SocialCrypto.toHex(fileKey).lowercase(Locale.ROOT)
+                val v2Stats = BufferedOutputStream(FileOutputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                    io.github.jurybu.catlink.social.SocialCrypto.encryptCbinV2Stream(
+                        input = input,
+                        output = fos,
+                        fileKey32 = fileKey,
+                        bundleId = bundleId,
+                        plainTotalBytes = contentLength,
+                        chunkPlainSize = io.github.jurybu.catlink.social.SocialCrypto.CBIN_V2_DEFAULT_CHUNK_PLAIN_SIZE,
+                        baseNonce12 = baseNonce,
+                    )
+                }
+                CbinEncryptStats(
+                    totalEncryptedBytes = v2Stats.totalEncryptedBytes,
+                    plainSha256 = v2Stats.plainSha256,
+                    bundleSha256 = v2Stats.bundleSha256,
+                    plainTotalBytes = v2Stats.plainTotalBytes,
+                    chunkCount = v2Stats.chunkCount,
+                )
+            }
+
+            val cleanDeclaredSha = partSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (cleanDeclaredSha.length == 64 &&
+                !CatLinkRelayCrypto.constantTimeHexEquals(stats.plainSha256.lowercase(Locale.ROOT), cleanDeclaredSha)
+            ) {
+                return RpcHttpResponse(422, """{"ok":false,"error_code":"PART_SHA256_MISMATCH","error_message":"分片本地哈希校验不一致"}""")
+            }
+
+            val targetNodeId = currentNodeId
+            if (!connected.get() || targetNodeId.isBlank()) {
+                throw IllegalStateException("云阵列 443 通道在分片加密期间已断开，请重试")
+            }
+
+            val initReqId = "pinit_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+            val expectedReceiversJson = JSONArray()
+            for (peerId in expectedReceiverPeers) {
+                expectedReceiversJson.put(peerId)
+            }
+            val initObj = JSONObject()
+                .put("req_id", initReqId)
+                .put("bundle_id", bundleId)
+                .put("bundle_sha256", stats.bundleSha256)
+                .put("total_bytes", stats.totalEncryptedBytes)
+                .put("target_entity", ownerEntity)
+                .put("expected_receivers", expectedReceiversJson)
+                .put("ttl_sec", DEFAULT_BUNDLE_TTL_SEC)
+            if (isTenantV3) {
+                initObj.put("namespace", "tenant")
+            }
+
+            val initRes = sendBundleOpAndAwait(
+                frameType = FRAME_BUNDLE_UPLOAD_INIT,
+                reqId = initReqId,
+                bundleId = bundleId,
+                payloadObj = initObj,
+                timeoutMs = BUNDLE_UPLOAD_INIT_TIMEOUT_MS,
+                label = "0x20 PART_UPLOAD_INIT",
+            )
+            val initStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "status")
+            when (initStatus) {
+                "ALREADY_EXISTS" -> Unit
+                "READY_TO_STREAM" -> {
+                    val abortRef = AtomicReference<Throwable?>(null)
+                    activeUploadChunkAborts[bundleId] = abortRef
+                    try {
+                        val chunkBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
+                        var offset = 0L
+                        BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fis ->
+                            while (offset < stats.totalEncryptedBytes) {
+                                abortRef.get()?.let { throw it }
+                                if (!connected.get()) {
+                                    throw IllegalStateException("上传分片过程中 5G 连接已断开")
+                                }
+                                val toRead = minOf(chunkBuf.size.toLong(), stats.totalEncryptedBytes - offset).toInt()
+                                val n = fis.read(chunkBuf, 0, toRead)
+                                if (n <= 0) {
+                                    throw IllegalStateException("读取分片临时密文意外结束 ($offset/${stats.totalEncryptedBytes})")
+                                }
+                                val hdr = JSONObject()
+                                    .put("bundle_id", bundleId)
+                                    .put("offset", offset)
+                                if (isTenantV3) {
+                                    hdr.put("namespace", "tenant")
+                                }
+                                val hybridPayload = CatLinkRelayCrypto.encodeHybridFramePayload(hdr, chunkBuf, 0, n)
+                                sendFrame(FRAME_BUNDLE_CHUNK, hybridPayload)
+                                offset += n.toLong()
+                            }
+                        }
+                        abortRef.get()?.let { throw it }
+                    } finally {
+                        activeUploadChunkAborts.remove(bundleId, abortRef)
+                    }
+
+                    val finReqId = "pfin_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                    val finObj = JSONObject()
+                        .put("req_id", finReqId)
+                        .put("bundle_id", bundleId)
+                        .put("finish", true)
+                    if (isTenantV3) {
+                        finObj.put("namespace", "tenant")
+                    }
+                    val finRes = sendBundleOpAndAwait(
+                        frameType = FRAME_BUNDLE_COMPLETE,
+                        reqId = finReqId,
+                        bundleId = bundleId,
+                        payloadObj = finObj,
+                        timeoutMs = maxOf(60_000L, dynamicTimeoutMs / 2L),
+                        label = "0x22 PART_UPLOAD_COMPLETE",
+                    )
+                    val finStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(finRes, "status")
+                    if (finStatus != "STORED" && finStatus != "ALREADY_EXISTS") {
+                        val code = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(finRes, "error_code")
+                            .ifBlank { "BUNDLE_FINALIZE_FAILED" }
+                        val msg = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(finRes, "error_message")
+                            .ifBlank { "云节点校验加密分片失败 ($finStatus)" }
+                        throw IllegalStateException("[$code] $msg")
+                    }
+                }
+                else -> {
+                    val code = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "error_code")
+                        .ifBlank { "BUNDLE_INIT_REJECTED" }
+                    val msg = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "error_message")
+                        .ifBlank { "云节点拒绝分片上传 ($initStatus)" }
+                    throw IllegalStateException("[$code] $msg")
+                }
+            }
+
+            try {
+                if (tempEncFile.exists()) tempEncFile.delete()
+            } catch (_: Exception) {
+            }
+
+            val importBody = JSONObject()
+                .put("part_index", partIndex)
+                .put("bundle_id", bundleId)
+                .put("preferred_node_id", targetNodeId)
+                .put("node_id", targetNodeId)
+                .put("total_bytes", stats.totalEncryptedBytes)
+                .put("plain_bytes", stats.plainTotalBytes)
+                .put("bundle_sha256", stats.bundleSha256)
+                .put("sha256", stats.bundleSha256)
+                .put("plain_sha256", stats.plainSha256)
+            if (isTenantV3) {
+                importBody.put("cbin_version", 2)
+                importBody.put("file_key_hex", tenantFileKeyHex!!)
+                importBody.put("namespace", "tenant")
+            }
+
+            val importResp = dispatchRpc(
+                method = "POST",
+                path = importPartPath,
+                query = emptyMap(),
+                bodyJson = importBody.toString(),
+                timeoutMs = dynamicTimeoutMs,
+                pinnedMachineId = selectedPeer?.machineId ?: pinnedMachineId,
+            )
+            val isHandledResponse = importResp.status in 200..499
+            val finalMachine = if (isHandledResponse) {
+                importResp.handledByMachine ?: selectedPeer?.machineId
+            } else {
+                importResp.handledByMachine
+            }
+            val finalPeer = if (isHandledResponse) {
+                importResp.handledByPeerId ?: selectedPeer?.peerId
+            } else {
+                importResp.handledByPeerId
+            }
+            return importResp.copy(
+                handledByMachine = finalMachine,
+                handledByPeerId = finalPeer,
+            )
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) throw t
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Relay5G",
+                "5G chunk part #$partIndex upload failed (uploadId=$uploadId bytes=$contentLength): ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+            )
+            throw t
+        } finally {
+            try {
+                if (tempEncFile.exists()) tempEncFile.delete()
+            } catch (_: Exception) {
+            }
+            bundleTransferSemaphore.release()
+        }
+    }
+
+    /**
      * Streaming 5G attachment download via /api/v1/files/:id/export-bundle.
      * - Small files/thumbnails (mode=inline) decode directly in memory for <100ms preview.
      * - Large files (mode=bundle) stream via 0x23/0x24 into tempDir, decrypt via CBIN-V1,
@@ -1346,10 +1661,13 @@ class CloudRelay5gTransport(
         query: Map<String, String>,
         tempDir: File,
         pinnedMachineId: String? = null,
+        allowChunked413Passthrough: Boolean = false,
+        downloadId: String? = null,
     ): DownloadedFileResult {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
         }
+        NativeDownloadProgressBus.report(downloadId, 0L, 0L, "preparing")
         val reqConnGen = activeConnectionGen
         val reqNodeKey = currentActiveNodeKey()
         val targetNodeId = currentNodeId
@@ -1507,6 +1825,36 @@ class CloudRelay5gTransport(
             }
         }
         if (rpcResp.status !in 200..299) {
+            // Auto-switch to zero-copy 8 MiB ranged chunked download when the desktop file exceeds
+            // the single-bundle cloud cap (bridge v3.1.9 returns 413 FILE_TOO_LARGE_USE_RANGE).
+            val isThumbQuery = query["variant"]?.trim().equals("thumb", ignoreCase = true)
+            if (rpcResp.status == 413 && !isThumbQuery) {
+                val errCode = try {
+                    io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(JSONObject(rpcResp.bodyJson), "error_code")
+                } catch (_: Exception) {
+                    ""
+                }
+                if (errCode == "FILE_TOO_LARGE_USE_RANGE") {
+                    val lockedMachine = rpcResp.handledByMachine?.trim()?.takeIf { it.isNotEmpty() } ?: pinnedMachineId
+                    if (allowChunked413Passthrough) {
+                        val errBytes = rpcResp.bodyJson.toByteArray(Charsets.UTF_8)
+                        return DownloadedFileResult(
+                            status = 413,
+                            contentType = "application/json; charset=utf-8",
+                            fileName = "",
+                            contentLength = errBytes.size.toLong(),
+                            errorBodyJson = rpcResp.bodyJson,
+                            handledByMachine = lockedMachine,
+                        )
+                    }
+                    return downloadLargeFileChunkedOver5g(
+                        fileId = fileId,
+                        query = query,
+                        tempDir = tempDir,
+                        pinnedMachineId = lockedMachine,
+                    )
+                }
+            }
             val errBytes = rpcResp.bodyJson.toByteArray(Charsets.UTF_8)
             return DownloadedFileResult(
                 status = rpcResp.status,
@@ -1623,15 +1971,15 @@ class CloudRelay5gTransport(
             throw IllegalStateException("当前并发大文件传输过多，请稍后重试")
         }
 
-        if (!tempDir.exists()) {
-            tempDir.mkdirs()
-        }
         val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
         val tempEncFile = File(tempDir, "catlink_dl_enc_${suffix}.cbin.tmp")
         val tempPlainFile = File(tempDir, "catlink_dl_plain_${suffix}.bin.tmp")
         var handedOffPlainFile = false
 
         try {
+            if (!tempDir.exists()) {
+                tempDir.mkdirs()
+            }
             val decryptToPlain: () -> CbinDecryptStats = {
                 if (!useCbinV2) {
                     val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
@@ -1668,6 +2016,19 @@ class CloudRelay5gTransport(
                 }
             }
 
+            val byteProgressReporter: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
+                { got, tot ->
+                    val effTot = if (tot > 0L) tot else declaredTotalBytes
+                    NativeDownloadProgressBus.report(downloadId, got, effTot, "downloading")
+                }
+            } else {
+                null
+            }
+            val decryptWithProgress: () -> CbinDecryptStats = {
+                NativeDownloadProgressBus.report(downloadId, declaredTotalBytes, declaredTotalBytes, "decrypting")
+                decryptToPlain()
+            }
+
             val decStats = if (bundleNodeId.isNotEmpty() && bundleNodeId != currentNodeId) {
                 // Cross-cloud-node download via authenticated short-lived TLS socket
                 downloadBundleFromRemoteNodeAndDecrypt(
@@ -1680,7 +2041,8 @@ class CloudRelay5gTransport(
                     namespace = effectiveNamespace,
                     receiverPeer = effectiveReceiverPeer,
                     maxBundleBytes = maxAllowedBundleBytes,
-                    decryptBlock = decryptToPlain,
+                    onByteProgress = byteProgressReporter,
+                    decryptBlock = decryptWithProgress,
                 )
             } else {
                 // 1. Stream 0x23/0x24 encrypted chunks to tempEncFile and verify bundle_sha256
@@ -1692,9 +2054,10 @@ class CloudRelay5gTransport(
                     idleTimeoutMs = 45_000L,
                     namespace = effectiveNamespace,
                     maxBundleBytes = maxAllowedBundleBytes,
+                    onByteProgress = byteProgressReporter,
                 )
                 // 2. Stream-decrypt CBIN-V1/V2 to tempPlainFile and verify plain_sha256
-                val stats = decryptToPlain()
+                val stats = decryptWithProgress()
                 // 3. Immediately acknowledge release (0x25) so cloud relay physically deletes encrypted bundle
                 sendBundleReleaseAckBestEffort(
                     bundleId = bundleId,
@@ -1733,6 +2096,689 @@ class CloudRelay5gTransport(
                 }
             }
             bundleTransferSemaphore.release()
+        }
+    }
+
+    private data class ExportedRangeSliceMeta(
+        val fileName: String,
+        val mimeType: String,
+        val fileTotalBytes: Long,
+        val fileSha256: String,
+        val handledByMachine: String?,
+        val hasMore: Boolean,
+        val mode: String,
+        val dataObj: JSONObject,
+    )
+
+    private fun parseRangeHeaderBounds(rangeHeader: String?, totalLength: Long): Triple<Boolean, Long, Long> {
+        // Returns (isSatisfiableRange, start, end). If rangeHeader is absent/ignored -> (false, 0, totalLength-1).
+        // Invalid syntax/out-of-range -> (true, -1L, -1L).
+        val raw = rangeHeader?.trim().orEmpty()
+        if (raw.isEmpty() || !raw.lowercase(Locale.ROOT).startsWith("bytes=")) {
+            return Triple(false, 0L, (totalLength - 1L).coerceAtLeast(0L))
+        }
+        val spec = raw.substring(6).trim()
+        if (spec.isEmpty() || spec.contains(',')) {
+            return Triple(false, 0L, (totalLength - 1L).coerceAtLeast(0L))
+        }
+        if (totalLength <= 0L) return Triple(true, -1L, -1L)
+        val dashIdx = spec.indexOf('-')
+        if (dashIdx < 0) return Triple(true, -1L, -1L)
+        val startPart = spec.substring(0, dashIdx).trim()
+        val endPart = spec.substring(dashIdx + 1).trim()
+        return if (startPart.isEmpty()) {
+            val suffix = endPart.toLongOrNull() ?: return Triple(true, -1L, -1L)
+            if (suffix <= 0L) return Triple(true, -1L, -1L)
+            val start = maxOf(0L, totalLength - suffix)
+            Triple(true, start, totalLength - 1L)
+        } else {
+            val start = startPart.toLongOrNull() ?: return Triple(true, -1L, -1L)
+            if (start < 0L || start >= totalLength) return Triple(true, -1L, -1L)
+            val end = if (endPart.isEmpty()) {
+                totalLength - 1L
+            } else {
+                val parsedEnd = endPart.toLongOrNull() ?: return Triple(true, -1L, -1L)
+                if (parsedEnd < start) return Triple(true, -1L, -1L)
+                minOf(parsedEnd, totalLength - 1L)
+            }
+            Triple(true, start, end)
+        }
+    }
+
+    private fun fetchAndDecryptRangeSliceToTempFile(
+        exportPath: String,
+        rpcQuery: Map<String, String>,
+        query: Map<String, String>,
+        effectiveReceiverPeer: String,
+        isTenantV3: Boolean,
+        rangeOffset: Long,
+        rangeLength: Long,
+        inlineMaxBytes: Int,
+        lockedMachine: String?,
+        tempDir: File,
+        tempPlainDest: File,
+        sliceTag: String,
+        onSliceByteProgress: ((Long, Long) -> Unit)? = null,
+    ): Pair<RpcHttpResponse, ExportedRangeSliceMeta?> {
+        var lastError: Throwable? = null
+        val maxAttempts = 3
+        for (attempt in 1..maxAttempts) {
+            if (!connected.get()) {
+                throw IllegalStateException("分片下载过程中云阵列 443 通道断开")
+            }
+            val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
+                nodeId = currentNodeId,
+                receiverPeer = effectiveReceiverPeer,
+                query = query,
+                inlineMaxBytes = inlineMaxBytes,
+            ).apply {
+                put("range_offset", rangeOffset)
+                put("range_length", rangeLength)
+            }
+
+            try {
+                val rpcResp = dispatchRpc(
+                    method = "POST",
+                    path = exportPath,
+                    query = rpcQuery,
+                    bodyJson = reqBody.toString(),
+                    timeoutMs = 120_000L,
+                    pinnedMachineId = lockedMachine,
+                )
+                if (rpcResp.status !in 200..299) {
+                    val isRetryableHttp = rpcResp.status == 429 || rpcResp.status == 502 || rpcResp.status == 503 || rpcResp.status == 504
+                    if (isRetryableHttp && attempt < maxAttempts) {
+                        Thread.sleep(600L * attempt)
+                        continue
+                    }
+                    return rpcResp to null
+                }
+
+                val root = JSONObject(rpcResp.bodyJson)
+                if (!root.optBoolean("ok", true)) {
+                    return rpcResp to null
+                }
+                val data = root.optJSONObject("data") ?: root
+                val nameCandidate = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "name")
+                    .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "filename") }
+                val mimeCandidate = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mime_type")
+                    .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mime") }
+                val fileTotal = data.optLong("file_total_bytes", -1L)
+                val fileSha = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "file_sha256").lowercase(Locale.ROOT)
+                val mode = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mode").lowercase(Locale.ROOT)
+                val expectedSliceSha = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "plain_sha256").lowercase(Locale.ROOT)
+                val hasMore = data.optBoolean("has_more", false)
+
+                if (mode == "inline") {
+                    val b64 = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "data_b64")
+                    val raw = if (b64.isNotEmpty()) Base64.decode(b64, Base64.DEFAULT) else ByteArray(0)
+                    if (expectedSliceSha.length == 64) {
+                        val act = CatLinkRelayCrypto.sha256Hex(raw)
+                        if (!CatLinkRelayCrypto.constantTimeHexEquals(act, expectedSliceSha)) {
+                            throw SecurityException("Chunked download slice $sliceTag plain_sha256 mismatch")
+                        }
+                    }
+                    if (!tempDir.exists()) tempDir.mkdirs()
+                    FileOutputStream(tempPlainDest, false).use { it.write(raw) }
+                } else if (mode == "bundle") {
+                    val bundleId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "bundle_id")
+                    if (bundleId.isEmpty()) throw IllegalStateException("分片导出响应缺少 bundle_id")
+                    val bundleNodeId = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "node_id")
+                    val expectedBundleSha = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "bundle_sha256").lowercase(Locale.ROOT)
+                    val rawCbinVersion = if (data.has("cbin_version") && !data.isNull("cbin_version")) {
+                        data.optInt("cbin_version", 0)
+                    } else {
+                        val fmt = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "format").lowercase(Locale.ROOT)
+                        if (fmt == "cbin-v2") 2 else if (isTenantV3) 2 else 1
+                    }
+                    val fileKeyHex = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "file_key_hex").lowercase(Locale.ROOT)
+                    val bundleNamespace = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "namespace").lowercase(Locale.ROOT)
+                    val useCbinV2 = isTenantV3 || rawCbinVersion == 2
+                    val cbinV2Key = if (useCbinV2) {
+                        if (rawCbinVersion != 2) {
+                            throw SecurityException("CBIN_V2_VERSION_MISMATCH: tenant ranged download requires cbin_version=2 (got $rawCbinVersion)")
+                        }
+                        if (!io.github.jurybu.catlink.social.SocialCrypto.isHexExact(fileKeyHex, 32)) {
+                            throw SecurityException("CBIN_V2_KEY_MISSING: ranged export-bundle response missing valid 64-hex file_key_hex")
+                        }
+                        io.github.jurybu.catlink.social.SocialCrypto.fromHexExact(fileKeyHex, 32, "file_key_hex")
+                    } else {
+                        null
+                    }
+                    val effNs = if (isTenantV3 || bundleNamespace == "tenant") "tenant" else null
+                    val maxWire = if (useCbinV2) io.github.jurybu.catlink.social.SocialCrypto.CBIN_V2_MAX_WIRE_BYTES else MAX_CBIN_BUNDLE_BYTES
+                    val declaredTotal = data.optLong("total_bytes", -1L)
+                    if (declaredTotal > maxWire) {
+                        throw SecurityException("Ranged bundle total_bytes ($declaredTotal) exceeds ${maxWire}B cap")
+                    }
+
+                    val acquired = try {
+                        bundleTransferSemaphore.tryAcquire(BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    } catch (ie: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IllegalStateException("等待 5G 分片下载通道时被中断", ie)
+                    }
+                    if (!acquired) throw IllegalStateException("当前并发大文件下载过多，请稍后重试")
+
+                    val tempSliceEnc = File(tempDir, "catlink_dl_senc_${sliceTag}_${attempt}.cbin.tmp")
+                    try {
+                        if (!tempDir.exists()) tempDir.mkdirs()
+                        val decryptSlice: () -> CbinDecryptStats = {
+                            if (!useCbinV2) {
+                                val aeadKey = CatLinkRelayCrypto.deriveEntityAeadKey(clusterSecret, ownerEntity)
+                                BufferedInputStream(FileInputStream(tempSliceEnc), BUNDLE_WIRE_CHUNK_BYTES).use { encIn ->
+                                    BufferedOutputStream(FileOutputStream(tempPlainDest), BUNDLE_WIRE_CHUNK_BYTES).use { pOut ->
+                                        CatLinkRelayCrypto.decryptCbinStream(
+                                            input = encIn,
+                                            output = pOut,
+                                            key = aeadKey,
+                                            bundleId = bundleId,
+                                            expectedPlainSha256 = expectedSliceSha.ifBlank { null },
+                                        )
+                                    }
+                                }
+                            } else {
+                                val v2Dec = BufferedInputStream(FileInputStream(tempSliceEnc), BUNDLE_WIRE_CHUNK_BYTES).use { encIn ->
+                                    BufferedOutputStream(FileOutputStream(tempPlainDest), BUNDLE_WIRE_CHUNK_BYTES).use { pOut ->
+                                        io.github.jurybu.catlink.social.SocialCrypto.decryptCbinV2Stream(
+                                            input = encIn,
+                                            output = pOut,
+                                            fileKey32 = cbinV2Key!!,
+                                            bundleId = bundleId,
+                                            expectedBundleSha256 = expectedBundleSha.ifBlank { null },
+                                            expectedPlainSha256 = expectedSliceSha.ifBlank { null },
+                                        )
+                                    }
+                                }
+                                CbinDecryptStats(
+                                    plainTotalBytes = v2Dec.plainTotalBytes,
+                                    plainSha256 = v2Dec.plainSha256,
+                                    totalEncryptedBytes = v2Dec.totalEncryptedBytes,
+                                    chunkCount = v2Dec.chunkCount,
+                                )
+                            }
+                        }
+                        if (bundleNodeId.isNotEmpty() && bundleNodeId != currentNodeId) {
+                            downloadBundleFromRemoteNodeAndDecrypt(
+                                targetNodeId = bundleNodeId,
+                                bundleId = bundleId,
+                                destEncFile = tempSliceEnc,
+                                expectedBundleSha256 = expectedBundleSha.ifBlank { null },
+                                declaredTotalBytes = declaredTotal,
+                                idleTimeoutMs = 45_000L,
+                                namespace = effNs,
+                                receiverPeer = effectiveReceiverPeer,
+                                maxBundleBytes = maxWire,
+                                onByteProgress = onSliceByteProgress,
+                                decryptBlock = decryptSlice,
+                            )
+                        } else {
+                            downloadBundleToFile(
+                                bundleId = bundleId,
+                                destFile = tempSliceEnc,
+                                expectedBundleSha256 = expectedBundleSha.ifBlank { null },
+                                declaredTotalBytes = declaredTotal,
+                                idleTimeoutMs = 45_000L,
+                                namespace = effNs,
+                                maxBundleBytes = maxWire,
+                                onByteProgress = onSliceByteProgress,
+                            )
+                            decryptSlice()
+                            sendBundleReleaseAckBestEffort(
+                                bundleId = bundleId,
+                                namespace = effNs,
+                                receiverPeer = effectiveReceiverPeer,
+                            )
+                        }
+                    } finally {
+                        try { if (tempSliceEnc.exists()) tempSliceEnc.delete() } catch (_: Exception) {}
+                        bundleTransferSemaphore.release()
+                    }
+                } else {
+                    throw IllegalStateException("Unsupported ranged export-bundle mode: $mode")
+                }
+
+                return rpcResp to ExportedRangeSliceMeta(
+                    fileName = nameCandidate,
+                    mimeType = mimeCandidate,
+                    fileTotalBytes = fileTotal,
+                    fileSha256 = fileSha,
+                    handledByMachine = rpcResp.handledByMachine,
+                    hasMore = hasMore,
+                    mode = mode,
+                    dataObj = data,
+                )
+            } catch (sec: SecurityException) {
+                throw sec
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IllegalStateException("分片下载被中断", ie)
+            } catch (t: Throwable) {
+                if (t is OutOfMemoryError) throw t
+                lastError = t
+                try { if (tempPlainDest.exists()) tempPlainDest.delete() } catch (_: Exception) {}
+                if (attempt < maxAttempts && connected.get() && !Thread.currentThread().isInterrupted) {
+                    try {
+                        Thread.sleep(700L * attempt)
+                    } catch (ie: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IllegalStateException("分片下载等待重试时被中断", ie)
+                    }
+                    continue
+                }
+                throw t
+            }
+        }
+        throw lastError ?: IllegalStateException("分片下载失败")
+    }
+
+    /**
+     * Streams a large (> 64 MiB) desktop file over 5G directly to the caller's HTTP [output]
+     * using 8 MiB ranged slices, supporting `HEAD`, RFC 7233 `Range` seeking, immediate first-byte
+     * headers (preventing 300s read timeouts), bounded <= 16 MiB temp disk usage, and immediate
+     * 0x25 cloud cleanup per slice.
+     */
+    fun streamLargeFileChunkedOver5g(
+        method: String,
+        fileId: String,
+        rangeHeader: String?,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String?,
+        output: java.io.OutputStream,
+        downloadId: String? = null,
+        writeHeaders: (
+            status: Int,
+            contentType: String,
+            fileName: String,
+            contentLength: Long,
+            contentRange: String?,
+            variant: String,
+            errorBodyJson: String?,
+        ) -> Unit,
+    ) {
+        val isTenantV3 = clusterSecret.isBlank()
+        val effectiveReceiverPeer = if (isTenantV3) {
+            tenantAuthProvider?.invoke()?.let { "${it.uid}:${it.deviceId}" } ?: peerId
+        } else {
+            peerId
+        }
+        val exportPath = "/api/v1/files/$fileId/export-bundle"
+        val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
+        val rangeChunkBytes = io.github.jurybu.catlink.files.ChunkedTransferEngine.DEFAULT_PART_BYTES
+        val isHead = method.equals("HEAD", ignoreCase = true)
+        val hasRangeReq = !rangeHeader.isNullOrBlank() &&
+            rangeHeader.trim().lowercase(Locale.ROOT).startsWith("bytes=")
+        val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
+        val tempSlicePlain = File(tempDir, "catlink_dl_stream_${suffix}.bin.tmp")
+
+        try {
+            var lockedMachine = pinnedMachineId
+            var resolvedFileName = "download.bin"
+            var resolvedMime = "application/octet-stream"
+            var totalBytes = -1L
+
+            if (isHead || hasRangeReq) {
+                // Fast 1-byte inline metadata probe (zero cloud bundle I/O!) so HEAD and Range
+                // know exact file_total_bytes immediately before fetching any 8 MiB slice.
+                val (probeResp, probeMeta) = fetchAndDecryptRangeSliceToTempFile(
+                    exportPath = exportPath,
+                    rpcQuery = rpcQuery,
+                    query = query,
+                    effectiveReceiverPeer = effectiveReceiverPeer,
+                    isTenantV3 = isTenantV3,
+                    rangeOffset = 0L,
+                    rangeLength = 1L,
+                    inlineMaxBytes = 4096,
+                    lockedMachine = lockedMachine,
+                    tempDir = tempDir,
+                    tempPlainDest = tempSlicePlain,
+                    sliceTag = "${suffix}_probe",
+                )
+                try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
+                if (probeMeta == null) {
+                    val errBytes = probeResp.bodyJson.toByteArray(Charsets.UTF_8)
+                    writeHeaders(probeResp.status, "application/json; charset=utf-8", "", errBytes.size.toLong(), null, "", probeResp.bodyJson)
+                    return
+                }
+                if (lockedMachine.isNullOrBlank() && !probeMeta.handledByMachine.isNullOrBlank()) {
+                    lockedMachine = probeMeta.handledByMachine
+                }
+                if (probeMeta.fileName.isNotEmpty()) resolvedFileName = probeMeta.fileName
+                if (probeMeta.mimeType.isNotEmpty()) resolvedMime = probeMeta.mimeType
+                totalBytes = probeMeta.fileTotalBytes
+                if (totalBytes <= 0L) {
+                    throw IllegalStateException("分片下载元数据缺少 file_total_bytes")
+                }
+                if (totalBytes > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_SINGLE_FILE_BYTES) {
+                    throw SecurityException("文件大小超过 4 GiB 上限")
+                }
+
+                val (isRange, rangeStart, rangeEnd) = parseRangeHeaderBounds(rangeHeader, totalBytes)
+                if (isRange && rangeStart < 0L) {
+                    writeHeaders(416, "text/plain; charset=utf-8", resolvedFileName, 0L, "bytes */$totalBytes", "", null)
+                    output.flush()
+                    return
+                }
+
+                if (isHead) {
+                    if (isRange) {
+                        writeHeaders(
+                            206,
+                            resolvedMime,
+                            resolvedFileName,
+                            rangeEnd - rangeStart + 1L,
+                            "bytes $rangeStart-$rangeEnd/$totalBytes",
+                            "",
+                            null,
+                        )
+                    } else {
+                        writeHeaders(200, resolvedMime, resolvedFileName, totalBytes, null, "", null)
+                    }
+                    output.flush()
+                    return
+                }
+
+                val targetStart = if (isRange) rangeStart else 0L
+                val targetEnd = if (isRange) rangeEnd else totalBytes - 1L
+                val targetLen = targetEnd - targetStart + 1L
+                var cursor = targetStart
+                var sliceIdx = 0
+                var headersSent = false
+                val copyBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
+
+                while (cursor <= targetEnd) {
+                    val reqLen = minOf(rangeChunkBytes, targetEnd - cursor + 1L)
+                    val doneBeforeSlice = cursor - targetStart
+                    val rangeProgressCb: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
+                        { sliceGot, _ ->
+                            val curDone = (doneBeforeSlice + minOf(sliceGot, reqLen)).coerceAtMost(targetLen)
+                            NativeDownloadProgressBus.report(downloadId, curDone, targetLen, "downloading")
+                        }
+                    } else {
+                        null
+                    }
+                    val (sliceResp, sliceMeta) = fetchAndDecryptRangeSliceToTempFile(
+                        exportPath = exportPath,
+                        rpcQuery = rpcQuery,
+                        query = query,
+                        effectiveReceiverPeer = effectiveReceiverPeer,
+                        isTenantV3 = isTenantV3,
+                        rangeOffset = cursor,
+                        rangeLength = reqLen,
+                        inlineMaxBytes = 0,
+                        lockedMachine = lockedMachine,
+                        tempDir = tempDir,
+                        tempPlainDest = tempSlicePlain,
+                        sliceTag = "${suffix}_r$sliceIdx",
+                        onSliceByteProgress = rangeProgressCb,
+                    )
+                    if (sliceMeta == null) {
+                        if (!headersSent) {
+                            val errBytes = sliceResp.bodyJson.toByteArray(Charsets.UTF_8)
+                            writeHeaders(sliceResp.status, "application/json; charset=utf-8", "", errBytes.size.toLong(), null, "", sliceResp.bodyJson)
+                            return
+                        }
+                        throw IOException("分片下载中途失败 (HTTP ${sliceResp.status}, offset=$cursor)")
+                    }
+                    val actualSliceBytes = tempSlicePlain.length()
+                    if (actualSliceBytes <= 0L) {
+                        throw IOException("分片下载返回空片 (offset=$cursor)")
+                    }
+                    if (!headersSent) {
+                        headersSent = true
+                        if (isRange) {
+                            writeHeaders(
+                                206,
+                                resolvedMime,
+                                resolvedFileName,
+                                targetLen,
+                                "bytes $targetStart-$targetEnd/$totalBytes",
+                                "",
+                                null,
+                            )
+                        } else {
+                            writeHeaders(200, resolvedMime, resolvedFileName, totalBytes, null, "", null)
+                        }
+                    }
+                    var remainingToWrite = minOf(actualSliceBytes, targetEnd - cursor + 1L)
+                    FileInputStream(tempSlicePlain).use { sin ->
+                        while (remainingToWrite > 0L) {
+                            val n = sin.read(copyBuf, 0, minOf(copyBuf.size.toLong(), remainingToWrite).toInt())
+                            if (n < 0) break
+                            if (n > 0) {
+                                output.write(copyBuf, 0, n)
+                                remainingToWrite -= n.toLong()
+                            }
+                        }
+                    }
+                    output.flush()
+                    try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
+                    cursor += actualSliceBytes
+                    sliceIdx += 1
+                }
+                return
+            }
+
+            // Full GET without Range: stream directly starting from slice #0 (zero extra probe RTT).
+            var nextOffset = 0L
+            var sliceIdx = 0
+            var headersSent = false
+            val copyBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
+
+            while (true) {
+                val reqLen = if (totalBytes > 0L) {
+                    minOf(rangeChunkBytes, totalBytes - nextOffset)
+                } else {
+                    rangeChunkBytes
+                }
+                if (reqLen <= 0L) break
+
+                val sliceBaseOffset = nextOffset
+                val knownTotalForProgress = totalBytes
+                val sliceProgressCb: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
+                    { sliceGot, sliceTot ->
+                        val effTot = if (knownTotalForProgress > 0L) knownTotalForProgress else maxOf(sliceBaseOffset + sliceTot, sliceBaseOffset + reqLen)
+                        val clampedGot = (sliceBaseOffset + minOf(sliceGot, reqLen)).coerceAtMost(effTot)
+                        NativeDownloadProgressBus.report(downloadId, clampedGot, effTot, "downloading")
+                    }
+                } else {
+                    null
+                }
+                val (sliceResp, sliceMeta) = fetchAndDecryptRangeSliceToTempFile(
+                    exportPath = exportPath,
+                    rpcQuery = rpcQuery,
+                    query = query,
+                    effectiveReceiverPeer = effectiveReceiverPeer,
+                    isTenantV3 = isTenantV3,
+                    rangeOffset = nextOffset,
+                    rangeLength = reqLen,
+                    inlineMaxBytes = 0,
+                    lockedMachine = lockedMachine,
+                    tempDir = tempDir,
+                    tempPlainDest = tempSlicePlain,
+                    sliceTag = "${suffix}_g$sliceIdx",
+                    onSliceByteProgress = sliceProgressCb,
+                )
+                if (sliceMeta == null) {
+                    if (!headersSent) {
+                        val errBytes = sliceResp.bodyJson.toByteArray(Charsets.UTF_8)
+                        writeHeaders(sliceResp.status, "application/json; charset=utf-8", "", errBytes.size.toLong(), null, "", sliceResp.bodyJson)
+                        return
+                    }
+                    throw IOException("分片下载中途失败 (HTTP ${sliceResp.status}, offset=$nextOffset)")
+                }
+                if (lockedMachine.isNullOrBlank() && !sliceMeta.handledByMachine.isNullOrBlank()) {
+                    lockedMachine = sliceMeta.handledByMachine
+                }
+                if (sliceMeta.fileName.isNotEmpty()) resolvedFileName = sliceMeta.fileName
+                if (sliceMeta.mimeType.isNotEmpty()) resolvedMime = sliceMeta.mimeType
+                if (sliceMeta.fileTotalBytes > 0L) totalBytes = sliceMeta.fileTotalBytes
+                if (totalBytes > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_SINGLE_FILE_BYTES) {
+                    throw SecurityException("分片下载大小超过 4 GiB 上限")
+                }
+
+                val slicePlainBytes = tempSlicePlain.length()
+                if (slicePlainBytes <= 0L) {
+                    throw IOException("分片下载返回空片 (offset=$nextOffset)")
+                }
+                if (!headersSent) {
+                    headersSent = true
+                    val declaredLen = if (totalBytes > 0L) totalBytes else -1L
+                    writeHeaders(200, resolvedMime, resolvedFileName, declaredLen, null, "", null)
+                }
+                FileInputStream(tempSlicePlain).use { sin ->
+                    while (true) {
+                        val n = sin.read(copyBuf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            output.write(copyBuf, 0, n)
+                        }
+                    }
+                }
+                output.flush()
+                try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
+
+                nextOffset += slicePlainBytes
+                sliceIdx += 1
+                val hasMore = sliceMeta.hasMore || (totalBytes > 0L && nextOffset < totalBytes)
+                if (!hasMore || (totalBytes > 0L && nextOffset >= totalBytes)) {
+                    break
+                }
+                if (nextOffset > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_SINGLE_FILE_BYTES) {
+                    throw SecurityException("分片下载累计大小超过 4 GiB 上限")
+                }
+            }
+        } finally {
+            try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Fallback whole-file chunked download into a temp file (used only by direct callers of
+     * `downloadFileOver5g` that do not pass an HTTP streaming sink).
+     */
+    private fun downloadLargeFileChunkedOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String?,
+    ): DownloadedFileResult {
+        val isTenantV3 = clusterSecret.isBlank()
+        val effectiveReceiverPeer = if (isTenantV3) {
+            tenantAuthProvider?.invoke()?.let { "${it.uid}:${it.deviceId}" } ?: peerId
+        } else {
+            peerId
+        }
+        val exportPath = "/api/v1/files/$fileId/export-bundle"
+        val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
+        val rangeChunkBytes = io.github.jurybu.catlink.files.ChunkedTransferEngine.DEFAULT_PART_BYTES
+
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
+        val assembledFile = File(tempDir, "catlink_dl_chunked_${suffix}.bin.tmp")
+        val tempSlicePlain = File(tempDir, "catlink_dl_splain_${suffix}.bin.tmp")
+        var handedOff = false
+
+        try {
+            var nextOffset = 0L
+            var resolvedFileName = "download.bin"
+            var resolvedMime = "application/octet-stream"
+            var expectedTotalBytes = -1L
+            var expectedFileSha256 = ""
+            var lockedMachine = pinnedMachineId
+            val wholeDigest = java.security.MessageDigest.getInstance("SHA-256")
+            var sliceIdx = 0
+            val copyBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
+
+            FileOutputStream(assembledFile, false).use { assembledOut ->
+                while (true) {
+                    val (sliceResp, sliceMeta) = fetchAndDecryptRangeSliceToTempFile(
+                        exportPath = exportPath,
+                        rpcQuery = rpcQuery,
+                        query = query,
+                        effectiveReceiverPeer = effectiveReceiverPeer,
+                        isTenantV3 = isTenantV3,
+                        rangeOffset = nextOffset,
+                        rangeLength = rangeChunkBytes,
+                        inlineMaxBytes = 0,
+                        lockedMachine = lockedMachine,
+                        tempDir = tempDir,
+                        tempPlainDest = tempSlicePlain,
+                        sliceTag = "${suffix}_f$sliceIdx",
+                    )
+                    if (sliceMeta == null) {
+                        val errBytes = sliceResp.bodyJson.toByteArray(Charsets.UTF_8)
+                        return DownloadedFileResult(
+                            status = sliceResp.status,
+                            contentType = "application/json; charset=utf-8",
+                            fileName = "",
+                            contentLength = errBytes.size.toLong(),
+                            errorBodyJson = sliceResp.bodyJson,
+                        )
+                    }
+                    if (lockedMachine.isNullOrBlank() && !sliceMeta.handledByMachine.isNullOrBlank()) {
+                        lockedMachine = sliceMeta.handledByMachine
+                    }
+                    if (sliceMeta.fileName.isNotEmpty()) resolvedFileName = sliceMeta.fileName
+                    if (sliceMeta.mimeType.isNotEmpty()) resolvedMime = sliceMeta.mimeType
+                    if (sliceMeta.fileTotalBytes > 0L) expectedTotalBytes = sliceMeta.fileTotalBytes
+                    if (sliceMeta.fileSha256.length == 64) expectedFileSha256 = sliceMeta.fileSha256
+
+                    val slicePlainBytes = tempSlicePlain.length()
+                    if (slicePlainBytes <= 0L) {
+                        throw IllegalStateException("分片下载返回空片 (offset=$nextOffset)")
+                    }
+                    FileInputStream(tempSlicePlain).use { sin ->
+                        while (true) {
+                            val n = sin.read(copyBuf)
+                            if (n < 0) break
+                            if (n > 0) {
+                                assembledOut.write(copyBuf, 0, n)
+                                wholeDigest.update(copyBuf, 0, n)
+                            }
+                        }
+                    }
+                    try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
+
+                    nextOffset += slicePlainBytes
+                    sliceIdx += 1
+                    val hasMore = sliceMeta.hasMore || (expectedTotalBytes > 0L && nextOffset < expectedTotalBytes)
+                    if (!hasMore || (expectedTotalBytes > 0L && nextOffset >= expectedTotalBytes)) {
+                        break
+                    }
+                    if (nextOffset > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_SINGLE_FILE_BYTES) {
+                        throw SecurityException("分片下载累计大小超过 4 GiB 上限")
+                    }
+                }
+                assembledOut.flush()
+            }
+
+            if (expectedTotalBytes > 0L && nextOffset != expectedTotalBytes) {
+                throw IOException("分片下载字节数不完整 ($nextOffset/$expectedTotalBytes)")
+            }
+            if (expectedFileSha256.length == 64) {
+                val actualHex = wholeDigest.digest().joinToString("") { String.format(Locale.ROOT, "%02x", it) }
+                if (!CatLinkRelayCrypto.constantTimeHexEquals(actualHex, expectedFileSha256)) {
+                    throw SecurityException("分片下载整文件 SHA-256 校验失败")
+                }
+            }
+
+            handedOff = true
+            return DownloadedFileResult(
+                status = 200,
+                contentType = resolvedMime,
+                fileName = resolvedFileName,
+                contentLength = nextOffset,
+                tempFile = assembledFile,
+            )
+        } finally {
+            try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
+            if (!handedOff) {
+                try { if (assembledFile.exists()) assembledFile.delete() } catch (_: Exception) {}
+            }
         }
     }
 
@@ -1806,6 +2852,7 @@ class CloudRelay5gTransport(
         namespace: String? = null,
         receiverPeer: String = peerId,
         maxBundleBytes: Long = MAX_CBIN_BUNDLE_BYTES,
+        onByteProgress: ((Long, Long) -> Unit)? = null,
         decryptBlock: () -> CbinDecryptStats,
     ): CbinDecryptStats {
         if (declaredTotalBytes > maxBundleBytes) {
@@ -1858,6 +2905,7 @@ class CloudRelay5gTransport(
                 val digest = MessageDigest.getInstance("SHA-256")
                 var expectedOffset = 0L
                 var knownTotalBytes = declaredTotalBytes
+                var lastProgressEmitMs = 0L
 
                 BufferedOutputStream(FileOutputStream(destEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
                     while (true) {
@@ -1916,6 +2964,13 @@ class CloudRelay5gTransport(
                                     fos.write(decoded.data)
                                     digest.update(decoded.data)
                                     expectedOffset = nextOffset
+                                    if (onByteProgress != null) {
+                                        val nowMs = System.currentTimeMillis()
+                                        if (nowMs - lastProgressEmitMs >= 120L || (knownTotalBytes > 0L && expectedOffset >= knownTotalBytes)) {
+                                            lastProgressEmitMs = nowMs
+                                            onByteProgress.invoke(expectedOffset, knownTotalBytes)
+                                        }
+                                    }
                                 }
                                 val isDone = hdr.optBoolean("eof", false) ||
                                     hdr.optBoolean("done", false) ||
@@ -1983,6 +3038,7 @@ class CloudRelay5gTransport(
         idleTimeoutMs: Long,
         namespace: String? = null,
         maxBundleBytes: Long = MAX_CBIN_BUNDLE_BYTES,
+        onByteProgress: ((Long, Long) -> Unit)? = null,
     ) {
         if (declaredTotalBytes > maxBundleBytes) {
             throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${maxBundleBytes}B cap")
@@ -2006,6 +3062,7 @@ class CloudRelay5gTransport(
             val digest = MessageDigest.getInstance("SHA-256")
             var expectedOffset = 0L
             var knownTotalBytes = declaredTotalBytes
+            var lastProgressEmitMs = 0L
 
             BufferedOutputStream(FileOutputStream(destFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
                 while (true) {
@@ -2040,6 +3097,13 @@ class CloudRelay5gTransport(
                                 fos.write(event.data)
                                 digest.update(event.data)
                                 expectedOffset = nextOffset
+                                if (onByteProgress != null) {
+                                    val nowMs = System.currentTimeMillis()
+                                    if (nowMs - lastProgressEmitMs >= 120L || (knownTotalBytes > 0L && expectedOffset >= knownTotalBytes)) {
+                                        lastProgressEmitMs = nowMs
+                                        onByteProgress.invoke(expectedOffset, knownTotalBytes)
+                                    }
+                                }
                             }
                             val isDone = hdr.optBoolean("eof", false) ||
                                 hdr.optBoolean("done", false) ||
@@ -4037,7 +5101,7 @@ class CloudRelay5gTransport(
         private const val MAX_INLINE_DECODED_BYTES = 4 * 1024 * 1024
         private const val BUNDLE_WIRE_CHUNK_BYTES = 65_536
         private const val MAX_CBIN_BUNDLE_BYTES = 66L * 1024L * 1024L
-        private const val MAX_CONCURRENT_BUNDLE_TRANSFERS = 3
+        private const val MAX_CONCURRENT_BUNDLE_TRANSFERS = 6
         private const val BUNDLE_SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 30L
         private const val BUNDLE_UPLOAD_INIT_TIMEOUT_MS = 15_000L
         private const val MULTI_PEER_FALLBACK_HOP_TIMEOUT_MS = 7_000L

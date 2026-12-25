@@ -239,11 +239,13 @@ class BackgroundEventBuffer(
             "hello",
             "pong",
             "subscribed",
+            "upload_progress",
         )
 
         private val SILENT_DROP_IN_BG_TYPES = setOf(
             "pong",
             "subscribed",
+            "upload_progress",
         )
 
         private val REFRESH_HINT_EVENT_TYPES = setOf(

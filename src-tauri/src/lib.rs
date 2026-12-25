@@ -1223,7 +1223,7 @@ fn download_attachment_via_curl(
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+        const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("无法创建附件目标目录：{e}"))?;
@@ -1236,6 +1236,7 @@ fn download_attachment_via_curl(
         ));
         let _ = fs::remove_file(&tmp_path);
 
+        let max_filesize_str = MAX_ATTACHMENT_DOWNLOAD_BYTES.to_string();
         let mut cmd = std::process::Command::new("curl.exe");
         cmd.args([
             "--fail",
@@ -1243,10 +1244,12 @@ fn download_attachment_via_curl(
             "--show-error",
             "--connect-timeout",
             "10",
-            "--max-time",
-            "180",
+            "--speed-limit",
+            "16384",
+            "--speed-time",
+            "60",
             "--max-filesize",
-            "134217728",
+            &max_filesize_str,
             "--proto",
             "=http,https",
             "--noproxy",
@@ -1326,7 +1329,7 @@ fn download_attachment_via_curl(
         }
         if bytes > MAX_ATTACHMENT_DOWNLOAD_BYTES {
             let _ = fs::remove_file(&tmp_path);
-            return Err("附件大小超过 128 MiB 上限，已取消保存".to_string());
+            return Err("附件大小超过 4 GiB 上限，已取消保存".to_string());
         }
 
         if dest_path.exists() {
@@ -1379,8 +1382,13 @@ async fn open_attachment_with_system<R: Runtime>(
 
             let prune_root = cache_root.clone();
             let protect = cached_path.clone();
+            let effective_budget = if downloaded > MAX_PREVIEW_CACHE_BYTES {
+                downloaded.saturating_add(MAX_PREVIEW_CACHE_BYTES)
+            } else {
+                MAX_PREVIEW_CACHE_BYTES
+            };
             let _ = tokio::task::spawn_blocking(move || {
-                prune_preview_cache_dir(&prune_root, MAX_PREVIEW_CACHE_BYTES, Some(&protect));
+                prune_preview_cache_dir(&prune_root, effective_budget, Some(&protect));
             });
             downloaded
         }

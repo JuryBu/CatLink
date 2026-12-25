@@ -3,6 +3,7 @@ import { CatLinkGatewayClient, GatewayHttpError, isAbortError, type GatewayRealt
 import {
   adoptAndroidShareToOutboxVault,
   approveAndroidWirelessAdb,
+  buildAndroidOutboxVaultPreviewUrl,
   clearAndroidAttachmentCache,
   consumeAndroidPendingShare,
   deleteAndroidOutboxVaultFile,
@@ -29,6 +30,7 @@ import {
   markAndroidWebOtaHealthy,
   notifyActiveEntityToNative,
   openAndroidWirelessDebuggingSettings,
+  parseAndroidSharedInboxIds,
   parseNativeRemoteGesturePrefsPayload,
   playSoftNotificationChime,
   prefetchAndroidAttachments,
@@ -58,6 +60,7 @@ import {
   notifyDesktopRemoteClipboard,
   syncSystemStatusBar,
   syncTrayStatus,
+  uploadAndroidSharedInboxFile,
   writeNativeRemoteGesturePrefs,
   type AppRuntimeInfo,
 } from "./api/platform";
@@ -91,6 +94,7 @@ import {
   type ThemeMode,
   type TransferItem,
   type UiPersonalization,
+  type UploadProgressSnapshot,
 } from "./api/types";
 import type {
   DesktopRemoteEvent,
@@ -367,7 +371,20 @@ import {
   formatQuoteExcerptsPrefix,
   stripMatchingQuotePrefixFromBody,
 } from "./utils/quoteExcerpt";
-import { mergeMessageStateUpdate, resolveThemeBySchedule } from "./utils/themeSchedule";
+import {
+  formatBytes,
+  mergeMessageStateUpdate,
+  resolveThemeBySchedule,
+} from "./utils/themeSchedule";
+import {
+  CHUNKED_UPLOAD_THRESHOLD_BYTES,
+  FRIEND_MAX_UPLOAD_BYTES,
+  LEGACY_SINGLE_UPLOAD_MAX_BYTES,
+  MAX_CHUNK_TOTAL_BYTES,
+  batchAdoptAndroidSharedInboxItems,
+  generateClientUploadId,
+  normalizeUploadProgressEvent,
+} from "./utils/chunkedUpload";
 import {
   extractDeletedTransferFileIds,
   isDeviceRemoteReady,
@@ -628,6 +645,20 @@ export function App() {
     Record<string, PendingUpload[]>
   >({});
   const [uploadingCountByEntity, setUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [uploadProgressByEntity, setUploadProgressByEntity] = useState<
+    Record<string, UploadProgressSnapshot>
+  >({});
+  const uploadProgressTargetRef = useRef<
+    Map<
+      string,
+      {
+        entityId?: string;
+        fileIndex?: number;
+        fileCount?: number;
+        onShareProgress?: (snap: UploadProgressSnapshot) => void;
+      }
+    >
+  >(new Map());
   const [replyTargetByEntity, setReplyTargetByEntity] = useState<
     Record<string, CleanMessageView>
   >({});
@@ -3815,6 +3846,7 @@ export function App() {
               if (typeof bootRes.capabilities?.profile_avatars_v1 === "boolean") {
                 profileAvatarsV1SupportedRef.current = bootRes.capabilities.profile_avatars_v1;
               }
+              client.setBootstrapCapabilities(bootRes);
               setGatewayBootstrap(bootRes);
               setGatewayCapabilities(bootRes.capabilities || {});
             }
@@ -6277,6 +6309,38 @@ export function App() {
         const normalized = normalizeUpdateProgress(ev.data);
         if (normalized) {
           setUpdateProgress(normalized);
+        }
+      } else if (ev.type === "upload_progress" && ev.data) {
+        const normalized = normalizeUploadProgressEvent(ev.data);
+        if (normalized) {
+          const binding = uploadProgressTargetRef.current.get(normalized.clientUploadId);
+          const enriched: UploadProgressSnapshot =
+            binding && (binding.fileIndex !== undefined || binding.fileCount !== undefined)
+              ? {
+                  ...normalized,
+                  ...(binding.fileIndex !== undefined ? { fileIndex: binding.fileIndex } : {}),
+                  ...(binding.fileCount !== undefined ? { fileCount: binding.fileCount } : {}),
+                }
+              : normalized;
+          if (binding?.onShareProgress) {
+            try {
+              binding.onShareProgress(enriched);
+            } catch {
+              // isolate modal progress callback errors
+            }
+          }
+          if (binding?.entityId) {
+            const targetEid = binding.entityId;
+            setUploadProgressByEntity((prev) => {
+              if (enriched.phase === "done" || enriched.phase === "error") {
+                if (prev[targetEid]?.clientUploadId !== enriched.clientUploadId) return prev;
+                const copy = { ...prev };
+                delete copy[targetEid];
+                return copy;
+              }
+              return { ...prev, [targetEid]: enriched };
+            });
+          }
         }
       } else if (ev.type === "ime_changed" && ev.data) {
         const d = ev.data as { visible?: boolean };
@@ -9718,6 +9782,7 @@ export function App() {
       refreshRemoteDevicesNow(client, { silent: true }).catch(() => null),
     ]);
     if (bootRes) {
+      client.setBootstrapCapabilities(bootRes);
       setGatewayBootstrap(bootRes);
       setGatewayCapabilities(bootRes.capabilities || {});
     }
@@ -10801,6 +10866,16 @@ export function App() {
     [persistAdoptedEntity, updatePersonalization]
   );
 
+  const maxChunkedUploadBytes = useMemo(() => {
+    const raw =
+      gatewayBootstrap?.chunked_max_total_bytes ??
+      gatewayBootstrap?.chunked_transfer?.max_total_bytes;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return Math.floor(raw);
+    }
+    return MAX_CHUNK_TOTAL_BYTES;
+  }, [gatewayBootstrap]);
+
   const handleUploadFile = useCallback(
     async (
       file: File | Blob,
@@ -10810,9 +10885,19 @@ export function App() {
         targetEntityId?: string;
         targetMachine?: string;
         signal?: AbortSignal;
+        onProgress?: (progress: UploadProgressSnapshot) => void;
+        clientUploadId?: string;
       }
     ) => {
       const effectiveTarget = options?.targetEntityId || selectedEntityRef.current || "";
+      const isSocialTarget = isFriendEntityId(effectiveTarget) || isRoomEntityId(effectiveTarget);
+      if (isSocialTarget && file.size > FRIEND_MAX_UPLOAD_BYTES) {
+        const displayName =
+          explicitName || (file instanceof File ? file.name : "附件");
+        throw new Error(
+          `好友端到端加密单文件上限 32 MiB，文件「${displayName}」（${formatBytes(file.size)}）超出限额，请改发至文件传输助手或压缩后再试`
+        );
+      }
       if (
         isFriendEntityId(effectiveTarget) &&
         (social.socialClient.shouldPreferNative() || !clientRef.current || !clientRef.current.hasCredentials())
@@ -10825,6 +10910,7 @@ export function App() {
       const uploaded = await clientRef.current.uploadFile(file, explicitName, {
         ...options,
         targetMachine: resolvedTargetMachine,
+        ...(isSocialTarget ? { allowChunked: false } : {}),
       });
       const mime = (uploaded.mime_type || file.type || "").toLowerCase();
       const fname = explicitName || uploaded.name || "";
@@ -10862,7 +10948,7 @@ export function App() {
       options?: { scope?: "uploads" | "transfer" }
     ): Promise<void> => {
       if (!targetEntityId || files.length === 0) return;
-      const isFriend = isFriendEntityId(targetEntityId);
+      const isFriend = isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId);
       const targetEntityObj = effectiveEntities.find((e) => e.entity_id === targetEntityId) || null;
       const availability = evaluateTargetAvailability({
         entityId: targetEntityId,
@@ -10925,6 +11011,15 @@ export function App() {
       let batchTargetMachine: string | undefined =
         extractEntityMachineId(targetEntityId, targetEntityObj) || existingPinnedMachine || undefined;
       let fallbackToLocalMode = false;
+      const activeClientUploadBindings: Array<{
+        clientUploadId: string;
+        binding: {
+          entityId?: string;
+          fileIndex?: number;
+          fileCount?: number;
+          onShareProgress?: (snap: UploadProgressSnapshot) => void;
+        };
+      }> = [];
       try {
         for (let idx = 0; idx < files.length; idx += 1) {
           const file = files[idx];
@@ -10936,33 +11031,74 @@ export function App() {
             }));
             continue;
           }
+          const clientUploadId = generateClientUploadId("chat");
+          const progressBinding = {
+            entityId: targetEntityId,
+            fileIndex: idx + 1,
+            fileCount: files.length,
+          };
+          activeClientUploadBindings.push({ clientUploadId, binding: progressBinding });
+          uploadProgressTargetRef.current.set(clientUploadId, progressBinding);
+          const onFileProgress = (snap: UploadProgressSnapshot) => {
+            if (!appMountedRef.current) return;
+            const enriched: UploadProgressSnapshot = {
+              ...snap,
+              fileIndex: idx + 1,
+              fileCount: files.length,
+            };
+            setUploadProgressByEntity((prev) => {
+              if (enriched.phase === "done" || enriched.phase === "error") {
+                if (prev[targetEntityId]?.clientUploadId !== enriched.clientUploadId) return prev;
+                const copy = { ...prev };
+                delete copy[targetEntityId];
+                return copy;
+              }
+              return { ...prev, [targetEntityId]: enriched };
+            });
+          };
           let uploadRes: Awaited<ReturnType<typeof handleUploadFile>> | null = null;
           let lastUploadErr: unknown = null;
-          for (let uploadTry = 0; uploadTry < 2; uploadTry += 1) {
-            try {
-              uploadRes = await handleUploadFile(file, file.name, {
-                ...options,
-                targetEntityId,
-                targetMachine: batchTargetMachine,
-              });
-              lastUploadErr = null;
-              break;
-            } catch (attemptErr) {
-              lastUploadErr = attemptErr;
-              const attemptKind = classifyOutboxError(attemptErr).kind;
-              if (
-                uploadTry === 0 &&
-                !isFriend &&
-                !isAbortError(attemptErr) &&
-                attemptKind === "transient_network_or_5xx" &&
-                appMountedRef.current
-              ) {
-                appendDiagLog("INFO", "UPLOAD", `retrying file upload once after transient handover error: ${file.name}`);
-                await new Promise((r) => window.setTimeout(r, 900));
-                if (!appMountedRef.current) return;
-                continue;
+          try {
+            for (let uploadTry = 0; uploadTry < 2; uploadTry += 1) {
+              try {
+                uploadRes = await handleUploadFile(file, file.name, {
+                  ...options,
+                  targetEntityId,
+                  targetMachine: batchTargetMachine,
+                  clientUploadId,
+                  onProgress: onFileProgress,
+                });
+                lastUploadErr = null;
+                break;
+              } catch (attemptErr) {
+                lastUploadErr = attemptErr;
+                const attemptKind = classifyOutboxError(attemptErr).kind;
+                if (
+                  uploadTry === 0 &&
+                  !isFriend &&
+                  !isAbortError(attemptErr) &&
+                  attemptKind === "transient_network_or_5xx" &&
+                  appMountedRef.current
+                ) {
+                  appendDiagLog("INFO", "UPLOAD", `retrying file upload once after transient handover error: ${file.name}`);
+                  await new Promise((r) => window.setTimeout(r, 900));
+                  if (!appMountedRef.current) return;
+                  continue;
+                }
+                break;
               }
-              break;
+            }
+          } finally {
+            if (uploadProgressTargetRef.current.get(clientUploadId) === progressBinding) {
+              uploadProgressTargetRef.current.delete(clientUploadId);
+            }
+            if (appMountedRef.current) {
+              setUploadProgressByEntity((prev) => {
+                if (prev[targetEntityId]?.clientUploadId !== clientUploadId) return prev;
+                const copy = { ...prev };
+                delete copy[targetEntityId];
+                return copy;
+              });
             }
           }
           try {
@@ -11040,7 +11176,26 @@ export function App() {
         }
         throw err;
       } finally {
+        for (const entry of activeClientUploadBindings) {
+          if (uploadProgressTargetRef.current.get(entry.clientUploadId) === entry.binding) {
+            uploadProgressTargetRef.current.delete(entry.clientUploadId);
+          }
+        }
         if (appMountedRef.current) {
+          setUploadProgressByEntity((prev) => {
+            const current = prev[targetEntityId];
+            if (
+              !current ||
+              !activeClientUploadBindings.some(
+                (entry) => entry.clientUploadId === current.clientUploadId
+              )
+            ) {
+              return prev;
+            }
+            const copy = { ...prev };
+            delete copy[targetEntityId];
+            return copy;
+          });
           setUploadingCountByEntity((prev) => {
             const next = Math.max(0, (prev[targetEntityId] || 1) - 1);
             if (next === 0) {
@@ -11239,12 +11394,43 @@ export function App() {
   );
 
   const fetchShareItemAsBrowserFile = useCallback(
-    async (item: IncomingShareFileItem, signal?: AbortSignal): Promise<File> => {
+    async (
+      item: IncomingShareFileItem,
+      signal?: AbortSignal,
+      options?: {
+        maxBytes?: number;
+        limitErrorMessage?: string;
+      }
+    ): Promise<File> => {
       if (signal?.aborted) {
         const abortErr = new Error("操作已取消");
         abortErr.name = "AbortError";
         throw abortErr;
       }
+      const maxBytes =
+        typeof options?.maxBytes === "number" &&
+        Number.isFinite(options.maxBytes) &&
+        options.maxBytes > 0
+          ? Math.floor(options.maxBytes)
+          : undefined;
+      const makeLimitError = () => {
+        const err = new Error(
+          options?.limitErrorMessage || `文件「${item.name}」体积超出上传上限`
+        ) as Error & { status?: number; code?: string };
+        err.status = 413;
+        err.code = "FILE_TOO_LARGE";
+        return err;
+      };
+      const readRespToBlob = async (resp: Response): Promise<Blob> => {
+        if (maxBytes !== undefined) {
+          const bounded = await readResponseBlobBounded(resp, maxBytes);
+          if (bounded.exceeded || !bounded.blob) {
+            throw makeLimitError();
+          }
+          return bounded.blob;
+        }
+        return resp.blob();
+      };
       if (
         item.url.startsWith("/shared-inbox/") ||
         item.url.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
@@ -11254,9 +11440,16 @@ export function App() {
         item.url.startsWith("data:image/")
       ) {
         try {
-          return await fetchSingleSharedFileAsBrowserFile(item, signal);
+          return await fetchSingleSharedFileAsBrowserFile(item, signal, options);
         } catch (localErr) {
           if (isAbortError(localErr)) throw localErr;
+          if (
+            localErr &&
+            typeof localErr === "object" &&
+            (localErr as { code?: unknown }).code === "FILE_TOO_LARGE"
+          ) {
+            throw localErr;
+          }
           // If Android local viewer cache was cleared, fall through to gateway source_url if present
           if (!item.source_url && !item.file_id) {
             throw localErr;
@@ -11269,7 +11462,7 @@ export function App() {
         if (!resp.ok) {
           throw new Error(`拉取好友附件「${item.name}」失败 (HTTP ${resp.status})`);
         }
-        const blob = await resp.blob();
+        const blob = await readRespToBlob(resp);
         return new File([blob], item.name, {
           type: item.mime_type || blob.type || "application/octet-stream",
         });
@@ -11298,7 +11491,7 @@ export function App() {
         }
         throw new Error(`拉取文件「${item.name}」失败 (HTTP ${resp.status})`);
       }
-      const blob = await resp.blob();
+      const blob = await readRespToBlob(resp);
       const mime = item.mime_type || blob.type || "application/octet-stream";
       return new File([blob], item.name, { type: mime, lastModified: Date.now() });
     },
@@ -11324,6 +11517,236 @@ export function App() {
     [handleJumpToEntity]
   );
 
+  const uploadIncomingShareItem = useCallback(
+    async (params: {
+      item: IncomingShareFileItem;
+      scope: "uploads" | "transfer";
+      targetEntityId: string;
+      targetIsFriend: boolean;
+      targetMachine?: string;
+      fileIndex: number;
+      fileCount: number;
+      progressPrefix?: string;
+      createImagePreview?: boolean;
+      signal?: AbortSignal;
+      onProgress?: (label: string) => void;
+      onUploadProgress?: (progress: UploadProgressSnapshot | null) => void;
+    }): Promise<{
+      file_id: string;
+      name: string;
+      bytes: number;
+      mime_type: string;
+      handledBy?: string;
+      localFile?: File;
+      previewUrl?: string;
+    }> => {
+      const {
+        item,
+        scope,
+        targetEntityId,
+        targetIsFriend,
+        targetMachine,
+        fileIndex,
+        fileCount,
+        progressPrefix = "",
+        createImagePreview = false,
+        signal,
+        onProgress,
+        onUploadProgress,
+      } = params;
+      if (signal?.aborted) {
+        const abortErr = new Error("操作已取消");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+
+      if (targetIsFriend && item.size_bytes > FRIEND_MAX_UPLOAD_BYTES) {
+        throw new Error(
+          `好友端到端加密单文件上限 32 MiB，文件「${item.name}」（${formatBytes(item.size_bytes)}）超出限额，请改发至文件传输助手或压缩后再试`
+        );
+      }
+
+      // Android zero-WebView-memory native streaming path for non-friend /shared-inbox/ files
+      const sharedInboxIds =
+        !targetIsFriend && detectPlatform() === "android"
+          ? parseAndroidSharedInboxIds(item.url)
+          : null;
+
+      if (sharedInboxIds) {
+        const client = clientRef.current;
+        const authToken = client?.getAuthToken() || connectionRef.current.auth_token.trim();
+        if (!authToken) {
+          throw new Error("尚未配置访问令牌，请先完成网关配对");
+        }
+        const clientUploadId = `sh_${sharedInboxIds.batchId}_${sharedInboxIds.fileId}_${scope}`.slice(
+          0,
+          120
+        );
+        const androidConn = getAndroidConnectionState();
+        const initialTransport = androidConn?.lan_connected
+          ? "lan"
+          : androidConn?.cloud_5g_connected
+            ? "5g"
+            : "chunked";
+
+        const forwardProgress = (snap: UploadProgressSnapshot) => {
+          const enriched: UploadProgressSnapshot = {
+            ...snap,
+            fileIndex,
+            fileCount,
+          };
+          onUploadProgress?.(enriched);
+          if (snap.phase === "completing") {
+            onProgress?.(`${progressPrefix}正在合并校验 (${fileIndex}/${fileCount})...`);
+          } else if (snap.totalBytes > 0) {
+            const pct = Math.min(100, Math.round((snap.uploadedBytes / snap.totalBytes) * 100));
+            onProgress?.(`${progressPrefix}正在上传 (${fileIndex}/${fileCount}) ${pct}%`);
+          }
+        };
+
+        const progressBinding = {
+          fileIndex,
+          fileCount,
+          onShareProgress: forwardProgress,
+        };
+        uploadProgressTargetRef.current.set(clientUploadId, progressBinding);
+        onProgress?.(`${progressPrefix}正在流式上传 (${fileIndex}/${fileCount})...`);
+        if (item.size_bytes > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+          onUploadProgress?.({
+            clientUploadId,
+            fileName: item.name,
+            uploadedBytes: 0,
+            totalBytes: item.size_bytes,
+            confirmedParts: 0,
+            totalParts: 1,
+            speedBps: 0,
+            transport: initialTransport,
+            phase: "init",
+            fileIndex,
+            fileCount,
+          });
+        } else {
+          onUploadProgress?.(null);
+        }
+
+        let shouldFallbackToLegacyBrowserFetch = false;
+        try {
+          const uploaded = await uploadAndroidSharedInboxFile(
+            sharedInboxIds.batchId,
+            sharedInboxIds.fileId,
+            {
+              authToken,
+              scope,
+              targetMachine,
+              includeThumb: item.is_image,
+              clientUploadId,
+              signal,
+            }
+          );
+          const handledBy = uploaded.handled_by_machine || targetMachine;
+          const previewUrl =
+            createImagePreview && item.is_image
+              ? client
+                ? client.buildFileUrl(uploaded.file_id, "thumb", handledBy)
+                : item.url
+              : undefined;
+          return {
+            file_id: uploaded.file_id,
+            name: uploaded.name || item.name,
+            bytes: uploaded.bytes || item.size_bytes,
+            mime_type: uploaded.mime_type || item.mime_type || "application/octet-stream",
+            handledBy,
+            previewUrl,
+          };
+        } catch (nativeErr) {
+          if (isAbortError(nativeErr) || signal?.aborted) {
+            throw nativeErr;
+          }
+          const nativeStatus =
+            nativeErr && typeof nativeErr === "object"
+              ? (nativeErr as { status?: unknown }).status
+              : undefined;
+          if (nativeStatus === 404 || nativeStatus === 405 || nativeStatus === 501) {
+            if (item.size_bytes > LEGACY_SINGLE_UPLOAD_MAX_BYTES) {
+              throw new Error("当前安卓客户端版本较旧，升级安卓端后即可零内存分片直传超大分享文件");
+            }
+            shouldFallbackToLegacyBrowserFetch = true;
+          } else {
+            throw nativeErr;
+          }
+        } finally {
+          if (uploadProgressTargetRef.current.get(clientUploadId) === progressBinding) {
+            uploadProgressTargetRef.current.delete(clientUploadId);
+          }
+        }
+
+        if (!shouldFallbackToLegacyBrowserFetch) {
+          throw new Error("原生分享直传未能完成");
+        }
+      }
+
+      // Standard browser / desktop / friend-E2EE path (supports chunked streaming upload on non-friend files)
+      onProgress?.(`${progressPrefix}正在读取并上传 (${fileIndex}/${fileCount})...`);
+      const browserFile = await fetchShareItemAsBrowserFile(
+        item,
+        signal,
+        targetIsFriend
+          ? {
+              maxBytes: FRIEND_MAX_UPLOAD_BYTES,
+              limitErrorMessage: `好友端到端加密单文件上限 32 MiB，文件「${item.name}」超出限额，请改发至文件传输助手或压缩后再试`,
+            }
+          : undefined
+      );
+      if (targetIsFriend && browserFile.size > FRIEND_MAX_UPLOAD_BYTES) {
+        throw new Error(
+          `好友端到端加密单文件上限 32 MiB，文件「${browserFile.name}」（${formatBytes(browserFile.size)}）超出限额，请改发至文件传输助手或压缩后再试`
+        );
+      }
+      const clientUploadId = generateClientUploadId("sh");
+      const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+        scope,
+        targetEntityId,
+        targetMachine,
+        signal,
+        clientUploadId,
+        onProgress: (snap) => {
+          const enriched: UploadProgressSnapshot = {
+            ...snap,
+            fileIndex,
+            fileCount,
+          };
+          onUploadProgress?.(enriched);
+          if (snap.phase === "completing") {
+            onProgress?.(`${progressPrefix}正在合并校验 (${fileIndex}/${fileCount})...`);
+          } else if (snap.totalBytes > 0 && snap.phase === "uploading") {
+            const pct = Math.min(100, Math.round((snap.uploadedBytes / snap.totalBytes) * 100));
+            onProgress?.(`${progressPrefix}正在上传 (${fileIndex}/${fileCount}) ${pct}%`);
+          }
+        },
+      });
+      const handledBy =
+        ("handled_by_machine" in uploaded && typeof uploaded.handled_by_machine === "string"
+          ? uploaded.handled_by_machine
+          : undefined) || targetMachine;
+      const isPreviewableImage =
+        createImagePreview &&
+        ((browserFile.type.toLowerCase().startsWith("image/") &&
+          !browserFile.type.toLowerCase().includes("svg")) ||
+          /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(uploaded.name || browserFile.name || ""));
+      const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
+      return {
+        file_id: uploaded.file_id,
+        name: uploaded.name || browserFile.name,
+        bytes: uploaded.bytes || browserFile.size,
+        mime_type: uploaded.mime_type || browserFile.type || "application/octet-stream",
+        handledBy,
+        localFile: browserFile,
+        previewUrl,
+      };
+    },
+    [fetchShareItemAsBrowserFile, handleUploadFile]
+  );
+
   const handleSendIncomingShareDirect = useCallback(
     async (params: {
       batchId: string;
@@ -11333,6 +11756,7 @@ export function App() {
       individualPayloads?: IncomingSharePayload[];
       onUnitSettled?: (unitBatchId: string) => void;
       onProgress?: (label: string) => void;
+      onUploadProgress?: (progress: UploadProgressSnapshot | null) => void;
       signal?: AbortSignal;
       onStageChange?: (stage: "upload" | "dispatch") => void;
     }) => {
@@ -11344,10 +11768,11 @@ export function App() {
         individualPayloads,
         onUnitSettled,
         onProgress,
+        onUploadProgress,
         signal,
         onStageChange,
       } = params;
-      const targetIsFriend = isFriendEntityId(targetEntityId);
+      const targetIsFriend = isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId);
       if (!targetIsFriend && !clientRef.current) throw new Error("网关尚未连接，请稍后重试");
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
@@ -11405,39 +11830,41 @@ export function App() {
             reusedIndices.push(idx);
             continue;
           }
-          onProgress?.(`${prefix}正在读取并上传 (${idx + 1}/${unit.unitFiles.length})...`);
-          const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-          const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+          const uploadedItem = await uploadIncomingShareItem({
+            item,
             scope,
             targetEntityId,
+            targetIsFriend,
             targetMachine: batchTargetMachine,
+            fileIndex: idx + 1,
+            fileCount: unit.unitFiles.length,
+            progressPrefix: prefix,
+            createImagePreview: false,
             signal,
+            onProgress,
+            onUploadProgress,
           });
-          const handledBy =
-            ("handled_by_machine" in uploaded && typeof uploaded.handled_by_machine === "string"
-              ? uploaded.handled_by_machine
-              : undefined) || batchTargetMachine;
-          if (!batchTargetMachine && handledBy) {
-            batchTargetMachine = handledBy;
+          if (!batchTargetMachine && uploadedItem.handledBy) {
+            batchTargetMachine = uploadedItem.handledBy;
           }
           const entry = {
-            file_id: uploaded.file_id,
-            name: uploaded.name || browserFile.name,
-            bytes: uploaded.bytes || browserFile.size,
-            mime_type: uploaded.mime_type || browserFile.type,
-            uploadedByMachine: handledBy,
-            localFile: browserFile,
+            file_id: uploadedItem.file_id,
+            name: uploadedItem.name,
+            bytes: uploadedItem.bytes,
+            mime_type: uploadedItem.mime_type,
+            uploadedByMachine: uploadedItem.handledBy,
+            localFile: uploadedItem.localFile,
           };
           shareUploadedCacheRef.current.set(cacheKey, entry);
-          fileIds.push(uploaded.file_id);
+          fileIds.push(entry.file_id);
           pendingUploadsForSend.push({
             id: `share_${item.id}`,
             name: entry.name,
             bytes: entry.bytes,
             file_id: entry.file_id,
             mime_type: entry.mime_type,
-            localFile: browserFile,
-            uploadedByMachine: handledBy,
+            localFile: entry.localFile,
+            uploadedByMachine: entry.uploadedByMachine,
           });
         }
 
@@ -11459,6 +11886,7 @@ export function App() {
           return undefined;
         };
 
+        onUploadProgress?.(null);
         onStageChange?.("dispatch");
         onProgress?.(`${prefix}正在发送...`);
         try {
@@ -11495,44 +11923,47 @@ export function App() {
             const item = unit.unitFiles[idx];
             const cacheKey = `${batchId}:${unit.unitKey}:${targetEntityId}:${scope}:${item.id}`;
             shareUploadedCacheRef.current.delete(cacheKey);
-            onProgress?.(`${prefix}重新上传缓存文件 (${r + 1}/${reusedIndices.length})...`);
-            const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-            const uploaded = await handleUploadFile(browserFile, browserFile.name, {
+            const rebuiltUploaded = await uploadIncomingShareItem({
+              item,
               scope,
               targetEntityId,
+              targetIsFriend,
               targetMachine: batchTargetMachine,
+              fileIndex: r + 1,
+              fileCount: reusedIndices.length,
+              progressPrefix: `${prefix}重传 `,
+              createImagePreview: false,
               signal,
+              onProgress,
+              onUploadProgress,
             });
-            const handledBy =
-              ("handled_by_machine" in uploaded && typeof uploaded.handled_by_machine === "string"
-                ? uploaded.handled_by_machine
-                : undefined) || batchTargetMachine;
-            if (!batchTargetMachine && handledBy) {
-              batchTargetMachine = handledBy;
+            if (!batchTargetMachine && rebuiltUploaded.handledBy) {
+              batchTargetMachine = rebuiltUploaded.handledBy;
             }
             const rebuiltEntry = {
-              file_id: uploaded.file_id,
-              name: uploaded.name || browserFile.name,
-              bytes: uploaded.bytes || browserFile.size,
-              mime_type: uploaded.mime_type || browserFile.type,
-              uploadedByMachine: handledBy,
-              localFile: browserFile,
+              file_id: rebuiltUploaded.file_id,
+              name: rebuiltUploaded.name,
+              bytes: rebuiltUploaded.bytes,
+              mime_type: rebuiltUploaded.mime_type,
+              uploadedByMachine: rebuiltUploaded.handledBy,
+              localFile: rebuiltUploaded.localFile,
             };
             shareUploadedCacheRef.current.set(cacheKey, rebuiltEntry);
-            rebuiltIds[idx] = uploaded.file_id;
+            rebuiltIds[idx] = rebuiltEntry.file_id;
             rebuiltPendingUploadsByIdx.set(idx, {
               id: `share_${item.id}`,
               name: rebuiltEntry.name,
               bytes: rebuiltEntry.bytes,
               file_id: rebuiltEntry.file_id,
               mime_type: rebuiltEntry.mime_type,
-              localFile: browserFile,
-              uploadedByMachine: handledBy,
+              localFile: rebuiltEntry.localFile,
+              uploadedByMachine: rebuiltEntry.uploadedByMachine,
             });
           }
           const rebuiltPendingUploads = Array.from(rebuiltPendingUploadsByIdx.entries())
             .sort((a, b) => a[0] - b[0])
             .map(([, v]) => v);
+          onUploadProgress?.(null);
           onStageChange?.("dispatch");
           onProgress?.(`${prefix}正在发送...`);
           await handleSendMessage(
@@ -11587,10 +12018,9 @@ export function App() {
     },
     [
       clearShareUploadedCacheForBatch,
-      fetchShareItemAsBrowserFile,
       handleSendMessage,
-      handleUploadFile,
       navigateToShareTarget,
+      uploadIncomingShareItem,
     ]
   );
 
@@ -11641,34 +12071,96 @@ export function App() {
       }) => {
         const isVoiceForward = Boolean(unit.voiceMeta && unit.unitFiles.length === 1);
         const attachments: EnqueueOutboxAttachmentInput[] = [];
-        if (unit.unitFiles.length > 0) {
-          let adoptedAll = false;
-          if (unit.allowNativeVaultAdopt && supportsAndroidNativeOutboxVault()) {
-            const adoptRes = adoptAndroidShareToOutboxVault(
-              batchId,
-              unit.unitFiles.map((f) => f.id)
-            );
-            if (adoptRes.ok && adoptRes.files.length === unit.unitFiles.length) {
-              adoptedAll = true;
-              for (let i = 0; i < adoptRes.files.length; i += 1) {
-                const vf = adoptRes.files[i];
-                const orig = unit.unitFiles[i];
+        const adoptedVaultIdsForUnit: string[] = [];
+        const rollbackAdoptedUnitVaults = () => {
+          for (const vid of adoptedVaultIdsForUnit) {
+            deleteAndroidOutboxVaultFile(vid);
+          }
+          adoptedVaultIdsForUnit.length = 0;
+        };
+        try {
+          if (unit.unitFiles.length > 0) {
+            let adoptedAll = false;
+            if (unit.allowNativeVaultAdopt && supportsAndroidNativeOutboxVault()) {
+              const adoptRes = adoptAndroidShareToOutboxVault(
+                batchId,
+                unit.unitFiles.map((f) => f.id)
+              );
+              if (!adoptRes.ok) {
+                if (adoptRes.error !== "UNSUPPORTED") {
+                  throw new Error(
+                    adoptRes.error || "本地离线保险箱暂存失败，请清理待发箱空间后重试"
+                  );
+                }
+              } else {
+                for (const vf of adoptRes.files) {
+                  if (vf.vault_id) {
+                    adoptedVaultIdsForUnit.push(vf.vault_id);
+                  }
+                }
+                if (adoptRes.files.length !== unit.unitFiles.length) {
+                  throw new Error("部分分享文件未能写入离线保险箱，请重新分享后再试");
+                }
+                adoptedAll = true;
+                const bySourceId = new Map<string, (typeof adoptRes.files)[number]>();
+                for (const vf of adoptRes.files) {
+                  if (vf.source_file_id) {
+                    bySourceId.set(vf.source_file_id, vf);
+                  }
+                }
+                for (let i = 0; i < unit.unitFiles.length; i += 1) {
+                  const orig = unit.unitFiles[i];
+                  const vf = bySourceId.get(orig.id) ?? adoptRes.files[i];
+                  if (!vf) {
+                    throw new Error(`附件「${orig.name}」未能写入离线保险箱，请重试`);
+                  }
+                  attachments.push({
+                    role: isVoiceForward ? "voice" : "attachment",
+                    name: vf.name || orig.name,
+                    mimeType: vf.mime_type || orig.mime_type || "application/octet-stream",
+                    sizeBytes: vf.size_bytes || orig.size_bytes,
+                    vaultId: vf.vault_id,
+                    ...(isVoiceForward && unit.voiceMeta
+                      ? {
+                          voiceMeta: {
+                            duration_ms: unit.voiceMeta.duration_ms ?? 0,
+                            mime_type:
+                              unit.voiceMeta.mime_type ||
+                              vf.mime_type ||
+                              orig.mime_type ||
+                              "audio/mp4",
+                            name: vf.name || orig.name,
+                          },
+                        }
+                      : {}),
+                  });
+                }
+              }
+            }
+            if (!adoptedAll) {
+              for (const item of unit.unitFiles) {
+                if (signal?.aborted) {
+                  const abortErr = new Error("操作已取消");
+                  abortErr.name = "AbortError";
+                  throw abortErr;
+                }
+                const browserFile = await fetchShareItemAsBrowserFile(item, signal);
                 attachments.push({
                   role: isVoiceForward ? "voice" : "attachment",
-                  name: vf.name || orig.name,
-                  mimeType: vf.mime_type || orig.mime_type || "application/octet-stream",
-                  sizeBytes: vf.size_bytes || orig.size_bytes,
-                  vaultId: vf.vault_id,
+                  name: browserFile.name || item.name,
+                  mimeType: browserFile.type || item.mime_type || "application/octet-stream",
+                  sizeBytes: browserFile.size || item.size_bytes,
+                  blob: browserFile,
                   ...(isVoiceForward && unit.voiceMeta
                     ? {
                         voiceMeta: {
                           duration_ms: unit.voiceMeta.duration_ms ?? 0,
                           mime_type:
                             unit.voiceMeta.mime_type ||
-                            vf.mime_type ||
-                            orig.mime_type ||
+                            browserFile.type ||
+                            item.mime_type ||
                             "audio/mp4",
-                          name: vf.name || orig.name,
+                          name: browserFile.name || item.name,
                         },
                       }
                     : {}),
@@ -11676,59 +12168,32 @@ export function App() {
               }
             }
           }
-          if (!adoptedAll) {
-            for (const item of unit.unitFiles) {
-              if (signal?.aborted) {
-                const abortErr = new Error("操作已取消");
-                abortErr.name = "AbortError";
-                throw abortErr;
-              }
-              const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-              attachments.push({
-                role: isVoiceForward ? "voice" : "attachment",
-                name: browserFile.name || item.name,
-                mimeType: browserFile.type || item.mime_type || "application/octet-stream",
-                sizeBytes: browserFile.size || item.size_bytes,
-                blob: browserFile,
-                ...(isVoiceForward && unit.voiceMeta
-                  ? {
-                      voiceMeta: {
-                        duration_ms: unit.voiceMeta.duration_ms ?? 0,
-                        mime_type:
-                          unit.voiceMeta.mime_type ||
-                          browserFile.type ||
-                          item.mime_type ||
-                          "audio/mp4",
-                        name: browserFile.name || item.name,
-                      },
-                    }
-                  : {}),
-              });
-            }
+          const meta: Record<string, unknown> = {};
+          if (targetEntityId === TRANSFER_ENTITY_ID) {
+            meta.logical_entity = TRANSFER_ENTITY_ID;
+            meta.conversation_entity = TRANSFER_ENTITY_ID;
           }
+          if (isVoiceForward && unit.voiceMeta) {
+            meta.voice = { ...unit.voiceMeta };
+          }
+          if (signal?.aborted) {
+            const abortErr = new Error("操作已取消");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          await outboxRef.current!.enqueueMessage({
+            targetEntityId,
+            targetKind: resolveOutboxTargetKind(targetEntityId),
+            targetTitleSnapshot,
+            scope,
+            body: unit.bodyText,
+            meta: Object.keys(meta).length > 0 ? meta : undefined,
+            attachments,
+          });
+        } catch (unitErr) {
+          rollbackAdoptedUnitVaults();
+          throw unitErr;
         }
-        const meta: Record<string, unknown> = {};
-        if (targetEntityId === TRANSFER_ENTITY_ID) {
-          meta.logical_entity = TRANSFER_ENTITY_ID;
-          meta.conversation_entity = TRANSFER_ENTITY_ID;
-        }
-        if (isVoiceForward && unit.voiceMeta) {
-          meta.voice = { ...unit.voiceMeta };
-        }
-        if (signal?.aborted) {
-          const abortErr = new Error("操作已取消");
-          abortErr.name = "AbortError";
-          throw abortErr;
-        }
-        await outboxRef.current!.enqueueMessage({
-          targetEntityId,
-          targetKind: resolveOutboxTargetKind(targetEntityId),
-          targetTitleSnapshot,
-          scope,
-          body: unit.bodyText,
-          meta: Object.keys(meta).length > 0 ? meta : undefined,
-          attachments,
-        });
       };
 
       if (Array.isArray(individualPayloads) && individualPayloads.length > 0) {
@@ -11788,10 +12253,11 @@ export function App() {
       text: string;
       files: IncomingShareFileItem[];
       onProgress?: (label: string) => void;
+      onUploadProgress?: (progress: UploadProgressSnapshot | null) => void;
       signal?: AbortSignal;
     }) => {
-      const { batchId, targetEntityId, text, files, onProgress, signal } = params;
-      const targetIsFriend = isFriendEntityId(targetEntityId);
+      const { batchId, targetEntityId, text, files, onProgress, onUploadProgress, signal } = params;
+      const targetIsFriend = isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId);
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
       const targetEntityObj = effectiveEntities.find((e) => e.entity_id === targetEntityId) || null;
@@ -11813,99 +12279,161 @@ export function App() {
         mime_type: string;
         previewUrl?: string;
         localFile?: File;
+        localVaultId?: string;
         uploadedByMachine?: string;
       }> = [];
 
       if (files.length > 0) {
+        if (signal?.aborted) {
+          const abortErr = new Error("操作已取消");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
         const client = clientRef.current;
         if (!targetIsFriend && !preferOfflineDraft && !client) {
           throw new Error("网关尚未连接，无法上传附件");
         }
         let batchTargetMachine: string | undefined =
           extractEntityMachineId(targetEntityId, targetEntityObj) || undefined;
-        for (let idx = 0; idx < files.length; idx += 1) {
-          if (signal?.aborted) {
-            const abortErr = new Error("操作已取消");
-            abortErr.name = "AbortError";
-            throw abortErr;
+
+        let adoptedBySharedKey = new Map<
+          string,
+          {
+            source_file_id?: string;
+            vault_id: string;
+            name: string;
+            mime_type: string;
+            size_bytes: number;
+            sha256: string;
           }
-          const item = files[idx];
-          if (preferOfflineDraft) {
-            onProgress?.(`正在暂存本地附件 (${idx + 1}/${files.length})...`);
-            const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-            const isPreviewableImage =
-              (browserFile.type.toLowerCase().startsWith("image/") &&
-                !browserFile.type.toLowerCase().includes("svg")) ||
-              /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(browserFile.name || item.name || "");
-            const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
-            uploadedItems.push({
-              file_id: "",
-              name: browserFile.name || item.name,
-              bytes: browserFile.size || item.size_bytes,
-              mime_type: browserFile.type || item.mime_type,
-              previewUrl,
-              localFile: browserFile,
+        >();
+        let adoptedVaultIds: string[] = [];
+        const createdBlobPreviewUrls: string[] = [];
+
+        if (preferOfflineDraft && detectPlatform() === "android" && supportsAndroidNativeOutboxVault()) {
+          onProgress?.("正在暂存本地附件...");
+          const adopted = batchAdoptAndroidSharedInboxItems(files, {
+            adoptBatch: adoptAndroidShareToOutboxVault,
+            deleteVaultFile: deleteAndroidOutboxVaultFile,
+          });
+          adoptedBySharedKey = adopted.adoptedBySharedKey;
+          adoptedVaultIds = adopted.adoptedVaultIds;
+        }
+
+        try {
+          for (let idx = 0; idx < files.length; idx += 1) {
+            if (signal?.aborted) {
+              const abortErr = new Error("操作已取消");
+              abortErr.name = "AbortError";
+              throw abortErr;
+            }
+            const item = files[idx];
+            if (preferOfflineDraft) {
+              onProgress?.(`正在暂存本地附件 (${idx + 1}/${files.length})...`);
+              const sharedIds =
+                detectPlatform() === "android" && supportsAndroidNativeOutboxVault()
+                  ? parseAndroidSharedInboxIds(item.url)
+                  : null;
+              if (sharedIds) {
+                const vf = adoptedBySharedKey.get(`${sharedIds.batchId}:${sharedIds.fileId}`);
+                if (vf) {
+                  uploadedItems.push({
+                    file_id: "",
+                    name: vf.name || item.name,
+                    bytes: vf.size_bytes || item.size_bytes,
+                    mime_type: vf.mime_type || item.mime_type,
+                    previewUrl: item.is_image
+                      ? buildAndroidOutboxVaultPreviewUrl(vf.vault_id)
+                      : undefined,
+                    localVaultId: vf.vault_id,
+                  });
+                  continue;
+                }
+              }
+              const browserFile = await fetchShareItemAsBrowserFile(item, signal);
+              const isPreviewableImage =
+                (browserFile.type.toLowerCase().startsWith("image/") &&
+                  !browserFile.type.toLowerCase().includes("svg")) ||
+                /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(browserFile.name || item.name || "");
+              const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
+              if (previewUrl) createdBlobPreviewUrls.push(previewUrl);
+              uploadedItems.push({
+                file_id: "",
+                name: browserFile.name || item.name,
+                bytes: browserFile.size || item.size_bytes,
+                mime_type: browserFile.type || item.mime_type,
+                previewUrl,
+                localFile: browserFile,
+              });
+              continue;
+            }
+            const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
+            const cached = shareUploadedCacheRef.current.get(cacheKey);
+            if (cached) {
+              uploadedItems.push(cached);
+              continue;
+            }
+            const canReuseFileId = Boolean(
+              !targetIsFriend &&
+                item.source_scope !== "social" &&
+                item.file_id &&
+                scope !== "transfer" &&
+                item.source_scope !== "transfer" &&
+                client
+            );
+            if (canReuseFileId && item.file_id && client) {
+              const previewUrl = item.is_image ? client.buildFileUrl(item.file_id, "thumb") : undefined;
+              const entry = {
+                file_id: item.file_id,
+                name: item.name,
+                bytes: item.size_bytes,
+                mime_type: item.mime_type,
+                previewUrl,
+              };
+              shareUploadedCacheRef.current.set(cacheKey, entry);
+              uploadedItems.push(entry);
+              continue;
+            }
+            const uploadedItem = await uploadIncomingShareItem({
+              item,
+              scope,
+              targetEntityId,
+              targetIsFriend,
+              targetMachine: batchTargetMachine,
+              fileIndex: idx + 1,
+              fileCount: files.length,
+              createImagePreview: true,
+              signal,
+              onProgress,
+              onUploadProgress,
             });
-            continue;
-          }
-          const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
-          const cached = shareUploadedCacheRef.current.get(cacheKey);
-          if (cached) {
-            uploadedItems.push(cached);
-            continue;
-          }
-          const canReuseFileId = Boolean(
-            !targetIsFriend &&
-              item.source_scope !== "social" &&
-              item.file_id &&
-              scope !== "transfer" &&
-              item.source_scope !== "transfer" &&
-              client
-          );
-          if (canReuseFileId && item.file_id && client) {
-            const previewUrl = item.is_image ? client.buildFileUrl(item.file_id, "thumb") : undefined;
+            if (!batchTargetMachine && uploadedItem.handledBy) {
+              batchTargetMachine = uploadedItem.handledBy;
+            }
             const entry = {
-              file_id: item.file_id,
-              name: item.name,
-              bytes: item.size_bytes,
-              mime_type: item.mime_type,
-              previewUrl,
+              file_id: uploadedItem.file_id,
+              name: uploadedItem.name,
+              bytes: uploadedItem.bytes,
+              mime_type: uploadedItem.mime_type,
+              previewUrl: uploadedItem.previewUrl,
+              localFile: uploadedItem.localFile,
+              uploadedByMachine: uploadedItem.handledBy,
             };
             shareUploadedCacheRef.current.set(cacheKey, entry);
             uploadedItems.push(entry);
-            continue;
           }
-          onProgress?.(`正在载入附件 (${idx + 1}/${files.length})...`);
-          const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-          const uploaded = await handleUploadFile(browserFile, browserFile.name, {
-            scope,
-            targetEntityId,
-            targetMachine: batchTargetMachine,
-            signal,
-          });
-          const handledBy =
-            ("handled_by_machine" in uploaded && typeof uploaded.handled_by_machine === "string"
-              ? uploaded.handled_by_machine
-              : undefined) || batchTargetMachine;
-          if (!batchTargetMachine && handledBy) {
-            batchTargetMachine = handledBy;
+        } catch (fillErr) {
+          for (const vid of adoptedVaultIds) {
+            deleteAndroidOutboxVaultFile(vid);
           }
-          const isPreviewableImage =
-            (browserFile.type.toLowerCase().startsWith("image/") &&
-              !browserFile.type.toLowerCase().includes("svg")) ||
-            /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(uploaded.name || browserFile.name || "");
-          const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
-          const entry = {
-            file_id: uploaded.file_id,
-            name: uploaded.name || browserFile.name,
-            bytes: uploaded.bytes || browserFile.size,
-            mime_type: uploaded.mime_type || browserFile.type,
-            previewUrl,
-            localFile: browserFile,
-            uploadedByMachine: handledBy,
-          };
-          shareUploadedCacheRef.current.set(cacheKey, entry);
-          uploadedItems.push(entry);
+          for (const url of createdBlobPreviewUrls) {
+            try {
+              URL.revokeObjectURL(url);
+            } catch {
+              // ignore revoke errors
+            }
+          }
+          throw fillErr;
         }
       }
 
@@ -11935,6 +12463,7 @@ export function App() {
               mime_type: entry.mime_type,
               previewUrl: entry.previewUrl,
               localFile: entry.localFile,
+              ...(entry.localVaultId ? { localVaultId: entry.localVaultId } : {}),
               uploadedByMachine: entry.uploadedByMachine,
             });
           }
@@ -11970,11 +12499,11 @@ export function App() {
     [
       effectiveEntities,
       fetchShareItemAsBrowserFile,
-      handleUploadFile,
       handleUpdateDraft,
       machineDisplayNames,
       navigateToShareTarget,
       social.socialConnected,
+      uploadIncomingShareItem,
     ]
   );
 
@@ -12396,6 +12925,8 @@ export function App() {
                   appResumeNonce={appResumeNonce}
                   uploadsByEntity={pendingUploadsByEntity}
                   uploadingCountByEntity={uploadingCountByEntity}
+                  uploadProgressByEntity={uploadProgressByEntity}
+                  maxChunkedUploadBytes={maxChunkedUploadBytes}
                   replyTargetByEntity={replyTargetByEntity}
                   mentionsByEntity={mentionsByEntity}
                   contextRefsByEntity={contextRefsByEntity}
@@ -13118,6 +13649,7 @@ export function App() {
           pureSocialMode={pureSocialMode}
           machinePresence={machinePresence}
           machineNames={machineDisplayNames}
+          maxChunkedUploadBytes={maxChunkedUploadBytes}
           resolvePreviewUrl={resolveShareItemPreviewUrl}
           onShareFileExternal={handleShareForwardFileExternal}
           onEnqueueOfflineShare={handleEnqueueOfflineShare}

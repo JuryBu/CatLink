@@ -49,7 +49,13 @@ import {
   sanitizeSolarLocationSnapshot,
   type RawIpGeoPayload,
 } from "../utils/solarTheme";
+import {
+  dispatchAndroidLocalUploadCancel,
+  parseAndroidSharedInboxIds,
+} from "../utils/chunkedUpload";
+import { readResponseBlobBounded } from "../utils/offlinePrefetchPlan";
 
+export { dispatchAndroidLocalUploadCancel, parseAndroidSharedInboxIds };
 export type { RawIpGeoPayload };
 
 interface AndroidBridge {
@@ -2755,11 +2761,31 @@ export async function fetchSingleSharedFileAsBrowserFile(
     mime_type: string;
     url: string;
   },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: {
+    maxBytes?: number;
+    limitErrorMessage?: string;
+  }
 ): Promise<File> {
+  const maxBytes =
+    typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : undefined;
+  const makeLimitError = () => {
+    const err = new Error(
+      options?.limitErrorMessage || `文件「${item.name}」体积超出上传上限`
+    ) as Error & { status?: number; code?: string };
+    err.status = 413;
+    err.code = "FILE_TOO_LARGE";
+    return err;
+  };
   // Pure JS decode for inline raster data:image/ URLs (never calls fetch("data:...") so Tauri strict connect-src CSP stays intact)
   if (item.url.trim().toLowerCase().startsWith("data:image/")) {
-    return decodeSafeDataImageToFile(item.url, item.name, item.mime_type);
+    const decoded = decodeSafeDataImageToFile(item.url, item.name, item.mime_type);
+    if (maxBytes !== undefined && decoded.size > maxBytes) {
+      throw makeLimitError();
+    }
+    return decoded;
   }
   const controller = new AbortController();
   let externallyAborted = false;
@@ -2775,13 +2801,22 @@ export async function fetchSingleSharedFileAsBrowserFile(
     }
     signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  const timer = window.setTimeout(() => controller.abort(), 30_000);
+  const timer = globalThis.setTimeout(() => controller.abort(), 30_000);
   try {
     const res = await fetch(item.url, { cache: "no-store", signal: controller.signal });
     if (!res.ok) {
       throw new Error(`读取分享文件「${item.name}」失败 (HTTP ${res.status})`);
     }
-    const blob = await res.blob();
+    let blob: Blob;
+    if (maxBytes !== undefined) {
+      const bounded = await readResponseBlobBounded(res, maxBytes);
+      if (bounded.exceeded || !bounded.blob) {
+        throw makeLimitError();
+      }
+      blob = bounded.blob;
+    } else {
+      blob = await res.blob();
+    }
     const mime = item.mime_type || blob.type || "application/octet-stream";
     return new File([blob], item.name, { type: mime, lastModified: Date.now() });
   } catch (err) {
@@ -2792,7 +2827,7 @@ export async function fetchSingleSharedFileAsBrowserFile(
     }
     throw err;
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
     if (signal) {
       signal.removeEventListener("abort", onExternalAbort);
     }
@@ -3031,6 +3066,7 @@ export function supportsAndroidNativeOutboxVault(): boolean {
 }
 
 export interface NativeVaultStagedFile {
+  source_file_id?: string;
   vault_id: string;
   name: string;
   mime_type: string;
@@ -3159,11 +3195,14 @@ export async function stageBlobToAndroidOutboxVault(
   }
   const data = json?.data as NativeVaultStagedFile | undefined;
   if (!resp.ok || json?.ok !== true || !data?.vault_id) {
-    throw new Error(
+    const err = new Error(
       (typeof json?.error_message === "string" && json.error_message) ||
         (typeof json?.error_code === "string" && json.error_code) ||
         `离线暂存附件失败 (HTTP ${resp.status})`
-    );
+    ) as Error & { status?: number; code?: string };
+    err.status = resp.status;
+    err.code = typeof json?.error_code === "string" ? json.error_code : undefined;
+    throw err;
   }
   return data;
 }
@@ -3175,6 +3214,7 @@ export async function uploadAndroidOutboxVaultFile(
     scope: "uploads" | "transfer";
     targetMachine?: string;
     includeThumb?: boolean;
+    clientUploadId?: string;
     signal?: AbortSignal;
   }
 ): Promise<{
@@ -3187,58 +3227,203 @@ export async function uploadAndroidOutboxVaultFile(
   handled_by_machine?: string;
   status?: number;
 }> {
-  const base = getAndroidLocalBridgeUrl();
+  const base = getAndroidLocalBridgeUrl().replace(/\/+$/, "");
   const secret = getAndroidLocalBridgeSecret();
+  const cleanClientUploadId = options.clientUploadId?.trim() || "";
+  if (options.signal?.aborted) {
+    if (base && secret && cleanClientUploadId) {
+      dispatchAndroidLocalUploadCancel(base, secret, cleanClientUploadId);
+    }
+    const abortErr = new Error("操作已取消");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
   if (!base || !secret) {
     throw new Error("本地离线保险箱通道尚未就绪");
   }
   const qs = new URLSearchParams();
   qs.set("scope", options.scope);
   if (options.includeThumb) qs.set("thumb", "1");
-  const resp = await fetch(
-    `${base}/_local/outbox/upload/${encodeURIComponent(vaultId)}?${qs.toString()}`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${options.authToken.trim()}`,
-        "X-CatLink-Local-Secret": secret,
-        ...(options.targetMachine ? { "X-CatLink-Target-Machine": options.targetMachine } : {}),
-      },
-      signal: options.signal,
-    }
-  );
-  const handledByHeader = (resp.headers.get("X-CatLink-Handled-Machine") || "").trim() || undefined;
-  const raw = await resp.text();
-  let json: Record<string, unknown> | null = null;
-  try {
-    json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
-  } catch {
-    json = null;
+
+  let cancelDispatched = false;
+  const onAbort = () => {
+    if (cancelDispatched || !cleanClientUploadId) return;
+    cancelDispatched = true;
+    dispatchAndroidLocalUploadCancel(base, secret, cleanClientUploadId);
+  };
+  if (options.signal && cleanClientUploadId) {
+    options.signal.addEventListener("abort", onAbort, { once: true });
   }
-  if (!resp.ok || json?.ok !== true || !json.data || typeof json.data !== "object") {
-    const err = new Error(
-      (typeof json?.error_message === "string" && json.error_message) ||
-        (typeof json?.error_code === "string" && json.error_code) ||
-        `离线附件补传失败 (HTTP ${resp.status})`
-    ) as Error & { status?: number; code?: string; data?: Record<string, unknown> };
-    err.status = resp.status;
-    err.code = typeof json?.error_code === "string" ? json.error_code : undefined;
-    if (json?.data && typeof json.data === "object" && !Array.isArray(json.data)) {
-      err.data = json.data as Record<string, unknown>;
+  try {
+    const resp = await fetch(
+      `${base}/_local/outbox/upload/${encodeURIComponent(vaultId)}?${qs.toString()}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${options.authToken.trim()}`,
+          "X-CatLink-Local-Secret": secret,
+          ...(options.targetMachine ? { "X-CatLink-Target-Machine": options.targetMachine } : {}),
+          ...(cleanClientUploadId ? { "X-CatLink-Client-Upload-Id": cleanClientUploadId } : {}),
+        },
+        signal: options.signal,
+      }
+    );
+    const handledByHeader = (resp.headers.get("X-CatLink-Handled-Machine") || "").trim() || undefined;
+    const raw = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    if (!resp.ok || json?.ok !== true || !json.data || typeof json.data !== "object") {
+      const err = new Error(
+        (typeof json?.error_message === "string" && json.error_message) ||
+          (typeof json?.error_code === "string" && json.error_code) ||
+          `离线附件补传失败 (HTTP ${resp.status})`
+      ) as Error & { status?: number; code?: string; data?: Record<string, unknown> };
+      err.status = resp.status;
+      err.code = typeof json?.error_code === "string" ? json.error_code : undefined;
+      if (json?.data && typeof json.data === "object" && !Array.isArray(json.data)) {
+        err.data = json.data as Record<string, unknown>;
+      }
+      throw err;
+    }
+    const d = json.data as {
+      file_id: string;
+      name: string;
+      mime_type?: string;
+      bytes: number;
+      preview_url?: string;
+      sha256?: string;
+      handled_by_machine?: string;
+    };
+    return {
+      ...d,
+      handled_by_machine: d.handled_by_machine || handledByHeader,
+    };
+  } catch (err) {
+    if (options.signal?.aborted) {
+      onAbort();
     }
     throw err;
+  } finally {
+    if (options.signal && cleanClientUploadId) {
+      options.signal.removeEventListener("abort", onAbort);
+    }
   }
-  const d = json.data as {
-    file_id: string;
-    name: string;
-    mime_type?: string;
-    bytes: number;
-    preview_url?: string;
-    sha256?: string;
-    handled_by_machine?: string;
+}
+
+/**
+ * Streams a file directly from Android's native `shared-inbox` staging directory through the
+ * local bridge using zero WebView heap memory. Cancellation is controlled exclusively via `signal`
+ * (never killed prematurely by a fixed 300s timeout on multi-gigabyte uploads).
+ */
+export async function uploadAndroidSharedInboxFile(
+  batchId: string,
+  fileId: string,
+  options: {
+    authToken: string;
+    scope: "uploads" | "transfer";
+    targetMachine?: string;
+    includeThumb?: boolean;
+    clientUploadId?: string;
+    signal?: AbortSignal;
+  }
+): Promise<{
+  file_id: string;
+  name: string;
+  mime_type?: string;
+  bytes: number;
+  preview_url?: string;
+  sha256?: string;
+  handled_by_machine?: string;
+  status?: number;
+}> {
+  const base = getAndroidLocalBridgeUrl().replace(/\/+$/, "");
+  const secret = getAndroidLocalBridgeSecret();
+  const cleanClientUploadId = options.clientUploadId?.trim() || "";
+  if (options.signal?.aborted) {
+    if (base && secret && cleanClientUploadId) {
+      dispatchAndroidLocalUploadCancel(base, secret, cleanClientUploadId);
+    }
+    const abortErr = new Error("操作已取消");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+  if (!base || !secret) {
+    throw new Error("本地分享直传通道尚未就绪");
+  }
+  const cleanTargetMachine = options.targetMachine?.trim() || "";
+  const qs = new URLSearchParams();
+  qs.set("scope", options.scope);
+  if (options.includeThumb) qs.set("thumb", "1");
+
+  let cancelDispatched = false;
+  const onAbort = () => {
+    if (cancelDispatched || !cleanClientUploadId) return;
+    cancelDispatched = true;
+    dispatchAndroidLocalUploadCancel(base, secret, cleanClientUploadId);
   };
-  return {
-    ...d,
-    handled_by_machine: d.handled_by_machine || handledByHeader,
-  };
+  if (options.signal && cleanClientUploadId) {
+    options.signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    const resp = await fetch(
+      `${base}/_local/shared-inbox/upload/${encodeURIComponent(batchId)}/${encodeURIComponent(fileId)}?${qs.toString()}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${options.authToken.trim()}`,
+          "X-CatLink-Local-Secret": secret,
+          ...(cleanTargetMachine ? { "X-CatLink-Target-Machine": cleanTargetMachine } : {}),
+          ...(cleanClientUploadId ? { "X-CatLink-Client-Upload-Id": cleanClientUploadId } : {}),
+        },
+        signal: options.signal,
+      }
+    );
+    const handledByHeader = (resp.headers.get("X-CatLink-Handled-Machine") || "").trim() || undefined;
+    const raw = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    if (!resp.ok || json?.ok !== true || !json.data || typeof json.data !== "object") {
+      const err = new Error(
+        (typeof json?.error_message === "string" && json.error_message) ||
+          (typeof json?.error_code === "string" && json.error_code) ||
+          `原生分享文件直传失败 (HTTP ${resp.status})`
+      ) as Error & { status?: number; code?: string; data?: Record<string, unknown> };
+      err.status = resp.status;
+      err.code = typeof json?.error_code === "string" ? json.error_code : undefined;
+      if (json?.data && typeof json.data === "object" && !Array.isArray(json.data)) {
+        err.data = json.data as Record<string, unknown>;
+      }
+      throw err;
+    }
+    const d = json.data as {
+      file_id: string;
+      name: string;
+      mime_type?: string;
+      bytes: number;
+      preview_url?: string;
+      sha256?: string;
+      handled_by_machine?: string;
+    };
+    return {
+      ...d,
+      handled_by_machine: d.handled_by_machine || handledByHeader,
+    };
+  } catch (err) {
+    if (options.signal?.aborted) {
+      onAbort();
+    }
+    throw err;
+  } finally {
+    if (options.signal && cleanClientUploadId) {
+      options.signal.removeEventListener("abort", onAbort);
+    }
+  }
 }

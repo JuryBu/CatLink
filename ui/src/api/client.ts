@@ -25,6 +25,7 @@ import type {
   BoardMemberInfo,
   BoardPostItem,
   BundleRef,
+  ChunkedTransferSummary,
   CleanMessageView,
   ConnectionProfile,
   ContextReference,
@@ -39,7 +40,19 @@ import type {
   PairingQrPayload,
   StateTrackEntry,
   TransferItem,
+  UploadProgressSnapshot,
 } from "./types";
+import {
+  CHUNKED_UPLOAD_THRESHOLD_BYTES,
+  ChunkedUploadHttpError,
+  DEFAULT_CHUNKED_TRANSFER_CONFIG,
+  LEGACY_SINGLE_UPLOAD_MAX_BYTES,
+  generateClientUploadId,
+  isLegacyUnsupportedChunkedError,
+  resolveChunkedTransferConfig,
+  uploadFileChunked,
+  type ChunkedTransferConfig,
+} from "../utils/chunkedUpload";
 import {
   formatRemotePrivacyWarning,
   isUnsupportedWarmupStatus,
@@ -160,6 +173,7 @@ export interface GatewayRealtimeEvent {
     | "social_device_revoked"
     | "social_presence_updated"
     | "social_room_updated"
+    | "upload_progress"
     | string;
   data?: unknown;
 }
@@ -357,6 +371,7 @@ export class CatLinkGatewayClient {
   private lastConnEmit: ConnEmitSnapshot | null = null;
   private bootstrapProbeCache: GatewayBootstrapPayload | null = null;
   private bootstrapUnsupported = false;
+  private chunkedTransferConfig: ChunkedTransferConfig = { ...DEFAULT_CHUNKED_TRANSFER_CONFIG };
 
   constructor(profile: ConnectionProfile) {
     this.profile = profile;
@@ -375,6 +390,7 @@ export class CatLinkGatewayClient {
     if (transportChanged || options?.forceReconnect) {
       this.bootstrapProbeCache = null;
       this.bootstrapUnsupported = false;
+      this.chunkedTransferConfig = { ...DEFAULT_CHUNKED_TRANSFER_CONFIG };
     }
     if (options?.forceReconnect) {
       this.forceReconnect("profile_updated");
@@ -907,6 +923,40 @@ export class CatLinkGatewayClient {
           }
         : undefined;
 
+    const rawChunkedSummary =
+      bootstrapData?.chunked_transfer &&
+      typeof bootstrapData.chunked_transfer === "object" &&
+      !Array.isArray(bootstrapData.chunked_transfer)
+        ? (bootstrapData.chunked_transfer as ChunkedTransferSummary)
+        : undefined;
+    const chunkedMaxTotalBytes =
+      typeof bootstrapData?.chunked_max_total_bytes === "number" &&
+      Number.isFinite(bootstrapData.chunked_max_total_bytes) &&
+      bootstrapData.chunked_max_total_bytes > 0
+        ? Math.floor(bootstrapData.chunked_max_total_bytes)
+        : undefined;
+    const chunkedDefaultPartBytes =
+      typeof bootstrapData?.chunked_default_part_bytes === "number" &&
+      Number.isFinite(bootstrapData.chunked_default_part_bytes) &&
+      bootstrapData.chunked_default_part_bytes > 0
+        ? Math.floor(bootstrapData.chunked_default_part_bytes)
+        : undefined;
+    const chunkedMinPartBytes =
+      typeof bootstrapData?.chunked_min_part_bytes === "number" &&
+      Number.isFinite(bootstrapData.chunked_min_part_bytes) &&
+      bootstrapData.chunked_min_part_bytes > 0
+        ? Math.floor(bootstrapData.chunked_min_part_bytes)
+        : undefined;
+    const chunkedMaxPartBytes =
+      typeof bootstrapData?.chunked_max_part_bytes === "number" &&
+      Number.isFinite(bootstrapData.chunked_max_part_bytes) &&
+      bootstrapData.chunked_max_part_bytes > 0
+        ? Math.floor(bootstrapData.chunked_max_part_bytes)
+        : undefined;
+    if (caps.chunked_transfer_v1 === undefined && rawChunkedSummary?.enabled === true) {
+      caps.chunked_transfer_v1 = true;
+    }
+
     const result: GatewayBootstrapPayload = {
       protocol_version:
         typeof bootstrapData?.protocol_version === "string" ? bootstrapData.protocol_version : undefined,
@@ -915,6 +965,13 @@ export class CatLinkGatewayClient {
       machine_id: typeof bootstrapData?.machine_id === "string" ? bootstrapData.machine_id : undefined,
       account,
       capabilities: caps,
+      ...(chunkedMaxTotalBytes !== undefined ? { chunked_max_total_bytes: chunkedMaxTotalBytes } : {}),
+      ...(chunkedDefaultPartBytes !== undefined
+        ? { chunked_default_part_bytes: chunkedDefaultPartBytes }
+        : {}),
+      ...(chunkedMinPartBytes !== undefined ? { chunked_min_part_bytes: chunkedMinPartBytes } : {}),
+      ...(chunkedMaxPartBytes !== undefined ? { chunked_max_part_bytes: chunkedMaxPartBytes } : {}),
+      ...(rawChunkedSummary ? { chunked_transfer: rawChunkedSummary } : {}),
       feedback_endpoint:
         typeof bootstrapData?.feedback_endpoint === "string" ? bootstrapData.feedback_endpoint : undefined,
       docs_url: typeof bootstrapData?.docs_url === "string" ? bootstrapData.docs_url : undefined,
@@ -922,8 +979,76 @@ export class CatLinkGatewayClient {
 
     if (bootstrapData || healthData) {
       this.bootstrapProbeCache = result;
+      this.setBootstrapCapabilities(result);
     }
     return result;
+  }
+
+  setBootstrapCapabilities(
+    input: GatewayBootstrapPayload | GatewayCapabilities | null | undefined
+  ): void {
+    if (!input || typeof input !== "object") {
+      this.chunkedTransferConfig = { ...DEFAULT_CHUNKED_TRANSFER_CONFIG };
+      return;
+    }
+    const rec = input as Record<string, unknown>;
+    const looksLikeBootstrap =
+      "capabilities" in rec ||
+      "chunked_max_total_bytes" in rec ||
+      "chunked_default_part_bytes" in rec ||
+      "chunked_min_part_bytes" in rec ||
+      "chunked_max_part_bytes" in rec ||
+      "chunked_transfer" in rec ||
+      "bridge_version" in rec;
+    if (looksLikeBootstrap) {
+      const payload = input as GatewayBootstrapPayload;
+      this.chunkedTransferConfig = resolveChunkedTransferConfig({
+        enabled:
+          payload.capabilities?.chunked_transfer_v1 === true ||
+          payload.chunked_transfer?.enabled === true,
+        probed: true,
+        chunked_max_total_bytes: payload.chunked_max_total_bytes,
+        chunked_default_part_bytes: payload.chunked_default_part_bytes,
+        chunked_min_part_bytes: payload.chunked_min_part_bytes,
+        chunked_max_part_bytes: payload.chunked_max_part_bytes,
+        chunked_transfer: payload.chunked_transfer,
+      });
+      return;
+    }
+    const caps = input as GatewayCapabilities;
+    this.chunkedTransferConfig = resolveChunkedTransferConfig({
+      enabled: caps.chunked_transfer_v1 === true,
+      probed: true,
+      chunked_max_total_bytes: this.chunkedTransferConfig.maxTotalBytes,
+      chunked_default_part_bytes: this.chunkedTransferConfig.defaultPartBytes,
+      chunked_min_part_bytes: this.chunkedTransferConfig.minPartBytes,
+      chunked_max_part_bytes: this.chunkedTransferConfig.maxPartBytes,
+      chunked_transfer: {
+        max_concurrent_parts: this.chunkedTransferConfig.concurrency,
+        min_part_bytes: this.chunkedTransferConfig.minPartBytes,
+      },
+    });
+  }
+
+  getChunkedTransferConfig(): ChunkedTransferConfig {
+    return { ...this.chunkedTransferConfig };
+  }
+
+  supportsChunkedTransfer(): boolean {
+    return Boolean(this.chunkedTransferConfig.enabled);
+  }
+
+  private resolveUploadTransportHint(baseUrl: string): UploadProgressSnapshot["transport"] {
+    if (detectPlatform() === "android") {
+      const st = getAndroidConnectionState();
+      if (st?.lan_connected) return "lan";
+      if (st?.cloud_5g_connected) return "5g";
+      return "chunked";
+    }
+    if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(baseUrl)) {
+      return "lan";
+    }
+    return "chunked";
   }
 
   async fetchStatus(options?: {
@@ -1841,7 +1966,14 @@ export class CatLinkGatewayClient {
   async uploadFile(
     file: File | Blob,
     explicitName?: string,
-    options?: { scope?: "uploads" | "transfer"; targetMachine?: string; signal?: AbortSignal }
+    options?: {
+      scope?: "uploads" | "transfer";
+      targetMachine?: string;
+      signal?: AbortSignal;
+      onProgress?: (progress: UploadProgressSnapshot) => void;
+      clientUploadId?: string;
+      allowChunked?: boolean;
+    }
   ): Promise<{
     file_id: string;
     name: string;
@@ -1861,6 +1993,107 @@ export class CatLinkGatewayClient {
     const fileName = explicitName || (file instanceof File ? file.name : `upload-${Date.now()}.bin`);
     const scope = options?.scope === "transfer" ? "transfer" : "uploads";
     const cleanTarget = sanitizeTargetMachineHeader(options?.targetMachine);
+    const transportHint = this.resolveUploadTransportHint(base);
+    const clientUploadId = options?.clientUploadId?.trim() || generateClientUploadId("cu");
+
+    const allowChunked = options?.allowChunked !== false;
+    const needsForceChunkedProbe = allowChunked && file.size > LEGACY_SINGLE_UPLOAD_MAX_BYTES;
+    const shouldTryChunked =
+      allowChunked &&
+      (needsForceChunkedProbe ||
+        (file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES &&
+          (this.supportsChunkedTransfer() || !this.chunkedTransferConfig.probed)));
+
+    if (shouldTryChunked) {
+      const cfg = this.chunkedTransferConfig;
+      try {
+        const res = await uploadFileChunked({
+          baseUrl: base,
+          authToken: token,
+          file,
+          fileName,
+          mimeType: file.type || "application/octet-stream",
+          scope: scope === "transfer" ? "transfer" : "upload",
+          targetMachine: cleanTarget,
+          clientUploadId,
+          partBytes: cfg.defaultPartBytes,
+          minPartBytes: cfg.minPartBytes,
+          maxPartBytes: cfg.maxPartBytes,
+          maxTotalBytes: cfg.maxTotalBytes,
+          concurrency: cfg.concurrency,
+          transport: transportHint,
+          signal: options?.signal,
+          onProgress: options?.onProgress,
+        });
+        if (!this.chunkedTransferConfig.enabled || !this.chunkedTransferConfig.probed) {
+          this.chunkedTransferConfig = {
+            ...this.chunkedTransferConfig,
+            enabled: true,
+            probed: true,
+          };
+        }
+        return {
+          file_id: res.file_id,
+          name: res.name,
+          mime_type: res.mime_type,
+          bytes: res.bytes,
+          preview_url: res.preview_url,
+          sha256: res.sha256,
+          handled_by_machine: res.handled_by_machine || res.handled_machine,
+        };
+      } catch (err) {
+        if (isAbortError(err) || options?.signal?.aborted) {
+          throw createAbortError();
+        }
+        if (err instanceof ChunkedUploadHttpError) {
+          const isUnsupported = isLegacyUnsupportedChunkedError(err);
+          if (isUnsupported) {
+            this.chunkedTransferConfig = {
+              ...this.chunkedTransferConfig,
+              enabled: false,
+              probed: true,
+            };
+            if (needsForceChunkedProbe) {
+              throw new GatewayHttpError(
+                "电脑端网关版本较旧，升级电脑端后即可不限大小分片传大文件",
+                err.status,
+                "CHUNKED_UPLOAD_UNSUPPORTED",
+                err.data
+              );
+            }
+            // 16 MiB < file.size <= 64 MiB on legacy gateway: fall back smoothly to single-shot upload
+            appendDiagLog(
+              "INFO",
+              "UPLOAD",
+              `chunked upload unsupported (HTTP ${err.status}), falling back to legacy upload for ${fileName}`
+            );
+          } else {
+            throw new GatewayHttpError(err.message, err.status, err.code, err.data);
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (options?.onProgress) {
+      try {
+        options.onProgress({
+          clientUploadId,
+          fileName,
+          uploadedBytes: 0,
+          totalBytes: file.size,
+          confirmedParts: 0,
+          totalParts: 1,
+          speedBps: 0,
+          transport: transportHint,
+          phase: "uploading",
+        });
+      } catch {
+        // isolate progress callback errors
+      }
+    }
+
     const dynamicTimeoutMs = Math.min(
       300_000,
       90_000 + Math.ceil(Math.max(0, file.size) / (10 * 1024 * 1024)) * 30_000
@@ -1879,6 +2112,7 @@ export class CatLinkGatewayClient {
       timedOut = true;
       controller.abort();
     }, dynamicTimeoutMs);
+    const singleStartedMs = Date.now();
     try {
       const scopeQuery = scope === "transfer" ? "&scope=transfer" : "";
       const resp = await fetch(
@@ -1922,12 +2156,48 @@ export class CatLinkGatewayClient {
       }
       const handledByMachine =
         sanitizeTargetMachineHeader(json.data.handled_by_machine) || handledByHeader;
+      if (options?.onProgress) {
+        const elapsedMs = Math.max(1, Date.now() - singleStartedMs);
+        const total = json.data.bytes || file.size;
+        try {
+          options.onProgress({
+            clientUploadId,
+            fileName: json.data.name || fileName,
+            uploadedBytes: total,
+            totalBytes: total,
+            confirmedParts: 1,
+            totalParts: 1,
+            speedBps: Math.round((total * 1000) / elapsedMs),
+            transport: transportHint,
+            phase: "done",
+          });
+        } catch {
+          // isolate progress callback errors
+        }
+      }
       return handledByMachine
         ? { ...json.data, handled_by_machine: handledByMachine }
         : json.data;
     } catch (err) {
       if (externallyAborted || options?.signal?.aborted) {
         throw createAbortError();
+      }
+      if (options?.onProgress) {
+        try {
+          options.onProgress({
+            clientUploadId,
+            fileName,
+            uploadedBytes: 0,
+            totalBytes: file.size,
+            confirmedParts: 0,
+            totalParts: 1,
+            speedBps: 0,
+            transport: transportHint,
+            phase: "error",
+          });
+        } catch {
+          // isolate progress callback errors
+        }
       }
       if (timedOut || isAbortError(err)) {
         throw new Error("上传超时，请检查网络连接");

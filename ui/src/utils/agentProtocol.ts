@@ -1,4 +1,5 @@
 import type {
+  ChunkedTransferSummary,
   CleanMessageView,
   DirectoryEntity,
   EntityPresenceState,
@@ -38,6 +39,7 @@ export interface GatewayCapabilities {
   domain_admin_console?: boolean;
   array_access_pass_v3?: boolean;
   remote_relay_tenant_tickets?: boolean;
+  chunked_transfer_v1?: boolean;
   [extra: string]: boolean | undefined;
 }
 
@@ -68,6 +70,11 @@ export interface GatewayBootstrapPayload {
   account?: GatewayBootstrapAccountSummary;
   array_summary?: GatewayBootstrapArraySummary;
   capabilities?: GatewayCapabilities;
+  chunked_max_total_bytes?: number;
+  chunked_default_part_bytes?: number;
+  chunked_min_part_bytes?: number;
+  chunked_max_part_bytes?: number;
+  chunked_transfer?: ChunkedTransferSummary;
   feedback_endpoint?: string;
   docs_url?: string;
 }

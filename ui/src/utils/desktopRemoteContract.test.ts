@@ -758,11 +758,12 @@ test("v0.5.12 Android system share target (ShareIngressActivity trampoline, anti
     shareMgrKt.includes('== "content"') &&
       shareMgrKt.includes("isOwnPackageAuthority(") &&
       shareMgrKt.includes("shareGeneration = AtomicLong(0L)") &&
-      shareMgrKt.includes("MAX_SINGLE_FILE_BYTES = 64L * 1024L * 1024L") &&
-      shareMgrKt.includes("MAX_BATCH_TOTAL_BYTES = 160L * 1024L * 1024L") &&
+      shareMgrKt.includes("MAX_SINGLE_FILE_BYTES = 4L * 1024L * 1024L * 1024L") &&
+      shareMgrKt.includes("MAX_BATCH_TOTAL_BYTES = 4L * 1024L * 1024L * 1024L") &&
+      shareMgrKt.includes("MIN_FREE_STORAGE_RESERVE_BYTES = 256L * 1024L * 1024L") &&
       shareMgrKt.includes("FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY") &&
       shareMgrKt.includes("buildNotFoundResponse()"),
-    "IncomingShareManager must enforce content://, own-package provider block, generation guard, 64/160 MiB caps, and 404 fallback"
+    "IncomingShareManager must enforce content://, own-package provider block, generation guard, 4 GiB / 256 MiB reserve caps, and 404 fallback"
   );
   assert.ok(
     mainActKt.includes("EXTRA_FROM_SHARE_INGRESS") &&

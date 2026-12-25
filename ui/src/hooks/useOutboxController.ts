@@ -39,6 +39,10 @@ import {
   type OutboxItem,
   type OutboxTargetKind,
 } from "../utils/outboxStore";
+import {
+  buildDeterministicOutboxClientUploadId,
+  shouldRejectAndroidVaultIdbFallback,
+} from "../utils/chunkedUpload";
 
 export interface UseOutboxControllerParams {
   clientRef: React.MutableRefObject<CatLinkGatewayClient | null>;
@@ -237,16 +241,20 @@ export function useOutboxController({
         });
       },
 
-      async uploadBlob({ blob, name, mimeType, scope, targetMachine, signal }) {
+      async uploadBlob({ blob, name, mimeType, scope, targetMachine, blobKey, clientUploadId, signal }) {
         const client = clientRef.current;
         if (!client) {
           throw new Error("网关客户端尚未就绪");
         }
         const effectiveBlob =
           !blob.type && mimeType ? new Blob([blob], { type: mimeType }) : blob;
+        const resolvedClientUploadId =
+          clientUploadId?.trim() ||
+          (blobKey ? buildDeterministicOutboxClientUploadId(blobKey) : undefined);
         const uploaded = await client.uploadFile(effectiveBlob, name, {
           scope,
           targetMachine,
+          ...(resolvedClientUploadId ? { clientUploadId: resolvedClientUploadId } : {}),
           signal,
         });
         return {
@@ -268,6 +276,7 @@ export function useOutboxController({
           scope,
           targetMachine,
           includeThumb,
+          clientUploadId: `outbox_${vaultId}`,
           signal,
         });
       },
@@ -632,8 +641,11 @@ export function useOutboxController({
                   ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
                 });
                 storedInVault = true;
-              } catch {
-                // Fall back to IndexedDB blob storage when native vault staging fails
+              } catch (vaultErr) {
+                if (shouldRejectAndroidVaultIdbFallback(fallbackSize, vaultErr)) {
+                  throw vaultErr;
+                }
+                // Fall back to IndexedDB blob storage only for small files on transient bridge errors
                 storedInVault = false;
               }
             }

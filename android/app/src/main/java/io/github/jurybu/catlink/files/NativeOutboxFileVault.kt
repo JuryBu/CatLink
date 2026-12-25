@@ -237,7 +237,7 @@ class NativeOutboxFileVault(
         synchronized(vaultLock) {
             ensureInitializedLocked()
             if (initialSize > 0L) {
-                reserveAdditionalLocked(initialSize)
+                reserveAdditionalLocked(initialSize, requireExtraDiskSpace = false)
                 reserved = initialSize
             }
             binFinal = requireSafeChildLocked("$vaultId$BIN_SUFFIX")
@@ -254,7 +254,7 @@ class NativeOutboxFileVault(
                 if (currentTotal > reserved) {
                     val delta = currentTotal - reserved
                     synchronized(vaultLock) {
-                        reserveAdditionalLocked(delta)
+                        reserveAdditionalLocked(delta, requireExtraDiskSpace = false)
                         reserved += delta
                     }
                 }
@@ -562,68 +562,14 @@ class NativeOutboxFileVault(
         quality: Int = DEFAULT_THUMB_QUALITY,
     ): ByteArray? {
         val dataFile = resolveDataFile(vaultId) ?: return null
-        if (!dataFile.isFile || dataFile.length() <= 0L) return null
-
         val meta = getMeta(vaultId)
-        if (meta != null && !isPotentialRasterImage(meta.mimeType, meta.fileName)) {
-            return null
-        }
-
-        val safeMaxEdge = maxEdgePx.coerceIn(64, 1024)
-        val initialQuality = quality.coerceIn(30, 95)
-
-        return try {
-            val bounds = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeFile(dataFile.absolutePath, bounds)
-            val srcW = bounds.outWidth
-            val srcH = bounds.outHeight
-            if (srcW <= 0 || srcH <= 0) {
-                return null
-            }
-
-            val sampleSize = computeInSampleSize(srcW, srcH, safeMaxEdge)
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val decoded = BitmapFactory.decodeFile(dataFile.absolutePath, decodeOpts) ?: return null
-            var scaled: Bitmap? = null
-            var retryScaled: Bitmap? = null
-            try {
-                val targetBitmap = scaleDownIfNeeded(decoded, safeMaxEdge)
-                if (targetBitmap !== decoded) {
-                    scaled = targetBitmap
-                }
-                val firstAttempt = compressWithinCap(targetBitmap, initialQuality, MAX_THUMBNAIL_BYTES)
-                if (firstAttempt != null) {
-                    return firstAttempt
-                }
-                // Secondary fallback: shrink edge once more when high-entropy images stay above 64 KiB.
-                val reducedEdge = (safeMaxEdge * 2 / 3).coerceAtLeast(160)
-                if (maxOf(targetBitmap.width, targetBitmap.height) > reducedEdge) {
-                    val smaller = scaleDownIfNeeded(targetBitmap, reducedEdge)
-                    if (smaller !== targetBitmap && smaller !== decoded) {
-                        retryScaled = smaller
-                    }
-                    return compressWithinCap(smaller, 56, MAX_THUMBNAIL_BYTES)
-                }
-                null
-            } finally {
-                if (retryScaled != null && !retryScaled.isRecycled) {
-                    retryScaled.recycle()
-                }
-                if (scaled != null && !scaled.isRecycled) {
-                    scaled.recycle()
-                }
-                if (!decoded.isRecycled) {
-                    decoded.recycle()
-                }
-            }
-        } catch (_: Throwable) {
-            null
-        }
+        return generateThumbnailBytesForFile(
+            dataFile = dataFile,
+            mimeType = meta?.mimeType,
+            fileName = meta?.fileName ?: dataFile.name,
+            maxEdgePx = maxEdgePx,
+            quality = quality,
+        )
     }
 
     // ---- Internal helpers ----
@@ -660,13 +606,25 @@ class NativeOutboxFileVault(
     }
 
     @Throws(VaultQuotaExceededException::class)
-    private fun reserveAdditionalLocked(additionalBytes: Long) {
+    private fun reserveAdditionalLocked(additionalBytes: Long, requireExtraDiskSpace: Boolean = true) {
         if (additionalBytes <= 0L) return
         val projected = committedBytes + inflightReservedBytes + additionalBytes
         if (projected > maxTotalVaultBytes) {
             throw VaultQuotaExceededException(
                 "Outbox vault quota exceeded ($projected > $maxTotalVaultBytes bytes)"
             )
+        }
+        if (requireExtraDiskSpace && maxTotalVaultBytes >= 1024L * 1024L * 1024L) {
+            val usable = try {
+                rootDir.usableSpace
+            } catch (_: Throwable) {
+                0L
+            }
+            if (usable > 0L && usable - (inflightReservedBytes + additionalBytes) < MIN_FREE_DISK_BYTES) {
+                throw VaultQuotaExceededException(
+                    "手机剩余存储空间不足，无法暂存大文件（需至少保留 256 MiB 余量）"
+                )
+            }
         }
         inflightReservedBytes += additionalBytes
     }
@@ -757,41 +715,10 @@ class NativeOutboxFileVault(
         }
     }
 
-    private fun scaleDownIfNeeded(source: Bitmap, maxEdgePx: Int): Bitmap {
-        val w = source.width
-        val h = source.height
-        if (w <= 0 || h <= 0) return source
-        val longest = maxOf(w, h)
-        if (longest <= maxEdgePx) return source
-        val ratio = maxEdgePx.toFloat() / longest.toFloat()
-        val dstW = (w * ratio).toInt().coerceAtLeast(1)
-        val dstH = (h * ratio).toInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(source, dstW, dstH, true)
-    }
-
-    private fun compressWithinCap(
-        bitmap: Bitmap,
-        initialQuality: Int,
-        maxBytes: Int,
-    ): ByteArray? {
-        var q = initialQuality
-        while (q >= 30) {
-            val baos = ByteArrayOutputStream()
-            val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, q, baos)
-            if (!ok) return null
-            val bytes = baos.toByteArray()
-            if (bytes.isNotEmpty() && bytes.size <= maxBytes) {
-                return bytes
-            }
-            if (q == 30) break
-            q = (q - 12).coerceAtLeast(30)
-        }
-        return null
-    }
-
     companion object {
-        const val MAX_SINGLE_FILE_BYTES = 64L * 1024L * 1024L
-        const val MAX_TOTAL_VAULT_BYTES = 256L * 1024L * 1024L
+        const val MAX_SINGLE_FILE_BYTES = 4L * 1024L * 1024L * 1024L
+        const val MAX_TOTAL_VAULT_BYTES = 4L * 1024L * 1024L * 1024L
+        const val MIN_FREE_DISK_BYTES = 256L * 1024L * 1024L
         const val MAX_THUMBNAIL_BYTES = 64 * 1024
         const val STREAM_BUFFER_BYTES = 64 * 1024
         const val DEFAULT_ORPHAN_MIN_AGE_MS = 60_000L
@@ -809,6 +736,107 @@ class NativeOutboxFileVault(
         fun isValidVaultId(vaultId: String?): Boolean {
             if (vaultId.isNullOrEmpty()) return false
             return VAULT_ID_REGEX.matches(vaultId)
+        }
+
+        fun generateThumbnailBytesForFile(
+            dataFile: File,
+            mimeType: String?,
+            fileName: String,
+            maxEdgePx: Int = DEFAULT_THUMB_MAX_EDGE_PX,
+            quality: Int = DEFAULT_THUMB_QUALITY,
+        ): ByteArray? {
+            if (!dataFile.isFile || dataFile.length() <= 0L) return null
+            if (mimeType != null && !isPotentialRasterImage(mimeType, fileName)) {
+                return null
+            }
+
+            val safeMaxEdge = maxEdgePx.coerceIn(64, 1024)
+            val initialQuality = quality.coerceIn(30, 95)
+
+            return try {
+                val bounds = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(dataFile.absolutePath, bounds)
+                val srcW = bounds.outWidth
+                val srcH = bounds.outHeight
+                if (srcW <= 0 || srcH <= 0) {
+                    return null
+                }
+
+                val sampleSize = computeInSampleSize(srcW, srcH, safeMaxEdge)
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val decoded = BitmapFactory.decodeFile(dataFile.absolutePath, decodeOpts) ?: return null
+                var scaled: Bitmap? = null
+                var retryScaled: Bitmap? = null
+                try {
+                    val targetBitmap = scaleDownIfNeeded(decoded, safeMaxEdge)
+                    if (targetBitmap !== decoded) {
+                        scaled = targetBitmap
+                    }
+                    val firstAttempt = compressWithinCap(targetBitmap, initialQuality, MAX_THUMBNAIL_BYTES)
+                    if (firstAttempt != null) {
+                        return firstAttempt
+                    }
+                    // Secondary fallback: shrink edge once more when high-entropy images stay above 64 KiB.
+                    val reducedEdge = (safeMaxEdge * 2 / 3).coerceAtLeast(160)
+                    if (maxOf(targetBitmap.width, targetBitmap.height) > reducedEdge) {
+                        val smaller = scaleDownIfNeeded(targetBitmap, reducedEdge)
+                        if (smaller !== targetBitmap && smaller !== decoded) {
+                            retryScaled = smaller
+                        }
+                        return compressWithinCap(smaller, 56, MAX_THUMBNAIL_BYTES)
+                    }
+                    null
+                } finally {
+                    if (retryScaled != null && !retryScaled.isRecycled) {
+                        retryScaled.recycle()
+                    }
+                    if (scaled != null && !scaled.isRecycled) {
+                        scaled.recycle()
+                    }
+                    if (!decoded.isRecycled) {
+                        decoded.recycle()
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun scaleDownIfNeeded(source: Bitmap, maxEdgePx: Int): Bitmap {
+            val w = source.width
+            val h = source.height
+            if (w <= 0 || h <= 0) return source
+            val longest = maxOf(w, h)
+            if (longest <= maxEdgePx) return source
+            val ratio = maxEdgePx.toFloat() / longest.toFloat()
+            val dstW = (w * ratio).toInt().coerceAtLeast(1)
+            val dstH = (h * ratio).toInt().coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(source, dstW, dstH, true)
+        }
+
+        private fun compressWithinCap(
+            bitmap: Bitmap,
+            initialQuality: Int,
+            maxBytes: Int,
+        ): ByteArray? {
+            var q = initialQuality
+            while (q >= 30) {
+                val baos = ByteArrayOutputStream()
+                val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                if (!ok) return null
+                val bytes = baos.toByteArray()
+                if (bytes.isNotEmpty() && bytes.size <= maxBytes) {
+                    return bytes
+                }
+                if (q == 30) break
+                q = (q - 12).coerceAtLeast(30)
+            }
+            return null
         }
 
         fun isStrictlyInsideRoot(candidate: File, allowedRoot: File?): Boolean {

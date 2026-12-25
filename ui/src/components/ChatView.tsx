@@ -63,6 +63,7 @@ import type {
   SafeAttachmentMeta,
   TransferItem,
   UiPersonalization,
+  UploadProgressSnapshot,
 } from "../api/types";
 import {
   cancelAndroidNativeVoiceRecording,
@@ -117,6 +118,12 @@ import {
   buildInAppForwardPayloadFromMessage,
   type IncomingSharePayload,
 } from "../utils/incomingShare";
+import {
+  FRIEND_MAX_UPLOAD_BYTES,
+  MAX_CHUNK_TOTAL_BYTES,
+  formatUploadSpeed,
+  formatUploadTransportBadge,
+} from "../utils/chunkedUpload";
 import {
   MAX_MULTI_SELECT_MESSAGES,
   buildBatchCopyText,
@@ -234,6 +241,8 @@ export interface ChatViewProps {
   appResumeNonce?: number;
   uploadsByEntity?: Record<string, PendingUpload[]>;
   uploadingCountByEntity?: Record<string, number>;
+  uploadProgressByEntity?: Record<string, UploadProgressSnapshot>;
+  maxChunkedUploadBytes?: number;
   replyTargetByEntity?: Record<string, CleanMessageView>;
   mentionsByEntity?: Record<string, SelectedMention[]>;
   contextRefsByEntity?: Record<string, ContextReference[]>;
@@ -308,7 +317,12 @@ export interface ChatViewProps {
   onUploadFile: (
     file: File | Blob,
     explicitName?: string,
-    options?: { scope?: "uploads" | "transfer"; targetEntityId?: string; targetMachine?: string }
+    options?: {
+      scope?: "uploads" | "transfer";
+      targetEntityId?: string;
+      targetMachine?: string;
+      onProgress?: (progress: UploadProgressSnapshot) => void;
+    }
   ) => Promise<{
     file_id: string;
     name: string;
@@ -478,7 +492,6 @@ const KAOMOJI_LIST = [
 
 const RECORDER_WAVE_BARS = [40, 75, 100, 62, 88, 52, 70];
 const MAX_RECORD_DURATION_MS = 120_000;
-const MAX_UPLOAD_FILE_BYTES = 64 * 1024 * 1024;
 const CHAT_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 const CHAT_AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|opus|aac)$/i;
 
@@ -840,6 +853,8 @@ export function ChatView({
   appResumeNonce = 0,
   uploadsByEntity: controlledUploadsByEntity,
   uploadingCountByEntity: controlledUploadingCountByEntity,
+  uploadProgressByEntity: controlledUploadProgressByEntity,
+  maxChunkedUploadBytes = MAX_CHUNK_TOTAL_BYTES,
   replyTargetByEntity: controlledReplyTargetByEntity,
   mentionsByEntity: controlledMentionsByEntity,
   contextRefsByEntity: controlledContextRefsByEntity,
@@ -936,6 +951,9 @@ export function ChatView({
   const draftByEntity = controlledDraftByEntity ?? localDraftByEntity;
   const [localUploadsByEntity, setLocalUploadsByEntity] = useState<Record<string, PendingUpload[]>>({});
   const [localUploadingCountByEntity, setLocalUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [localUploadProgressByEntity, setLocalUploadProgressByEntity] = useState<
+    Record<string, UploadProgressSnapshot>
+  >({});
   const [localReplyTargetByEntity, setLocalReplyTargetByEntity] = useState<Record<string, CleanMessageView>>({});
   const [localMentionsByEntity, setLocalMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
   const [localContextRefsByEntity, setLocalContextRefsByEntity] = useState<Record<string, ContextReference[]>>({});
@@ -944,6 +962,7 @@ export function ChatView({
   const isUploadsControlled = controlledUploadsByEntity !== undefined;
   const uploadsByEntity = controlledUploadsByEntity ?? localUploadsByEntity;
   const uploadingCountByEntity = controlledUploadingCountByEntity ?? localUploadingCountByEntity;
+  const uploadProgressByEntity = controlledUploadProgressByEntity ?? localUploadProgressByEntity;
   const replyTargetByEntity = controlledReplyTargetByEntity ?? localReplyTargetByEntity;
   const mentionsByEntity = controlledMentionsByEntity ?? localMentionsByEntity;
   const contextRefsByEntity = controlledContextRefsByEntity ?? localContextRefsByEntity;
@@ -952,6 +971,7 @@ export function ChatView({
   const draft = activeEntityId ? draftByEntity[activeEntityId] || "" : "";
   const uploads = activeEntityId ? uploadsByEntity[activeEntityId] || [] : [];
   const uploading = activeEntityId ? (uploadingCountByEntity[activeEntityId] || 0) > 0 : false;
+  const activeUploadProgress = activeEntityId ? uploadProgressByEntity[activeEntityId] || null : null;
   const replyTarget = activeEntityId ? replyTargetByEntity[activeEntityId] || null : null;
   const activeMentions = activeEntityId ? mentionsByEntity[activeEntityId] || [] : [];
   const activeContextRefs = activeEntityId ? contextRefsByEntity[activeEntityId] || [] : [];
@@ -2748,11 +2768,15 @@ export function ChatView({
     if (!targetEntityId || !files || files.length === 0) return;
     const isTransferTarget =
       targetEntityId === TRANSFER_ENTITY_ID || entity?.kind === "transfer";
+    const isTargetFriend = isFriendEntity(entity) || isRoomEntity(entity);
+    const effectiveMaxBytes = isTargetFriend
+      ? FRIEND_MAX_UPLOAD_BYTES
+      : Math.max(FRIEND_MAX_UPLOAD_BYTES, maxChunkedUploadBytes);
     const uploadOptions = isTransferTarget ? { scope: "transfer" as const } : undefined;
     const fileList = Array.from(files);
 
-    const oversized = fileList.filter((f) => f.size > MAX_UPLOAD_FILE_BYTES);
-    const validFiles = fileList.filter((f) => f.size <= MAX_UPLOAD_FILE_BYTES);
+    const oversized = fileList.filter((f) => f.size > effectiveMaxBytes);
+    const validFiles = fileList.filter((f) => f.size <= effectiveMaxBytes);
     if (oversized.length > 0) {
       const previewNames = oversized
         .slice(0, 2)
@@ -2760,9 +2784,13 @@ export function ChatView({
         .join("、");
       setEntityErrorTip(
         targetEntityId,
-        `单个文件上限 64 MiB，已跳过超大文件：${previewNames}${
-          oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
-        }`
+        isTargetFriend
+          ? `好友端到端加密单文件上限 32 MiB，已跳过超大文件：${previewNames}${
+              oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
+            }`
+          : `单个文件上限 ${formatBytes(effectiveMaxBytes)}，已跳过超大文件：${previewNames}${
+              oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
+            }`
       );
     } else {
       setEntityErrorTip(targetEntityId, null);
@@ -2785,8 +2813,29 @@ export function ChatView({
       [targetEntityId]: (prev[targetEntityId] || 0) + 1,
     }));
     try {
-      for (const file of validFiles) {
-        const res = await onUploadFile(file, file.name, { ...uploadOptions, targetEntityId });
+      for (let idx = 0; idx < validFiles.length; idx += 1) {
+        const file = validFiles[idx];
+        const res = await onUploadFile(file, file.name, {
+          ...uploadOptions,
+          targetEntityId,
+          onProgress: (snap) => {
+            if (!mountedRef.current) return;
+            const enriched: UploadProgressSnapshot = {
+              ...snap,
+              fileIndex: idx + 1,
+              fileCount: validFiles.length,
+            };
+            setLocalUploadProgressByEntity((prev) => {
+              if (enriched.phase === "done" || enriched.phase === "error") {
+                if (!(targetEntityId in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[targetEntityId];
+                return copy;
+              }
+              return { ...prev, [targetEntityId]: enriched };
+            });
+          },
+        });
         if (!mountedRef.current) return;
         const isPreviewableImage =
           (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
@@ -2811,6 +2860,12 @@ export function ChatView({
       }
     } finally {
       if (mountedRef.current) {
+        setLocalUploadProgressByEntity((prev) => {
+          if (!(targetEntityId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetEntityId];
+          return copy;
+        });
         setLocalUploadingCountByEntity((prev) => {
           const next = Math.max(0, (prev[targetEntityId] || 1) - 1);
           if (next === 0) {
@@ -6786,6 +6841,127 @@ export function ChatView({
               })}
             </div>
           )}
+
+          {/* Active file upload progress bar (chunked streaming + LAN/5G badge) */}
+          {!multiSelectMode &&
+            (uploading ||
+              (activeUploadProgress &&
+                activeUploadProgress.phase !== "done" &&
+                activeUploadProgress.phase !== "error")) && (
+              <div className="anim-pop glass-header-pill px-3 py-2 rounded-2xl space-y-1.5 min-w-0 max-w-full overflow-hidden">
+                {activeUploadProgress ? (
+                  (() => {
+                    const pct =
+                      activeUploadProgress.totalBytes > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              0,
+                              Math.round(
+                                (activeUploadProgress.uploadedBytes /
+                                  activeUploadProgress.totalBytes) *
+                                  100
+                              )
+                            )
+                          )
+                        : activeUploadProgress.phase === "completing"
+                          ? 100
+                          : 0;
+                    const isLan = activeUploadProgress.transport === "lan";
+                    const transportLabel = formatUploadTransportBadge(
+                      activeUploadProgress.transport
+                    );
+                    const speedLabel =
+                      activeUploadProgress.phase === "completing"
+                        ? "校验合并中..."
+                        : activeUploadProgress.phase === "init"
+                          ? "准备分片..."
+                          : formatUploadSpeed(activeUploadProgress.speedBps);
+                    const batchSuffix =
+                      activeUploadProgress.fileCount && activeUploadProgress.fileCount > 1
+                        ? `(${activeUploadProgress.fileIndex ?? 1}/${activeUploadProgress.fileCount})`
+                        : "";
+                    return (
+                      <>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Loader2
+                            className="w-3.5 h-3.5 animate-spin shrink-0"
+                            style={{ color: isLan ? "var(--ok)" : "var(--accent-strong)" }}
+                          />
+                          <span className="text-[11.5px] font-medium truncate min-w-0 flex-1">
+                            {activeUploadProgress.fileName}
+                          </span>
+                          {batchSuffix && (
+                            <span
+                              className="text-[10.5px] font-medium tabular-nums shrink-0 whitespace-nowrap"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {batchSuffix}
+                            </span>
+                          )}
+                          <span
+                            className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0 whitespace-nowrap"
+                            style={
+                              isLan
+                                ? {
+                                    background: "rgba(18, 184, 134, 0.16)",
+                                    color: "var(--ok)",
+                                  }
+                                : {
+                                    background: "var(--accent-soft)",
+                                    color: "var(--accent-strong)",
+                                  }
+                            }
+                          >
+                            {transportLabel}
+                          </span>
+                          <span
+                            className="text-[11px] font-semibold tabular-nums shrink-0"
+                            style={{ color: isLan ? "var(--ok)" : "var(--accent-strong)" }}
+                          >
+                            {pct}%
+                          </span>
+                        </div>
+                        <div
+                          className="w-full h-1.5 rounded-full overflow-hidden"
+                          style={{ background: "rgba(var(--surface-muted-rgb), 0.9)" }}
+                        >
+                          <div
+                            className="h-full rounded-full transition-all duration-150"
+                            style={{
+                              width: `${Math.max(pct, activeUploadProgress.phase === "init" ? 4 : 0)}%`,
+                              background: isLan ? "var(--ok)" : "var(--accent)",
+                            }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10.5px] opacity-75 min-w-0">
+                          <span className="truncate min-w-0 tabular-nums">
+                            {formatBytes(activeUploadProgress.uploadedBytes)} /{" "}
+                            {formatBytes(activeUploadProgress.totalBytes)}
+                            {activeUploadProgress.totalParts > 1
+                              ? ` · ${activeUploadProgress.confirmedParts}/${activeUploadProgress.totalParts} 片`
+                              : ""}
+                          </span>
+                          {speedLabel && (
+                            <span className="shrink-0 tabular-nums font-medium">
+                              {speedLabel}
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()
+                ) : (
+                  <div className="flex items-center gap-2 text-[11.5px] min-w-0">
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin shrink-0"
+                      style={{ color: "var(--accent-strong)" }}
+                    />
+                    <span className="truncate">正在上传附件...</span>
+                  </div>
+                )}
+              </div>
+            )}
 
           {/* Pending file uploads strip (pending images support tap-to-zoom lightbox preview) */}
           {!multiSelectMode && uploads.length > 0 && (

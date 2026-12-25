@@ -30,6 +30,7 @@ import {
   type OutboxStore,
 } from "./outboxStore.ts";
 import {
+  classifyOutboxError,
   createOutboxEngine,
   type OutboxDeliveredEvent,
   type OutboxTransportAdapter,
@@ -1191,4 +1192,126 @@ test("v0.9.12 regressions: remote_uploaded attachments survive offline 503, unre
   assert.ok(expiredItem);
   assert.equal(expiredItem.status, "failed");
   assert.match(expiredItem.lastError || "", /缓存已过期/);
+});
+
+test("v0.9.17 P1-6 & P2-11: classifyOutboxError treats CHUNKED_UPLOAD_UNSUPPORTED/UPLOAD_CONFLICT as permanent_4xx, preserves Chinese 413 guidance, and uploadBlob receives deterministic clientUploadId", async () => {
+  // 1. CHUNKED_UPLOAD_UNSUPPORTED & UPLOAD_CONFLICT -> permanent_4xx preserving original message
+  const unsupported = classifyOutboxError(
+    new MockGatewayHttpError(
+      "电脑端网关版本较旧，升级电脑端后即可不限大小分片传大文件",
+      404,
+      "CHUNKED_UPLOAD_UNSUPPORTED"
+    )
+  );
+  assert.equal(unsupported.kind, "permanent_4xx");
+  assert.equal(unsupported.code, "CHUNKED_UPLOAD_UNSUPPORTED");
+  assert.equal(unsupported.message, "电脑端网关版本较旧，升级电脑端后即可不限大小分片传大文件");
+
+  const conflict = classifyOutboxError(
+    new MockGatewayHttpError("分片上传会话冲突，请重新发送", 409, "UPLOAD_CONFLICT")
+  );
+  assert.equal(conflict.kind, "permanent_4xx");
+  assert.equal(conflict.code, "UPLOAD_CONFLICT");
+  assert.equal(conflict.message, "分片上传会话冲突，请重新发送");
+
+  // 2. 413 with explicit Chinese message is preserved instead of overwritten; English 413 falls back to Chinese default
+  const chinese413 = classifyOutboxError(
+    new MockGatewayHttpError(
+      "单个文件超过分片上传上限 (4096 MiB)，请升级电脑端或拆分后重试",
+      413,
+      "FILE_TOO_LARGE"
+    )
+  );
+  assert.equal(chinese413.kind, "permanent_4xx");
+  assert.equal(chinese413.message, "单个文件超过分片上传上限 (4096 MiB)，请升级电脑端或拆分后重试");
+
+  const english413 = classifyOutboxError(
+    new MockGatewayHttpError("Payload Too Large", 413, "PAYLOAD_TOO_LARGE")
+  );
+  assert.equal(english413.kind, "permanent_4xx");
+  assert.equal(english413.message, "附件体积超出服务端限制，无法发送");
+
+  // 3. End-to-end: CHUNKED_UPLOAD_UNSUPPORTED halts retries immediately without requeueing;
+  //    and transient upload retry reuses the exact same deterministic clientUploadId derived from blobKey
+  let unsupportedUploadCalls = 0;
+  const hUnsupported = createHarness({
+    adapterOverrides: {
+      async uploadBlob() {
+        unsupportedUploadCalls += 1;
+        throw new MockGatewayHttpError(
+          "电脑端网关版本较旧，升级电脑端后即可不限大小分片传大文件",
+          404,
+          "CHUNKED_UPLOAD_UNSUPPORTED"
+        );
+      },
+    },
+  });
+  await hUnsupported.store.putBlob("bk_old_gw", new Blob(["big"]));
+  await hUnsupported.engine.enqueueItem(
+    makeBaseItem({
+      id: "old_gw_item",
+      attachments: [
+        {
+          id: "att_old_gw",
+          role: "attachment",
+          name: "movie.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 3,
+          storageKind: "idb_blob",
+          blobKey: "bk_old_gw",
+        },
+      ],
+    })
+  );
+  await hUnsupported.engine.flushAll();
+  await hUnsupported.engine.flushAll();
+  assert.equal(unsupportedUploadCalls, 1);
+  const failedOldGw = await hUnsupported.store.getItem("old_gw_item");
+  assert.equal(failedOldGw?.status, "failed");
+  assert.match(failedOldGw?.lastError || "", /升级电脑端/);
+
+  const capturedClientUploadIds: Array<string | undefined> = [];
+  let resumeAttempts = 0;
+  const hResume = createHarness({
+    adapterOverrides: {
+      async uploadBlob(params) {
+        resumeAttempts += 1;
+        capturedClientUploadIds.push(params.clientUploadId);
+        assert.equal(params.blobKey, "bk_resume_stable");
+        if (resumeAttempts === 1) {
+          throw new TypeError("Simulated drop mid-upload");
+        }
+        return {
+          file_id: "f_resumed_ok",
+          name: params.name,
+          mime_type: params.mimeType,
+          bytes: params.blob.size,
+          handled_by_machine: "development",
+        };
+      },
+    },
+  });
+  await hResume.store.putBlob("bk_resume_stable", new Blob(["chunked-body"]));
+  await hResume.engine.enqueueItem(
+    makeBaseItem({
+      id: "resume_id_item",
+      attachments: [
+        {
+          id: "att_res",
+          role: "attachment",
+          name: "archive.tar.gz",
+          mimeType: "application/gzip",
+          sizeBytes: 12,
+          storageKind: "idb_blob",
+          blobKey: "bk_resume_stable",
+        },
+      ],
+    })
+  );
+  await hResume.engine.flushAll();
+  await hResume.engine.flushAll();
+  assert.equal(resumeAttempts, 2);
+  assert.equal(capturedClientUploadIds[0], "outbox_bk_resume_stable");
+  assert.equal(capturedClientUploadIds[1], "outbox_bk_resume_stable");
+  assert.equal(hResume.delivered.length, 1);
 });

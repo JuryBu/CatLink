@@ -679,6 +679,52 @@ export interface PairingQrPayload {
   qr_text?: string;
 }
 
+export type UploadProgressPhase = "init" | "uploading" | "completing" | "done" | "error";
+
+export interface UploadProgressSnapshot {
+  clientUploadId: string;
+  fileName: string;
+  uploadedBytes: number;
+  totalBytes: number;
+  confirmedParts: number;
+  totalParts: number;
+  speedBps: number;
+  transport?: "lan" | "5g" | "direct" | "chunked" | string;
+  phase: UploadProgressPhase;
+  /** Optional 1-based batch index when uploading multiple files sequentially */
+  fileIndex?: number;
+  /** Optional batch total file count */
+  fileCount?: number;
+}
+
+export interface ChunkedTransferSummary {
+  enabled?: boolean;
+  max_total_bytes?: number;
+  default_part_bytes?: number;
+  min_part_bytes?: number;
+  max_part_bytes?: number;
+  max_concurrent_parts?: number;
+  concurrency?: number;
+}
+
+export interface BootstrapData {
+  protocol_version?: string;
+  bridge_name?: string;
+  bridge_version?: string;
+  machine_id?: string;
+  capabilities?: {
+    chunked_transfer_v1?: boolean;
+    [extra: string]: boolean | undefined;
+  };
+  chunked_max_total_bytes?: number;
+  chunked_default_part_bytes?: number;
+  chunked_min_part_bytes?: number;
+  chunked_max_part_bytes?: number;
+  chunked_transfer?: ChunkedTransferSummary;
+  feedback_endpoint?: string;
+  docs_url?: string;
+}
+
 export const DEFAULT_THEME_SCHEDULE: ThemeSchedule = {
   light_start: "07:00",
   warm_dark_start: "18:30",

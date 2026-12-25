@@ -21,7 +21,10 @@ import java.io.FileOutputStream
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -33,8 +36,9 @@ import java.util.concurrent.atomic.AtomicReference
 object IncomingShareProtocol {
 
     const val MAX_SHARED_FILES = 10
-    const val MAX_SINGLE_FILE_BYTES = 64L * 1024L * 1024L
-    const val MAX_BATCH_TOTAL_BYTES = 160L * 1024L * 1024L
+    const val MAX_SINGLE_FILE_BYTES = 4L * 1024L * 1024L * 1024L
+    const val MAX_BATCH_TOTAL_BYTES = 4L * 1024L * 1024L * 1024L
+    const val MIN_FREE_STORAGE_RESERVE_BYTES = 256L * 1024L * 1024L
     const val MAX_SHARED_TEXT_CHARS = 65_536
     const val STALE_BATCH_AGE_MS = 30L * 60L * 1000L
     const val SHARED_ASSET_PATH_PREFIX = "/shared-inbox/"
@@ -334,6 +338,44 @@ object IncomingShareManager {
     private val shareGeneration = AtomicLong(0L)
     private val batchLock = Any()
     private val pendingBatchRef = AtomicReference<IncomingShareProtocol.StagedShareBatch?>(null)
+    private val activeBatchPins = ConcurrentHashMap<String, AtomicInteger>()
+    private val deferredDeleteDirs = ConcurrentHashMap<String, File>()
+
+    private fun isBatchPinnedLocked(batchId: String): Boolean {
+        return (activeBatchPins[batchId]?.get() ?: 0) > 0
+    }
+
+    private fun isBatchPinned(batchId: String): Boolean {
+        synchronized(batchLock) {
+            return isBatchPinnedLocked(batchId)
+        }
+    }
+
+    private fun scheduleDeleteBatchDirLocked(batchId: String, dir: File?): File? {
+        if (dir == null) return null
+        if (isBatchPinnedLocked(batchId)) {
+            deferredDeleteDirs[batchId] = dir
+            return null
+        }
+        return dir
+    }
+
+    private fun releaseBatchPin(batchId: String) {
+        val dirToDelete: File?
+        synchronized(batchLock) {
+            val counter = activeBatchPins[batchId]
+            val remaining = if (counter != null) counter.decrementAndGet() else 0
+            if (remaining <= 0) {
+                activeBatchPins.remove(batchId)
+                dirToDelete = deferredDeleteDirs.remove(batchId)
+            } else {
+                dirToDelete = null
+            }
+        }
+        if (dirToDelete != null) {
+            stagingExecutor.execute { deleteDirQuietly(dirToDelete) }
+        }
+    }
 
     fun handleIncomingIntent(context: Context, intent: Intent?): Boolean {
         if (intent == null) return false
@@ -465,11 +507,22 @@ object IncomingShareManager {
                     rawResolvedMime
                 }
                 if (queriedSize > IncomingShareProtocol.MAX_SINGLE_FILE_BYTES) {
-                    skipped.add("「$cleanName」超过 64 MiB 单文件上限，已跳过")
+                    skipped.add("「$cleanName」超过 4 GiB 单文件上限，已跳过")
                     continue
                 }
                 if (queriedSize > 0L && estimatedTotalBytes + queriedSize > IncomingShareProtocol.MAX_BATCH_TOTAL_BYTES) {
-                    skipped.add("「$cleanName」超出单次分享 160 MiB 总大小上限，已跳过")
+                    skipped.add("「$cleanName」超出单次分享 4 GiB 总大小上限，已跳过")
+                    continue
+                }
+                val usableSpace = try {
+                    appCtx.cacheDir.usableSpace
+                } catch (_: Throwable) {
+                    Long.MAX_VALUE
+                }
+                if (queriedSize > 0L && usableSpace != Long.MAX_VALUE &&
+                    usableSpace - (estimatedTotalBytes + queriedSize) < IncomingShareProtocol.MIN_FREE_STORAGE_RESERVE_BYTES
+                ) {
+                    skipped.add("手机剩余存储空间不足，无法暂存「$cleanName」")
                     continue
                 }
 
@@ -565,8 +618,10 @@ object IncomingShareManager {
                         }
                         val outFile = File(batchDir, "${desc.id}.bin")
                         var copiedBytes = 0L
+                        var nextSpaceCheckBytes = 4L * 1024L * 1024L
                         var exceededSingle = false
                         var exceededBatch = false
+                        var exceededStorage = false
                         try {
                             FileInputStream(desc.pfd.fileDescriptor).use { input ->
                                 FileOutputStream(outFile).use { output ->
@@ -587,9 +642,21 @@ object IncomingShareManager {
                                             exceededBatch = true
                                             break
                                         }
+                                        if (copiedBytes >= nextSpaceCheckBytes) {
+                                            nextSpaceCheckBytes = copiedBytes + 4L * 1024L * 1024L
+                                            val avail = try {
+                                                batchDir.usableSpace
+                                            } catch (_: Throwable) {
+                                                Long.MAX_VALUE
+                                            }
+                                            if (avail != Long.MAX_VALUE && avail < IncomingShareProtocol.MIN_FREE_STORAGE_RESERVE_BYTES) {
+                                                exceededStorage = true
+                                                break
+                                            }
+                                        }
                                         output.write(buf, 0, n)
                                     }
-                                    if (!superseded && !exceededSingle && !exceededBatch) {
+                                    if (!superseded && !exceededSingle && !exceededBatch && !exceededStorage) {
                                         output.flush()
                                     }
                                 }
@@ -607,14 +674,19 @@ object IncomingShareManager {
                             try { outFile.delete() } catch (_: Exception) {}
                             break
                         }
+                        if (exceededStorage) {
+                            try { outFile.delete() } catch (_: Exception) {}
+                            workerSkipped.add("手机剩余存储空间不足，无法暂存「${desc.displayName}」")
+                            continue
+                        }
                         if (exceededSingle) {
                             try { outFile.delete() } catch (_: Exception) {}
-                            workerSkipped.add("「${desc.displayName}」超过 64 MiB 单文件上限，已跳过")
+                            workerSkipped.add("「${desc.displayName}」超过 4 GiB 单文件上限，已跳过")
                             continue
                         }
                         if (exceededBatch) {
                             try { outFile.delete() } catch (_: Exception) {}
-                            workerSkipped.add("「${desc.displayName}」超出单次分享 160 MiB 总大小上限，已跳过")
+                            workerSkipped.add("「${desc.displayName}」超出单次分享 4 GiB 总大小上限，已跳过")
                             continue
                         }
                         if (copiedBytes <= 0L) {
@@ -818,7 +890,7 @@ object IncomingShareManager {
         val prevToDelete: File?
         synchronized(batchLock) {
             val prev = pendingBatchRef.getAndSet(null)
-            prevToDelete = prev?.batchDir
+            prevToDelete = if (prev != null) scheduleDeleteBatchDirLocked(prev.batchId, prev.batchDir) else null
         }
         if (prevToDelete != null) {
             stagingExecutor.execute { deleteDirQuietly(prevToDelete) }
@@ -832,19 +904,75 @@ object IncomingShareManager {
         val prevToDelete: File?
         synchronized(batchLock) {
             if (generation != shareGeneration.get()) {
-                batch.batchDir?.let { staleDir ->
+                val staleDir = scheduleDeleteBatchDirLocked(batch.batchId, batch.batchDir)
+                if (staleDir != null) {
                     stagingExecutor.execute { deleteDirQuietly(staleDir) }
                 }
                 return false
             }
             val prev = pendingBatchRef.getAndSet(batch)
-            prevToDelete = if (prev != null && prev.batchId != batch.batchId) prev.batchDir else null
+            prevToDelete = if (prev != null && prev.batchId != batch.batchId) {
+                scheduleDeleteBatchDirLocked(prev.batchId, prev.batchDir)
+            } else {
+                null
+            }
         }
         if (prevToDelete != null) {
             stagingExecutor.execute { deleteDirQuietly(prevToDelete) }
         }
         replayPendingToUi()
         return true
+    }
+
+    data class ResolvedStagedShareFile(
+        val file: File,
+        val fileName: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        private val onClose: (() -> Unit)? = null,
+    ) : AutoCloseable {
+        private val closed = AtomicBoolean(false)
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    onClose?.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Resolves a staged file from the currently active share batch for zero-WebView-RAM native
+     * chunked uploading (`POST /_local/shared-inbox/upload/<batchId>/<fileId>`).
+     *
+     * Callers MUST close the returned [ResolvedStagedShareFile] (e.g. via `.use { ... }`) so the
+     * active batch directory remains pinned against concurrent deletion while uploading.
+     */
+    fun resolveStagedShareFile(batchId: String, fileId: String): ResolvedStagedShareFile? {
+        val cleanBatch = batchId.trim()
+        val cleanFileId = fileId.trim()
+        if (cleanBatch.isEmpty() || cleanFileId.isEmpty()) return null
+        if (cleanBatch.contains('/') || cleanBatch.contains('\\') || cleanBatch.contains("..")) return null
+        if (cleanFileId.contains('/') || cleanFileId.contains('\\') || cleanFileId.contains("..")) return null
+        synchronized(batchLock) {
+            val batch = pendingBatchRef.get() ?: return null
+            if (batch.batchId != cleanBatch) return null
+            val entry = batch.files.firstOrNull { it.id == cleanFileId } ?: return null
+            val diskFile = entry.diskFile ?: return null
+            if (!diskFile.isFile || !diskFile.canRead()) return null
+            val len = diskFile.length()
+            if (len <= 0L) return null
+            activeBatchPins.computeIfAbsent(cleanBatch) { AtomicInteger(0) }.incrementAndGet()
+            return ResolvedStagedShareFile(
+                file = diskFile,
+                fileName = entry.name,
+                mimeType = entry.mimeType,
+                sizeBytes = len,
+                onClose = { releaseBatchPin(cleanBatch) },
+            )
+        }
     }
 
     fun getPendingShareJson(): String {
@@ -870,7 +998,7 @@ object IncomingShareManager {
             if (!pendingBatchRef.compareAndSet(current, null)) {
                 return false
             }
-            dirToDelete = current.batchDir
+            dirToDelete = scheduleDeleteBatchDirLocked(current.batchId, current.batchDir)
             consumedId = current.batchId
         }
         if (dirToDelete != null) {
@@ -933,7 +1061,7 @@ object IncomingShareManager {
                 if (fileSize > NativeOutboxFileVault.MAX_SINGLE_FILE_BYTES) {
                     return JSONObject()
                         .put("ok", false)
-                        .put("error", "附件「${entry.name}」超过 64 MiB 单文件上限")
+                        .put("error", "附件「${entry.name}」超过 4 GiB 单文件上限")
                 }
                 totalSelectedBytes += fileSize
             }
@@ -942,7 +1070,7 @@ object IncomingShareManager {
             ) {
                 return JSONObject()
                     .put("ok", false)
-                    .put("error", "本地待发箱空间不足（上限 256 MiB），请先清理待发项")
+                    .put("error", "本地待发箱空间不足，请先清理待发项")
             }
 
             // Use non-destructive copy when adopting multiple files so any mid-batch rollback preserves all source files intact.
@@ -986,7 +1114,7 @@ object IncomingShareManager {
             }
 
             pendingBatchRef.compareAndSet(current, null)
-            dirToDelete = current.batchDir
+            dirToDelete = scheduleDeleteBatchDirLocked(current.batchId, current.batchDir)
         }
 
         if (dirToDelete != null) {
@@ -1010,7 +1138,7 @@ object IncomingShareManager {
                 val activeBatchId = pendingBatchRef.get()?.batchId
                 val now = System.currentTimeMillis()
                 root.listFiles()?.forEach { child ->
-                    if (child.name == activeBatchId) return@forEach
+                    if (child.name == activeBatchId || isBatchPinned(child.name)) return@forEach
                     if (now - child.lastModified() > IncomingShareProtocol.STALE_BATCH_AGE_MS) {
                         deleteDirQuietly(child)
                     }

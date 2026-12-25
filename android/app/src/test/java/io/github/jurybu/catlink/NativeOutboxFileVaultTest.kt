@@ -55,8 +55,8 @@ class NativeOutboxFileVaultTest {
 
     @Test
     fun stageStreamPersistsDataMetaSha256ColdReloadsAndReclaimsQuotaOnDelete() {
-        assertEquals(64L * 1024L * 1024L, NativeOutboxFileVault.MAX_SINGLE_FILE_BYTES)
-        assertEquals(256L * 1024L * 1024L, NativeOutboxFileVault.MAX_TOTAL_VAULT_BYTES)
+        assertEquals(4L * 1024L * 1024L * 1024L, NativeOutboxFileVault.MAX_SINGLE_FILE_BYTES)
+        assertEquals(4L * 1024L * 1024L * 1024L, NativeOutboxFileVault.MAX_TOTAL_VAULT_BYTES)
 
         val now = 1_700_000_000_000L
         val vault = NativeOutboxFileVault(rootDir = vaultRoot, nowMsProvider = { now })

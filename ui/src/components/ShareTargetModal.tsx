@@ -21,7 +21,14 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import type { DirectoryEntity } from "../api/types";
+import type { DirectoryEntity, UploadProgressSnapshot } from "../api/types";
+import {
+  CHUNKED_UPLOAD_THRESHOLD_BYTES,
+  FRIEND_MAX_UPLOAD_BYTES,
+  MAX_CHUNK_TOTAL_BYTES,
+  formatUploadSpeed,
+  formatUploadTransportBadge,
+} from "../utils/chunkedUpload";
 import {
   detectPlatform,
   hasCatLinkBackHandlerAbove,
@@ -126,6 +133,7 @@ export interface ShareTargetModalProps {
   pureSocialMode?: boolean;
   machinePresence?: MachinePresenceState;
   machineNames?: Record<string, string>;
+  maxChunkedUploadBytes?: number;
   resolvePreviewUrl?: (file: IncomingShareFileItem) => string | null;
   onShareFileExternal?: (
     file: IncomingShareFileItem
@@ -151,6 +159,7 @@ export interface ShareTargetModalProps {
     individualPayloads?: IncomingSharePayload[];
     onUnitSettled?: (unitBatchId: string) => void;
     onProgress?: (label: string) => void;
+    onUploadProgress?: (progress: UploadProgressSnapshot | null) => void;
     signal?: AbortSignal;
     onStageChange?: (stage: "upload" | "dispatch") => void;
   }) => Promise<void>;
@@ -160,6 +169,7 @@ export interface ShareTargetModalProps {
     text: string;
     files: IncomingShareFileItem[];
     onProgress?: (label: string) => void;
+    onUploadProgress?: (progress: UploadProgressSnapshot | null) => void;
     signal?: AbortSignal;
   }) => Promise<void>;
 }
@@ -197,6 +207,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   pureSocialMode = false,
   machinePresence,
   machineNames,
+  maxChunkedUploadBytes = MAX_CHUNK_TOTAL_BYTES,
   resolvePreviewUrl,
   onShareFileExternal,
   onEnqueueOfflineShare,
@@ -248,6 +259,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   const [sharingFileId, setSharingFileId] = useState<string | null>(null);
   const [infoTip, setInfoTip] = useState<string | null>(null);
   const [progressLabel, setProgressLabel] = useState("");
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const activeBatchIdRef = useRef(payload.batch_id);
@@ -264,6 +276,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   const abortControllerRef = useRef<AbortController | null>(null);
   const sendStageRef = useRef<"upload" | "dispatch" | null>(null);
   const userCancelledRef = useRef(false);
+  const activeRunSeqRef = useRef(0);
   const dispatchDismissTimerRef = useRef<number | null>(null);
 
   const clearDispatchDismissTimer = useCallback(() => {
@@ -275,6 +288,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
   useEffect(() => {
     clearDispatchDismissTimer();
+    activeRunSeqRef.current += 1;
     if (abortControllerRef.current && sendStageRef.current !== "dispatch") {
       abortControllerRef.current.abort();
     }
@@ -293,6 +307,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     setInfoTip(null);
     setSharingFileId(null);
     setProgressLabel("");
+    setUploadProgress(null);
     setBusyMode(null);
     setSelectedEntityId(
       pickDefaultShareTargetEntityId({
@@ -309,6 +324,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   useEffect(() => {
     return () => {
       clearDispatchDismissTimer();
+      activeRunSeqRef.current += 1;
       if (abortControllerRef.current && sendStageRef.current !== "dispatch") {
         abortControllerRef.current.abort();
       }
@@ -329,9 +345,11 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       const dispatchNotice = selectedTargetIsFriendRef.current
         ? "好友消息正在后台发出，可在聊天页查看结果"
         : "消息可能已发出，已交由待发箱跟踪";
+      activeRunSeqRef.current += 1;
       sendStageRef.current = null;
       setBusyMode(null);
       setProgressLabel("");
+      setUploadProgress(null);
       setErrorMsg(null);
       if (onToastRef.current) {
         onToastRef.current(dispatchNotice);
@@ -352,12 +370,14 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
     // Upload, composer-fill, or multi-item individual batch: abort in-flight work immediately
     // so subsequent items are never silently sent in the background.
+    activeRunSeqRef.current += 1;
     userCancelledRef.current = true;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     sendStageRef.current = null;
     setBusyMode(null);
     setProgressLabel("");
+    setUploadProgress(null);
     setErrorMsg(null);
     setInfoTip(
       isIndividualBatchRef.current
@@ -461,6 +481,19 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
         : keptFiles,
     [isIndividualBatch, keptFiles, keptIndividualPayloads]
   );
+  const effectiveMaxChunkBytes = Math.max(FRIEND_MAX_UPLOAD_BYTES, maxChunkedUploadBytes);
+  const oversizedFriendFiles = useMemo(
+    () => effectiveFilesForRemoteCheck.filter((f) => f.size_bytes > FRIEND_MAX_UPLOAD_BYTES),
+    [effectiveFilesForRemoteCheck]
+  );
+  const oversizedGlobalFiles = useMemo(
+    () => effectiveFilesForRemoteCheck.filter((f) => f.size_bytes > effectiveMaxChunkBytes),
+    [effectiveFilesForRemoteCheck, effectiveMaxChunkBytes]
+  );
+  const hasLargeChunkedFiles = useMemo(
+    () => effectiveFilesForRemoteCheck.some((f) => f.size_bytes > CHUNKED_UPLOAD_THRESHOLD_BYTES),
+    [effectiveFilesForRemoteCheck]
+  );
   const remoteForwardUnavailable = Boolean(
     isForward &&
       effectiveFilesForRemoteCheck.length > 0 &&
@@ -487,6 +520,22 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
     const targetIsFriend = selectedCandidate.kind === "friend";
     const friendConnected = Boolean(selectedAvailability?.canSendOnline);
+
+    if (targetIsFriend && oversizedFriendFiles.length > 0) {
+      const first = oversizedFriendFiles[0];
+      setErrorMsg(
+        `好友端到端加密单文件上限 32 MiB，「${first.name}」（${formatBytes(first.size_bytes)}）超出限额，请改发至文件传输助手或先移除超大文件`
+      );
+      return;
+    }
+
+    if (!targetIsFriend && oversizedGlobalFiles.length > 0) {
+      const first = oversizedGlobalFiles[0];
+      setErrorMsg(
+        `单个文件上限 ${formatBytes(effectiveMaxChunkBytes)}，「${first.name}」（${formatBytes(first.size_bytes)}）超出限额`
+      );
+      return;
+    }
 
     if (mode === "send" && targetIsFriend && !friendConnected) {
       setErrorMsg("当前尚未连接到好友加密通道，请稍候重连后再试");
@@ -518,6 +567,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           return;
         }
       } else {
+        const runSeq = activeRunSeqRef.current + 1;
+        activeRunSeqRef.current = runSeq;
         const offlineController = new AbortController();
         abortControllerRef.current = offlineController;
         userCancelledRef.current = false;
@@ -537,12 +588,13 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
               ? { individualPayloads: keptIndividualPayloads, onUnitSettled: handleUnitSettled }
               : {}),
             onProgress: (lbl) => {
-              if (activeBatchIdRef.current === batchId) setProgressLabel(lbl);
+              if (runSeq !== activeRunSeqRef.current || activeBatchIdRef.current !== batchId) return;
+              setProgressLabel(lbl);
             },
             signal: offlineController.signal,
           });
         } catch (err) {
-          if (activeBatchIdRef.current !== batchId) return;
+          if (runSeq !== activeRunSeqRef.current || activeBatchIdRef.current !== batchId) return;
           if (isAbortLikeError(err) || userCancelledRef.current) {
             return;
           }
@@ -556,10 +608,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           if (abortControllerRef.current === offlineController) {
             abortControllerRef.current = null;
           }
-          sendStageRef.current = null;
-          if (activeBatchIdRef.current === batchId) {
-            setBusyMode(null);
-            setProgressLabel("");
+          if (runSeq === activeRunSeqRef.current) {
+            sendStageRef.current = null;
+            if (activeBatchIdRef.current === batchId) {
+              setBusyMode(null);
+              setProgressLabel("");
+            }
           }
         }
         return;
@@ -580,6 +634,8 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       }
     }
 
+    const runSeq = activeRunSeqRef.current + 1;
+    activeRunSeqRef.current = runSeq;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     userCancelledRef.current = false;
@@ -593,6 +649,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     setBusyMode(mode);
     setErrorMsg(null);
     setInfoTip(null);
+    setUploadProgress(null);
     setProgressLabel(
       mode === "send"
         ? isForward
@@ -602,7 +659,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     );
     try {
       const guardedProgress = (label: string) => {
-        if (activeBatchIdRef.current !== batchId) return;
+        if (runSeq !== activeRunSeqRef.current || activeBatchIdRef.current !== batchId) return;
         setProgressLabel(label);
         if (mode === "send") {
           if (/(?:上传|读取|准备|下载|拉取)/.test(label) && sendStageRef.current !== "dispatch") {
@@ -612,9 +669,23 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           }
         }
       };
+      const guardedUploadProgress = (snap: UploadProgressSnapshot | null) => {
+        if (runSeq !== activeRunSeqRef.current || activeBatchIdRef.current !== batchId) return;
+        setUploadProgress(snap);
+        if (
+          mode === "send" &&
+          snap &&
+          (snap.phase === "init" || snap.phase === "uploading" || snap.phase === "completing") &&
+          sendStageRef.current !== "dispatch"
+        ) {
+          sendStageRef.current = "upload";
+        }
+      };
       const guardedStageChange = (stage: "upload" | "dispatch") => {
-        if (activeBatchIdRef.current === batchId) {
-          sendStageRef.current = stage;
+        if (runSeq !== activeRunSeqRef.current || activeBatchIdRef.current !== batchId) return;
+        sendStageRef.current = stage;
+        if (stage === "dispatch") {
+          setUploadProgress(null);
         }
       };
       if (mode === "send") {
@@ -627,6 +698,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             ? { individualPayloads: keptIndividualPayloads, onUnitSettled: handleUnitSettled }
             : {}),
           onProgress: guardedProgress,
+          onUploadProgress: guardedUploadProgress,
           signal: controller.signal,
           onStageChange: guardedStageChange,
         });
@@ -637,11 +709,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           text: trimmedText,
           files: keptFiles,
           onProgress: guardedProgress,
+          onUploadProgress: guardedUploadProgress,
           signal: controller.signal,
         });
       }
     } catch (err) {
-      if (activeBatchIdRef.current !== batchId) return;
+      if (runSeq !== activeRunSeqRef.current || activeBatchIdRef.current !== batchId) return;
       if (userCancelledRef.current || isAbortLikeError(err)) {
         return;
       }
@@ -660,10 +733,13 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
-      sendStageRef.current = null;
-      if (activeBatchIdRef.current === batchId) {
-        setBusyMode(null);
-        setProgressLabel("");
+      if (runSeq === activeRunSeqRef.current) {
+        sendStageRef.current = null;
+        if (activeBatchIdRef.current === batchId) {
+          setBusyMode(null);
+          setProgressLabel("");
+          setUploadProgress(null);
+        }
       }
     }
   };
@@ -1201,10 +1277,58 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             </div>
           </div>
 
+          {/* Large-file / friend-quota proactive guidance */}
+          {selectedTargetIsFriend && oversizedFriendFiles.length > 0 ? (
+            <div
+              className="rounded-xl px-3 py-2 text-[12px] flex items-start gap-2 border min-w-0"
+              style={{
+                background: "rgba(229, 153, 24, 0.12)",
+                borderColor: "rgba(229, 153, 24, 0.34)",
+                color: "var(--warn)",
+              }}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="min-w-0 break-words leading-snug">
+                好友端到端加密单文件上限 32 MiB：「{oversizedFriendFiles[0].name}」（
+                {formatBytes(oversizedFriendFiles[0].size_bytes)}）
+                {oversizedFriendFiles.length > 1
+                  ? ` 等 ${oversizedFriendFiles.length} 个文件`
+                  : ""}
+                超出限额，建议改选「文件传输助手」或先移除超大文件。
+              </div>
+            </div>
+          ) : !selectedTargetIsFriend && oversizedGlobalFiles.length > 0 ? (
+            <div
+              className="rounded-xl px-3 py-2 text-[12px] flex items-start gap-2 border min-w-0"
+              style={{
+                background: "rgba(229, 72, 77, 0.12)",
+                borderColor: "rgba(229, 72, 77, 0.34)",
+                color: "var(--danger)",
+              }}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="min-w-0 break-words leading-snug">
+                单个文件上限 {formatBytes(effectiveMaxChunkBytes)}：「{oversizedGlobalFiles[0].name}」（
+                {formatBytes(oversizedGlobalFiles[0].size_bytes)}）超出限额，请先移除。
+              </div>
+            </div>
+          ) : !selectedTargetIsFriend && hasLargeChunkedFiles ? (
+            <div
+              className="rounded-xl px-3 py-2 text-[12px] border min-w-0 leading-snug break-words"
+              style={{
+                background: "var(--accent-soft)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--accent-strong)",
+              }}
+            >
+              大文件将自动并行分片流式传输，无需载入整份文件到内存，支持断点续传与实时进度。
+            </div>
+          ) : null}
+
           {/* Info tip */}
           {infoTip && !errorMsg && (
             <div
-              className="rounded-xl px-3 py-2 text-[12px] border"
+              className="rounded-xl px-3 py-2 text-[12px] border min-w-0 break-words [overflow-wrap:anywhere]"
               style={{
                 background: "rgba(18, 184, 134, 0.12)",
                 borderColor: "rgba(18, 184, 134, 0.34)",
@@ -1218,7 +1342,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           {/* Error message */}
           {errorMsg && (
             <div
-              className="rounded-xl px-3 py-2 text-[12px] border"
+              className="rounded-xl px-3 py-2 text-[12px] border min-w-0 break-words [overflow-wrap:anywhere]"
               style={{
                 background: "rgba(229, 72, 77, 0.12)",
                 borderColor: "rgba(229, 72, 77, 0.34)",
@@ -1229,6 +1353,131 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* Live transfer progress bar (docked above footer so always visible on 360px phones) */}
+        {busyMode && (uploadProgress || progressLabel) && (
+          <div
+            className="shrink-0 px-4 pt-2 pb-1.5 border-t space-y-1.5 min-w-0 overflow-hidden"
+            style={{
+              borderColor: "var(--border-subtle)",
+              background: "rgba(var(--surface-rgb), 0.72)",
+            }}
+          >
+            {uploadProgress ? (
+              (() => {
+                const pct =
+                  uploadProgress.totalBytes > 0
+                    ? Math.min(
+                        100,
+                        Math.max(
+                          0,
+                          Math.round(
+                            (uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 100
+                          )
+                        )
+                      )
+                    : uploadProgress.phase === "completing" || uploadProgress.phase === "done"
+                      ? 100
+                      : 0;
+                const isLan = uploadProgress.transport === "lan";
+                const transportLabel = formatUploadTransportBadge(uploadProgress.transport);
+                const speedLabel =
+                  uploadProgress.phase === "completing"
+                    ? "校验合并中..."
+                    : uploadProgress.phase === "init"
+                      ? "准备分片..."
+                      : formatUploadSpeed(uploadProgress.speedBps);
+                const batchSuffix =
+                  uploadProgress.fileCount && uploadProgress.fileCount > 1
+                    ? `(${uploadProgress.fileIndex ?? 1}/${uploadProgress.fileCount})`
+                    : "";
+                return (
+                  <>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Loader2
+                        className="w-3.5 h-3.5 animate-spin shrink-0"
+                        style={{ color: isLan ? "var(--ok)" : "var(--accent-strong)" }}
+                      />
+                      <span className="text-[11.5px] font-medium truncate min-w-0 flex-1">
+                        {uploadProgress.fileName}
+                      </span>
+                      {batchSuffix && (
+                        <span
+                          className="text-[10.5px] font-medium tabular-nums shrink-0 whitespace-nowrap"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {batchSuffix}
+                        </span>
+                      )}
+                      <span
+                        className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0 whitespace-nowrap"
+                        style={
+                          isLan
+                            ? { background: "rgba(18, 184, 134, 0.16)", color: "var(--ok)" }
+                            : { background: "var(--accent-soft)", color: "var(--accent-strong)" }
+                        }
+                      >
+                        {transportLabel}
+                      </span>
+                      <span
+                        className="text-[11px] font-semibold tabular-nums shrink-0"
+                        style={{ color: isLan ? "var(--ok)" : "var(--accent-strong)" }}
+                      >
+                        {pct}%
+                      </span>
+                    </div>
+                    <div
+                      className="w-full h-1.5 rounded-full overflow-hidden"
+                      style={{ background: "rgba(var(--surface-muted-rgb), 0.9)" }}
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-150"
+                        style={{
+                          width: `${Math.max(pct, uploadProgress.phase === "init" ? 4 : 0)}%`,
+                          background: isLan ? "var(--ok)" : "var(--accent)",
+                        }}
+                      />
+                    </div>
+                    <div
+                      className="flex items-center justify-between gap-2 text-[10.5px] min-w-0"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <span className="truncate min-w-0 tabular-nums">
+                        {formatBytes(uploadProgress.uploadedBytes)} /{" "}
+                        {formatBytes(uploadProgress.totalBytes)}
+                        {uploadProgress.totalParts > 1
+                          ? ` · ${uploadProgress.confirmedParts}/${uploadProgress.totalParts} 片`
+                          : ""}
+                      </span>
+                      {speedLabel && (
+                        <span className="shrink-0 tabular-nums font-medium">{speedLabel}</span>
+                      )}
+                    </div>
+                  </>
+                );
+              })()
+            ) : (
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-1.5 text-[11.5px] min-w-0">
+                  <Loader2
+                    className="w-3.5 h-3.5 animate-spin shrink-0"
+                    style={{ color: "var(--accent-strong)" }}
+                  />
+                  <span className="truncate min-w-0 flex-1">{progressLabel}</span>
+                </div>
+                <div
+                  className="w-full h-1 rounded-full overflow-hidden"
+                  style={{ background: "rgba(var(--surface-muted-rgb), 0.9)" }}
+                >
+                  <div
+                    className="h-full w-2/5 rounded-full animate-pulse"
+                    style={{ background: "var(--accent)" }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Footer actions */}
         <div

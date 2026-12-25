@@ -20,6 +20,7 @@ import {
   type OutboxItem,
   type OutboxStore,
 } from "./outboxStore.ts";
+import { buildDeterministicOutboxClientUploadId } from "./chunkedUpload.ts";
 
 export interface OutboxUploadedFileResult {
   file_id: string;
@@ -47,6 +48,8 @@ export interface OutboxTransportAdapter {
     mimeType: string;
     scope: "uploads" | "transfer";
     targetMachine?: string;
+    blobKey?: string;
+    clientUploadId?: string;
     signal?: AbortSignal;
   }): Promise<OutboxUploadedFileResult>;
   uploadAndroidVault?(params: {
@@ -217,6 +220,10 @@ export function classifyOutboxError(err: unknown): ClassifiedOutboxError {
     return { kind: "no_online_bridge", status, code, message };
   }
 
+  if (code === "CHUNKED_UPLOAD_UNSUPPORTED" || code === "UPLOAD_CONFLICT") {
+    return { kind: "permanent_4xx", status, code, message };
+  }
+
   if (status !== undefined && PERMANENT_4XX_STATUSES.has(status)) {
     let userMessage = message;
     if (status === 401) {
@@ -224,7 +231,10 @@ export function classifyOutboxError(err: unknown): ClassifiedOutboxError {
     } else if (status === 403) {
       userMessage = "没有发送权限，无法送达该目标";
     } else if (status === 413) {
-      userMessage = "附件体积超出服务端限制，无法发送";
+      const hasExplicitChineseGuidance = /[\u4e00-\u9fff]/.test(userMessage);
+      if (!hasExplicitChineseGuidance) {
+        userMessage = "附件体积超出服务端限制，无法发送";
+      }
     } else if (!userMessage || /^HTTP \d+$/.test(userMessage)) {
       userMessage =
         status === 422 ? "消息内容格式不被服务端接受" : "请求参数无效，无法发送";
@@ -898,6 +908,8 @@ export class OutboxEngine {
           mimeType: att.mimeType || blob.type || "application/octet-stream",
           scope,
           targetMachine,
+          blobKey: att.blobKey,
+          clientUploadId: buildDeterministicOutboxClientUploadId(att.blobKey),
           signal,
         });
         const thumbTargetMachine = targetMachine || uploaded.handled_by_machine;

@@ -2121,7 +2121,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_FROM_SHARE_INGRESS = "io.github.jurybu.catlink.EXTRA_FROM_SHARE_INGRESS"
         private const val OUTBOX_VAULT_ASSET_PATH_PREFIX = "/outbox-vault/"
-        private const val MAX_LOCAL_DOWNLOAD_BYTES = 128L * 1024L * 1024L
+        private const val MAX_LOCAL_DOWNLOAD_BYTES = 4L * 1024L * 1024L * 1024L
 
         private fun dispatchIpGeoRequest(
             activityRef: WeakReference<MainActivity>,
