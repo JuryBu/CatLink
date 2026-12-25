@@ -45,9 +45,16 @@ class RelayPushService : Service() {
 
     private lateinit var store: RelayConfigStore
     @Volatile private var outboxVault: io.github.jurybu.catlink.files.NativeOutboxFileVault? = null
+    @Volatile private var backgroundUploadManager: io.github.jurybu.catlink.files.NativeBackgroundUploadManager? = null
+    @Volatile private var pendingShutdownAfterTransfers: Boolean = false
+    private val transferNotifLock = Any()
+    @Volatile private var lastUploadNotifAtMs: Long = 0L
+    @Volatile private var lastUploadNotifKey: String = ""
+    @Volatile private var lastDownloadNotifAtMs: Long = 0L
+    @Volatile private var lastDownloadNotifKey: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientCache = ConcurrentHashMap<String, OkHttpClient>()
-    private var localBridge: LocalHttpProxyBridge? = null
+    @Volatile private var localBridge: LocalHttpProxyBridge? = null
     private val cloud5gLock = Any()
     @Volatile private var activeWs: WebSocket? = null
     @Volatile private var cloud5gTransport: CloudRelay5gTransport? = null
@@ -57,7 +64,7 @@ class RelayPushService : Service() {
     @Volatile private var lastLanMachineId: String? = null
     private var activeEndpointIndex = 0
     private var backoffMs = 1000L
-    private var isDestroyedFlag = false
+    @Volatile private var isDestroyedFlag = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private data class NetworkSnapshot(
         val handle: Long = 0L,
@@ -108,6 +115,15 @@ class RelayPushService : Service() {
         probeInitialNetworkState()
         registerNetworkMonitor()
 
+        backgroundUploadManager = io.github.jurybu.catlink.files.NativeBackgroundUploadManager(
+            stateDir = File(applicationContext.filesDir, "outbox_bg"),
+            vaultProvider = { outboxVault ?: getOutboxVault(applicationContext) },
+            transportProvider = { localBridge?.createBackgroundUploadTransport() },
+            emitRealtimeEvent = { raw -> dispatchEventToUi(raw) },
+            onNotificationSnapshot = { snap -> updateBackgroundUploadNotification(snap) },
+            onTaskTerminal = { notice -> handleBackgroundUploadTerminal(notice) },
+        )
+
         localBridge = LocalHttpProxyBridge(
             endpointProvider = { resolveBridgeEndpoint() },
             tokenProvider = { store.loadConnectionConfig().authToken },
@@ -119,6 +135,7 @@ class RelayPushService : Service() {
             ensureCloud5gAwake = { wakeCloud5gForFailover() },
             hasConfigured5gProvider = { hasCloud5gConfigured(store.loadConnectionConfig()) },
             lanMachineIdProvider = { lastLanMachineId },
+            backgroundUploadManagerProvider = { backgroundUploadManager },
         ).also {
             localBridgePort = it.start()
             localBridgeSecret = it.localBridgeSecret
@@ -215,7 +232,32 @@ class RelayPushService : Service() {
                     emitEvent = { dispatchEventToUi(it) },
                 )
             }
+            ACTION_CANCEL_BG_UPLOAD -> {
+                val tid = intent?.getStringExtra(EXTRA_BG_UPLOAD_TASK_ID)?.trim().orEmpty()
+                if (tid.isNotEmpty()) {
+                    backgroundUploadManager?.cancelTask(tid)
+                } else {
+                    backgroundUploadManager?.cancelAllActive()
+                }
+            }
+            ACTION_CANCEL_BG_DOWNLOAD -> {
+                val bid = intent?.getStringExtra(EXTRA_BG_DOWNLOAD_BUCKET_ID)?.trim().orEmpty()
+                if (bid.isNotEmpty()) {
+                    io.github.jurybu.catlink.files.CatLinkAttachmentManager.cancelBackgroundDownload(bid)
+                } else {
+                    io.github.jurybu.catlink.files.CatLinkAttachmentManager.cancelAllActiveDownloads()
+                }
+            }
             ACTION_STOP -> {
+                pendingShutdownAfterTransfers = false
+                try {
+                    backgroundUploadManager?.cancelAllActive()
+                } catch (_: Throwable) {
+                }
+                try {
+                    io.github.jurybu.catlink.files.CatLinkAttachmentManager.cancelAllActiveDownloads()
+                } catch (_: Throwable) {
+                }
                 shutdownGracefully("user_stop")
                 return START_NOT_STICKY
             }
@@ -242,18 +284,71 @@ class RelayPushService : Service() {
         }
     }
 
+    private fun activeBackgroundTransferCount(): Int {
+        val uploads = backgroundUploadManager?.activeTaskCount() ?: 0
+        val downloads = io.github.jurybu.catlink.files.CatLinkAttachmentManager.activeBackgroundDownloadCount()
+        return uploads + downloads
+    }
+
+    private fun maybeCompleteDeferredShutdown() {
+        if (!pendingShutdownAfterTransfers) return
+        mainHandler.post {
+            if (!isDestroyedFlag && pendingShutdownAfterTransfers && activeBackgroundTransferCount() <= 0) {
+                pendingShutdownAfterTransfers = false
+                shutdownGracefully("transfers_completed_after_task_removed")
+            }
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         val keepAlive = store.loadBackgroundKeepAlive()
-        CatLinkDiagLogger.log("INFO", "PushSvc", "onTaskRemoved backgroundKeepAlive=$keepAlive")
+        val activeUploads = backgroundUploadManager?.activeTaskCount() ?: 0
+        val activeDownloads = io.github.jurybu.catlink.files.CatLinkAttachmentManager.activeBackgroundDownloadCount()
+        val totalActive = activeUploads + activeDownloads
+        CatLinkDiagLogger.log(
+            "INFO",
+            "PushSvc",
+            "onTaskRemoved backgroundKeepAlive=$keepAlive activeBgUploads=$activeUploads activeBgDownloads=$activeDownloads"
+        )
         if (CatLinkNativeHelpers.shouldShutdownOnTaskRemoved(keepAlive)) {
+            if (totalActive > 0) {
+                pendingShutdownAfterTransfers = true
+                // Re-check after arming the flag to close the narrow race where the last transfer
+                // finished between counting above and setting pendingShutdownAfterTransfers = true.
+                if (activeBackgroundTransferCount() <= 0) {
+                    pendingShutdownAfterTransfers = false
+                    shutdownGracefully("transfers_completed_after_task_removed")
+                    return
+                }
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "PushSvc",
+                    "Deferring shutdown until $totalActive active background transfer(s) complete"
+                )
+                return
+            }
             shutdownGracefully("task_removed")
         }
     }
 
     private fun shutdownGracefully(reason: String) {
-        if (isDestroyedFlag) return
-        isDestroyedFlag = true
+        val preserveTerminalTransferNotifs = reason == "transfers_completed_after_task_removed"
+        synchronized(transferNotifLock) {
+            if (isDestroyedFlag) return
+            isDestroyedFlag = true
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIF_ID_UPLOAD)
+                nm?.cancel(NOTIF_ID_DOWNLOAD)
+                if (!preserveTerminalTransferNotifs) {
+                    nm?.cancel(NOTIF_ID_UPLOAD_DONE)
+                    nm?.cancel(NOTIF_ID_UPLOAD_FAIL)
+                    nm?.cancel(NOTIF_ID_DOWNLOAD_DONE)
+                }
+            } catch (_: Exception) {
+            }
+        }
         CatLinkDiagLogger.log("INFO", "PushSvc", "shutdownGracefully reason=$reason")
         // Immediately detach foreground status first so Android 15+ FGS timeout windows never race cleanup
         try {
@@ -265,6 +360,16 @@ class RelayPushService : Service() {
             nm?.cancel(NOTIF_ID_SERVICE)
         } catch (_: Exception) {
         }
+        try {
+            io.github.jurybu.catlink.files.CatLinkAttachmentManager.cancelAllActiveDownloads()
+        } catch (_: Exception) {
+        }
+        try {
+            backgroundUploadManager?.shutdown()
+        } catch (_: Exception) {
+        }
+        backgroundUploadManager = null
+        pendingShutdownAfterTransfers = false
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -299,7 +404,15 @@ class RelayPushService : Service() {
     }
 
     override fun onDestroy() {
-        isDestroyedFlag = true
+        synchronized(transferNotifLock) {
+            isDestroyedFlag = true
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIF_ID_UPLOAD)
+                nm?.cancel(NOTIF_ID_DOWNLOAD)
+            } catch (_: Exception) {
+            }
+        }
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -309,6 +422,16 @@ class RelayPushService : Service() {
             io.github.jurybu.catlink.adb.AdbAuthorizationManager.shutdownAll(this)
         } catch (_: Exception) {
         }
+        try {
+            io.github.jurybu.catlink.files.CatLinkAttachmentManager.cancelAllActiveDownloads()
+        } catch (_: Exception) {
+        }
+        try {
+            backgroundUploadManager?.shutdown()
+        } catch (_: Exception) {
+        }
+        backgroundUploadManager = null
+        pendingShutdownAfterTransfers = false
         closeActiveWs()
         stopCloud5g()
         io.github.jurybu.catlink.social.SocialManager.stopAsync()
@@ -332,6 +455,16 @@ class RelayPushService : Service() {
     }
 
     private fun onAppForegroundChanged(foreground: Boolean) {
+        if (foreground) {
+            pendingShutdownAfterTransfers = false
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIF_ID_UPLOAD_DONE)
+                nm?.cancel(NOTIF_ID_UPLOAD_FAIL)
+                nm?.cancel(NOTIF_ID_DOWNLOAD_DONE)
+            } catch (_: Throwable) {
+            }
+        }
         val powerSave = !foreground
         cloud5gTransport?.setPowerSaveMode(powerSave)
         io.github.jurybu.catlink.social.SocialManager.setPowerSaveModeAsync(powerSave)
@@ -877,6 +1010,299 @@ class RelayPushService : Service() {
         } catch (t: Throwable) {
             CatLinkDiagLogger.log("ERROR", "PushSvc", "startAsForeground failed: ${t.javaClass.simpleName}: ${t.message}")
             shutdownGracefully("fgs_start_failed")
+        }
+    }
+
+    private fun formatCompactBytes(bytes: Long): String {
+        val b = bytes.coerceAtLeast(0L)
+        return when {
+            b >= 1024L * 1024L * 1024L -> String.format(Locale.ROOT, "%.2f GB", b / (1024.0 * 1024.0 * 1024.0))
+            b >= 1024L * 1024L -> String.format(Locale.ROOT, "%.1f MB", b / (1024.0 * 1024.0))
+            b >= 1024L -> String.format(Locale.ROOT, "%.0f KB", b / 1024.0)
+            else -> "$b B"
+        }
+    }
+
+    private fun updateBackgroundUploadNotification(snapshot: io.github.jurybu.catlink.files.NativeBackgroundUploadManager.NotificationSnapshot) {
+        synchronized(transferNotifLock) {
+            if (isDestroyedFlag) return
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (snapshot.activeCount <= 0 || (backgroundUploadManager?.activeTaskCount() ?: 0) <= 0) {
+                lastUploadNotifKey = ""
+                lastUploadNotifAtMs = 0L
+                try {
+                    nm.cancel(NOTIF_ID_UPLOAD)
+                } catch (_: Throwable) {
+                }
+                return
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val key = "${snapshot.activeCount}|${snapshot.primaryTaskId}|${snapshot.primaryFileName}|${snapshot.transport}|${snapshot.phase}|${snapshot.percent}|${snapshot.confirmedParts}"
+            val phaseChanged = !lastUploadNotifKey.startsWith("${snapshot.activeCount}|${snapshot.primaryTaskId}|${snapshot.primaryFileName}|${snapshot.transport}|${snapshot.phase}|")
+            if (!phaseChanged && key == lastUploadNotifKey && nowMs - lastUploadNotifAtMs < 1_000L) return
+            if (!phaseChanged && nowMs - lastUploadNotifAtMs < 350L) return
+            lastUploadNotifAtMs = nowMs
+            lastUploadNotifKey = key
+
+            try {
+                val openIntent = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    if (snapshot.primaryEntityId.isNotBlank()) {
+                        putExtra(EXTRA_TARGET_ENTITY, snapshot.primaryEntityId)
+                    }
+                }
+                val openPi = PendingIntent.getActivity(
+                    this,
+                    102,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val cancelIntent = Intent(this, RelayPushService::class.java).apply {
+                    action = ACTION_CANCEL_BG_UPLOAD
+                    if (snapshot.activeCount == 1 && snapshot.primaryTaskId.isNotBlank()) {
+                        putExtra(EXTRA_BG_UPLOAD_TASK_ID, snapshot.primaryTaskId)
+                    }
+                }
+                val cancelPi = PendingIntent.getService(
+                    this,
+                    103,
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+
+                val title = when {
+                    snapshot.phase == "dispatching" -> "正在发送消息至 ${snapshot.primaryTargetTitle}"
+                    snapshot.phase == "completing" -> "正在合并校验 · ${snapshot.primaryFileName}"
+                    snapshot.activeCount > 1 -> "正在后台上传 ${snapshot.activeCount} 项任务（${snapshot.percent}%）"
+                    else -> "正在后台上传（${snapshot.percent}%）"
+                }
+                val transportTag = if (snapshot.totalParts <= 1) {
+                    if (snapshot.transport == "lan") "局域网直传" else "5G 上传"
+                } else {
+                    if (snapshot.transport == "lan") "局域网秒传" else "5G 分片"
+                }
+                val speedText = if (snapshot.speedBps > 0L) " · ${formatCompactBytes(snapshot.speedBps)}/s" else ""
+                val partsText = if (snapshot.totalParts > 1) " · ${snapshot.confirmedParts}/${snapshot.totalParts} 片" else ""
+                val contentText = when (snapshot.phase) {
+                    "dispatching" -> "${snapshot.primaryFileName} 上传完毕，正在正式投递..."
+                    "completing" -> "${snapshot.primaryFileName}（${formatCompactBytes(snapshot.totalBytes)}）"
+                    else -> "${snapshot.primaryFileName} · ${formatCompactBytes(snapshot.uploadedBytes)}/${formatCompactBytes(snapshot.totalBytes)}$partsText$speedText · $transportTag"
+                }
+                val indeterminate = snapshot.phase == "init" || snapshot.phase == "completing" || snapshot.phase == "dispatching"
+                val cancelLabel = if (snapshot.activeCount > 1) "取消全部" else "取消上传"
+
+                if (isDestroyedFlag || (backgroundUploadManager?.activeTaskCount() ?: 0) <= 0) {
+                    nm.cancel(NOTIF_ID_UPLOAD)
+                    return
+                }
+                val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                    .setSmallIcon(R.drawable.ic_notif_catlink)
+                    .setContentTitle(title)
+                    .setContentText(contentText)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setSilent(true)
+                    .setProgress(100, snapshot.percent.coerceIn(0, 100), indeterminate)
+                    .setContentIntent(openPi)
+                    .addAction(0, cancelLabel, cancelPi)
+                    .build()
+                nm.notify(NOTIF_ID_UPLOAD, notif)
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "PushSvc", "updateBackgroundUploadNotification failed: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun handleBackgroundUploadTerminal(notice: io.github.jurybu.catlink.files.NativeBackgroundUploadManager.TerminalNotice) {
+        if (isDestroyedFlag) return
+        if (!isAppForeground && (notice.status == io.github.jurybu.catlink.files.NativeBackgroundUploadManager.STATUS_DELIVERED ||
+                notice.status == io.github.jurybu.catlink.files.NativeBackgroundUploadManager.STATUS_FAILED)
+        ) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm != null) {
+                    val isDelivered = notice.status == io.github.jurybu.catlink.files.NativeBackgroundUploadManager.STATUS_DELIVERED
+                    val openIntent = Intent(this, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        if (notice.targetEntityId.isNotBlank()) {
+                            putExtra(EXTRA_TARGET_ENTITY, notice.targetEntityId)
+                        }
+                    }
+                    val openPi = PendingIntent.getActivity(
+                        this,
+                        if (isDelivered) 104 else 108,
+                        openIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    val fileSummary = if (notice.fileCount > 1) {
+                        "${notice.primaryFileName} 等 ${notice.fileCount} 项"
+                    } else {
+                        notice.primaryFileName
+                    }
+                    val title = if (isDelivered) "后台上传已完成" else "后台上传已暂停"
+                    val body = if (isDelivered) {
+                        "$fileSummary 已送达「${notice.targetTitle}」"
+                    } else {
+                        "$fileSummary 暂未发出，打开猫猫连线可断点续传"
+                    }
+                    val doneNotif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                        .setSmallIcon(R.drawable.ic_notif_catlink)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setAutoCancel(true)
+                        .setOnlyAlertOnce(true)
+                        .setSilent(true)
+                        .setContentIntent(openPi)
+                        .build()
+                    nm.notify(if (isDelivered) NOTIF_ID_UPLOAD_DONE else NOTIF_ID_UPLOAD_FAIL, doneNotif)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (notice.remainingActiveCount <= 0) {
+            maybeCompleteDeferredShutdown()
+        }
+    }
+
+    private fun updateBackgroundDownloadNotification(
+        snapshot: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadNotificationSnapshot,
+    ) {
+        synchronized(transferNotifLock) {
+            if (isDestroyedFlag) return
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (snapshot.activeCount <= 0 || io.github.jurybu.catlink.files.CatLinkAttachmentManager.activeBackgroundDownloadCount() <= 0) {
+                lastDownloadNotifKey = ""
+                lastDownloadNotifAtMs = 0L
+                try {
+                    nm.cancel(NOTIF_ID_DOWNLOAD)
+                } catch (_: Throwable) {
+                }
+                return
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val key = "${snapshot.activeCount}|${snapshot.primaryBucketId}|${snapshot.primaryFileName}|${snapshot.percent}"
+            val taskChanged = !lastDownloadNotifKey.startsWith("${snapshot.activeCount}|${snapshot.primaryBucketId}|${snapshot.primaryFileName}|")
+            if (!taskChanged && key == lastDownloadNotifKey && nowMs - lastDownloadNotifAtMs < 1_000L) return
+            if (!taskChanged && nowMs - lastDownloadNotifAtMs < 350L) return
+            lastDownloadNotifAtMs = nowMs
+            lastDownloadNotifKey = key
+
+            try {
+                val openIntent = io.github.jurybu.catlink.files.AttachmentViewerActivity.createLaunchIntent(
+                    context = this,
+                    rawUrl = snapshot.primaryRawUrl,
+                    fileName = snapshot.primaryFileName,
+                    mimeType = snapshot.primaryMimeType,
+                    expectedBytes = snapshot.primaryExpectedBytes,
+                ).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+                val openPi = PendingIntent.getActivity(
+                    this,
+                    105,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val cancelIntent = Intent(this, RelayPushService::class.java).apply {
+                    action = ACTION_CANCEL_BG_DOWNLOAD
+                    if (snapshot.activeCount == 1 && snapshot.primaryBucketId.isNotBlank()) {
+                        putExtra(EXTRA_BG_DOWNLOAD_BUCKET_ID, snapshot.primaryBucketId)
+                    }
+                }
+                val cancelPi = PendingIntent.getService(
+                    this,
+                    106,
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+
+                val title = if (snapshot.activeCount > 1) {
+                    "正在后台下载 ${snapshot.activeCount} 个文件（${snapshot.percent}%）"
+                } else {
+                    "正在后台下载（${snapshot.percent}%）"
+                }
+                val speedText = if (snapshot.speedBps > 0L) " · ${formatCompactBytes(snapshot.speedBps)}/s" else ""
+                val bytesText = if (snapshot.totalBytes > 0L) {
+                    "${formatCompactBytes(snapshot.downloadedBytes)}/${formatCompactBytes(snapshot.totalBytes)}"
+                } else if (snapshot.downloadedBytes > 0L) {
+                    formatCompactBytes(snapshot.downloadedBytes)
+                } else {
+                    snapshot.message
+                }
+                val contentText = "${snapshot.primaryFileName} · $bytesText$speedText"
+                val indeterminate = snapshot.percent <= 2 && snapshot.downloadedBytes <= 0L
+                val cancelLabel = if (snapshot.activeCount > 1) "取消全部" else "取消下载"
+
+                if (isDestroyedFlag || io.github.jurybu.catlink.files.CatLinkAttachmentManager.activeBackgroundDownloadCount() <= 0) {
+                    nm.cancel(NOTIF_ID_DOWNLOAD)
+                    return
+                }
+                val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                    .setSmallIcon(R.drawable.ic_notif_catlink)
+                    .setContentTitle(title)
+                    .setContentText(contentText)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setSilent(true)
+                    .setProgress(100, snapshot.percent.coerceIn(0, 100), indeterminate)
+                    .setContentIntent(openPi)
+                    .addAction(0, cancelLabel, cancelPi)
+                    .build()
+                nm.notify(NOTIF_ID_DOWNLOAD, notif)
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log("WARN", "PushSvc", "updateBackgroundDownloadNotification failed: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun handleBackgroundDownloadTerminal(
+        notice: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadTerminalNotice,
+    ) {
+        if (isDestroyedFlag) return
+        val anyUiForeground = isAppForeground || io.github.jurybu.catlink.files.CatLinkAttachmentManager.hasForegroundViewer()
+        if (!notice.cancelled && (notice.backgrounded || !anyUiForeground)) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm != null) {
+                    val openIntent = io.github.jurybu.catlink.files.AttachmentViewerActivity.createLaunchIntent(
+                        context = this,
+                        rawUrl = notice.rawUrl,
+                        fileName = notice.fileName,
+                        mimeType = notice.mimeType,
+                        expectedBytes = notice.totalBytes,
+                    ).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    }
+                    val openPi = PendingIntent.getActivity(
+                        this,
+                        107,
+                        openIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    val title = if (notice.success) "文件已下载完成" else "后台下载失败"
+                    val body = if (notice.success) {
+                        "${notice.fileName}（${formatCompactBytes(notice.totalBytes)}）已就绪，点击查看"
+                    } else {
+                        "${notice.fileName}：${notice.errorMessage ?: "请点击重试"}"
+                    }
+                    val doneNotif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                        .setSmallIcon(R.drawable.ic_notif_catlink)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setAutoCancel(true)
+                        .setOnlyAlertOnce(true)
+                        .setSilent(true)
+                        .setContentIntent(openPi)
+                        .build()
+                    nm.notify(NOTIF_ID_DOWNLOAD_DONE, doneNotif)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (notice.remainingActiveCount <= 0) {
+            maybeCompleteDeferredShutdown()
         }
     }
 
@@ -1760,11 +2186,20 @@ class RelayPushService : Service() {
         const val ACTION_ENSURE_CHANNELS = "io.github.jurybu.catlink.ENSURE_CHANNELS"
         const val ACTION_SYNC_KEEP_ALIVE = "io.github.jurybu.catlink.SYNC_KEEP_ALIVE"
         const val ACTION_STOP = "io.github.jurybu.catlink.STOP"
+        const val ACTION_CANCEL_BG_UPLOAD = "io.github.jurybu.catlink.CANCEL_BG_UPLOAD"
+        const val ACTION_CANCEL_BG_DOWNLOAD = "io.github.jurybu.catlink.CANCEL_BG_DOWNLOAD"
         const val EXTRA_TARGET_ENTITY = "target_entity"
         const val EXTRA_RECONNECT_REASON = "reconnect_reason"
+        const val EXTRA_BG_UPLOAD_TASK_ID = "bg_upload_task_id"
+        const val EXTRA_BG_DOWNLOAD_BUCKET_ID = "bg_download_bucket_id"
 
         private const val CHANNEL_SERVICE = "catlink_service"
         private const val NOTIF_ID_SERVICE = 1001
+        private const val NOTIF_ID_UPLOAD = 1002
+        private const val NOTIF_ID_UPLOAD_DONE = 1003
+        private const val NOTIF_ID_DOWNLOAD = 1004
+        private const val NOTIF_ID_DOWNLOAD_DONE = 1005
+        private const val NOTIF_ID_UPLOAD_FAIL = 1006
         private const val NOTIF_ID_ENTITY_BASE = 20000
         private const val NOTIF_ID_DYNAMIC_BASE = 0x2000_0000
         private const val NOTIF_ID_DYNAMIC_MAX = 0x7000_0000
@@ -2009,6 +2444,12 @@ class RelayPushService : Service() {
             }
         }
 
+        fun getProtectedOutboxVaultIds(): Set<String> =
+            activeInstance?.backgroundUploadManager?.protectedVaultIds().orEmpty()
+
+        fun getActiveRunningOutboxVaultIds(): Set<String> =
+            activeInstance?.backgroundUploadManager?.activeRunningVaultIds().orEmpty()
+
         fun getOnlineMachinesJson(): String {
             val svc = activeInstance
             if (svc != null && svc.lanWsConnected) {
@@ -2217,6 +2658,18 @@ class RelayPushService : Service() {
 
         fun broadcastRealtimeEvent(rawJson: String) {
             emitToListeners(rawJson)
+        }
+
+        fun onBackgroundDownloadProgress(
+            snapshot: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadNotificationSnapshot,
+        ) {
+            activeInstance?.updateBackgroundDownloadNotification(snapshot)
+        }
+
+        fun onBackgroundDownloadTerminal(
+            notice: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadTerminalNotice,
+        ) {
+            activeInstance?.handleBackgroundDownloadTerminal(notice)
         }
 
         fun onSocialRealtimeEvent(rawJson: String, allowNativeNotify: Boolean = true) {

@@ -209,7 +209,7 @@ interface VoiceMeta {
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 const AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|opus|aac)$/i;
 const WAVE_BAR_HEIGHTS = [
-  32, 58, 86, 48, 74, 100, 66, 40, 82, 56, 92, 62, 42, 76, 52, 84, 58, 36,
+  34, 62, 88, 50, 78, 100, 64, 42, 86, 58, 92, 60, 48, 74,
 ];
 
 /** Module-level singleton so clicking a new voice bar pauses any previously playing one */
@@ -371,6 +371,15 @@ function formatVoiceDuration(ms?: number): string {
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
   return `${min}'${String(sec).padStart(2, "0")}"`;
+}
+
+function formatVoiceElapsedSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return `0"`;
+  const totalSec = Math.max(0, Math.floor(sec));
+  if (totalSec < 60) return `${totalSec}"`;
+  const min = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return `${min}'${String(rem).padStart(2, "0")}"`;
 }
 
 interface ImageContextMenuState {
@@ -3890,8 +3899,11 @@ function VoiceMessageBar({
   onOpenFileMenu?: (file: FileAttachmentDescriptor) => void;
 }): JSX.Element {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const waveformRef = useRef<HTMLDivElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [currentSec, setCurrentSec] = useState(0);
+  const [draggingProgress, setDraggingProgress] = useState<number | null>(null);
   const [measuredMs, setMeasuredMs] = useState<number | undefined>(durationMs);
   const [playError, setPlayError] = useState<string | null>(null);
   const [showTranscript, setShowTranscript] = useState<boolean>(
@@ -3899,6 +3911,9 @@ function VoiceMessageBar({
   );
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
+  const draggingPointerIdRef = useRef<number | null>(null);
+  const draggingProgressRef = useRef<number | null>(null);
+  const pendingSeekRatioRef = useRef<number | null>(null);
 
   const clearLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -3932,6 +3947,149 @@ function VoiceMessageBar({
       }
     };
   }, []);
+
+  const getEffectiveDurationSec = (el?: HTMLAudioElement | null): number => {
+    const target = el ?? audioRef.current;
+    if (target && Number.isFinite(target.duration) && target.duration > 0) {
+      return target.duration;
+    }
+    if (measuredMs && measuredMs > 0) {
+      return measuredMs / 1000;
+    }
+    if (target && target.seekable && target.seekable.length > 0) {
+      try {
+        const end = target.seekable.end(target.seekable.length - 1);
+        if (Number.isFinite(end) && end > 0) return end;
+      } catch {
+        // ignore seekable range read errors
+      }
+    }
+    return 0;
+  };
+
+  const applyPendingSeekIfReady = (el: HTMLAudioElement) => {
+    const pendingRatio = pendingSeekRatioRef.current;
+    if (pendingRatio === null) return;
+    const dur = getEffectiveDurationSec(el);
+    if (dur <= 0 || el.readyState < 1) return;
+    pendingSeekRatioRef.current = null;
+    const targetSec = Math.min(Math.max(0, pendingRatio * dur), Math.max(0, dur - 0.05));
+    try {
+      el.currentTime = targetSec;
+      setCurrentSec(targetSec);
+      setProgress(Math.min(1, Math.max(0, targetSec / dur)));
+    } catch {
+      // ignore seek errors on unbuffered streams
+    }
+  };
+
+  const applySeekRatio = (ratioRaw: number) => {
+    const ratio = Math.min(1, Math.max(0, ratioRaw));
+    const audio = audioRef.current;
+    const durSec = getEffectiveDurationSec(audio);
+    setProgress(ratio);
+    if (durSec > 0) {
+      const targetSec = ratio * durSec;
+      setCurrentSec(targetSec);
+      if (audio) {
+        if (audio.readyState >= 1) {
+          pendingSeekRatioRef.current = null;
+          try {
+            const maxSeek = Math.max(0, durSec - 0.05);
+            audio.currentTime = Math.min(Math.max(0, targetSec), maxSeek);
+          } catch {
+            pendingSeekRatioRef.current = ratio;
+          }
+          return;
+        }
+      }
+    }
+    pendingSeekRatioRef.current = ratio;
+    if (audio && audio.readyState === 0) {
+      try {
+        audio.preload = "auto";
+        audio.load();
+      } catch {
+        // ignore preload errors before playback starts
+      }
+    }
+  };
+
+  const computeWaveformRatioFromClientX = (clientX: number): number => {
+    const el = waveformRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  };
+
+  const handleWaveformPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.stopPropagation();
+    clearLongPress();
+    longPressTriggeredRef.current = false;
+    draggingPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic pointer events without active capture
+    }
+    const ratio = computeWaveformRatioFromClientX(e.clientX);
+    draggingProgressRef.current = ratio;
+    setDraggingProgress(ratio);
+  };
+
+  const handleWaveformPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    const ratio = computeWaveformRatioFromClientX(e.clientX);
+    draggingProgressRef.current = ratio;
+    setDraggingProgress(ratio);
+  };
+
+  const finishWaveformScrub = (e: React.PointerEvent<HTMLDivElement>, commit: boolean) => {
+    if (draggingPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    draggingPointerIdRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release errors
+    }
+    const finalRatio =
+      draggingProgressRef.current ?? computeWaveformRatioFromClientX(e.clientX);
+    draggingProgressRef.current = null;
+    setDraggingProgress(null);
+    if (commit) {
+      applySeekRatio(finalRatio);
+    }
+  };
+
+  const handleWaveformKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const durSec = getEffectiveDurationSec();
+    if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      void togglePlay();
+      return;
+    }
+    if (durSec <= 0) return;
+    const stepRatio = Math.min(0.25, 5 / durSec);
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      applySeekRatio(progress - stepRatio);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      applySeekRatio(progress + stepRatio);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      applySeekRatio(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      applySeekRatio(1);
+    }
+  };
 
   const togglePlay = async () => {
     if (longPressTriggeredRef.current) {
@@ -3978,9 +4136,22 @@ function VoiceMessageBar({
   const showFileCaption = !isGeneratedVoiceRecordingName(file.name);
   const showMetaStrip = showFileCaption || isDownloading || isDownloadError || isReady;
 
+  const isScrubbing = draggingProgress !== null;
+  const effectiveProgress = draggingProgress ?? progress;
+  const totalSecForLabel = getEffectiveDurationSec();
+  const displayCurSec = isScrubbing
+    ? effectiveProgress * totalSecForLabel
+    : currentSec;
+  const showCurrentTimeLabel =
+    totalSecForLabel > 0 && (isScrubbing || playing || effectiveProgress > 0.005);
+  const timeReadoutLabel = showCurrentTimeLabel
+    ? `${formatVoiceElapsedSec(displayCurSec)}/${formatVoiceDuration(Math.round(totalSecForLabel * 1000))}`
+    : formatVoiceDuration(measuredMs);
+
   const secCount = Math.max(1, Math.round((measuredMs || 3000) / 1000));
-  const baseWidthPx = showFileCaption ? 256 : 168 + secCount * 3;
-  const barWidthPx = Math.min(284, Math.max(showFileCaption ? 228 : 190, baseWidthPx));
+  const minActiveWidthPx = showCurrentTimeLabel ? 248 : showFileCaption ? 240 : 204;
+  const baseWidthPx = showFileCaption ? 268 : 186 + secCount * 3;
+  const barWidthPx = Math.min(296, Math.max(minActiveWidthPx, baseWidthPx));
 
   return (
     <div className="space-y-1.5 max-w-full min-w-0">
@@ -3989,19 +4160,27 @@ function VoiceMessageBar({
         src={url}
         preload={autoDownloadMedia ? "metadata" : "none"}
         onLoadedMetadata={(e) => {
-          const dur = e.currentTarget.duration;
+          const el = e.currentTarget;
+          const dur = el.duration;
           if (Number.isFinite(dur) && dur > 0) {
             setMeasuredMs(Math.round(dur * 1000));
           }
+          applyPendingSeekIfReady(el);
+        }}
+        onCanPlay={(e) => {
+          applyPendingSeekIfReady(e.currentTarget);
         }}
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
-          const durationSec =
-            Number.isFinite(el.duration) && el.duration > 0
-              ? el.duration
-              : measuredMs && measuredMs > 0
-                ? measuredMs / 1000
-                : 0;
+          if (
+            draggingProgressRef.current !== null ||
+            el.seeking ||
+            pendingSeekRatioRef.current !== null
+          ) {
+            return;
+          }
+          const durationSec = getEffectiveDurationSec(el);
+          setCurrentSec(Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0);
           if (durationSec > 0) {
             setProgress(Math.min(1, Math.max(0, el.currentTime / durationSec)));
           }
@@ -4012,6 +4191,7 @@ function VoiceMessageBar({
           }
           setPlaying(false);
           setProgress(0);
+          setCurrentSec(0);
         }}
         onPause={() => {
           if (activePlayingAudio === audioRef.current) {
@@ -4069,39 +4249,80 @@ function VoiceMessageBar({
                 {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
               </button>
 
-              {/* Waveform visualization (clicking toggles playback) */}
-              <button
-                type="button"
-                onClick={() => void togglePlay()}
-                aria-label={playing ? "暂停播放" : "开始播放"}
-                className="flex-1 min-w-0 flex items-center justify-between gap-[2px] h-6 cursor-pointer bg-transparent border-0 px-0.5 py-0"
+              {/* Interactive scrubbable waveform slider (click or drag horizontally to seek) */}
+              <div
+                ref={waveformRef}
+                role="slider"
+                tabIndex={0}
+                aria-label={`拖动调整音频进度：${file.name}`}
+                aria-valuemin={0}
+                aria-valuemax={Math.max(1, Math.round(totalSecForLabel))}
+                aria-valuenow={Math.round(displayCurSec)}
+                aria-valuetext={timeReadoutLabel}
+                title="点击或左右滑动调整播放进度"
+                onPointerDown={handleWaveformPointerDown}
+                onPointerMove={handleWaveformPointerMove}
+                onPointerUp={(e) => finishWaveformScrub(e, true)}
+                onPointerCancel={(e) => finishWaveformScrub(e, false)}
+                onLostPointerCapture={() => {
+                  draggingPointerIdRef.current = null;
+                  draggingProgressRef.current = null;
+                  setDraggingProgress(null);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  clearLongPress();
+                }}
+                onTouchMove={(e) => {
+                  e.stopPropagation();
+                  clearLongPress();
+                }}
+                onKeyDown={handleWaveformKeyDown}
+                className="relative flex-1 min-w-0 overflow-hidden flex items-center justify-between gap-[2px] h-7 cursor-pointer select-none px-1 py-1 touch-none rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
               >
                 {WAVE_BAR_HEIGHTS.map((h, i) => {
-                  const barRatio = (i + 1) / WAVE_BAR_HEIGHTS.length;
-                  const active = playing && barRatio <= Math.max(0.12, progress);
+                  const barCenterRatio = (i + 0.5) / WAVE_BAR_HEIGHTS.length;
+                  const active =
+                    effectiveProgress > 0 && barCenterRatio <= effectiveProgress;
                   return (
                     <span
                       key={i}
-                      className={`w-[3px] shrink-0 rounded-full transition-all duration-150 ${
-                        playing ? "animate-pulse" : ""
-                      }`}
+                      className="flex-1 min-w-[2px] max-w-[3px] rounded-full pointer-events-none transition-colors duration-100"
                       style={{
                         height: `${Math.max(24, h)}%`,
                         background: active
                           ? "var(--accent-strong)"
-                          : playing
+                          : playing || isScrubbing
                             ? "var(--accent)"
                             : "currentColor",
-                        opacity: active ? 1 : playing ? 0.65 : 0.42,
-                        animationDelay: playing ? `${i * 55}ms` : undefined,
+                        opacity: active ? 1 : playing || isScrubbing ? 0.34 : 0.38,
                       }}
                     />
                   );
                 })}
-              </button>
+                {(playing || isScrubbing || effectiveProgress > 0.005) && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full shadow-sm transition-transform duration-100"
+                    style={{
+                      left: `${Math.min(96, Math.max(4, effectiveProgress * 100))}%`,
+                      width: isScrubbing ? "10px" : "6px",
+                      height: isScrubbing ? "10px" : "18px",
+                      background: "var(--accent-strong)",
+                      boxShadow: isScrubbing
+                        ? "0 0 0 3px rgba(56, 189, 248, 0.28)"
+                        : "0 0 0 1.5px rgba(255,255,255,0.65)",
+                    }}
+                  />
+                )}
+              </div>
 
-              <span className="catlink-scaled-preview font-mono font-medium shrink-0 opacity-85 tabular-nums">
-                {formatVoiceDuration(measuredMs)}
+              <span className="text-[11px] font-mono font-medium shrink-0 opacity-85 tabular-nums whitespace-nowrap">
+                {timeReadoutLabel}
               </span>
             </div>
 

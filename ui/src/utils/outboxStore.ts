@@ -1,7 +1,11 @@
 import type { BundleRef, ContextReference } from "../api/types.ts";
 
 export type OutboxAttachmentRole = "attachment" | "voice";
-export type OutboxAttachmentStorageKind = "idb_blob" | "android_vault" | "remote_uploaded";
+export type OutboxAttachmentStorageKind =
+  | "idb_blob"
+  | "memory_blob"
+  | "android_vault"
+  | "remote_uploaded";
 
 export interface OutboxVoiceMeta {
   duration_ms: number;
@@ -61,6 +65,8 @@ export interface OutboxItem {
   updatedAtMs: number;
   /** Internal flag set when reconcile confirms a terminal delivery failure so manual retry safely rotates dedupeKey. */
   rotateDedupeOnRetry?: boolean;
+  /** True while Android's native background upload+send manager owns this item. */
+  nativeBackgroundManaged?: boolean;
 }
 
 export const OUTBOX_IDB_NAME = "catlink_outbox_v1";
@@ -105,7 +111,10 @@ export interface OutboxStore {
   deleteBlob(blobKey: string): Promise<void>;
   getTotalBytes(): Promise<number>;
   reconcileOrphanBlobs(): Promise<number>;
-  recoverStuckSendingItems(nowMs?: number): Promise<OutboxItem[]>;
+  recoverStuckSendingItems(
+    nowMs?: number,
+    options?: { skipIds?: ReadonlySet<string> }
+  ): Promise<OutboxItem[]>;
 }
 
 let fallbackNonce = 0;
@@ -674,17 +683,20 @@ export function createOutboxStore(
       });
     },
 
-    recoverStuckSendingItems(nowMs = Date.now()) {
+    recoverStuckSendingItems(nowMs = Date.now(), options?: { skipIds?: ReadonlySet<string> }) {
       return serializeWrite(async () => {
         const backend = await getBackend();
         const items = await backend.listItems();
         const recovered: OutboxItem[] = [];
+        const skipIds = options?.skipIds;
         for (const item of items) {
           if (item.status !== "sending") continue;
+          if (skipIds && skipIds.has(item.id)) continue;
           // Fail-closed: never assume an interrupted send did not reach the server.
           const updated: OutboxItem = {
             ...item,
             status: "uncertain",
+            nativeBackgroundManaged: false,
             statusReason: "上次发送中断，待上线核实投递结果",
             updatedAtMs: nowMs,
           };

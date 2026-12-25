@@ -13,6 +13,7 @@ import {
   Copy,
   Eye,
   FileText,
+  Film,
   FolderSync,
   Forward,
   Hash,
@@ -119,6 +120,7 @@ import {
   type IncomingSharePayload,
 } from "../utils/incomingShare";
 import {
+  CHUNKED_UPLOAD_THRESHOLD_BYTES,
   FRIEND_MAX_UPLOAD_BYTES,
   MAX_CHUNK_TOTAL_BYTES,
   formatUploadSpeed,
@@ -242,6 +244,7 @@ export interface ChatViewProps {
   uploadsByEntity?: Record<string, PendingUpload[]>;
   uploadingCountByEntity?: Record<string, number>;
   uploadProgressByEntity?: Record<string, UploadProgressSnapshot>;
+  uploadProgressByItemId?: Record<string, UploadProgressSnapshot>;
   maxChunkedUploadBytes?: number;
   replyTargetByEntity?: Record<string, CleanMessageView>;
   mentionsByEntity?: Record<string, SelectedMention[]>;
@@ -406,6 +409,7 @@ export interface PendingUpload {
   mime_type?: string;
   previewUrl?: string;
   localFile?: Blob | File;
+  deferredLocalFile?: File;
   localVaultId?: string;
   uploadedByMachine?: string;
 }
@@ -854,6 +858,7 @@ export function ChatView({
   uploadsByEntity: controlledUploadsByEntity,
   uploadingCountByEntity: controlledUploadingCountByEntity,
   uploadProgressByEntity: controlledUploadProgressByEntity,
+  uploadProgressByItemId,
   maxChunkedUploadBytes = MAX_CHUNK_TOTAL_BYTES,
   replyTargetByEntity: controlledReplyTargetByEntity,
   mentionsByEntity: controlledMentionsByEntity,
@@ -942,6 +947,7 @@ export function ChatView({
   const isBoardEntity = Boolean(entity && entity.kind === "board");
   const isFriendChat = isFriendEntity(entity);
   const isRoomChat = isRoomEntity(entity);
+  const isSocialChat = isFriendChat || isRoomChat;
   const isFriendBlocked = Boolean(isFriendChat && entity?.blocked);
   const effectiveEntityAvatarUrl =
     entityAvatarDataUrl || (isFriendChat ? sanitizeRasterImageDataUrl(entity?.avatar_url) : null);
@@ -2808,13 +2814,43 @@ export function ChatView({
       return;
     }
 
+    const deferredLargeFiles = !isTargetFriend
+      ? validFiles.filter((f) => f.size > CHUNKED_UPLOAD_THRESHOLD_BYTES)
+      : [];
+    const immediateFiles = !isTargetFriend
+      ? validFiles.filter((f) => f.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES)
+      : validFiles;
+    if (deferredLargeFiles.length > 0) {
+      const deferredItems: PendingUpload[] = deferredLargeFiles.map((file) => {
+        const isPreviewableImage =
+          (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
+          CHAT_IMAGE_EXT_RE.test(file.name || "");
+        const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
+        return {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name || "attachment.bin",
+          bytes: file.size,
+          file_id: "",
+          mime_type: file.type || "application/octet-stream",
+          previewUrl,
+          localFile: file,
+          deferredLocalFile: file,
+        };
+      });
+      setLocalUploadsByEntity((prev) => ({
+        ...prev,
+        [targetEntityId]: [...(prev[targetEntityId] || []), ...deferredItems],
+      }));
+    }
+    if (immediateFiles.length === 0) return;
+
     setLocalUploadingCountByEntity((prev) => ({
       ...prev,
       [targetEntityId]: (prev[targetEntityId] || 0) + 1,
     }));
     try {
-      for (let idx = 0; idx < validFiles.length; idx += 1) {
-        const file = validFiles[idx];
+      for (let idx = 0; idx < immediateFiles.length; idx += 1) {
+        const file = immediateFiles[idx];
         const res = await onUploadFile(file, file.name, {
           ...uploadOptions,
           targetEntityId,
@@ -2823,7 +2859,7 @@ export function ChatView({
             const enriched: UploadProgressSnapshot = {
               ...snap,
               fileIndex: idx + 1,
-              fileCount: validFiles.length,
+              fileCount: immediateFiles.length,
             };
             setLocalUploadProgressByEntity((prev) => {
               if (enriched.phase === "done" || enriched.phase === "error") {
@@ -2901,8 +2937,8 @@ export function ChatView({
   const handleSubmit = async () => {
     if (!entity) return;
     const targetEntityId = entity.entity_id;
-    const isTargetFriend = isFriendEntity(entity);
-    if (isTargetFriend && entity.blocked) {
+    const isTargetFriend = isFriendEntity(entity) || isRoomEntity(entity);
+    if (isFriendEntity(entity) && entity.blocked) {
       setEntityErrorTip(targetEntityId, "你已拉黑该好友，解除拉黑后可恢复聊天");
       return;
     }
@@ -3331,7 +3367,7 @@ export function ChatView({
           presence: effPresence,
           machineNames,
         });
-        if (!isFriendChat && onEnqueueOfflineVoice && !voiceAvail.canSendOnline) {
+        if (!isSocialChat && onEnqueueOfflineVoice && !voiceAvail.canSendOnline) {
           await onEnqueueOfflineVoice({
             targetEntityId,
             isTransfer: isTransferAtRecord,
@@ -3379,7 +3415,7 @@ export function ChatView({
               : resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
           : "";
         const voiceReplyPreview =
-          !isFriendChat && !isVoiceTargetBoard && replyTargetSnapshot
+          !isSocialChat && !isVoiceTargetBoard && replyTargetSnapshot
             ? buildClientReplyPreview(replyTargetSnapshot, {
                 isOwnerTarget: voiceReplyIsOwner,
                 senderLabel: voiceReplySender,
@@ -3454,7 +3490,7 @@ export function ChatView({
             : 0;
         const errMsg = err instanceof Error ? err.message : "";
         const isOfflineFallback =
-          !isFriendChat &&
+          !isSocialChat &&
           Boolean(onEnqueueOfflineVoice) &&
           (errStatus === 503 ||
             errCode === "TARGET_MACHINE_OFFLINE" ||
@@ -5855,6 +5891,8 @@ export function ChatView({
             compactBubbles={compactBubbles}
             ownerAvatarDataUrl={ownerAvatarDataUrl}
             ownerDisplayName={ownerDisplayName}
+            uploadProgressByItemId={uploadProgressByItemId}
+            activeUploadProgress={activeUploadProgress}
             onRetryItem={onRetryOutboxItem}
             onCancelItem={onCancelOutboxItem}
             getBlobForPreview={getOutboxBlobForPreview}
@@ -6842,12 +6880,18 @@ export function ChatView({
             </div>
           )}
 
-          {/* Active file upload progress bar (chunked streaming + LAN/5G badge) */}
+          {/* Active file upload progress bar (chunked streaming + LAN/5G badge; suppressed when already shown in an Outbox bubble) */}
           {!multiSelectMode &&
             (uploading ||
               (activeUploadProgress &&
                 activeUploadProgress.phase !== "done" &&
-                activeUploadProgress.phase !== "error")) && (
+                activeUploadProgress.phase !== "error" &&
+                !(
+                  activeUploadProgress.outboxItemId &&
+                  visibleOutboxItems.some(
+                    (it) => it.id === activeUploadProgress.outboxItemId && it.status === "sending"
+                  )
+                ))) && (
               <div className="anim-pop glass-header-pill px-3 py-2 rounded-2xl space-y-1.5 min-w-0 max-w-full overflow-hidden">
                 {activeUploadProgress ? (
                   (() => {
@@ -6867,15 +6911,20 @@ export function ChatView({
                         : activeUploadProgress.phase === "completing"
                           ? 100
                           : 0;
-                    const isLan = activeUploadProgress.transport === "lan";
+                    const isLan =
+                      activeUploadProgress.transport === "lan" ||
+                      activeUploadProgress.transport === "direct";
                     const transportLabel = formatUploadTransportBadge(
-                      activeUploadProgress.transport
+                      activeUploadProgress.transport,
+                      activeUploadProgress.totalParts
                     );
                     const speedLabel =
                       activeUploadProgress.phase === "completing"
                         ? "校验合并中..."
                         : activeUploadProgress.phase === "init"
-                          ? "准备分片..."
+                          ? activeUploadProgress.totalParts > 1
+                            ? "准备分片..."
+                            : "准备上传..."
                           : formatUploadSpeed(activeUploadProgress.speedBps);
                     const batchSuffix =
                       activeUploadProgress.fileCount && activeUploadProgress.fileCount > 1
@@ -7007,6 +7056,9 @@ export function ChatView({
                           className="w-full h-full object-cover transition-transform duration-150 group-hover/pre:scale-105"
                         />
                       </button>
+                    ) : (u.mime_type || "").toLowerCase().startsWith("video/") ||
+                      /\.(mp4|mov|m4v|mkv|webm|avi|flv|wmv|3gp|ts)$/i.test(u.name || "") ? (
+                      <Film className="w-4 h-4 shrink-0" style={{ color: "var(--accent-strong)" }} />
                     ) : (
                       <FileText className="w-4 h-4 shrink-0 opacity-75" />
                     )}
@@ -7026,7 +7078,11 @@ export function ChatView({
                       <span className="block max-w-[116px] truncate font-medium">{u.name}</span>
                       <span className="block text-[10px] opacity-65">
                         {formatBytes(u.bytes)}
-                        {u.previewUrl ? " · 点图预览" : ""}
+                        {u.deferredLocalFile
+                          ? " · 发送后后台上传"
+                          : u.previewUrl
+                            ? " · 点图预览"
+                            : ""}
                       </span>
                     </button>
                     <button

@@ -28,6 +28,7 @@ import {
   loadStoredState,
   markAndroidCrashReportUploaded,
   markAndroidWebOtaHealthy,
+  normalizeAndroidBackgroundOutboxTask,
   notifyActiveEntityToNative,
   openAndroidWirelessDebuggingSettings,
   parseAndroidSharedInboxIds,
@@ -382,8 +383,10 @@ import {
   LEGACY_SINGLE_UPLOAD_MAX_BYTES,
   MAX_CHUNK_TOTAL_BYTES,
   batchAdoptAndroidSharedInboxItems,
+  clearAllEphemeralOutboxBlobs,
   generateClientUploadId,
   normalizeUploadProgressEvent,
+  shouldUseBackgroundOutboxForShare,
 } from "./utils/chunkedUpload";
 import {
   extractDeletedTransferFileIds,
@@ -648,11 +651,16 @@ export function App() {
   const [uploadProgressByEntity, setUploadProgressByEntity] = useState<
     Record<string, UploadProgressSnapshot>
   >({});
+  const [uploadProgressByItemId, setUploadProgressByItemId] = useState<
+    Record<string, UploadProgressSnapshot>
+  >({});
+  const uploadProgressClearTimersRef = useRef<Map<string, number>>(new Map());
   const uploadProgressTargetRef = useRef<
     Map<
       string,
       {
         entityId?: string;
+        outboxItemId?: string;
         fileIndex?: number;
         fileCount?: number;
         onShareProgress?: (snap: UploadProgressSnapshot) => void;
@@ -914,6 +922,146 @@ export function App() {
   machinePresenceRef.current = machinePresence;
   const entityMessageSourceMachineRef = useRef<Record<string, string>>({});
   const outboxRef = useRef<OutboxController | null>(null);
+  const enqueueOfflineShareRef = useRef<
+    ((params: {
+      batchId: string;
+      targetEntityId: string;
+      text: string;
+      files: IncomingShareFileItem[];
+      isForward: boolean;
+      backgroundUpload?: boolean;
+      individualPayloads?: IncomingSharePayload[];
+      onUnitSettled?: (unitBatchId: string) => void;
+      onProgress?: (label: string) => void;
+      signal?: AbortSignal;
+    }) => Promise<void>) | null
+  >(null);
+
+  const clearUploadProgressClearTimer = useCallback((itemId: string) => {
+    const existing = uploadProgressClearTimersRef.current.get(itemId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      uploadProgressClearTimersRef.current.delete(itemId);
+    }
+  }, []);
+
+  const clearAllUploadProgressState = useCallback(() => {
+    for (const timer of uploadProgressClearTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    uploadProgressClearTimersRef.current.clear();
+    clearAllEphemeralOutboxBlobs();
+    setUploadProgressByItemId({});
+    setUploadProgressByEntity({});
+  }, []);
+
+  const applyUploadProgressSnapshot = useCallback(
+    (
+      snap: UploadProgressSnapshot | null,
+      fallback?: { outboxItemId?: string; entityId?: string }
+    ) => {
+      if (!appMountedRef.current) return;
+      if (!snap) {
+        const targetItemId = fallback?.outboxItemId?.trim();
+        const targetEntityId = fallback?.entityId?.trim();
+        if (targetItemId) {
+          clearUploadProgressClearTimer(targetItemId);
+          setUploadProgressByItemId((prev) => {
+            if (!(targetItemId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[targetItemId];
+            return copy;
+          });
+        }
+        setUploadProgressByEntity((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          if (targetEntityId && copy[targetEntityId]) {
+            if (!targetItemId || copy[targetEntityId].outboxItemId === targetItemId) {
+              delete copy[targetEntityId];
+              changed = true;
+            }
+          } else if (targetItemId) {
+            for (const [eid, entry] of Object.entries(copy)) {
+              if (entry.outboxItemId === targetItemId) {
+                delete copy[eid];
+                changed = true;
+              }
+            }
+          }
+          return changed ? copy : prev;
+        });
+        return;
+      }
+
+      const itemId = snap.outboxItemId?.trim() || fallback?.outboxItemId?.trim() || undefined;
+      const entityId =
+        snap.entityId?.trim() ||
+        fallback?.entityId?.trim() ||
+        (itemId
+          ? outboxRef.current?.items.find((it) => it.id === itemId)?.targetEntityId
+          : undefined);
+      const enriched: UploadProgressSnapshot = {
+        ...snap,
+        ...(itemId ? { outboxItemId: itemId } : {}),
+        ...(entityId ? { entityId } : {}),
+      };
+
+      if (enriched.phase === "done" || enriched.phase === "error") {
+        if (itemId) {
+          clearUploadProgressClearTimer(itemId);
+          setUploadProgressByItemId((prev) => ({ ...prev, [itemId]: enriched }));
+          const cid = enriched.clientUploadId;
+          const timer = window.setTimeout(() => {
+            uploadProgressClearTimersRef.current.delete(itemId);
+            if (!appMountedRef.current) return;
+            setUploadProgressByItemId((prev) => {
+              if (prev[itemId]?.clientUploadId !== cid) return prev;
+              const copy = { ...prev };
+              delete copy[itemId];
+              return copy;
+            });
+          }, 1200);
+          uploadProgressClearTimersRef.current.set(itemId, timer);
+        }
+        if (entityId) {
+          setUploadProgressByEntity((prev) => {
+            const cur = prev[entityId];
+            if (!cur) return prev;
+            if (
+              cur.clientUploadId !== enriched.clientUploadId &&
+              (!itemId || cur.outboxItemId !== itemId)
+            ) {
+              return prev;
+            }
+            const copy = { ...prev };
+            delete copy[entityId];
+            return copy;
+          });
+        }
+        return;
+      }
+
+      if (itemId) {
+        clearUploadProgressClearTimer(itemId);
+        setUploadProgressByItemId((prev) => ({ ...prev, [itemId]: enriched }));
+      }
+      if (entityId) {
+        setUploadProgressByEntity((prev) => ({ ...prev, [entityId]: enriched }));
+      }
+    },
+    [clearUploadProgressClearTimer]
+  );
+
+  useEffect(() => {
+    const timersMap = uploadProgressClearTimersRef.current;
+    return () => {
+      for (const timer of timersMap.values()) {
+        window.clearTimeout(timer);
+      }
+      timersMap.clear();
+    };
+  }, []);
   const burstQueuesRef = useRef<Map<string, { items: QueuedBurstItem[]; timer: number | null; deadlineMs: number }>>(
     new Map()
   );
@@ -2236,6 +2384,7 @@ export function App() {
       inFlightOrigImagesRef.current.clear();
       setImageCacheBytes(0);
       if (clearScopeHint) {
+        clearAllUploadProgressState();
         clearCachedMessagesHistory();
         lastPersistedHistorySigRef.current = {};
         try {
@@ -2283,7 +2432,7 @@ export function App() {
       }
       await refreshLocalOfflineCacheStats();
     },
-    [refreshLocalOfflineCacheStats, resetRemoteDevicesRuntimeState]
+    [clearAllUploadProgressState, refreshLocalOfflineCacheStats, resetRemoteDevicesRuntimeState]
   );
 
   const clearAllCaches = useCallback(
@@ -2843,6 +2992,7 @@ export function App() {
         setSlashCommandsByEntity({});
         resetRemoteDevicesRuntimeState({ clearDevices: true, clearGatewayAndTerminal: true });
         if (identityChanged) {
+          clearAllUploadProgressState();
           void invalidateLocalMediaCaches(true);
         }
       }
@@ -2861,7 +3011,7 @@ export function App() {
         clientRef.current?.updateProfile(next);
       }
     },
-    []
+    [clearAllUploadProgressState]
   );
 
   const applyRemoteProfile = useCallback(
@@ -4892,6 +5042,12 @@ export function App() {
     getThumbCacheScope,
     createThumbnailBlob: (blob) => createPersistentThumbBlob(blob),
     onItemDelivered: handleOutboxItemDelivered,
+    onUploadProgress: (progress, item) => {
+      applyUploadProgressSnapshot(progress, {
+        outboxItemId: item.id,
+        entityId: item.targetEntityId,
+      });
+    },
     onToast: showSocialToast,
   });
   outboxRef.current = outbox;
@@ -5074,7 +5230,9 @@ export function App() {
       setConnectionDetail(detail);
 
       if (!wasTransportConnected || recoveredWithinGrace) {
-        void outboxRef.current?.flushAll("transport_reconnected");
+        void outboxRef.current?.reconcileNativeBackgroundTasks().finally(() => {
+          void outboxRef.current?.flushAll("transport_reconnected");
+        });
       }
 
       if (detectPlatform() === "android") {
@@ -6314,14 +6472,17 @@ export function App() {
         const normalized = normalizeUploadProgressEvent(ev.data);
         if (normalized) {
           const binding = uploadProgressTargetRef.current.get(normalized.clientUploadId);
-          const enriched: UploadProgressSnapshot =
-            binding && (binding.fileIndex !== undefined || binding.fileCount !== undefined)
-              ? {
-                  ...normalized,
-                  ...(binding.fileIndex !== undefined ? { fileIndex: binding.fileIndex } : {}),
-                  ...(binding.fileCount !== undefined ? { fileCount: binding.fileCount } : {}),
-                }
-              : normalized;
+          const resolvedOutboxItemId = normalized.outboxItemId || binding?.outboxItemId;
+          const resolvedEntityId = normalized.entityId || binding?.entityId;
+          const resolvedFileIndex = normalized.fileIndex ?? binding?.fileIndex;
+          const resolvedFileCount = normalized.fileCount ?? binding?.fileCount;
+          const enriched: UploadProgressSnapshot = {
+            ...normalized,
+            ...(resolvedOutboxItemId ? { outboxItemId: resolvedOutboxItemId } : {}),
+            ...(resolvedEntityId ? { entityId: resolvedEntityId } : {}),
+            ...(resolvedFileIndex !== undefined ? { fileIndex: resolvedFileIndex } : {}),
+            ...(resolvedFileCount !== undefined ? { fileCount: resolvedFileCount } : {}),
+          };
           if (binding?.onShareProgress) {
             try {
               binding.onShareProgress(enriched);
@@ -6329,18 +6490,29 @@ export function App() {
               // isolate modal progress callback errors
             }
           }
-          if (binding?.entityId) {
-            const targetEid = binding.entityId;
-            setUploadProgressByEntity((prev) => {
-              if (enriched.phase === "done" || enriched.phase === "error") {
-                if (prev[targetEid]?.clientUploadId !== enriched.clientUploadId) return prev;
-                const copy = { ...prev };
-                delete copy[targetEid];
-                return copy;
-              }
-              return { ...prev, [targetEid]: enriched };
+          if (resolvedOutboxItemId) {
+            const matchedOutboxItem = outboxRef.current?.items.find(
+              (it) => it.id === resolvedOutboxItemId
+            );
+            if (!matchedOutboxItem || matchedOutboxItem.status !== "sending") {
+              applyUploadProgressSnapshot(null, {
+                outboxItemId: resolvedOutboxItemId,
+                entityId: resolvedEntityId,
+              });
+              return;
+            }
+          }
+          if (resolvedOutboxItemId || resolvedEntityId) {
+            applyUploadProgressSnapshot(enriched, {
+              outboxItemId: resolvedOutboxItemId,
+              entityId: resolvedEntityId,
             });
           }
+        }
+      } else if (ev.type === "outbox_bg_task_update" && ev.data) {
+        const bgTask = normalizeAndroidBackgroundOutboxTask(ev.data);
+        if (bgTask) {
+          void outboxRef.current?.applyNativeBackgroundTask(bgTask);
         }
       } else if (ev.type === "ime_changed" && ev.data) {
         const d = ev.data as { visible?: boolean };
@@ -6418,7 +6590,9 @@ export function App() {
             );
           }
         }
-        void outboxRef.current?.flushAll("app_resumed");
+        void outboxRef.current?.reconcileNativeBackgroundTasks().finally(() => {
+          void outboxRef.current?.flushAll("app_resumed");
+        });
         const latestAdb = getAndroidWirelessAdbStateRaw();
         if (latestAdb) {
           setAndroidAdbState(normalizeAndroidAdbState(latestAdb));
@@ -6567,6 +6741,7 @@ export function App() {
     triggerSilentUpdateCheckIfDue,
     refreshSolarLocation,
     handleSyncDiagnosticLogs,
+    applyUploadProgressSnapshot,
   ]);
 
   // Catch up active conversation & directory whenever app returns to foreground or network recovers
@@ -8675,12 +8850,13 @@ export function App() {
           : null;
       return uploads.map((u, idx) => {
         const isVoice = Boolean(voiceMetaRaw && uploads.length === 1 && idx === 0);
+        const localBlob = u.deferredLocalFile ?? u.localFile;
         return {
           role: isVoice ? "voice" : "attachment",
           name: u.name,
           mimeType: u.mime_type || "application/octet-stream",
           sizeBytes: u.bytes,
-          ...(u.localFile ? { blob: u.localFile } : {}),
+          ...(localBlob ? { blob: localBlob } : {}),
           ...(u.localVaultId ? { vaultId: u.localVaultId } : {}),
           ...(u.file_id ? { uploadedFileId: u.file_id } : {}),
           ...(u.uploadedByMachine ? { uploadedByMachine: u.uploadedByMachine } : {}),
@@ -8785,7 +8961,7 @@ export function App() {
       signal?: AbortSignal
     ): Promise<"sent" | "queued_outbox" | "failed_in_stream" | "skipped"> => {
       const client = clientRef.current;
-      const isFriendTarget = isFriendEntityId(entityId);
+      const isFriendTarget = isFriendEntityId(entityId) || isRoomEntityId(entityId);
       if (items.length === 0) return "skipped";
       const { mergedMeta, mergedBody } = mergeOutgoingBatchMetaAndBody(entityId, items);
       if (!isFriendTarget && !client) {
@@ -9303,7 +9479,7 @@ export function App() {
       const eid = payload.target_entity_id || selectedEntityRef.current;
       if (!eid) return;
       const allowOutbox = options?.allowOutbox !== false;
-      const isFriend = isFriendEntityId(eid);
+      const isFriend = isFriendEntityId(eid) || isRoomEntityId(eid);
       const targetEntityObj = effectiveEntities.find((e) => e.entity_id === eid) || null;
       const availability = evaluateTargetAvailability({
         entityId: eid,
@@ -9315,7 +9491,9 @@ export function App() {
         machineNames: machineDisplayNames,
       });
       const hasUnuploadedLocalAttachment = Boolean(
-        payload.pending_uploads?.some((u) => !u.file_id && (u.localFile || u.localVaultId))
+        payload.pending_uploads?.some(
+          (u) => !u.file_id && (u.deferredLocalFile || u.localFile || u.localVaultId)
+        )
       );
       const shouldDirectOutbox =
         !isFriend &&
@@ -10899,7 +11077,7 @@ export function App() {
         );
       }
       if (
-        isFriendEntityId(effectiveTarget) &&
+        isSocialTarget &&
         (social.socialClient.shouldPreferNative() || !clientRef.current || !clientRef.current.hasCredentials())
       ) {
         return social.socialClient.stageSocialUploadFile(file, explicitName);
@@ -10959,7 +11137,10 @@ export function App() {
         presence: machinePresenceRef.current,
         machineNames: machineDisplayNames,
       });
-      const makeLocalDraftUpload = (file: File): PendingUpload => {
+      const makeLocalDraftUpload = (
+        file: File,
+        opts?: { deferredLarge?: boolean }
+      ): PendingUpload => {
         const isPreviewableImage =
           (file.type.toLowerCase().startsWith("image/") &&
             !file.type.toLowerCase().includes("svg")) ||
@@ -10973,11 +11154,16 @@ export function App() {
           mime_type: file.type || "application/octet-stream",
           previewUrl,
           localFile: file,
+          ...(opts?.deferredLarge ? { deferredLocalFile: file } : {}),
         };
       };
 
       if (!isFriend && (!clientRef.current?.hasCredentials() || !availability.canSendOnline)) {
-        const localItems = files.map(makeLocalDraftUpload);
+        const localItems = files.map((file) =>
+          makeLocalDraftUpload(file, {
+            deferredLarge: file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES,
+          })
+        );
         setPendingUploadsByEntity((prev) => ({
           ...prev,
           [targetEntityId]: [...(prev[targetEntityId] || []), ...localItems],
@@ -11001,6 +11187,28 @@ export function App() {
         return;
       }
 
+      // Non-friend large files (>16 MiB): attach immediately as deferred local chips without
+      // blocking the composer or locking the send/+ buttons; sending enqueues into background Outbox.
+      const largeDeferredFiles = !isFriend
+        ? files.filter((f) => f.size > CHUNKED_UPLOAD_THRESHOLD_BYTES)
+        : [];
+      const immediateFiles = !isFriend
+        ? files.filter((f) => f.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES)
+        : files;
+      if (largeDeferredFiles.length > 0) {
+        const deferredItems = largeDeferredFiles.map((file) =>
+          makeLocalDraftUpload(file, { deferredLarge: true })
+        );
+        setPendingUploadsByEntity((prev) => ({
+          ...prev,
+          [targetEntityId]: [...(prev[targetEntityId] || []), ...deferredItems],
+        }));
+        setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
+      }
+      if (immediateFiles.length === 0) {
+        return;
+      }
+
       setUploadingCountByEntity((prev) => ({
         ...prev,
         [targetEntityId]: (prev[targetEntityId] || 0) + 1,
@@ -11021,8 +11229,8 @@ export function App() {
         };
       }> = [];
       try {
-        for (let idx = 0; idx < files.length; idx += 1) {
-          const file = files[idx];
+        for (let idx = 0; idx < immediateFiles.length; idx += 1) {
+          const file = immediateFiles[idx];
           if (fallbackToLocalMode) {
             const localItem = makeLocalDraftUpload(file);
             setPendingUploadsByEntity((prev) => ({
@@ -11035,7 +11243,7 @@ export function App() {
           const progressBinding = {
             entityId: targetEntityId,
             fileIndex: idx + 1,
-            fileCount: files.length,
+            fileCount: immediateFiles.length,
           };
           activeClientUploadBindings.push({ clientUploadId, binding: progressBinding });
           uploadProgressTargetRef.current.set(clientUploadId, progressBinding);
@@ -11044,7 +11252,7 @@ export function App() {
             const enriched: UploadProgressSnapshot = {
               ...snap,
               fileIndex: idx + 1,
-              fileCount: files.length,
+              fileCount: immediateFiles.length,
             };
             setUploadProgressByEntity((prev) => {
               if (enriched.phase === "done" || enriched.phase === "error") {
@@ -11222,7 +11430,7 @@ export function App() {
       mimeType: string;
       durationMs: number;
     }) => {
-      if (isFriendEntityId(params.targetEntityId)) {
+      if (isFriendEntityId(params.targetEntityId) || isRoomEntityId(params.targetEntityId)) {
         throw new Error("好友私聊不走桥接离线待发箱");
       }
       if (!outboxRef.current) {
@@ -11773,6 +11981,45 @@ export function App() {
         onStageChange,
       } = params;
       const targetIsFriend = isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId);
+      if (
+        !targetIsFriend &&
+        outboxRef.current &&
+        enqueueOfflineShareRef.current &&
+        shouldUseBackgroundOutboxForShare({
+          targetIsFriend,
+          targetEntityId,
+          files,
+          individualPayloads,
+        })
+      ) {
+        const activeMode = pendingIncomingShareRef.current?.batch_id === batchId
+          ? pendingIncomingShareRef.current.mode
+          : undefined;
+        const shareTargetEntity =
+          effectiveEntities.find((e) => e.entity_id === targetEntityId) || null;
+        const shareTargetAvailability = evaluateTargetAvailability({
+          entityId: targetEntityId,
+          entity: shareTargetEntity,
+          connected: transportConnectedRef.current,
+          socialConnected: social.socialConnected,
+          isAndroidNativeSocial: detectPlatform() === "android",
+          presence: machinePresenceRef.current,
+          machineNames: machineDisplayNames,
+        });
+        await enqueueOfflineShareRef.current({
+          batchId,
+          targetEntityId,
+          text,
+          files,
+          isForward: activeMode === "forward",
+          backgroundUpload: shareTargetAvailability.canSendOnline,
+          individualPayloads,
+          onUnitSettled,
+          onProgress,
+          signal,
+        });
+        return;
+      }
       if (!targetIsFriend && !clientRef.current) throw new Error("网关尚未连接，请稍后重试");
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
@@ -12031,6 +12278,7 @@ export function App() {
       text: string;
       files: IncomingShareFileItem[];
       isForward: boolean;
+      backgroundUpload?: boolean;
       individualPayloads?: IncomingSharePayload[];
       onUnitSettled?: (unitBatchId: string) => void;
       onProgress?: (label: string) => void;
@@ -12042,6 +12290,7 @@ export function App() {
         text,
         files,
         isForward,
+        backgroundUpload = false,
         individualPayloads,
         onUnitSettled,
         onProgress,
@@ -12052,7 +12301,7 @@ export function App() {
         abortErr.name = "AbortError";
         throw abortErr;
       }
-      if (isFriendEntityId(targetEntityId)) {
+      if (isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId)) {
         throw new Error("好友私聊不走桥接待发箱，请待社交直连在线后重试");
       }
       if (!outboxRef.current) {
@@ -12144,6 +12393,39 @@ export function App() {
                   abortErr.name = "AbortError";
                   throw abortErr;
                 }
+                const canReuseFileId = Boolean(
+                  !isFriendEntityId(targetEntityId) &&
+                    !isRoomEntityId(targetEntityId) &&
+                    item.file_id &&
+                    scope !== "transfer" &&
+                    item.source_scope !== "transfer" &&
+                    item.source_scope !== "social"
+                );
+                if (canReuseFileId && item.file_id) {
+                  attachments.push({
+                    role: isVoiceForward ? "voice" : "attachment",
+                    name: item.name,
+                    mimeType: item.mime_type || "application/octet-stream",
+                    sizeBytes: item.size_bytes,
+                    uploadedFileId: item.file_id,
+                    uploadedMeta: {
+                      name: item.name,
+                      mime_type: item.mime_type,
+                      bytes: item.size_bytes,
+                    },
+                    ...(isVoiceForward && unit.voiceMeta
+                      ? {
+                          voiceMeta: {
+                            duration_ms: unit.voiceMeta.duration_ms ?? 0,
+                            mime_type:
+                              unit.voiceMeta.mime_type || item.mime_type || "audio/mp4",
+                            name: item.name,
+                          },
+                        }
+                      : {}),
+                  });
+                  continue;
+                }
                 const browserFile = await fetchShareItemAsBrowserFile(item, signal);
                 attachments.push({
                   role: isVoiceForward ? "voice" : "attachment",
@@ -12228,9 +12510,11 @@ export function App() {
       clearShareUploadedCacheForBatch(batchId);
       setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
       showSocialToast(
-        Array.isArray(individualPayloads) && individualPayloads.length > 1
-          ? `已将 ${individualPayloads.length} 条消息暂存待发，电脑上线后自动按序发送`
-          : "已暂存待发，电脑上线后自动发送"
+        backgroundUpload
+          ? "已开始后台上传，可放心切走看消息或放后台"
+          : Array.isArray(individualPayloads) && individualPayloads.length > 1
+            ? `已将 ${individualPayloads.length} 条消息暂存待发，电脑上线后自动按序发送`
+            : "已暂存待发，电脑上线后自动发送"
       );
       if (stillActiveBatch) {
         navigateToShareTarget(targetEntityId);
@@ -12245,6 +12529,7 @@ export function App() {
       showSocialToast,
     ]
   );
+  enqueueOfflineShareRef.current = handleEnqueueOfflineShare;
 
   const handleFillIncomingShareToComposer = useCallback(
     async (params: {
@@ -12815,6 +13100,7 @@ export function App() {
                   connected={connected}
                   machinePresence={machinePresence}
                   outboxCountsByEntity={outbox.countsByEntity}
+                  uploadProgressByEntity={uploadProgressByEntity}
                   inAssistantView={inAssistantView}
                   onChangeAssistantView={setInAssistantView}
                   inArchivedView={inArchivedView}
@@ -12926,6 +13212,7 @@ export function App() {
                   uploadsByEntity={pendingUploadsByEntity}
                   uploadingCountByEntity={uploadingCountByEntity}
                   uploadProgressByEntity={uploadProgressByEntity}
+                  uploadProgressByItemId={uploadProgressByItemId}
                   maxChunkedUploadBytes={maxChunkedUploadBytes}
                   replyTargetByEntity={replyTargetByEntity}
                   mentionsByEntity={mentionsByEntity}
@@ -13097,7 +13384,10 @@ export function App() {
                   suppressedOutboxDedupeKeys={outbox.suppressedDedupeKeys}
                   onRetryOutboxItem={(id) => void outbox.retryItem(id)}
                   onRetryOutboxByDedupeKey={outbox.retryMatchingDedupeKey}
-                  onCancelOutboxItem={(id) => void outbox.cancelItem(id)}
+                  onCancelOutboxItem={(id) => {
+                    applyUploadProgressSnapshot(null, { outboxItemId: id });
+                    void outbox.cancelItem(id);
+                  }}
                   onDismissOutboxByDedupeKey={outbox.dismissStaleByDedupeKey}
                   getOutboxBlobForPreview={outbox.getBlobForPreview}
                   onEnqueueOfflineVoice={handleEnqueueOfflineVoice}

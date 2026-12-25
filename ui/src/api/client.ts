@@ -174,6 +174,7 @@ export interface GatewayRealtimeEvent {
     | "social_presence_updated"
     | "social_room_updated"
     | "upload_progress"
+    | "outbox_bg_task_update"
     | string;
   data?: unknown;
 }
@@ -2123,6 +2124,7 @@ export class CatLinkGatewayClient {
             Authorization: `Bearer ${token}`,
             "Content-Type": file.type || "application/octet-stream",
             "X-Filename": encodeURIComponent(fileName),
+            "X-CatLink-Client-Upload-Id": clientUploadId,
             ...(scope === "transfer" ? { "X-CatLink-Scope": "transfer" } : {}),
             ...(cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : {}),
           },

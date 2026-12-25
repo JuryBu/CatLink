@@ -71,8 +71,12 @@ object ChunkedTransferEngine {
         val speedBps: Long,
         val transport: String,
         val phase: String,
+        val outboxItemId: String? = null,
+        val entityId: String? = null,
+        val fileIndex: Int = 0,
+        val fileCount: Int = 0,
     ) {
-        fun toRealtimeEventJson(): String {
+        fun toDataJson(): JSONObject {
             val data = JSONObject()
                 .put("client_upload_id", clientUploadId)
                 .put("file_name", fileName)
@@ -83,9 +87,23 @@ object ChunkedTransferEngine {
                 .put("speed_bps", speedBps.coerceAtLeast(0L))
                 .put("transport", transport)
                 .put("phase", phase)
+            if (!outboxItemId.isNullOrBlank()) {
+                data.put("outbox_item_id", outboxItemId)
+            }
+            if (!entityId.isNullOrBlank()) {
+                data.put("entity_id", entityId)
+            }
+            if (fileCount > 0) {
+                data.put("file_index", fileIndex.coerceAtLeast(1))
+                data.put("file_count", fileCount)
+            }
+            return data
+        }
+
+        fun toRealtimeEventJson(): String {
             return JSONObject()
                 .put("type", "upload_progress")
-                .put("data", data)
+                .put("data", toDataJson())
                 .toString()
         }
     }
@@ -186,6 +204,10 @@ object ChunkedTransferEngine {
         concurrency: Int = DEFAULT_CONCURRENCY,
         isCancelled: () -> Boolean = { false },
         onProgress: ((ProgressEvent) -> Unit)? = null,
+        outboxItemId: String? = null,
+        entityId: String? = null,
+        fileIndex: Int = 0,
+        fileCount: Int = 0,
     ): ChunkedUploadResult {
         val totalBytes = file.length()
         if (totalBytes <= 0L) {
@@ -225,27 +247,66 @@ object ChunkedTransferEngine {
         val startedAtMs = System.currentTimeMillis()
         val lastProgressEmitMs = AtomicLong(0L)
         val resumeBaseBytes = AtomicLong(0L)
+        val speedLock = Any()
+        val speedSamples = ArrayDeque<Pair<Long, Long>>()
+        var smoothedSpeedBps = 0L
+
+        fun computeRollingSpeedBps(nowMs: Long, currentUploaded: Long): Long {
+            synchronized(speedLock) {
+                val base = resumeBaseBytes.get()
+                val transferred = (currentUploaded - base).coerceAtLeast(0L)
+                speedSamples.addLast(nowMs to transferred)
+                val cutoff = nowMs - 2_500L
+                while (speedSamples.size > 2 && speedSamples.first().first < cutoff) {
+                    speedSamples.removeFirst()
+                }
+                while (speedSamples.size > 40) {
+                    speedSamples.removeFirst()
+                }
+                val oldest = speedSamples.firstOrNull()
+                val instant = if (oldest != null && nowMs - oldest.first >= 250L) {
+                    val deltaBytes = (transferred - oldest.second).coerceAtLeast(0L)
+                    (deltaBytes * 1000L) / (nowMs - oldest.first)
+                } else {
+                    val elapsed = (nowMs - startedAtMs).coerceAtLeast(250L)
+                    (transferred * 1000L) / elapsed
+                }
+                smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
+                    instant
+                } else {
+                    (instant * 65L + smoothedSpeedBps * 35L) / 100L
+                }
+                return smoothedSpeedBps.coerceAtLeast(0L)
+            }
+        }
 
         fun emitProgress(uploadedBytes: Long, confirmedParts: Int, phase: String, force: Boolean = false) {
             val cb = onProgress ?: return
             val now = System.currentTimeMillis()
             if (!force && now - lastProgressEmitMs.get() < 120L) return
             lastProgressEmitMs.set(now)
-            val elapsedMs = (now - startedAtMs).coerceAtLeast(1L)
-            val sessionTransferred = (uploadedBytes - resumeBaseBytes.get()).coerceAtLeast(0L)
-            val speedBps = (sessionTransferred * 1000L) / elapsedMs
+            val clampedBytes = uploadedBytes.coerceIn(0L, totalBytes)
+            val speedBps = if (phase == "uploading" || phase == "done") {
+                computeRollingSpeedBps(now, clampedBytes)
+            } else {
+                0L
+            }
             try {
                 cb.invoke(
                     ProgressEvent(
                         clientUploadId = effectiveClientUploadId,
                         fileName = fileName,
-                        uploadedBytes = uploadedBytes.coerceIn(0L, totalBytes),
+                        uploadedBytes = clampedBytes,
                         totalBytes = totalBytes,
                         confirmedParts = confirmedParts.coerceIn(0, totalParts),
                         totalParts = totalParts,
                         speedBps = speedBps,
                         transport = activeTransport.get(),
                         phase = phase,
+                        outboxItemId = outboxItemId,
+                        entityId = entityId,
+                        fileIndex = fileIndex,
+                        fileCount = fileCount,
                     )
                 )
             } catch (_: Throwable) {
@@ -513,7 +574,7 @@ object ChunkedTransferEngine {
                                                 )
                                                 lanAllowedFlag.set(false)
                                                 activeTransport.set("5g")
-                                                resp = FileSliceInputStream(file, partOffset, partLen, onSliceDelta).use { sliceIn ->
+                                                resp = FileSliceInputStream(file, partOffset, partLen, null).use { sliceIn ->
                                                     rpc5g.uploadChunkPartOver5g(
                                                         uploadId = uploadId,
                                                         partIndex = partIdx,
@@ -522,6 +583,8 @@ object ChunkedTransferEngine {
                                                         partSha256 = partSha256,
                                                         tempDir = tempDir,
                                                         pinnedMachineId = lockedMachine,
+                                                        isCancelled = { shouldStop() },
+                                                        onWireBytesSent = onSliceDelta,
                                                     )
                                                 }
                                             } else {
@@ -532,7 +595,7 @@ object ChunkedTransferEngine {
                                         activeTransport.set("5g")
                                         val rpc5g = rpc5gProvider()?.takeIf { it.isConnected() }
                                             ?: throw IOException("云阵列 5G 通道正在重连")
-                                        resp = FileSliceInputStream(file, partOffset, partLen, onSliceDelta).use { sliceIn ->
+                                        resp = FileSliceInputStream(file, partOffset, partLen, null).use { sliceIn ->
                                             rpc5g.uploadChunkPartOver5g(
                                                 uploadId = uploadId,
                                                 partIndex = partIdx,
@@ -541,6 +604,8 @@ object ChunkedTransferEngine {
                                                 partSha256 = partSha256,
                                                 tempDir = tempDir,
                                                 pinnedMachineId = lockedMachine,
+                                                isCancelled = { shouldStop() },
+                                                onWireBytesSent = onSliceDelta,
                                             )
                                         }
                                     }

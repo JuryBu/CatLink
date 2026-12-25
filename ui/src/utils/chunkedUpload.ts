@@ -4,6 +4,8 @@ import type {
   UploadProgressSnapshot,
 } from "../api/types.ts";
 
+export type { UploadProgressPhase, UploadProgressSnapshot };
+
 export const CHUNKED_UPLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_CHUNK_PART_BYTES = 8 * 1024 * 1024;
 export const MIN_CHUNK_PART_BYTES = 1 * 1024 * 1024;
@@ -562,6 +564,14 @@ export function normalizeUploadProgressEvent(raw: unknown): UploadProgressSnapsh
     rawPhase === "error"
       ? rawPhase
       : "uploading";
+  const outboxItemId = String(r.outbox_item_id ?? r.outboxItemId ?? "").trim();
+  const entityId = String(r.entity_id ?? r.entityId ?? "").trim();
+  const rawFileIndex = Number(r.file_index ?? r.fileIndex);
+  const fileIndex =
+    Number.isFinite(rawFileIndex) && rawFileIndex >= 1 ? Math.floor(rawFileIndex) : undefined;
+  const rawFileCount = Number(r.file_count ?? r.fileCount);
+  const fileCount =
+    Number.isFinite(rawFileCount) && rawFileCount >= 1 ? Math.floor(rawFileCount) : undefined;
 
   return {
     clientUploadId,
@@ -573,7 +583,82 @@ export function normalizeUploadProgressEvent(raw: unknown): UploadProgressSnapsh
     speedBps,
     ...(rawTransport ? { transport: rawTransport } : {}),
     phase,
+    ...(outboxItemId ? { outboxItemId } : {}),
+    ...(entityId ? { entityId } : {}),
+    ...(fileIndex !== undefined ? { fileIndex } : {}),
+    ...(fileCount !== undefined ? { fileCount } : {}),
   };
+}
+
+const ephemeralOutboxBlobRegistry = new Map<string, Blob>();
+
+/**
+ * Registers a large desktop/web File/Blob in memory (zero-copy `File.slice` handle) so
+ * multi-hundred-MB uploads never hit browser IndexedDB quota limits during background send.
+ */
+export function registerEphemeralOutboxBlob(key: string, blob: Blob): void {
+  const cleanKey = key.trim();
+  if (!cleanKey || !blob) return;
+  ephemeralOutboxBlobRegistry.set(cleanKey, blob);
+}
+
+export function getEphemeralOutboxBlob(key: string): Blob | null {
+  const cleanKey = key.trim();
+  if (!cleanKey) return null;
+  return ephemeralOutboxBlobRegistry.get(cleanKey) ?? null;
+}
+
+export function deleteEphemeralOutboxBlob(key: string): boolean {
+  const cleanKey = key.trim();
+  if (!cleanKey) return false;
+  return ephemeralOutboxBlobRegistry.delete(cleanKey);
+}
+
+export function clearAllEphemeralOutboxBlobs(): void {
+  ephemeralOutboxBlobRegistry.clear();
+}
+
+export interface ShareBackgroundOutboxFileLike {
+  url?: string;
+  file_id?: string;
+  source_url?: string;
+  source_scope?: "uploads" | "transfer" | "social" | string;
+  size_bytes?: number;
+}
+
+/**
+ * Determines whether a system share or in-app forward should immediately enqueue into the
+ * non-blocking background Outbox (instant modal dismissal + in-chat upload progress bubble)
+ * instead of blocking inside ShareTargetModal.
+ *
+ * Keeps external friend E2EE chats, pure text shares, and pure reusable `file_id` fast-forwards
+ * on their direct paths.
+ */
+export function shouldUseBackgroundOutboxForShare(params: {
+  targetIsFriend: boolean;
+  targetEntityId?: string;
+  files?: ShareBackgroundOutboxFileLike[];
+  individualPayloads?: Array<{ files?: ShareBackgroundOutboxFileLike[] }>;
+}): boolean {
+  if (params.targetIsFriend) return false;
+  const allFiles =
+    Array.isArray(params.individualPayloads) && params.individualPayloads.length > 0
+      ? params.individualPayloads.flatMap((p) => (Array.isArray(p.files) ? p.files : []))
+      : Array.isArray(params.files)
+        ? params.files
+        : [];
+  if (allFiles.length === 0) return false;
+  const targetIsTransfer = params.targetEntityId === "owner:transfer";
+  return allFiles.some((f) => {
+    const hasReusableFileId = Boolean(
+      typeof f.file_id === "string" &&
+        f.file_id.trim().length > 0 &&
+        f.source_scope !== "social" &&
+        f.source_scope !== "transfer" &&
+        !targetIsTransfer
+    );
+    return !hasReusableFileId;
+  });
 }
 
 export function formatUploadSpeed(speedBps: number): string {
@@ -584,10 +669,18 @@ export function formatUploadSpeed(speedBps: number): string {
   return `${(speedBps / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
 }
 
-export function formatUploadTransportBadge(transport?: string): string {
+export function formatUploadTransportBadge(transport?: string, totalParts?: number): string {
   const norm = (transport || "").trim().toLowerCase();
+  if (typeof totalParts === "number" && Number.isFinite(totalParts) && totalParts <= 1) {
+    if (norm === "lan" || norm === "direct") return "局域网直传";
+    if (norm === "cloud_5g" || norm === "5g") return "5G 上传";
+    return "直传上传";
+  }
   if (norm === "lan") return "局域网秒传";
-  if (norm === "5g") return "分片传输";
+  if (norm === "cloud_5g") return "5G 分片";
+  if (norm === "5g") {
+    return typeof totalParts === "number" && totalParts > 1 ? "5G 分片" : "分片传输";
+  }
   if (norm === "direct") return "局域网直传";
   if (norm === "chunked") return "分片传输";
   return "分片传输";

@@ -75,18 +75,38 @@ data class DownloadedFileResult(
  */
 object NativeDownloadProgressBus {
     private val listeners = ConcurrentHashMap<String, (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
 
     fun register(
         downloadId: String,
         listener: (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit,
     ) {
         if (downloadId.isBlank()) return
+        cancelledIds.remove(downloadId)
         listeners[downloadId] = listener
     }
 
     fun unregister(downloadId: String?) {
         if (downloadId.isNullOrBlank()) return
         listeners.remove(downloadId)
+    }
+
+    fun markCancelled(downloadId: String?) {
+        if (downloadId.isNullOrBlank()) return
+        if (cancelledIds.size > 256) {
+            cancelledIds.clear()
+        }
+        cancelledIds.add(downloadId)
+    }
+
+    fun isCancelled(downloadId: String?): Boolean {
+        if (downloadId.isNullOrBlank()) return false
+        return cancelledIds.contains(downloadId)
+    }
+
+    fun clearCancelled(downloadId: String?) {
+        if (downloadId.isNullOrBlank()) return
+        cancelledIds.remove(downloadId)
     }
 
     fun report(downloadId: String?, downloadedBytes: Long, totalBytes: Long, stage: String) {
@@ -1085,9 +1105,14 @@ class CloudRelay5gTransport(
         scope: String,
         tempDir: File,
         pinnedMachineId: String? = null,
+        isCancelled: (() -> Boolean)? = null,
+        onWireBytesSent: ((Long) -> Unit)? = null,
     ): RpcHttpResponse {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
+        }
+        if (isCancelled?.invoke() == true) {
+            throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
         }
         if (contentLength <= 0L) {
             throw IllegalArgumentException("上传文件不能为空")
@@ -1152,6 +1177,9 @@ class CloudRelay5gTransport(
         val dynamicTimeoutMs = computeBundleTimeoutMs(contentLength)
 
         try {
+            if (isCancelled?.invoke() == true) {
+                throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+            }
             // 1. Stream-encrypt plaintext into temporary CBIN-V1 (owner) or CBIN-V2 (secretless v3 tenant)
             val baseNonce = ByteArray(12).also { random.nextBytes(it) }
             var tenantFileKeyHex: String? = null
@@ -1194,6 +1222,9 @@ class CloudRelay5gTransport(
             }
 
             val targetNodeId = currentNodeId
+            if (isCancelled?.invoke() == true) {
+                throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+            }
             if (!connected.get() || targetNodeId.isBlank()) {
                 throw IllegalStateException("云阵列 443 通道在加密期间已断开，请重试")
             }
@@ -1225,9 +1256,13 @@ class CloudRelay5gTransport(
                 label = "0x20 BUNDLE_UPLOAD_INIT",
             )
             val initStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "status")
+            val wireBudgetBytes = (contentLength * 85L / 100L).coerceAtLeast(if (contentLength > 0L) 1L else 0L)
             when (initStatus) {
                 "ALREADY_EXISTS" -> {
                     // Identical encrypted bundle is already stored on this cloud node.
+                    if (wireBudgetBytes > 0L) {
+                        onWireBytesSent?.invoke(wireBudgetBytes)
+                    }
                 }
                 "READY_TO_STREAM" -> {
                     // 3. Stream 64 KiB chunks via 0x21 BUNDLE_CHUNK hybrid frames
@@ -1236,8 +1271,12 @@ class CloudRelay5gTransport(
                     try {
                         val chunkBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
                         var offset = 0L
+                        var reportedWirePlain = 0L
                         BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fis ->
                             while (offset < stats.totalEncryptedBytes) {
+                                if (isCancelled?.invoke() == true) {
+                                    throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+                                }
                                 abortRef.get()?.let { throw it }
                                 if (!connected.get()) {
                                     throw IllegalStateException("上传分片过程中 5G 连接已断开")
@@ -1256,6 +1295,18 @@ class CloudRelay5gTransport(
                                 val hybridPayload = CatLinkRelayCrypto.encodeHybridFramePayload(hdr, chunkBuf, 0, n)
                                 sendFrame(FRAME_BUNDLE_CHUNK, hybridPayload)
                                 offset += n.toLong()
+                                if (onWireBytesSent != null && wireBudgetBytes > 0L) {
+                                    val mappedPlain = if (stats.totalEncryptedBytes > 0L) {
+                                        (offset * wireBudgetBytes) / stats.totalEncryptedBytes
+                                    } else {
+                                        wireBudgetBytes
+                                    }
+                                    val delta = mappedPlain - reportedWirePlain
+                                    if (delta > 0L) {
+                                        reportedWirePlain = mappedPlain
+                                        onWireBytesSent.invoke(delta)
+                                    }
+                                }
                             }
                         }
                         abortRef.get()?.let { throw it }
@@ -1264,6 +1315,9 @@ class CloudRelay5gTransport(
                     }
 
                     // 4. Send 0x22 BUNDLE_COMPLETE and await cloud SHA-256 verification
+                    if (isCancelled?.invoke() == true) {
+                        throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+                    }
                     val finReqId = "bfin_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
                     val finObj = JSONObject()
                         .put("req_id", finReqId)
@@ -1305,6 +1359,9 @@ class CloudRelay5gTransport(
             }
 
             // 5. Notify gateway via RPC to pull, verify, decrypt and delete cloud bundle via 0x25
+            if (isCancelled?.invoke() == true) {
+                throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+            }
             val importBody = JSONObject()
                 .put("bundle_id", bundleId)
                 .put("node_id", targetNodeId)
@@ -1380,9 +1437,14 @@ class CloudRelay5gTransport(
         partSha256: String?,
         tempDir: File,
         pinnedMachineId: String? = null,
+        isCancelled: (() -> Boolean)? = null,
+        onWireBytesSent: ((Long) -> Unit)? = null,
     ): RpcHttpResponse {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
+        }
+        if (isCancelled?.invoke() == true) {
+            throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
         }
         if (!io.github.jurybu.catlink.files.ChunkedTransferEngine.isValidUploadId(uploadId) || partIndex < 0) {
             return RpcHttpResponse(400, """{"ok":false,"error_code":"INVALID_UPLOAD_PART","error_message":"非法的分片会话参数"}""")
@@ -1438,6 +1500,9 @@ class CloudRelay5gTransport(
         val dynamicTimeoutMs = maxOf(60_000L, computeBundleTimeoutMs(contentLength))
 
         try {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+            }
             if (!tempDir.exists()) {
                 tempDir.mkdirs()
             }
@@ -1489,6 +1554,9 @@ class CloudRelay5gTransport(
             }
 
             val targetNodeId = currentNodeId
+            if (isCancelled?.invoke() == true) {
+                throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+            }
             if (!connected.get() || targetNodeId.isBlank()) {
                 throw IllegalStateException("云阵列 443 通道在分片加密期间已断开，请重试")
             }
@@ -1519,16 +1587,25 @@ class CloudRelay5gTransport(
                 label = "0x20 PART_UPLOAD_INIT",
             )
             val initStatus = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(initRes, "status")
+            val wireBudgetBytes = (contentLength * 85L / 100L).coerceAtLeast(if (contentLength > 0L) 1L else 0L)
             when (initStatus) {
-                "ALREADY_EXISTS" -> Unit
+                "ALREADY_EXISTS" -> {
+                    if (wireBudgetBytes > 0L) {
+                        onWireBytesSent?.invoke(wireBudgetBytes)
+                    }
+                }
                 "READY_TO_STREAM" -> {
                     val abortRef = AtomicReference<Throwable?>(null)
                     activeUploadChunkAborts[bundleId] = abortRef
                     try {
                         val chunkBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
                         var offset = 0L
+                        var reportedWirePlain = 0L
                         BufferedInputStream(FileInputStream(tempEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fis ->
                             while (offset < stats.totalEncryptedBytes) {
+                                if (isCancelled?.invoke() == true) {
+                                    throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+                                }
                                 abortRef.get()?.let { throw it }
                                 if (!connected.get()) {
                                     throw IllegalStateException("上传分片过程中 5G 连接已断开")
@@ -1547,6 +1624,18 @@ class CloudRelay5gTransport(
                                 val hybridPayload = CatLinkRelayCrypto.encodeHybridFramePayload(hdr, chunkBuf, 0, n)
                                 sendFrame(FRAME_BUNDLE_CHUNK, hybridPayload)
                                 offset += n.toLong()
+                                if (onWireBytesSent != null && wireBudgetBytes > 0L) {
+                                    val mappedPlain = if (stats.totalEncryptedBytes > 0L) {
+                                        (offset * wireBudgetBytes) / stats.totalEncryptedBytes
+                                    } else {
+                                        wireBudgetBytes
+                                    }
+                                    val delta = mappedPlain - reportedWirePlain
+                                    if (delta > 0L) {
+                                        reportedWirePlain = mappedPlain
+                                        onWireBytesSent.invoke(delta)
+                                    }
+                                }
                             }
                         }
                         abortRef.get()?.let { throw it }
@@ -1554,6 +1643,9 @@ class CloudRelay5gTransport(
                         activeUploadChunkAborts.remove(bundleId, abortRef)
                     }
 
+                    if (isCancelled?.invoke() == true) {
+                        throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
+                    }
                     val finReqId = "pfin_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
                     val finObj = JSONObject()
                         .put("req_id", finReqId)
@@ -1591,6 +1683,9 @@ class CloudRelay5gTransport(
             try {
                 if (tempEncFile.exists()) tempEncFile.delete()
             } catch (_: Exception) {
+            }
+            if (isCancelled?.invoke() == true) {
+                throw io.github.jurybu.catlink.files.ChunkedTransferEngine.CancelledException()
             }
 
             val importBody = JSONObject()
@@ -1650,41 +1745,24 @@ class CloudRelay5gTransport(
     }
 
     /**
-     * Streaming 5G attachment download via /api/v1/files/:id/export-bundle.
-     * - Small files/thumbnails (mode=inline) decode directly in memory for <100ms preview.
-     * - Large files (mode=bundle) stream via 0x23/0x24 into tempDir, decrypt via CBIN-V1,
-     *   immediately emit 0x25 BUNDLE_RELEASE_ACK for zero-residue cloud deletion,
-     *   and return a Closeable result whose temp file is deleted upon close().
+     * Routes an idempotent `POST /api/v1/files/:id/export-bundle` RPC across online bridge peers
+     * with automatic 404 / `503 SOURCE_MACHINE_OFFLINE` / timeout fallback whenever `pinnedMachineId`
+     * is absent, ensuring multi-machine arrays locate files stored on any online host.
      */
-    fun downloadFileOver5g(
+    private fun dispatchExportBundleRpcWithFallback(
         fileId: String,
-        query: Map<String, String>,
-        tempDir: File,
-        pinnedMachineId: String? = null,
-        allowChunked413Passthrough: Boolean = false,
-        downloadId: String? = null,
-    ): DownloadedFileResult {
-        if (!connected.get()) {
-            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
+        exportPath: String,
+        rpcQuery: Map<String, String>,
+        reqBody: JSONObject,
+        pinnedMachineId: String?,
+        timeoutMs: Long = 120_000L,
+        isCancelled: (() -> Boolean)? = null,
+    ): RpcHttpResponse {
+        if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+            throw IOException("下载已取消")
         }
-        NativeDownloadProgressBus.report(downloadId, 0L, 0L, "preparing")
         val reqConnGen = activeConnectionGen
         val reqNodeKey = currentActiveNodeKey()
-        val targetNodeId = currentNodeId
-        val isTenantV3 = clusterSecret.isBlank()
-        val effectiveReceiverPeer = if (isTenantV3) {
-            tenantAuthProvider?.invoke()?.let { "${it.uid}:${it.deviceId}" } ?: peerId
-        } else {
-            peerId
-        }
-        val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
-            nodeId = targetNodeId,
-            receiverPeer = effectiveReceiverPeer,
-            query = query,
-            inlineMaxBytes = INLINE_MAX_BYTES,
-        )
-        val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
-        val exportPath = "/api/v1/files/$fileId/export-bundle"
         val reqBodyStr = reqBody.toString()
 
         val routeDecision = bridgeRouter.resolveRoute(
@@ -1694,21 +1772,13 @@ class CloudRelay5gTransport(
             bodyJson = reqBodyStr,
             pinnedMachineHeader = pinnedMachineId,
         )
-        val rpcResp: RpcHttpResponse = when (routeDecision) {
+        return when (routeDecision) {
             is BridgeRouteDecision.OfflineTarget,
             is BridgeRouteDecision.NoOnlineBridge,
-            is BridgeRouteDecision.InvalidTarget -> {
-                val errStatus = bridgeRouter.httpStatusForDecision(routeDecision)
-                val errJson = bridgeRouter.buildOfflineEnvelopeJson(routeDecision)
-                val errBytes = errJson.toByteArray(Charsets.UTF_8)
-                return DownloadedFileResult(
-                    status = errStatus,
-                    contentType = "application/json; charset=utf-8",
-                    fileName = "",
-                    contentLength = errBytes.size.toLong(),
-                    errorBodyJson = errJson,
-                )
-            }
+            is BridgeRouteDecision.InvalidTarget -> RpcHttpResponse(
+                status = bridgeRouter.httpStatusForDecision(routeDecision),
+                bodyJson = bridgeRouter.buildOfflineEnvelopeJson(routeDecision),
+            )
             is BridgeRouteDecision.FallbackLegacy -> {
                 val legacyEntity = routeDecision.targetRpcEntity.ifBlank { rpcEntity }
                 try {
@@ -1718,7 +1788,7 @@ class CloudRelay5gTransport(
                         query = rpcQuery,
                         parsedBody = reqBody,
                         targetRpcEntity = legacyEntity,
-                        timeoutMs = 120_000L,
+                        timeoutMs = timeoutMs,
                     )
                     healthTracker.onBusinessSuccess(reqConnGen, reqNodeKey)
                     r
@@ -1747,6 +1817,9 @@ class CloudRelay5gTransport(
                 var lastTimeoutError: Throwable? = null
                 var timedOutPeers = 0
                 for (idx in candidates.indices) {
+                    if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                        throw IOException("下载已取消")
+                    }
                     val candidate = candidates[idx]
                     val targetEntity = if (candidate.peerId == routeDecision.peer.peerId) {
                         routeDecision.targetRpcEntity
@@ -1761,7 +1834,7 @@ class CloudRelay5gTransport(
                                 query = rpcQuery,
                                 parsedBody = reqBody,
                                 targetRpcEntity = targetEntity,
-                                timeoutMs = 120_000L,
+                                timeoutMs = timeoutMs,
                             ),
                             candidate,
                         )
@@ -1824,6 +1897,55 @@ class CloudRelay5gTransport(
                 )
             }
         }
+    }
+
+    /**
+     * Streaming 5G attachment download via /api/v1/files/:id/export-bundle.
+     * - Small files/thumbnails (mode=inline) decode directly in memory for <100ms preview.
+     * - Large files (mode=bundle) stream via 0x23/0x24 into tempDir, decrypt via CBIN-V1,
+     *   immediately emit 0x25 BUNDLE_RELEASE_ACK for zero-residue cloud deletion,
+     *   and return a Closeable result whose temp file is deleted upon close().
+     */
+    fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String? = null,
+        allowChunked413Passthrough: Boolean = false,
+        downloadId: String? = null,
+        isCancelled: (() -> Boolean)? = null,
+    ): DownloadedFileResult {
+        if (!connected.get()) {
+            throw IllegalStateException("云阵列 443 加密通道尚未就绪")
+        }
+        if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+            throw IOException("下载已取消")
+        }
+        NativeDownloadProgressBus.report(downloadId, 0L, 0L, "preparing")
+        val targetNodeId = currentNodeId
+        val isTenantV3 = clusterSecret.isBlank()
+        val effectiveReceiverPeer = if (isTenantV3) {
+            tenantAuthProvider?.invoke()?.let { "${it.uid}:${it.deviceId}" } ?: peerId
+        } else {
+            peerId
+        }
+        val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
+            nodeId = targetNodeId,
+            receiverPeer = effectiveReceiverPeer,
+            query = query,
+            inlineMaxBytes = INLINE_MAX_BYTES,
+        )
+        val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
+        val exportPath = "/api/v1/files/$fileId/export-bundle"
+        val rpcResp = dispatchExportBundleRpcWithFallback(
+            fileId = fileId,
+            exportPath = exportPath,
+            rpcQuery = rpcQuery,
+            reqBody = reqBody,
+            pinnedMachineId = pinnedMachineId,
+            timeoutMs = 120_000L,
+            isCancelled = isCancelled,
+        )
         if (rpcResp.status !in 200..299) {
             // Auto-switch to zero-copy 8 MiB ranged chunked download when the desktop file exceeds
             // the single-bundle cloud cap (bridge v3.1.9 returns 413 FILE_TOO_LARGE_USE_RANGE).
@@ -1977,6 +2099,9 @@ class CloudRelay5gTransport(
         var handedOffPlainFile = false
 
         try {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw IOException("下载已取消")
+            }
             if (!tempDir.exists()) {
                 tempDir.mkdirs()
             }
@@ -2042,6 +2167,7 @@ class CloudRelay5gTransport(
                     receiverPeer = effectiveReceiverPeer,
                     maxBundleBytes = maxAllowedBundleBytes,
                     onByteProgress = byteProgressReporter,
+                    isCancelled = isCancelled,
                     decryptBlock = decryptWithProgress,
                 )
             } else {
@@ -2055,6 +2181,7 @@ class CloudRelay5gTransport(
                     namespace = effectiveNamespace,
                     maxBundleBytes = maxAllowedBundleBytes,
                     onByteProgress = byteProgressReporter,
+                    isCancelled = isCancelled,
                 )
                 // 2. Stream-decrypt CBIN-V1/V2 to tempPlainFile and verify plain_sha256
                 val stats = decryptWithProgress()
@@ -2145,6 +2272,30 @@ class CloudRelay5gTransport(
         }
     }
 
+    private fun computeDownloadRangeChunkBytes(expectedTotalBytes: Long): Long {
+        return if (expectedTotalBytes in 1L..(32L * 1024L * 1024L)) {
+            4L * 1024L * 1024L
+        } else {
+            io.github.jurybu.catlink.files.ChunkedTransferEngine.DEFAULT_PART_BYTES
+        }
+    }
+
+    private fun awaitConnectedForDownloadRetry(maxWaitMs: Long, isCancelled: (() -> Boolean)?): Boolean {
+        if (connected.get()) return true
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) return false
+            if (connected.get()) return true
+            try {
+                Thread.sleep(150L)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return connected.get()
+    }
+
     private fun fetchAndDecryptRangeSliceToTempFile(
         exportPath: String,
         rpcQuery: Map<String, String>,
@@ -2159,11 +2310,15 @@ class CloudRelay5gTransport(
         tempPlainDest: File,
         sliceTag: String,
         onSliceByteProgress: ((Long, Long) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
     ): Pair<RpcHttpResponse, ExportedRangeSliceMeta?> {
         var lastError: Throwable? = null
         val maxAttempts = 3
         for (attempt in 1..maxAttempts) {
-            if (!connected.get()) {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw IOException("下载已取消")
+            }
+            if (!connected.get() && !awaitConnectedForDownloadRetry(3_000L, isCancelled)) {
                 throw IllegalStateException("分片下载过程中云阵列 443 通道断开")
             }
             val reqBody = CatLinkNativeHelpers.buildExportBundleRequestBody(
@@ -2177,13 +2332,15 @@ class CloudRelay5gTransport(
             }
 
             try {
-                val rpcResp = dispatchRpc(
-                    method = "POST",
-                    path = exportPath,
-                    query = rpcQuery,
-                    bodyJson = reqBody.toString(),
-                    timeoutMs = 120_000L,
+                val rpcFileId = exportPath.removePrefix("/api/v1/files/").removeSuffix("/export-bundle")
+                val rpcResp = dispatchExportBundleRpcWithFallback(
+                    fileId = rpcFileId,
+                    exportPath = exportPath,
+                    rpcQuery = rpcQuery,
+                    reqBody = reqBody,
                     pinnedMachineId = lockedMachine,
+                    timeoutMs = 120_000L,
+                    isCancelled = isCancelled,
                 )
                 if (rpcResp.status !in 200..299) {
                     val isRetryableHttp = rpcResp.status == 429 || rpcResp.status == 502 || rpcResp.status == 503 || rpcResp.status == 504
@@ -2310,6 +2467,7 @@ class CloudRelay5gTransport(
                                 receiverPeer = effectiveReceiverPeer,
                                 maxBundleBytes = maxWire,
                                 onByteProgress = onSliceByteProgress,
+                                isCancelled = isCancelled,
                                 decryptBlock = decryptSlice,
                             )
                         } else {
@@ -2322,6 +2480,7 @@ class CloudRelay5gTransport(
                                 namespace = effNs,
                                 maxBundleBytes = maxWire,
                                 onByteProgress = onSliceByteProgress,
+                                isCancelled = isCancelled,
                             )
                             decryptSlice()
                             sendBundleReleaseAckBestEffort(
@@ -2357,12 +2516,21 @@ class CloudRelay5gTransport(
                 if (t is OutOfMemoryError) throw t
                 lastError = t
                 try { if (tempPlainDest.exists()) tempPlainDest.delete() } catch (_: Exception) {}
-                if (attempt < maxAttempts && connected.get() && !Thread.currentThread().isInterrupted) {
-                    try {
-                        Thread.sleep(700L * attempt)
-                    } catch (ie: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw IllegalStateException("分片下载等待重试时被中断", ie)
+                if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                    throw IOException("下载已取消", t)
+                }
+                if (attempt < maxAttempts) {
+                    if (!connected.get()) {
+                        if (!awaitConnectedForDownloadRetry(3_000L, isCancelled)) {
+                            throw t
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(700L * attempt)
+                        } catch (ie: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw IllegalStateException("分片下载等待重试时被中断", ie)
+                        }
                     }
                     continue
                 }
@@ -2373,10 +2541,11 @@ class CloudRelay5gTransport(
     }
 
     /**
-     * Streams a large (> 64 MiB) desktop file over 5G directly to the caller's HTTP [output]
-     * using 8 MiB ranged slices, supporting `HEAD`, RFC 7233 `Range` seeking, immediate first-byte
-     * headers (preventing 300s read timeouts), bounded <= 16 MiB temp disk usage, and immediate
-     * 0x25 cloud cleanup per slice.
+     * Streams a desktop file over 5G directly to the caller's HTTP [output] using adaptive
+     * 4 MiB (<= 32 MiB) / 8 MiB (> 32 MiB) ranged slices, supporting `HEAD`, RFC 7233 `Range`
+     * seeking, immediate first-byte headers (preventing 300s read timeouts & 45s single-bundle
+     * stalls), bounded <= 16 MiB temp disk usage, cooperative cancellation, and immediate 0x25
+     * cloud cleanup per slice.
      */
     fun streamLargeFileChunkedOver5g(
         method: String,
@@ -2387,6 +2556,8 @@ class CloudRelay5gTransport(
         pinnedMachineId: String?,
         output: java.io.OutputStream,
         downloadId: String? = null,
+        expectedTotalBytesHint: Long = 0L,
+        isCancelled: (() -> Boolean)? = null,
         writeHeaders: (
             status: Int,
             contentType: String,
@@ -2405,7 +2576,11 @@ class CloudRelay5gTransport(
         }
         val exportPath = "/api/v1/files/$fileId/export-bundle"
         val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
-        val rangeChunkBytes = io.github.jurybu.catlink.files.ChunkedTransferEngine.DEFAULT_PART_BYTES
+        val progressHintBytes = expectedTotalBytesHint.coerceAtLeast(0L)
+        // Keep authoritative server-reported totalBytes strictly separate from caller hint so
+        // legacy bridges (without file_total_bytes) never truncate or double-append slices.
+        var totalBytes = -1L
+        var rangeChunkBytes = computeDownloadRangeChunkBytes(progressHintBytes)
         val isHead = method.equals("HEAD", ignoreCase = true)
         val hasRangeReq = !rangeHeader.isNullOrBlank() &&
             rangeHeader.trim().lowercase(Locale.ROOT).startsWith("bytes=")
@@ -2416,11 +2591,17 @@ class CloudRelay5gTransport(
             var lockedMachine = pinnedMachineId
             var resolvedFileName = "download.bin"
             var resolvedMime = "application/octet-stream"
-            var totalBytes = -1L
+
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw IOException("下载已取消")
+            }
+            if (!isHead) {
+                NativeDownloadProgressBus.report(downloadId, 0L, progressHintBytes, "preparing")
+            }
 
             if (isHead || hasRangeReq) {
                 // Fast 1-byte inline metadata probe (zero cloud bundle I/O!) so HEAD and Range
-                // know exact file_total_bytes immediately before fetching any 8 MiB slice.
+                // know exact file_total_bytes immediately before fetching any slice.
                 val (probeResp, probeMeta) = fetchAndDecryptRangeSliceToTempFile(
                     exportPath = exportPath,
                     rpcQuery = rpcQuery,
@@ -2434,9 +2615,13 @@ class CloudRelay5gTransport(
                     tempDir = tempDir,
                     tempPlainDest = tempSlicePlain,
                     sliceTag = "${suffix}_probe",
+                    isCancelled = isCancelled,
                 )
                 try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
                 if (probeMeta == null) {
+                    if (probeResp.status == 400 || probeResp.status == 405 || probeResp.status == 422 || probeResp.status == 501) {
+                        throw IllegalStateException("Unsupported ranged export-bundle (HTTP ${probeResp.status})")
+                    }
                     val errBytes = probeResp.bodyJson.toByteArray(Charsets.UTF_8)
                     writeHeaders(probeResp.status, "application/json; charset=utf-8", "", errBytes.size.toLong(), null, "", probeResp.bodyJson)
                     return
@@ -2453,6 +2638,7 @@ class CloudRelay5gTransport(
                 if (totalBytes > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_SINGLE_FILE_BYTES) {
                     throw SecurityException("文件大小超过 4 GiB 上限")
                 }
+                rangeChunkBytes = computeDownloadRangeChunkBytes(totalBytes)
 
                 val (isRange, rangeStart, rangeEnd) = parseRangeHeaderBounds(rangeHeader, totalBytes)
                 if (isRange && rangeStart < 0L) {
@@ -2488,6 +2674,9 @@ class CloudRelay5gTransport(
                 val copyBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
 
                 while (cursor <= targetEnd) {
+                    if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                        throw IOException("下载已取消")
+                    }
                     val reqLen = minOf(rangeChunkBytes, targetEnd - cursor + 1L)
                     val doneBeforeSlice = cursor - targetStart
                     val rangeProgressCb: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
@@ -2512,6 +2701,7 @@ class CloudRelay5gTransport(
                         tempPlainDest = tempSlicePlain,
                         sliceTag = "${suffix}_r$sliceIdx",
                         onSliceByteProgress = rangeProgressCb,
+                        isCancelled = isCancelled,
                     )
                     if (sliceMeta == null) {
                         if (!headersSent) {
@@ -2544,6 +2734,9 @@ class CloudRelay5gTransport(
                     var remainingToWrite = minOf(actualSliceBytes, targetEnd - cursor + 1L)
                     FileInputStream(tempSlicePlain).use { sin ->
                         while (remainingToWrite > 0L) {
+                            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                                throw IOException("下载已取消")
+                            }
                             val n = sin.read(copyBuf, 0, minOf(copyBuf.size.toLong(), remainingToWrite).toInt())
                             if (n < 0) break
                             if (n > 0) {
@@ -2556,6 +2749,10 @@ class CloudRelay5gTransport(
                     try { if (tempSlicePlain.exists()) tempSlicePlain.delete() } catch (_: Exception) {}
                     cursor += actualSliceBytes
                     sliceIdx += 1
+                    if (!downloadId.isNullOrBlank()) {
+                        val doneNow = (cursor - targetStart).coerceAtMost(targetLen)
+                        NativeDownloadProgressBus.report(downloadId, doneNow, targetLen, "downloading")
+                    }
                 }
                 return
             }
@@ -2567,6 +2764,9 @@ class CloudRelay5gTransport(
             val copyBuf = ByteArray(BUNDLE_WIRE_CHUNK_BYTES)
 
             while (true) {
+                if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                    throw IOException("下载已取消")
+                }
                 val reqLen = if (totalBytes > 0L) {
                     minOf(rangeChunkBytes, totalBytes - nextOffset)
                 } else {
@@ -2577,9 +2777,12 @@ class CloudRelay5gTransport(
                 val sliceBaseOffset = nextOffset
                 val knownTotalForProgress = totalBytes
                 val sliceProgressCb: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
-                    { sliceGot, sliceTot ->
-                        val effTot = if (knownTotalForProgress > 0L) knownTotalForProgress else maxOf(sliceBaseOffset + sliceTot, sliceBaseOffset + reqLen)
-                        val clampedGot = (sliceBaseOffset + minOf(sliceGot, reqLen)).coerceAtMost(effTot)
+                    { sliceGot, _ ->
+                        // Never fabricate an artificially small total equal to slice 0 length (which
+                        // would prematurely latch highestEmittedPct at 94% on unknown-size files).
+                        val effTot = if (knownTotalForProgress > 0L) knownTotalForProgress else progressHintBytes
+                        val rawGot = sliceBaseOffset + minOf(sliceGot, reqLen)
+                        val clampedGot = if (effTot > 0L) rawGot.coerceAtMost(effTot) else rawGot
                         NativeDownloadProgressBus.report(downloadId, clampedGot, effTot, "downloading")
                     }
                 } else {
@@ -2599,9 +2802,13 @@ class CloudRelay5gTransport(
                     tempPlainDest = tempSlicePlain,
                     sliceTag = "${suffix}_g$sliceIdx",
                     onSliceByteProgress = sliceProgressCb,
+                    isCancelled = isCancelled,
                 )
                 if (sliceMeta == null) {
                     if (!headersSent) {
+                        if (sliceResp.status == 400 || sliceResp.status == 405 || sliceResp.status == 422 || sliceResp.status == 501) {
+                            throw IllegalStateException("Unsupported ranged export-bundle (HTTP ${sliceResp.status})")
+                        }
                         val errBytes = sliceResp.bodyJson.toByteArray(Charsets.UTF_8)
                         writeHeaders(sliceResp.status, "application/json; charset=utf-8", "", errBytes.size.toLong(), null, "", sliceResp.bodyJson)
                         return
@@ -2613,7 +2820,10 @@ class CloudRelay5gTransport(
                 }
                 if (sliceMeta.fileName.isNotEmpty()) resolvedFileName = sliceMeta.fileName
                 if (sliceMeta.mimeType.isNotEmpty()) resolvedMime = sliceMeta.mimeType
-                if (sliceMeta.fileTotalBytes > 0L) totalBytes = sliceMeta.fileTotalBytes
+                if (sliceMeta.fileTotalBytes > 0L) {
+                    totalBytes = sliceMeta.fileTotalBytes
+                    rangeChunkBytes = computeDownloadRangeChunkBytes(totalBytes)
+                }
                 if (totalBytes > io.github.jurybu.catlink.files.ChunkedTransferEngine.MAX_SINGLE_FILE_BYTES) {
                     throw SecurityException("分片下载大小超过 4 GiB 上限")
                 }
@@ -2622,13 +2832,27 @@ class CloudRelay5gTransport(
                 if (slicePlainBytes <= 0L) {
                     throw IOException("分片下载返回空片 (offset=$nextOffset)")
                 }
+                // Legacy gateway fallback guard: if slice #0 lacks authoritative file_total_bytes
+                // yet claims has_more=true, abort before headersSent so caller falls back cleanly;
+                // if has_more=false, legacy gateway already returned the complete file -> write exact size & finish.
+                val legacyWholeResponse = totalBytes <= 0L && !sliceMeta.hasMore && sliceIdx == 0
+                if (totalBytes <= 0L && sliceMeta.hasMore && !headersSent) {
+                    throw IllegalStateException("分片下载元数据缺少 file_total_bytes")
+                }
                 if (!headersSent) {
                     headersSent = true
-                    val declaredLen = if (totalBytes > 0L) totalBytes else -1L
+                    val declaredLen = when {
+                        totalBytes > 0L -> totalBytes
+                        legacyWholeResponse -> slicePlainBytes
+                        else -> -1L
+                    }
                     writeHeaders(200, resolvedMime, resolvedFileName, declaredLen, null, "", null)
                 }
                 FileInputStream(tempSlicePlain).use { sin ->
                     while (true) {
+                        if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                            throw IOException("下载已取消")
+                        }
                         val n = sin.read(copyBuf)
                         if (n < 0) break
                         if (n > 0) {
@@ -2641,6 +2865,22 @@ class CloudRelay5gTransport(
 
                 nextOffset += slicePlainBytes
                 sliceIdx += 1
+                if (!downloadId.isNullOrBlank()) {
+                    val effTot = when {
+                        totalBytes > 0L -> totalBytes
+                        legacyWholeResponse -> slicePlainBytes
+                        else -> progressHintBytes
+                    }
+                    NativeDownloadProgressBus.report(
+                        downloadId,
+                        if (effTot > 0L) nextOffset.coerceAtMost(effTot) else nextOffset,
+                        effTot,
+                        "downloading",
+                    )
+                }
+                if (legacyWholeResponse) {
+                    break
+                }
                 val hasMore = sliceMeta.hasMore || (totalBytes > 0L && nextOffset < totalBytes)
                 if (!hasMore || (totalBytes > 0L && nextOffset >= totalBytes)) {
                     break
@@ -2853,6 +3093,7 @@ class CloudRelay5gTransport(
         receiverPeer: String = peerId,
         maxBundleBytes: Long = MAX_CBIN_BUNDLE_BYTES,
         onByteProgress: ((Long, Long) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
         decryptBlock: () -> CbinDecryptStats,
     ): CbinDecryptStats {
         if (declaredTotalBytes > maxBundleBytes) {
@@ -2865,6 +3106,9 @@ class CloudRelay5gTransport(
 
         var lastError: Throwable? = null
         for (ep in candidates) {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw IOException("下载已取消")
+            }
             var tempSock: SSLSocket? = null
             try {
                 val uri = URI(ep.url)
@@ -2909,6 +3153,9 @@ class CloudRelay5gTransport(
 
                 BufferedOutputStream(FileOutputStream(destEncFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
                     while (true) {
+                        if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                            throw IOException("下载已取消")
+                        }
                         val (fType, fPayload) = readFrame(input)
                         when (fType) {
                             FRAME_PING -> {
@@ -3039,6 +3286,7 @@ class CloudRelay5gTransport(
         namespace: String? = null,
         maxBundleBytes: Long = MAX_CBIN_BUNDLE_BYTES,
         onByteProgress: ((Long, Long) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
     ) {
         if (declaredTotalBytes > maxBundleBytes) {
             throw SecurityException("Bundle total_bytes ($declaredTotalBytes) exceeds ${maxBundleBytes}B cap")
@@ -3065,9 +3313,19 @@ class CloudRelay5gTransport(
             var lastProgressEmitMs = 0L
 
             BufferedOutputStream(FileOutputStream(destFile), BUNDLE_WIRE_CHUNK_BYTES).use { fos ->
+                var lastDataAtMs = System.currentTimeMillis()
                 while (true) {
-                    val event = session.queue.poll(idleTimeoutMs, TimeUnit.MILLISECONDS)
-                        ?: throw TimeoutException("下载分片包 $bundleId 超过 ${idleTimeoutMs}ms 无数据")
+                    if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                        throw IOException("下载已取消")
+                    }
+                    val elapsedIdle = System.currentTimeMillis() - lastDataAtMs
+                    val remainingIdle = idleTimeoutMs - elapsedIdle
+                    if (remainingIdle <= 0L) {
+                        throw TimeoutException("下载分片包 $bundleId 超过 ${idleTimeoutMs}ms 无数据")
+                    }
+                    val pollMs = minOf(500L, remainingIdle)
+                    val event = session.queue.poll(pollMs, TimeUnit.MILLISECONDS) ?: continue
+                    lastDataAtMs = System.currentTimeMillis()
                     when (event) {
                         is DownloadChunkEvent.Failure -> throw event.error
                         is DownloadChunkEvent.Chunk -> {

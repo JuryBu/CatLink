@@ -33,6 +33,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -120,7 +121,7 @@ object CatLinkAttachmentManager {
                 val legacyRoot = File(appCtx.cacheDir, "downloads")
                 legacyRoot.listFiles()?.forEach { entry ->
                     val name = entry.name
-                    if (name == "inline_widgets" || activeBuckets.contains(name)) return@forEach
+                    if (name == "inline_widgets" || isBucketProtected(name)) return@forEach
                     entry.deleteRecursively()
                 }
             } catch (_: Throwable) {
@@ -128,7 +129,7 @@ object CatLinkAttachmentManager {
             try {
                 val socialTmp = File(appCtx.cacheDir, "social_preview_tmp")
                 socialTmp.listFiles()?.forEach { entry ->
-                    if (activeBuckets.contains(entry.name)) return@forEach
+                    if (isBucketProtected(entry.name)) return@forEach
                     entry.deleteRecursively()
                 }
             } catch (_: Throwable) {
@@ -137,10 +138,10 @@ object CatLinkAttachmentManager {
     }
 
     fun cleanupSocialPreviewBucket(context: Context, bucketId: String) {
-        if (bucketId.isBlank() || activeBuckets.contains(bucketId)) return
+        if (bucketId.isBlank() || isBucketProtected(bucketId)) return
         val appCtx = context.applicationContext
         prefetchExecutor.execute {
-            if (activeBuckets.contains(bucketId)) return@execute
+            if (isBucketProtected(bucketId)) return@execute
             try {
                 val dir = File(socialPreviewTempDir(appCtx), bucketId)
                 if (dir.exists()) dir.deleteRecursively()
@@ -166,6 +167,502 @@ object CatLinkAttachmentManager {
     private val activeBuckets = ConcurrentHashMap.newKeySet<String>()
     private val bucketLocksGuard = Any()
     private val inFlightDownloads = HashMap<String, BucketLockEntry>()
+    private val foregroundViewerCount = AtomicInteger(0)
+
+    fun onViewerResumed() {
+        foregroundViewerCount.incrementAndGet()
+    }
+
+    fun onViewerPaused() {
+        while (true) {
+            val cur = foregroundViewerCount.get()
+            if (cur <= 0) break
+            if (foregroundViewerCount.compareAndSet(cur, cur - 1)) break
+        }
+    }
+
+    fun hasForegroundViewer(): Boolean = foregroundViewerCount.get() > 0
+
+    data class DownloadNotificationSnapshot(
+        val activeCount: Int,
+        val primaryBucketId: String,
+        val primaryRawUrl: String,
+        val primaryFileName: String,
+        val primaryMimeType: String,
+        val primaryExpectedBytes: Long,
+        val percent: Int,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+        val speedBps: Long,
+        val message: String,
+    )
+
+    data class DownloadTerminalNotice(
+        val bucketId: String,
+        val rawUrl: String,
+        val fileName: String,
+        val mimeType: String,
+        val totalBytes: Long,
+        val success: Boolean,
+        val cancelled: Boolean,
+        val errorMessage: String?,
+        val backgrounded: Boolean,
+        val remainingActiveCount: Int,
+    )
+
+    interface DownloadObserver {
+        fun onProgress(progress: DownloadProgress)
+        fun onComplete(file: File)
+        fun onError(error: Throwable, cancelled: Boolean)
+    }
+
+    interface DownloadAttachHandle {
+        /**
+         * Detaches the viewer UI observer. For non-social active downloads, promotes the transfer
+         * to continue in the background with status-bar progress and returns true. For social E2EE
+         * previews or already-finished tasks, cancels/cleans up and returns false.
+         */
+        fun detachToBackground(): Boolean
+
+        /** Explicitly cancels the underlying download regardless of foreground/background state. */
+        fun cancelDownload()
+
+        fun isRunning(): Boolean
+    }
+
+    private class ActiveDownloadTask(
+        val bucketId: String,
+        val rawUrl: String,
+        val cleanUrl: String,
+        val fileName: String,
+        val mimeType: String,
+        val expectedBytes: Long,
+        val cancelHandle: DownloadCancelHandle,
+        val startedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val listeners = CopyOnWriteArraySet<DownloadObserver>()
+        @Volatile var backgrounded: Boolean = false
+        @Volatile var finished: Boolean = false
+        @Volatile var lastSpeedBps: Long = 0L
+        @Volatile var lastBytesSampleAtMs: Long = startedAtMs
+        @Volatile var lastBytesSampleValue: Long = 0L
+        @Volatile var lastProgress: DownloadProgress = DownloadProgress(
+            url = cleanUrl,
+            fileName = fileName,
+            phase = "downloading",
+            percent = 1,
+            downloadedBytes = 0L,
+            totalBytes = expectedBytes.coerceAtLeast(0L),
+            message = "正在准备下载...",
+        )
+    }
+
+    private val activeDownloadsLock = Any()
+    private val activeDownloadsByBucket = LinkedHashMap<String, ActiveDownloadTask>()
+
+    private fun isBucketProtected(bucketId: String): Boolean {
+        if (bucketId.isBlank()) return false
+        if (activeBuckets.contains(bucketId)) return true
+        synchronized(activeDownloadsLock) {
+            return activeDownloadsByBucket.containsKey(bucketId)
+        }
+    }
+
+    fun activeBackgroundDownloadCount(): Int {
+        synchronized(activeDownloadsLock) {
+            return activeDownloadsByBucket.size
+        }
+    }
+
+    fun cancelBackgroundDownload(bucketId: String): Boolean {
+        val target = synchronized(activeDownloadsLock) {
+            activeDownloadsByBucket[bucketId]
+        } ?: return false
+        target.cancelHandle.cancel()
+        return true
+    }
+
+    fun cancelAllActiveDownloads() {
+        val snapshot = synchronized(activeDownloadsLock) {
+            activeDownloadsByBucket.values.toList()
+        }
+        for (task in snapshot) {
+            try {
+                task.cancelHandle.cancel()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun buildDownloadNotificationSnapshotLocked(): DownloadNotificationSnapshot {
+        val isUiForeground = RelayPushService.isAppForeground || hasForegroundViewer()
+        val eligible = if (isUiForeground) {
+            activeDownloadsByBucket.values.filter { it.backgrounded }
+        } else {
+            activeDownloadsByBucket.values.toList()
+        }
+        if (eligible.isEmpty()) {
+            return DownloadNotificationSnapshot(
+                activeCount = 0,
+                primaryBucketId = "",
+                primaryRawUrl = "",
+                primaryFileName = "",
+                primaryMimeType = "",
+                primaryExpectedBytes = 0L,
+                percent = 0,
+                downloadedBytes = 0L,
+                totalBytes = 0L,
+                speedBps = 0L,
+                message = "",
+            )
+        }
+        val primary = eligible.firstOrNull { it.backgrounded } ?: eligible.first()
+        val p = primary.lastProgress
+        var totalSpeed = 0L
+        for (t in eligible) {
+            totalSpeed += t.lastSpeedBps.coerceAtLeast(0L)
+        }
+        return DownloadNotificationSnapshot(
+            activeCount = eligible.size,
+            primaryBucketId = primary.bucketId,
+            primaryRawUrl = primary.rawUrl,
+            primaryFileName = primary.fileName,
+            primaryMimeType = primary.mimeType,
+            primaryExpectedBytes = if (p.totalBytes > 0L) p.totalBytes else primary.expectedBytes,
+            percent = p.percent.coerceIn(0, 100),
+            downloadedBytes = p.downloadedBytes.coerceAtLeast(0L),
+            totalBytes = if (p.totalBytes > 0L) p.totalBytes else primary.expectedBytes.coerceAtLeast(0L),
+            speedBps = totalSpeed,
+            message = p.message,
+        )
+    }
+
+    private fun shouldPublishDownloadNotification(task: ActiveDownloadTask, @Suppress("UNUSED_PARAMETER") progress: DownloadProgress): Boolean {
+        val isUiForeground = RelayPushService.isAppForeground || hasForegroundViewer()
+        return task.backgrounded || !isUiForeground
+    }
+
+    /**
+     * Starts or attaches to an in-flight download for [AttachmentViewerActivity].
+     * - Non-social attachments are single-flighted by `bucketId`, stream progress to the viewer,
+     *   chat attachment card (`attachment_progress`), and Android notification bar, and continue
+     *   downloading seamlessly in the background when the user navigates away or backgrounds the app.
+     * - Social E2EE previews remain strictly ephemeral and cancel immediately on viewer exit.
+     */
+    fun startOrAttachViewerDownload(
+        context: Context,
+        rawUrl: String,
+        fileName: String,
+        mimeType: String,
+        expectedBytes: Long,
+        forceRedownload: Boolean,
+        observer: DownloadObserver,
+    ): DownloadAttachHandle {
+        val appCtx = context.applicationContext
+        val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
+        val resolvedMime = AttachmentFileHelpers.resolveMimeType(safeName, mimeType)
+        val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
+        val slot = resolveCacheSlot(appCtx, rawUrl, safeName)
+
+        // Social E2EE previews must NEVER survive viewer close or leak into persistent background tasks
+        if (slot.isSocialMedia) {
+            val cancelHandle = DownloadCancelHandle()
+            val finished = AtomicBoolean(false)
+            downloadExecutor.execute {
+                try {
+                    val file = ensureCachedBlocking(
+                        context = appCtx,
+                        rawUrl = rawUrl,
+                        fileName = safeName,
+                        expectedBytes = expectedBytes,
+                        forceRedownload = forceRedownload,
+                        cancelHandle = cancelHandle,
+                    ) { prog ->
+                        if (!cancelHandle.isCancelled()) {
+                            observer.onProgress(prog)
+                        }
+                    }
+                    finished.set(true)
+                    if (!cancelHandle.isCancelled()) {
+                        observer.onComplete(file)
+                    }
+                } catch (t: Throwable) {
+                    if (t is OutOfMemoryError) throw t
+                    finished.set(true)
+                    observer.onError(t, cancelHandle.isCancelled())
+                }
+            }
+            return object : DownloadAttachHandle {
+                override fun detachToBackground(): Boolean {
+                    cancelHandle.cancel()
+                    return false
+                }
+
+                override fun cancelDownload() {
+                    cancelHandle.cancel()
+                }
+
+                override fun isRunning(): Boolean = !finished.get() && !cancelHandle.isCancelled()
+            }
+        }
+
+        // Fast path: already cached on disk when not forcing redownload
+        if (!forceRedownload && slot.targetFile.isFile && slot.targetFile.length() > 0L) {
+            val now = System.currentTimeMillis()
+            slot.targetFile.setLastModified(now)
+            slot.targetFile.parentFile?.setLastModified(now)
+            val readyProg = DownloadProgress(
+                url = cleanUrl,
+                fileName = safeName,
+                phase = "ready",
+                percent = 100,
+                downloadedBytes = slot.targetFile.length(),
+                totalBytes = slot.targetFile.length(),
+                message = "已从本地缓存秒开",
+            )
+            downloadExecutor.execute {
+                observer.onProgress(readyProg)
+                observer.onComplete(slot.targetFile)
+            }
+            return object : DownloadAttachHandle {
+                override fun detachToBackground(): Boolean = false
+                override fun cancelDownload() {}
+                override fun isRunning(): Boolean = false
+            }
+        }
+
+        val task: ActiveDownloadTask
+        var startedNew = false
+        synchronized(activeDownloadsLock) {
+            val existing = activeDownloadsByBucket[slot.bucketId]
+            if (!forceRedownload && existing != null && !existing.finished && !existing.cancelHandle.isCancelled()) {
+                existing.backgrounded = false
+                existing.listeners.add(observer)
+                task = existing
+            } else {
+                if (existing != null && forceRedownload) {
+                    existing.cancelHandle.cancel()
+                    activeDownloadsByBucket.remove(slot.bucketId)
+                }
+                val created = ActiveDownloadTask(
+                    bucketId = slot.bucketId,
+                    rawUrl = rawUrl,
+                    cleanUrl = cleanUrl,
+                    fileName = safeName,
+                    mimeType = resolvedMime,
+                    expectedBytes = expectedBytes.coerceAtLeast(0L),
+                    cancelHandle = DownloadCancelHandle(),
+                )
+                created.listeners.add(observer)
+                activeDownloadsByBucket[slot.bucketId] = created
+                task = created
+                startedNew = true
+            }
+        }
+
+        if (!startedNew) {
+            val reattachedSnap = synchronized(activeDownloadsLock) {
+                buildDownloadNotificationSnapshotLocked()
+            }
+            RelayPushService.onBackgroundDownloadProgress(reattachedSnap)
+            val replayProg = task.lastProgress
+            downloadExecutor.execute {
+                if (task.listeners.contains(observer)) {
+                    observer.onProgress(replayProg)
+                }
+            }
+        } else {
+            val initialSnap = synchronized(activeDownloadsLock) {
+                if (shouldPublishDownloadNotification(task, task.lastProgress)) {
+                    buildDownloadNotificationSnapshotLocked()
+                } else {
+                    null
+                }
+            }
+            if (initialSnap != null) {
+                RelayPushService.onBackgroundDownloadProgress(initialSnap)
+            }
+
+            downloadExecutor.execute {
+                try {
+                    val file = ensureCachedBlocking(
+                        context = appCtx,
+                        rawUrl = rawUrl,
+                        fileName = safeName,
+                        expectedBytes = expectedBytes,
+                        forceRedownload = forceRedownload,
+                        cancelHandle = task.cancelHandle,
+                    ) { prog ->
+                        val now = System.currentTimeMillis()
+                        val dtMs = now - task.lastBytesSampleAtMs
+                        if (dtMs >= 500L && prog.downloadedBytes >= task.lastBytesSampleValue) {
+                            val dBytes = prog.downloadedBytes - task.lastBytesSampleValue
+                            val instantBps = (dBytes * 1000L) / dtMs
+                            task.lastSpeedBps = if (task.lastSpeedBps > 0L) {
+                                (task.lastSpeedBps * 2L + instantBps) / 3L
+                            } else {
+                                instantBps
+                            }
+                            task.lastBytesSampleAtMs = now
+                            task.lastBytesSampleValue = prog.downloadedBytes
+                        } else if (prog.downloadedBytes > 0L && task.lastSpeedBps == 0L) {
+                            val elapsed = (now - task.startedAtMs).coerceAtLeast(200L)
+                            task.lastSpeedBps = (prog.downloadedBytes * 1000L) / elapsed
+                        }
+                        task.lastProgress = prog
+                        for (l in task.listeners) {
+                            try {
+                                l.onProgress(prog)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        RelayPushService.broadcastRealtimeEvent(prog.toEventJson())
+                        val snapToPublish = synchronized(activeDownloadsLock) {
+                            if (activeDownloadsByBucket[slot.bucketId] === task &&
+                                shouldPublishDownloadNotification(task, prog)
+                            ) {
+                                buildDownloadNotificationSnapshotLocked()
+                            } else {
+                                null
+                            }
+                        }
+                        if (snapToPublish != null) {
+                            RelayPushService.onBackgroundDownloadProgress(snapToPublish)
+                        }
+                    }
+
+                    task.finished = true
+                    val remainingSnap: DownloadNotificationSnapshot
+                    val remainingCount: Int
+                    synchronized(activeDownloadsLock) {
+                        if (activeDownloadsByBucket[slot.bucketId] === task) {
+                            activeDownloadsByBucket.remove(slot.bucketId)
+                        }
+                        remainingCount = activeDownloadsByBucket.size
+                        remainingSnap = buildDownloadNotificationSnapshotLocked()
+                    }
+                    RelayPushService.broadcastRealtimeEvent(
+                        JSONObject()
+                            .put("type", "attachment_cached")
+                            .put(
+                                "data",
+                                JSONObject()
+                                    .put("key", "")
+                                    .put("url", cleanUrl)
+                                    .put("name", safeName)
+                                    .put("bytes", file.length())
+                                    .put("status", "ok")
+                            )
+                            .toString()
+                    )
+                    for (l in task.listeners) {
+                        try {
+                            l.onComplete(file)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    task.listeners.clear()
+                    RelayPushService.onBackgroundDownloadProgress(remainingSnap)
+                    RelayPushService.onBackgroundDownloadTerminal(
+                        DownloadTerminalNotice(
+                            bucketId = slot.bucketId,
+                            rawUrl = rawUrl,
+                            fileName = safeName,
+                            mimeType = resolvedMime,
+                            totalBytes = file.length(),
+                            success = true,
+                            cancelled = false,
+                            errorMessage = null,
+                            backgrounded = task.backgrounded,
+                            remainingActiveCount = remainingCount,
+                        )
+                    )
+                } catch (t: Throwable) {
+                    if (t is OutOfMemoryError) throw t
+                    val wasCancelled = task.cancelHandle.isCancelled()
+                    task.finished = true
+                    var wasCurrent = false
+                    val remainingSnap: DownloadNotificationSnapshot
+                    val remainingCount: Int
+                    synchronized(activeDownloadsLock) {
+                        if (activeDownloadsByBucket[slot.bucketId] === task) {
+                            activeDownloadsByBucket.remove(slot.bucketId)
+                            wasCurrent = true
+                        }
+                        remainingCount = activeDownloadsByBucket.size
+                        remainingSnap = buildDownloadNotificationSnapshotLocked()
+                    }
+                    val errMsg = if (wasCancelled) "下载已取消" else (t.message ?: "下载失败")
+                    if (wasCurrent) {
+                        RelayPushService.broadcastRealtimeEvent(
+                            DownloadProgress(
+                                url = cleanUrl,
+                                fileName = safeName,
+                                phase = "error",
+                                percent = 0,
+                                downloadedBytes = 0L,
+                                totalBytes = expectedBytes.coerceAtLeast(0L),
+                                message = errMsg,
+                            ).toEventJson()
+                        )
+                    }
+                    for (l in task.listeners) {
+                        try {
+                            l.onError(t, wasCancelled)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    task.listeners.clear()
+                    if (wasCurrent) {
+                        RelayPushService.onBackgroundDownloadProgress(remainingSnap)
+                        RelayPushService.onBackgroundDownloadTerminal(
+                            DownloadTerminalNotice(
+                                bucketId = slot.bucketId,
+                                rawUrl = rawUrl,
+                                fileName = safeName,
+                                mimeType = resolvedMime,
+                                totalBytes = expectedBytes.coerceAtLeast(0L),
+                                success = false,
+                                cancelled = wasCancelled,
+                                errorMessage = errMsg,
+                                backgrounded = task.backgrounded,
+                                remainingActiveCount = remainingCount,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        return object : DownloadAttachHandle {
+            override fun detachToBackground(): Boolean {
+                task.listeners.remove(observer)
+                if (task.finished || task.cancelHandle.isCancelled()) {
+                    return false
+                }
+                task.backgrounded = true
+                val snap = synchronized(activeDownloadsLock) {
+                    if (activeDownloadsByBucket[slot.bucketId] === task && !task.finished) {
+                        buildDownloadNotificationSnapshotLocked()
+                    } else {
+                        null
+                    }
+                }
+                if (snap != null) {
+                    RelayPushService.onBackgroundDownloadProgress(snap)
+                    return true
+                }
+                return false
+            }
+
+            override fun cancelDownload() {
+                task.listeners.remove(observer)
+                task.cancelHandle.cancel()
+            }
+
+            override fun isRunning(): Boolean = !task.finished && !task.cancelHandle.isCancelled()
+        }
+    }
 
     class DownloadCancelHandle {
         private val cancelled = AtomicBoolean(false)
@@ -173,7 +670,23 @@ object CatLinkAttachmentManager {
         @Volatile
         private var activeCall: Call? = null
 
+        @Volatile
+        private var activeDownloadId: String? = null
+
         fun isCancelled(): Boolean = cancelled.get()
+
+        fun attachDownloadId(downloadId: String?) {
+            activeDownloadId = downloadId
+            if (cancelled.get() && !downloadId.isNullOrBlank()) {
+                NativeDownloadProgressBus.markCancelled(downloadId)
+            }
+        }
+
+        fun clearDownloadId(downloadId: String?) {
+            if (activeDownloadId == downloadId) {
+                activeDownloadId = null
+            }
+        }
 
         fun attachCall(call: Call) {
             activeCall = call
@@ -193,6 +706,10 @@ object CatLinkAttachmentManager {
 
         fun cancel() {
             cancelled.set(true)
+            val dlId = activeDownloadId
+            if (!dlId.isNullOrBlank()) {
+                NativeDownloadProgressBus.markCancelled(dlId)
+            }
             val call = activeCall
             if (call != null) {
                 try {
@@ -387,7 +904,7 @@ object CatLinkAttachmentManager {
                 root.listFiles()?.forEach { entry ->
                     val name = entry.name
                     if (keepInlineWidgets && name == "inline_widgets") return@forEach
-                    if (activeBuckets.contains(name)) return@forEach
+                    if (isBucketProtected(name)) return@forEach
                     if (!entry.deleteRecursively()) {
                         ok = false
                     }
@@ -829,66 +1346,72 @@ object CatLinkAttachmentManager {
                 if (bearerToken.isNotEmpty()) {
                     reqBuilder.header("Authorization", "Bearer $bearerToken")
                 }
+                if (expectedBytes > 0L) {
+                    reqBuilder.header("X-CatLink-Expected-Bytes", expectedBytes.toString())
+                }
 
                 val highestEmittedPct = AtomicInteger(1)
-                val downloadId = if (onProgress != null) {
+                val downloadId = if (onProgress != null || cancelHandle != null) {
                     "dl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                 } else {
                     null
                 }
                 if (downloadId != null) {
                     reqBuilder.header("X-CatLink-Download-Id", downloadId)
+                    cancelHandle?.attachDownloadId(downloadId)
                     val lastNativeEmitMs = AtomicLong(0L)
-                    NativeDownloadProgressBus.register(downloadId) { gotBytes, totBytes, stage ->
-                        if (cancelHandle?.isCancelled() == true) return@register
-                        val now = System.currentTimeMillis()
-                        val effTotal = when {
-                            totBytes > 0L -> totBytes
-                            expectedBytes > 0L -> expectedBytes
-                            else -> 0L
-                        }
-                        val nextPct: Int
-                        val msg: String
-                        when (stage) {
-                            "preparing" -> {
-                                nextPct = maxOf(highestEmittedPct.get(), 2)
-                                msg = "正在从电脑打包加密..."
+                    if (onProgress != null) {
+                        NativeDownloadProgressBus.register(downloadId) { gotBytes, totBytes, stage ->
+                            if (cancelHandle?.isCancelled() == true) return@register
+                            val now = System.currentTimeMillis()
+                            val effTotal = when {
+                                totBytes > 0L -> totBytes
+                                expectedBytes > 0L -> expectedBytes
+                                else -> 0L
                             }
-                            "decrypting" -> {
-                                nextPct = maxOf(highestEmittedPct.get(), 95)
-                                msg = "正在校验并解密文件..."
-                            }
-                            else -> {
-                                val rawPct = if (effTotal > 0L) {
-                                    (2 + ((gotBytes.coerceAtMost(effTotal) * 92L) / effTotal).toInt()).coerceIn(2, 94)
-                                } else {
-                                    (2 + (gotBytes / (256 * 1024)).toInt()).coerceIn(2, 90)
+                            val nextPct: Int
+                            val msg: String
+                            when (stage) {
+                                "preparing" -> {
+                                    nextPct = maxOf(highestEmittedPct.get(), 2)
+                                    msg = "正在从电脑打包加密..."
                                 }
-                                nextPct = maxOf(highestEmittedPct.get(), rawPct)
-                                msg = if (effTotal > 0L) {
-                                    val dispGot = gotBytes.coerceAtMost(effTotal)
-                                    "正在下载 ${AttachmentFileHelpers.formatBytesReadable(dispGot)} / ${AttachmentFileHelpers.formatBytesReadable(effTotal)}"
-                                } else {
-                                    "正在下载 ${AttachmentFileHelpers.formatBytesReadable(gotBytes)}"
+                                "decrypting" -> {
+                                    nextPct = maxOf(highestEmittedPct.get(), 95)
+                                    msg = "正在校验并解密文件..."
+                                }
+                                else -> {
+                                    val rawPct = if (effTotal > 0L) {
+                                        (2 + ((gotBytes.coerceAtMost(effTotal) * 92L) / effTotal).toInt()).coerceIn(2, 94)
+                                    } else {
+                                        (2 + (gotBytes / (256 * 1024)).toInt()).coerceIn(2, 90)
+                                    }
+                                    nextPct = maxOf(highestEmittedPct.get(), rawPct)
+                                    msg = if (effTotal > 0L) {
+                                        val dispGot = gotBytes.coerceAtMost(effTotal)
+                                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(dispGot)} / ${AttachmentFileHelpers.formatBytesReadable(effTotal)}"
+                                    } else {
+                                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(gotBytes)}"
+                                    }
                                 }
                             }
-                        }
-                        val prev = highestEmittedPct.get()
-                        val prevEmitMs = lastNativeEmitMs.get()
-                        if (nextPct > prev || (stage != "downloading" && now - prevEmitMs >= 160L) || (now - prevEmitMs >= 400L && gotBytes > 0L)) {
-                            if (nextPct > prev) highestEmittedPct.set(nextPct)
-                            lastNativeEmitMs.set(now)
-                            onProgress?.invoke(
-                                DownloadProgress(
-                                    url = cleanUrl,
-                                    fileName = safeName,
-                                    phase = "downloading",
-                                    percent = maxOf(prev, nextPct),
-                                    downloadedBytes = if (effTotal > 0L) gotBytes.coerceAtMost(effTotal) else gotBytes,
-                                    totalBytes = effTotal,
-                                    message = msg,
+                            val prev = highestEmittedPct.get()
+                            val prevEmitMs = lastNativeEmitMs.get()
+                            if (nextPct > prev || (stage != "downloading" && now - prevEmitMs >= 160L) || (now - prevEmitMs >= 400L && gotBytes > 0L)) {
+                                if (nextPct > prev) highestEmittedPct.set(nextPct)
+                                lastNativeEmitMs.set(now)
+                                onProgress.invoke(
+                                    DownloadProgress(
+                                        url = cleanUrl,
+                                        fileName = safeName,
+                                        phase = "downloading",
+                                        percent = maxOf(prev, nextPct),
+                                        downloadedBytes = if (effTotal > 0L) gotBytes.coerceAtMost(effTotal) else gotBytes,
+                                        totalBytes = effTotal,
+                                        message = msg,
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -995,6 +1518,7 @@ object CatLinkAttachmentManager {
                     }
                 } finally {
                     NativeDownloadProgressBus.unregister(downloadId)
+                    cancelHandle?.clearDownloadId(downloadId)
                     cancelHandle?.clearCall(call)
                     if (!ok) {
                         try {
@@ -1693,7 +2217,7 @@ object CatLinkAttachmentManager {
             for ((entry, size, _) in sized.sortedBy { it.third }) {
                 if (totalBytes <= targetBytes) break
                 val name = entry.name
-                if (name == protectBucketId || name == "inline_widgets" || activeBuckets.contains(name)) continue
+                if (name == protectBucketId || name == "inline_widgets" || isBucketProtected(name)) continue
                 if (entry.deleteRecursively()) {
                     totalBytes -= size
                 }

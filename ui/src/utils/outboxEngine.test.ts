@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { BoardPostItem, CleanMessageView } from "../api/types.ts";
+import type { BoardPostItem, CleanMessageView, UploadProgressSnapshot } from "../api/types.ts";
+import {
+  deleteEphemeralOutboxBlob,
+  getEphemeralOutboxBlob,
+  registerEphemeralOutboxBlob,
+} from "./chunkedUpload.ts";
 import {
   evaluateTargetAvailability,
   type MachinePresenceState,
@@ -33,6 +38,8 @@ import {
   classifyOutboxError,
   createOutboxEngine,
   type OutboxDeliveredEvent,
+  type OutboxNativeBackgroundDispatchParams,
+  type OutboxNativeBackgroundTask,
   type OutboxTransportAdapter,
   type OutboxUploadedFileResult,
 } from "./outboxEngine.ts";
@@ -1314,4 +1321,612 @@ test("v0.9.17 P1-6 & P2-11: classifyOutboxError treats CHUNKED_UPLOAD_UNSUPPORTE
   assert.equal(capturedClientUploadIds[0], "outbox_bk_resume_stable");
   assert.equal(capturedClientUploadIds[1], "outbox_bk_resume_stable");
   assert.equal(hResume.delivered.length, 1);
+});
+
+test("v0.9.18: memory_blob streams from ephemeral registry with progress, releases on delivery/cancel, and fails fast after page reload", async () => {
+  const memKey = "mem_item_video_1";
+  const videoBlob = new Blob([new Uint8Array(4096)], { type: "video/mp4" });
+  registerEphemeralOutboxBlob(memKey, videoBlob);
+
+  const progressEvents: Array<{ itemId: string; snap: UploadProgressSnapshot | null }> = [];
+  const { store, engine, delivered } = createHarness({
+    adapterOverrides: {
+      async uploadBlob(params) {
+        assert.equal(params.blob, videoBlob);
+        assert.equal(params.outboxItemId, "mem_upload_1");
+        assert.equal(params.entityId, "owner:transfer");
+        assert.equal(params.fileIndex, 1);
+        assert.equal(params.fileCount, 1);
+        params.onProgress?.({
+          clientUploadId: params.clientUploadId || "outbox_mem_1",
+          fileName: params.name,
+          uploadedBytes: 2048,
+          totalBytes: 4096,
+          confirmedParts: 1,
+          totalParts: 2,
+          speedBps: 1024,
+          transport: "lan",
+          phase: "uploading",
+        });
+        return {
+          file_id: "f_mem_video_1",
+          name: params.name,
+          mime_type: params.mimeType,
+          bytes: params.blob.size,
+          handled_by_machine: "development",
+        };
+      },
+      onUploadProgress(snap, item) {
+        progressEvents.push({ itemId: item.id, snap });
+      },
+    },
+  });
+
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "mem_upload_1",
+      targetEntityId: "owner:transfer",
+      targetKind: "transfer",
+      body: "784MB 视频测试",
+      attachments: [
+        {
+          id: "att_mem_1",
+          role: "attachment",
+          name: "clip.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 4096,
+          storageKind: "memory_blob",
+          blobKey: memKey,
+        },
+      ],
+    })
+  );
+
+  await engine.flushAll();
+  assert.equal(delivered.length, 1);
+  assert.equal(await store.getItem("mem_upload_1"), null);
+  assert.equal(getEphemeralOutboxBlob(memKey), null, "ephemeral memory blob must be released after delivery");
+  assert.ok(
+    progressEvents.some(
+      (e) =>
+        e.itemId === "mem_upload_1" &&
+        e.snap?.outboxItemId === "mem_upload_1" &&
+        e.snap?.entityId === "owner:transfer" &&
+        e.snap?.uploadedBytes === 2048
+    )
+  );
+  assert.equal(progressEvents[progressEvents.length - 1]?.snap, null, "progress clears on completion");
+
+  // Reload simulation: memory_blob key is missing from ephemeral registry -> fail-fast with clear guidance
+  const missingKey = "mem_missing_after_reload";
+  deleteEphemeralOutboxBlob(missingKey);
+  const hMissing = createHarness();
+  await hMissing.engine.enqueueItem(
+    makeBaseItem({
+      id: "mem_reload_lost",
+      attachments: [
+        {
+          id: "att_lost",
+          role: "attachment",
+          name: "big_video.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 800 * 1024 * 1024,
+          storageKind: "memory_blob",
+          blobKey: missingKey,
+        },
+      ],
+    })
+  );
+  await hMissing.engine.flushAll();
+  const failedReload = await hMissing.store.getItem("mem_reload_lost");
+  assert.ok(failedReload);
+  assert.equal(failedReload.status, "failed");
+  assert.match(failedReload.lastError || "", /页面刷新后大文件/);
+  assert.match(failedReload.lastError || "", /重新选择/);
+  assert.equal(hMissing.failed.length, 1);
+
+  // Cancel cleans up ephemeral memory blob immediately
+  const cancelKey = "mem_cancel_key";
+  registerEphemeralOutboxBlob(cancelKey, new Blob(["cancel-me"]));
+  const hCancel = createHarness();
+  await hCancel.engine.enqueueItem(
+    makeBaseItem({
+      id: "mem_cancel_item",
+      attachments: [
+        {
+          id: "att_c",
+          role: "attachment",
+          name: "c.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 9,
+          storageKind: "memory_blob",
+          blobKey: cancelKey,
+        },
+      ],
+    })
+  );
+  assert.equal(await hCancel.engine.cancelItem("mem_cancel_item"), true);
+  assert.equal(getEphemeralOutboxBlob(cancelKey), null);
+});
+
+test("v0.9.18: Android native background dispatch, board @all pre-expansion, legacy unsupported fallback, and reconcile lifecycle (running/delivered/failed/cancelled)", async () => {
+  const dispatched: OutboxNativeBackgroundDispatchParams[] = [];
+  const ackedTaskIds: string[] = [];
+  const cancelledTaskIds: string[] = [];
+  const deletedVaultIds: string[] = [];
+  const progressLog: Array<{ itemId: string; snap: UploadProgressSnapshot | null }> = [];
+  let jsSendCalls = 0;
+  let jsVaultUploadCalls = 0;
+  let nativeTasksSnapshot: OutboxNativeBackgroundTask[] = [];
+
+  const { store, engine, delivered, failed } = createHarness({
+    adapterOverrides: {
+      async dispatchAndroidBackgroundTask(params) {
+        dispatched.push(params);
+        return { ok: true, task_id: params.task_id, status: "running" };
+      },
+      async listAndroidBackgroundTasks() {
+        return { supported: true, tasks: nativeTasksSnapshot };
+      },
+      async cancelAndroidBackgroundTask(taskId) {
+        cancelledTaskIds.push(taskId);
+        return { ok: true, cancelled: true };
+      },
+      async ackAndroidBackgroundTask(taskId) {
+        ackedTaskIds.push(taskId);
+        return true;
+      },
+      deleteAndroidVaultFile(vid) {
+        deletedVaultIds.push(vid);
+      },
+      async uploadAndroidVault() {
+        jsVaultUploadCalls += 1;
+        return {
+          file_id: "f_js_vault",
+          name: "v.mp4",
+          bytes: 100,
+          handled_by_machine: "development",
+        };
+      },
+      async sendMessage(params) {
+        jsSendCalls += 1;
+        return {
+          message: makeCleanMessage({ dedupe_key: params.dedupeKey }),
+          handledByMachine: "development",
+        };
+      },
+      onUploadProgress(snap, item) {
+        progressLog.push({ itemId: item.id, snap });
+      },
+    },
+  });
+
+  // 1. Android vault item hands off to native background manager (including board @all expansion)
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_board_1",
+      dedupeKey: "dk_bg_board_1",
+      targetEntityId: "board:development:ops",
+      targetKind: "board",
+      targetMachineId: "development",
+      mentions: ["all", "conv:development:codex:extra"],
+      body: "",
+      attachments: [
+        {
+          id: "att_v1",
+          role: "attachment",
+          name: "outdoor_784mb.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 784 * 1024 * 1024,
+          storageKind: "android_vault",
+          vaultId: "vault_784mb",
+        },
+      ],
+    })
+  );
+
+  await engine.flushAll();
+  assert.equal(dispatched.length, 1);
+  assert.equal(jsVaultUploadCalls, 0, "native handoff must bypass JS uploadAndroidVault");
+  assert.equal(jsSendCalls, 0, "native handoff must bypass JS sendMessage");
+  assert.equal(dispatched[0].task_id, "bg_board_1");
+  assert.equal(dispatched[0].body, "（附件消息）");
+  assert.deepEqual(dispatched[0].mentions, [
+    "conv:development:codex:a",
+    "conv:development:antigravity:b",
+    "conv:development:codex:extra",
+  ]);
+  assert.equal(dispatched[0].attachments[0]?.vault_id, "vault_784mb");
+  const inNative = await store.getItem("bg_board_1");
+  assert.equal(inNative?.status, "sending");
+  assert.equal(inNative?.nativeBackgroundManaged, true);
+
+  // 2. recoverOnBoot() MUST NOT downgrade native running task to uncertain, while still moving non-native stuck sending to uncertain
+  await store.putItem(
+    makeBaseItem({
+      id: "non_native_stuck",
+      status: "sending",
+      nativeBackgroundManaged: false,
+    })
+  );
+  nativeTasksSnapshot = [
+    {
+      task_id: "bg_board_1",
+      dedupe_key: "dk_bg_board_1",
+      target_entity_id: "board:development:ops",
+      status: "running",
+      progress: {
+        client_upload_id: "outbox_vault_784mb",
+        outbox_item_id: "bg_board_1",
+        entity_id: "board:development:ops",
+        file_name: "outdoor_784mb.mp4",
+        file_index: 1,
+        file_count: 1,
+        uploaded_bytes: 376_500_000,
+        total_bytes: 784_300_000,
+        confirmed_parts: 48,
+        total_parts: 99,
+        speed_bps: 4_100_000,
+        transport: "cloud_5g",
+        phase: "uploading",
+      },
+    },
+  ];
+  await engine.recoverOnBoot();
+  const stillRunning = await store.getItem("bg_board_1");
+  const stuckRecovered = await store.getItem("non_native_stuck");
+  assert.equal(stillRunning?.status, "sending", "native running task must stay sending across boot");
+  assert.equal(stuckRecovered?.status, "uncertain", "non-native stuck sending item must fail-closed to uncertain");
+  assert.ok(
+    progressLog.some(
+      (e) =>
+        e.itemId === "bg_board_1" &&
+        e.snap?.confirmedParts === 48 &&
+        e.snap?.transport === "cloud_5g"
+    )
+  );
+  await store.deleteItem("non_native_stuck");
+
+  // 3. Delivered native task converges cleanly without resending and acks native task
+  nativeTasksSnapshot = [
+    {
+      task_id: "bg_board_1",
+      dedupe_key: "dk_bg_board_1",
+      target_entity_id: "board:development:ops",
+      status: "delivered",
+      handled_by_machine: "development",
+      post: {
+        post_id: "post_bg_1",
+        origin_client_post_id: "dk_bg_board_1",
+        body: "（附件消息）",
+      },
+    },
+  ];
+  await engine.reconcileNativeBackgroundTasks();
+  assert.equal(await store.getItem("bg_board_1"), null);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0]?.post?.post_id, "post_bg_1");
+  assert.equal(jsSendCalls, 0, "native delivered task must never re-send message");
+  assert.ok(ackedTaskIds.includes("bg_board_1"));
+  assert.ok(deletedVaultIds.includes("vault_784mb"));
+
+  // 4. Failed native task (503 offline) preserves already uploaded_files to avoid re-upload, marks queued, and acks
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_partial_fail",
+      dedupeKey: "dk_bg_partial",
+      status: "sending",
+      nativeBackgroundManaged: true,
+      attachments: [
+        {
+          id: "att_done",
+          role: "attachment",
+          name: "part1.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 1000,
+          storageKind: "android_vault",
+          vaultId: "v_part1",
+        },
+        {
+          id: "att_pending",
+          role: "attachment",
+          name: "part2.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 2000,
+          storageKind: "android_vault",
+          vaultId: "v_part2",
+        },
+      ],
+    })
+  );
+  await engine.applyNativeBackgroundTask({
+    task_id: "bg_partial_fail",
+    dedupe_key: "dk_bg_partial",
+    target_entity_id: "owner:transfer",
+    status: "failed",
+    handled_by_machine: "development",
+    uploaded_files: [
+      {
+        id: "att_done",
+        file_id: "f_already_uploaded_1",
+        name: "part1.mp4",
+        bytes: 1000,
+        mime_type: "video/mp4",
+        handled_by_machine: "development",
+      },
+    ],
+    error_status: 503,
+    error_code: "TARGET_MACHINE_OFFLINE",
+    error_message: "电脑暂时离线",
+  });
+  const afterPartialFail = await store.getItem("bg_partial_fail");
+  assert.ok(afterPartialFail);
+  assert.equal(afterPartialFail.status, "queued");
+  assert.equal(afterPartialFail.nativeBackgroundManaged, false);
+  assert.equal(afterPartialFail.attachments[0]?.uploadedFileId, "f_already_uploaded_1");
+  assert.equal(afterPartialFail.attachments[0]?.vaultId, "v_part1");
+  assert.equal(afterPartialFail.attachments[1]?.uploadedFileId, undefined);
+  assert.ok(ackedTaskIds.includes("bg_partial_fail"));
+
+  // 5. Failed native task (permanent 413) marks item failed, fires onItemFailed, and acks
+  await engine.applyNativeBackgroundTask({
+    task_id: "bg_partial_fail",
+    dedupe_key: "dk_bg_partial",
+    target_entity_id: "owner:transfer",
+    status: "failed",
+    error_status: 413,
+    error_code: "FILE_TOO_LARGE",
+    error_message: "单个文件超过服务端上限",
+  });
+  const afterPermFail = await store.getItem("bg_partial_fail");
+  assert.equal(afterPermFail?.status, "failed");
+  assert.equal(failed.length, 1);
+
+  // 6. Cancelled native task removes item, cleans vault, and acks
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_native_cancelled",
+      status: "sending",
+      nativeBackgroundManaged: true,
+      attachments: [
+        {
+          id: "att_c1",
+          role: "attachment",
+          name: "c.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 500,
+          storageKind: "android_vault",
+          vaultId: "v_cancel_native",
+        },
+      ],
+    })
+  );
+  await engine.applyNativeBackgroundTask({
+    task_id: "bg_native_cancelled",
+    dedupe_key: "dk_cancel_native",
+    target_entity_id: "owner:transfer",
+    status: "cancelled",
+  });
+  assert.equal(await store.getItem("bg_native_cancelled"), null);
+  assert.ok(deletedVaultIds.includes("v_cancel_native"));
+  assert.ok(ackedTaskIds.includes("bg_native_cancelled"));
+
+  // 7. User cancelItem invokes cancelAndroidBackgroundTask and removes local item
+  await engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_user_cancel",
+      status: "sending",
+      nativeBackgroundManaged: true,
+      attachments: [
+        {
+          id: "att_uc",
+          role: "attachment",
+          name: "uc.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 600,
+          storageKind: "android_vault",
+          vaultId: "v_user_cancel",
+        },
+      ],
+    })
+  );
+  assert.equal(await engine.cancelItem("bg_user_cancel"), true);
+  assert.ok(cancelledTaskIds.includes("bg_user_cancel"));
+  assert.ok(deletedVaultIds.includes("v_user_cancel"));
+  assert.equal(await store.getItem("bg_user_cancel"), null);
+
+  // 8. Legacy shell returning unsupported: true gracefully falls back to JS uploadAndroidVault + sendMessage
+  let fallbackVaultCalls = 0;
+  let fallbackSendCalls = 0;
+  const hLegacy = createHarness({
+    adapterOverrides: {
+      async dispatchAndroidBackgroundTask() {
+        return { ok: false, unsupported: true, status: 404 };
+      },
+      async uploadAndroidVault(params) {
+        fallbackVaultCalls += 1;
+        return {
+          file_id: `f_legacy_${params.vaultId}`,
+          name: params.name,
+          mime_type: params.mimeType,
+          bytes: 512,
+          handled_by_machine: "development",
+        };
+      },
+      async sendMessage(params) {
+        fallbackSendCalls += 1;
+        return {
+          message: makeCleanMessage({ dedupe_key: params.dedupeKey }),
+          handledByMachine: "development",
+        };
+      },
+    },
+  });
+  await hLegacy.engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_legacy_fallback",
+      attachments: [
+        {
+          id: "att_leg",
+          role: "attachment",
+          name: "legacy.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 512,
+          storageKind: "android_vault",
+          vaultId: "v_legacy_1",
+        },
+      ],
+    })
+  );
+  await hLegacy.engine.flushAll();
+  assert.equal(fallbackVaultCalls, 1);
+  assert.equal(fallbackSendCalls, 1);
+  assert.equal(hLegacy.delivered.length, 1);
+  assert.equal(await hLegacy.store.getItem("bg_legacy_fallback"), null);
+});
+
+test("v0.9.18 R1 fixes: Stage 2 native failure -> uncertain, permanent 404/507 halt, strict FIFO behind native sending, and already_delivered convergence", async () => {
+  // 1. Stage 2 MESSAGE_DISPATCH_FAILED / PROCESS_RESTARTED routes to uncertain (never blindly re-sends)
+  const hUncertain = createHarness({
+    adapterOverrides: {
+      async ackAndroidBackgroundTask() {
+        return true;
+      },
+    },
+  });
+  await hUncertain.engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_stage2_uncertain",
+      dedupeKey: "dk_stage2_uncertain",
+      status: "sending",
+      nativeBackgroundManaged: true,
+      attachments: [
+        {
+          id: "att_s2",
+          role: "file",
+          name: "report.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 1024,
+          storageKind: "android_vault",
+          vaultId: "v_s2",
+        },
+      ],
+    })
+  );
+  await hUncertain.engine.applyNativeBackgroundTask({
+    task_id: "bg_stage2_uncertain",
+    dedupe_key: "dk_stage2_uncertain",
+    target_entity_id: "owner:transfer",
+    status: "failed",
+    uploaded_files: [
+      {
+        id: "att_s2",
+        file_id: "f_s2_done",
+        name: "report.pdf",
+        bytes: 1024,
+        handled_by_machine: "development",
+      },
+    ],
+    error_status: 502,
+    error_code: "MESSAGE_DISPATCH_FAILED",
+    error_message: "网络抖动导致消息投递结果未明",
+  });
+  const s2Item = await hUncertain.store.getItem("bg_stage2_uncertain");
+  assert.equal(s2Item?.status, "uncertain", "Stage 2 failure must fail-closed to uncertain");
+  assert.equal(s2Item?.attachments[0]?.uploadedFileId, "f_s2_done");
+
+  // 2. Permanent 404 VAULT_FILE_NOT_FOUND & 507 INSUFFICIENT_STORAGE classify as permanent_4xx
+  assert.equal(
+    classifyOutboxError(new MockGatewayHttpError("附件已清理", 404, "VAULT_FILE_NOT_FOUND")).kind,
+    "permanent_4xx"
+  );
+  assert.equal(
+    classifyOutboxError(new MockGatewayHttpError("磁盘不足", 507, "INSUFFICIENT_STORAGE")).kind,
+    "permanent_4xx"
+  );
+
+  // 3. Strict per-entity FIFO: item #2 must NOT jump ahead while item #1 is native sending
+  const sentBodies: string[] = [];
+  const hFifo = createHarness({
+    adapterOverrides: {
+      async sendMessage(params) {
+        sentBodies.push(params.body);
+        return {
+          message: makeCleanMessage({ dedupe_key: params.dedupeKey, body: params.body }),
+          handledByMachine: "development",
+        };
+      },
+    },
+  });
+  await hFifo.store.putItem(
+    makeBaseItem({
+      id: "fifo_item_1",
+      targetEntityId: "owner:transfer",
+      status: "sending",
+      nativeBackgroundManaged: true,
+      createdAtMs: 1_000,
+      body: "first big video",
+    })
+  );
+  await hFifo.store.putItem(
+    makeBaseItem({
+      id: "fifo_item_2",
+      targetEntityId: "owner:transfer",
+      status: "queued",
+      createdAtMs: 2_000,
+      body: "second follow-up text",
+    })
+  );
+  await hFifo.engine.flushEntity("owner:transfer");
+  assert.deepEqual(sentBodies, [], "item #2 must wait while item #1 is still sending in native background");
+
+  // 4. already_delivered dispatch result immediately converges without stalling
+  let reconcileCalls = 0;
+  const hAlready = createHarness({
+    adapterOverrides: {
+      async dispatchAndroidBackgroundTask(params) {
+        return { ok: true, task_id: params.task_id, status: "delivered", already_delivered: true };
+      },
+      async listAndroidBackgroundTasks() {
+        reconcileCalls += 1;
+        return {
+          supported: true,
+          tasks: [
+            {
+              task_id: "bg_already_1",
+              dedupe_key: "dk_already_1",
+              target_entity_id: "owner:transfer",
+              status: "delivered",
+              handled_by_machine: "development",
+              message: makeCleanMessage({ dedupe_key: "dk_already_1" }) as unknown as Record<string, unknown>,
+            },
+          ],
+        };
+      },
+      async ackAndroidBackgroundTask() {
+        return true;
+      },
+    },
+  });
+  await hAlready.engine.enqueueItem(
+    makeBaseItem({
+      id: "bg_already_1",
+      dedupeKey: "dk_already_1",
+      attachments: [
+        {
+          id: "att_al",
+          role: "file",
+          name: "ok.bin",
+          mimeType: "application/octet-stream",
+          sizeBytes: 100,
+          storageKind: "android_vault",
+          vaultId: "v_already_1",
+        },
+      ],
+    })
+  );
+  await hAlready.engine.flushAll();
+  assert.equal(reconcileCalls, 1);
+  assert.equal(await hAlready.store.getItem("bg_already_1"), null);
+  assert.equal(hAlready.delivered.length, 1);
 });

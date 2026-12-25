@@ -22,6 +22,7 @@ import {
   Hash,
   Inbox,
   Layers,
+  Loader2,
   MessageSquarePlus,
   MoreHorizontal,
   Pencil,
@@ -51,6 +52,7 @@ import type {
   MessageSearchResponse,
   NotifyMode,
   UiPersonalization,
+  UploadProgressSnapshot,
 } from "../api/types";
 import { GlobalChatSearchPanel } from "./GlobalChatSearchPanel";
 import {
@@ -159,6 +161,7 @@ export interface ConversationListProps {
   pureSocialMode?: boolean;
   machinePresence?: MachinePresenceState;
   outboxCountsByEntity?: Record<string, number>;
+  uploadProgressByEntity?: Record<string, UploadProgressSnapshot>;
   onOpenAddFriend?: () => void;
   onOpenMyFriendCard?: () => void;
   onOpenOnboarding?: () => void;
@@ -305,6 +308,7 @@ export function ConversationList({
   pureSocialMode = false,
   machinePresence,
   outboxCountsByEntity,
+  uploadProgressByEntity,
   onOpenAddFriend,
   onOpenMyFriendCard,
   onOpenOnboarding,
@@ -1213,7 +1217,14 @@ export function ConversationList({
     for (const e of entities) {
       const archived = isEntityArchived(e, personalization);
       const isHiddenFromMessages = hiddenSet.has(e.entity_id);
-      const hasPendingOutbox = (outboxCountsByEntity?.[e.entity_id] ?? 0) > 0;
+      const entityUpload = uploadProgressByEntity?.[e.entity_id];
+      const hasActiveUpload = Boolean(
+        entityUpload &&
+          (entityUpload.phase === "init" ||
+            entityUpload.phase === "uploading" ||
+            entityUpload.phase === "completing")
+      );
+      const hasPendingOutbox = (outboxCountsByEntity?.[e.entity_id] ?? 0) > 0 || hasActiveUpload;
       const rawNotifyMode = getEffectiveNotifyMode(e.entity_id, personalization, mutedSet);
       // Built-in File Transfer Assistant is protected from being folded into Message Assistant
       const notifyMode: NotifyMode =
@@ -1348,6 +1359,7 @@ export function ConversationList({
     chattedEntityIds,
     selectedEntityId,
     outboxCountsByEntity,
+    uploadProgressByEntity,
     matchesSearchAndDims,
     sortEntities,
   ]);
@@ -1852,6 +1864,13 @@ export function ConversationList({
       ? isEntityMachineOffline(item.entity_id, item, machinePresence)
       : false;
     const outboxCount = outboxCountsByEntity?.[item.entity_id] ?? 0;
+    const entityUploadProgress = uploadProgressByEntity?.[item.entity_id];
+    const hasActiveEntityUpload = Boolean(
+      entityUploadProgress &&
+        (entityUploadProgress.phase === "init" ||
+          entityUploadProgress.phase === "uploading" ||
+          entityUploadProgress.phase === "completing")
+    );
     const presenceInfo = resolveConversationListPresence({
       item,
       rawPresence: presenceByEntity[item.entity_id],
@@ -2046,7 +2065,51 @@ export function ConversationList({
               >
                 {displayTitle}
               </span>
-              {outboxCount > 0 && (
+              {hasActiveEntityUpload && entityUploadProgress ? (
+                (() => {
+                  const uploadPct =
+                    entityUploadProgress.totalBytes > 0
+                      ? Math.min(
+                          100,
+                          Math.max(
+                            0,
+                            Math.round(
+                              (entityUploadProgress.uploadedBytes /
+                                entityUploadProgress.totalBytes) *
+                                100
+                            )
+                          )
+                        )
+                      : 0;
+                  const uploadBadgeLabel =
+                    entityUploadProgress.phase === "completing"
+                      ? "校验中"
+                      : entityUploadProgress.phase === "init"
+                        ? "准备中"
+                        : entityUploadProgress.totalBytes > 0
+                          ? compactRow
+                            ? `${uploadPct}%`
+                            : `上传 ${uploadPct}%`
+                          : compactRow
+                            ? "上传"
+                            : "上传中";
+                  return (
+                    <span
+                      data-entity-upload-badge="1"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0 tabular-nums whitespace-nowrap"
+                      style={{
+                        background: "rgba(47, 155, 244, 0.16)",
+                        color: "var(--accent-strong)",
+                        border: "1px solid rgba(47, 155, 244, 0.34)",
+                      }}
+                      title={`${entityUploadProgress.fileName || "文件"} · ${uploadBadgeLabel}`}
+                    >
+                      <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                      <span>{uploadBadgeLabel}</span>
+                    </span>
+                  );
+                })()
+              ) : outboxCount > 0 ? (
                 <span
                   className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0 tabular-nums whitespace-nowrap"
                   style={{
@@ -2059,7 +2122,7 @@ export function ConversationList({
                   <Clock className="w-2.5 h-2.5 shrink-0" />
                   <span>待发 {outboxCount}</span>
                 </span>
-              )}
+              ) : null}
               {compactRow && cliSession && rowOpts?.showCliBadgeInCompact && (
                 <span
                   className="inline-flex items-center gap-0.5 px-1 py-[0.5px] rounded text-[9px] font-semibold shrink-0"

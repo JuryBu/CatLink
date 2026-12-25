@@ -16,17 +16,21 @@ import {
   buildDeterministicOutboxClientUploadId,
   computeBlobSha256Hex,
   computeChunkPlan,
+  deleteEphemeralOutboxBlob,
   dispatchAndroidLocalUploadCancel,
   formatUploadSpeed,
   formatUploadTransportBadge,
   getChunkPartByteRange,
+  getEphemeralOutboxBlob,
   isLegacyUnsupportedChunkedError,
   isRetryableChunkError,
   normalizeUploadProgressEvent,
   parseAndroidSharedInboxIds,
+  registerEphemeralOutboxBlob,
   resolveChunkedTransferConfig,
   sha256BytesHex,
   shouldRejectAndroidVaultIdbFallback,
+  shouldUseBackgroundOutboxForShare,
   uploadFileChunked,
 } from "./chunkedUpload.ts";
 
@@ -949,4 +953,278 @@ test("v0.9.17 UI regression contracts: ShareTargetModal runSeq, App/client/platf
   // P2-11: useOutboxController passes deterministic clientUploadId; App.tsx bounds friend share fetch to FRIEND_MAX_UPLOAD_BYTES
   assert.match(outboxHook, /buildDeterministicOutboxClientUploadId\(blobKey\)/);
   assert.match(appTsx, /maxBytes:\s*FRIEND_MAX_UPLOAD_BYTES/);
+});
+
+test("v0.9.18: shouldUseBackgroundOutboxForShare, ephemeralOutboxBlobRegistry, and extended upload_progress normalization", () => {
+  // 1. shouldUseBackgroundOutboxForShare distinguishes non-friend local uploads from friend/text/file_id fast paths
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [{ url: "/shared-inbox/b1/video.mp4", size_bytes: 784 * 1024 * 1024 }],
+    }),
+    true
+  );
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [{ url: "blob:https://app.local/clip-1", size_bytes: 50 * 1024 * 1024 }],
+    }),
+    true
+  );
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [
+        { file_id: "f_reusable", url: "/api/v1/files/f_reusable", source_scope: "uploads" },
+        { url: "/shared-inbox/b1/extra.mov", size_bytes: 20 * 1024 * 1024 },
+      ],
+    }),
+    true
+  );
+  // Social media forwarded to non-friend cannot reuse social file_id and must upload in background
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [{ file_id: "sf_1", url: "/social-media/sf_1", source_scope: "social" }],
+    }),
+    true
+  );
+  // Transfer cross-scope forward requires re-upload
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      targetEntityId: "owner:transfer",
+      files: [{ file_id: "f_1", url: "/api/v1/files/f_1", source_scope: "uploads" }],
+    }),
+    true
+  );
+  // External friend E2EE always stays out of bridge outbox
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: true,
+      files: [{ url: "/shared-inbox/b1/photo.jpg", size_bytes: 1024 }],
+    }),
+    false
+  );
+  // Pure text share stays direct
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [],
+    }),
+    false
+  );
+  // Pure reusable file_id fast-forward to normal conversation stays direct
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      targetEntityId: "conv:dev:agent:c1",
+      files: [{ file_id: "f_fast_1", url: "/api/v1/files/f_fast_1", source_scope: "uploads" }],
+    }),
+    false
+  );
+  // Individual batch payloads
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [],
+      individualPayloads: [
+        { files: [] },
+        { files: [{ file_id: "f_fast_2", source_scope: "uploads" }] },
+      ],
+    }),
+    false
+  );
+  assert.equal(
+    shouldUseBackgroundOutboxForShare({
+      targetIsFriend: false,
+      files: [],
+      individualPayloads: [
+        { files: [{ file_id: "f_fast_2", source_scope: "uploads" }] },
+        { files: [{ url: "/shared-inbox/b2/f2.mp4" }] },
+      ],
+    }),
+    true
+  );
+
+  // 2. Ephemeral outbox blob registry lifecycle
+  const memKey = "mem_test_784mb_handle";
+  const sampleBlob = new Blob(["zero-copy-slice-handle"], { type: "video/mp4" });
+  assert.equal(getEphemeralOutboxBlob(memKey), null);
+  registerEphemeralOutboxBlob(memKey, sampleBlob);
+  assert.equal(getEphemeralOutboxBlob(memKey), sampleBlob);
+  assert.equal(deleteEphemeralOutboxBlob(memKey), true);
+  assert.equal(getEphemeralOutboxBlob(memKey), null);
+  assert.equal(deleteEphemeralOutboxBlob(memKey), false);
+  // Blank keys are safe no-ops
+  registerEphemeralOutboxBlob("   ", sampleBlob);
+  assert.equal(getEphemeralOutboxBlob("   "), null);
+
+  // 3. Extended upload_progress normalization (snake_case & camelCase) + cloud_5g transport badge
+  const bgProg = normalizeUploadProgressEvent({
+    client_upload_id: "outbox_bg_1",
+    outbox_item_id: "obxi_video_1",
+    entity_id: "owner:transfer",
+    file_name: "outdoor_clip.mp4",
+    file_index: 2,
+    file_count: 3,
+    uploaded_bytes: 376_500_000,
+    total_bytes: 784_300_000,
+    confirmed_parts: 48,
+    total_parts: 99,
+    speed_bps: 4_300_000,
+    transport: "cloud_5g",
+    phase: "uploading",
+  });
+  assert.ok(bgProg);
+  assert.equal(bgProg.outboxItemId, "obxi_video_1");
+  assert.equal(bgProg.entityId, "owner:transfer");
+  assert.equal(bgProg.fileIndex, 2);
+  assert.equal(bgProg.fileCount, 3);
+  assert.equal(bgProg.transport, "cloud_5g");
+  assert.equal(formatUploadTransportBadge("cloud_5g"), "5G 分片");
+
+  const camelProg = normalizeUploadProgressEvent({
+    clientUploadId: "outbox_bg_2",
+    outboxItemId: "obxi_video_2",
+    entityId: "conv:dev:ag:1",
+    fileName: "demo.mov",
+    fileIndex: 1,
+    fileCount: 1,
+    uploadedBytes: 100,
+    totalBytes: 200,
+    confirmedParts: 1,
+    totalParts: 2,
+    speedBps: 50,
+    phase: "completing",
+  });
+  assert.ok(camelProg);
+  assert.equal(camelProg.outboxItemId, "obxi_video_2");
+  assert.equal(camelProg.entityId, "conv:dev:ag:1");
+  assert.equal(camelProg.fileIndex, 1);
+  assert.equal(camelProg.fileCount, 1);
+  assert.equal(camelProg.phase, "completing");
+});
+
+test("v0.9.18 UI & native bridge wiring contracts: non-blocking share/chat, OutboxBubbleList progress card, ConversationList badge, and App/platform/client hooks", () => {
+  const uiRoot = path.resolve(import.meta.dirname, "..");
+  const readUi = (rel: string) => fs.readFileSync(path.join(uiRoot, rel), "utf8");
+
+  const bubbleList = readUi("components/OutboxBubbleList.tsx");
+  const convList = readUi("components/ConversationList.tsx");
+  const shareModal = readUi("components/ShareTargetModal.tsx");
+  const chatView = readUi("components/ChatView.tsx");
+  const appTsx = readUi("App.tsx");
+  const platformTs = readUi("api/platform.ts");
+  const clientTs = readUi("api/client.ts");
+  const outboxHook = readUi("hooks/useOutboxController.ts");
+
+  // OutboxBubbleList: no animate-pulse on sending bubble, Film icon, progress card, hide Retry while sending
+  assert.doesNotMatch(bubbleList, /isSending\s*\?\s*"animate-pulse"/);
+  assert.match(bubbleList, /\bFilm\b/);
+  assert.match(bubbleList, /uploadProgressByItemId\?:/);
+  assert.match(bubbleList, /activeUploadProgress\?:/);
+  assert.match(bubbleList, /后台上传中，切走或放后台不中断/);
+  assert.match(bubbleList, /上传中，可切走看其他消息/);
+  assert.match(bubbleList, /\{!isSending\s*&&\s*\(/);
+  assert.match(bubbleList, /data-outbox-upload-progress="1"/);
+  assert.match(bubbleList, /min-w-0\s+max-w-full\s+overflow-hidden/);
+
+  // ConversationList: uploadProgressByEntity prop + blue dynamic upload badge
+  assert.match(convList, /uploadProgressByEntity\?:/);
+  assert.match(convList, /data-entity-upload-badge="1"/);
+  assert.match(convList, /`上传 \$\{uploadPct\}%`/);
+  assert.match(convList, /校验中/);
+  assert.match(convList, /准备中/);
+  assert.match(convList, /shrink-0\s+tabular-nums\s+whitespace-nowrap/);
+
+  // ShareTargetModal: non-blocking background enqueue using shouldUseBackgroundOutboxForShare
+  assert.match(shareModal, /shouldUseBackgroundOutboxForShare\(/);
+  assert.match(shareModal, /backgroundUpload:\s*isBackgroundOnlineMode/);
+
+  // ChatView: deferredLocalFile for >16 MiB non-friend files + pass progress props to OutboxBubbleList
+  assert.match(chatView, /deferredLocalFile\?:\s*File/);
+  assert.match(chatView, /uploadProgressByItemId\?:/);
+  assert.match(chatView, /uploadProgressByItemId=\{uploadProgressByItemId\}/);
+  assert.match(chatView, /activeUploadProgress=\{activeUploadProgress\}/);
+  assert.match(chatView, /发送后后台上传/);
+
+  // App.tsx: aggregates uploadProgressByItemId & uploadProgressByEntity, routes outbox_bg_task_update & app_resumed
+  assert.match(appTsx, /outbox_bg_task_update/);
+  assert.match(appTsx, /applyNativeBackgroundTask/);
+  assert.match(appTsx, /reconcileNativeBackgroundTasks/);
+  assert.match(appTsx, /uploadProgressByItemId/);
+  assert.match(appTsx, /uploadProgressByEntity=\{uploadProgressByEntity\}/);
+  assert.match(appTsx, /已开始后台上传，可放心切走看消息或放后台/);
+  assert.match(appTsx, /largeDeferredFiles/);
+  assert.match(appTsx, /deferredLocalFile/);
+
+  // platform.ts & client.ts & useOutboxController.ts
+  assert.match(platformTs, /export interface AndroidBackgroundOutboxTask/);
+  assert.match(platformTs, /export function supportsAndroidBackgroundOutboxDispatch/);
+  assert.match(platformTs, /export async function dispatchAndroidBackgroundOutboxTask/);
+  assert.match(platformTs, /export async function listAndroidBackgroundOutboxTasks/);
+  assert.match(platformTs, /export async function cancelAndroidBackgroundOutboxTask/);
+  assert.match(platformTs, /export async function ackAndroidBackgroundOutboxTask/);
+  assert.match(platformTs, /\/_local\/outbox\/dispatch/);
+  assert.match(platformTs, /\/_local\/outbox\/tasks/);
+  assert.match(clientTs, /"outbox_bg_task_update"/);
+  assert.match(outboxHook, /storageKind:\s*"memory_blob"/);
+  assert.match(outboxHook, /registerEphemeralOutboxBlob\(/);
+  assert.match(outboxHook, /engine\.recoverOnBoot\(\)/);
+  assert.match(outboxHook, /reconcileNativeBackgroundTasks/);
+  assert.match(outboxHook, /applyNativeBackgroundTask/);
+});
+
+test("v0.9.18 small-file honest transport badge, ephemeral blob bulk clear, and smooth 5G background download invariants", async () => {
+  const {
+    formatUploadTransportBadge,
+    registerEphemeralOutboxBlob,
+    getEphemeralOutboxBlob,
+    clearAllEphemeralOutboxBlobs,
+  } = await import("./chunkedUpload.ts");
+
+  assert.equal(formatUploadTransportBadge("5g", 1), "5G 上传");
+  assert.equal(formatUploadTransportBadge("cloud_5g", 1), "5G 上传");
+  assert.equal(formatUploadTransportBadge("lan", 1), "局域网直传");
+  assert.equal(formatUploadTransportBadge("5g", 4), "5G 分片");
+  assert.equal(formatUploadTransportBadge("lan", 4), "局域网秒传");
+  assert.equal(formatUploadTransportBadge("cloud_5g"), "5G 分片");
+  assert.equal(formatUploadTransportBadge("5g"), "分片传输");
+
+  registerEphemeralOutboxBlob("k_clear_1", new Blob(["a"]));
+  registerEphemeralOutboxBlob("k_clear_2", new Blob(["b"]));
+  assert.ok(getEphemeralOutboxBlob("k_clear_1"));
+  clearAllEphemeralOutboxBlobs();
+  assert.equal(getEphemeralOutboxBlob("k_clear_1"), null);
+  assert.equal(getEphemeralOutboxBlob("k_clear_2"), null);
+
+  const androidBase = path.resolve(
+    process.cwd(),
+    "android/app/src/main/java/io/github/jurybu/catlink"
+  );
+  const pinnedKt = fs.readFileSync(path.resolve(androidBase, "PinnedTlsClient.kt"), "utf8");
+  const relay5gKt = fs.readFileSync(path.resolve(androidBase, "CloudRelay5gTransport.kt"), "utf8");
+  const attMgrKt = fs.readFileSync(path.resolve(androidBase, "files/CatLinkAttachmentManager.kt"), "utf8");
+  const viewerKt = fs.readFileSync(path.resolve(androidBase, "files/AttachmentViewerActivity.kt"), "utf8");
+  const pushSvcKt = fs.readFileSync(path.resolve(androidBase, "RelayPushService.kt"), "utf8");
+
+  // 14:00 incident root fixes: ClientWriteTrackingOutputStream + proactive 4 MiB 5G chunked download + 94% lock fix
+  assert.match(pinnedKt, /ClientWriteTrackingOutputStream/);
+  assert.match(pinnedKt, /PROACTIVE_CHUNKED_5G_DOWNLOAD_THRESHOLD_BYTES = 4L \* 1024L \* 1024L/);
+  assert.match(pinnedKt, /x-catlink-expected-bytes/);
+  assert.match(relay5gKt, /computeDownloadRangeChunkBytes/);
+  assert.match(relay5gKt, /awaitConnectedForDownloadRetry/);
+  assert.match(attMgrKt, /X-CatLink-Expected-Bytes/);
+  assert.match(attMgrKt, /fun startOrAttachViewerDownload/);
+  assert.match(attMgrKt, /fun activeBackgroundDownloadCount/);
+  assert.match(viewerKt, /后台继续下载/);
+  assert.match(viewerKt, /moveDownloadToBackgroundAndFinish/);
+  assert.match(pushSvcKt, /NOTIF_ID_DOWNLOAD = 1004/);
+  assert.match(pushSvcKt, /NOTIF_ID_DOWNLOAD_DONE = 1005/);
+  assert.match(pushSvcKt, /NOTIF_ID_UPLOAD_FAIL = 1006/);
+  assert.match(pushSvcKt, /ACTION_CANCEL_BG_DOWNLOAD/);
+  assert.match(pushSvcKt, /transferNotifLock/);
+  assert.doesNotMatch(pushSvcKt, /WakeLock/);
+  assert.doesNotMatch(attMgrKt, /WakeLock/);
 });

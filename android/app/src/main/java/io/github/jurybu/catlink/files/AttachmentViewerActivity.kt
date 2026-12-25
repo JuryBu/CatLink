@@ -86,7 +86,10 @@ class AttachmentViewerActivity : ComponentActivity() {
     private val loadGeneration = AtomicInteger(0)
 
     @Volatile
-    private var activeCancelHandle: CatLinkAttachmentManager.DownloadCancelHandle? = null
+    private var activeDownloadHandle: CatLinkAttachmentManager.DownloadAttachHandle? = null
+
+    @Volatile
+    private var explicitCancelRequested: Boolean = false
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var topBar: LinearLayout
@@ -94,8 +97,10 @@ class AttachmentViewerActivity : ComponentActivity() {
     private lateinit var subtitleView: TextView
     private lateinit var contentHost: FrameLayout
     private lateinit var loadingContainer: LinearLayout
+    private lateinit var loadingTitleView: TextView
     private lateinit var loadingProgressBar: ProgressBar
     private lateinit var loadingStatusText: TextView
+    private var loadingActionsRow: LinearLayout? = null
     private lateinit var fullscreenExitPill: TextView
     private lateinit var sheetScrim: FrameLayout
     private lateinit var sheetPanel: LinearLayout
@@ -309,7 +314,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                     wv.goBack()
                     return
                 }
-                finish()
+                handleViewerCloseRequested()
             }
         })
 
@@ -332,9 +337,91 @@ class AttachmentViewerActivity : ComponentActivity() {
         startLoadAndRender(forceRedownload = false)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val nextRawUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
+        val nextInlinePath = intent.getStringExtra(EXTRA_INLINE_LOCAL_PATH).orEmpty().trim()
+        val nextDisplayTitle = intent.getStringExtra(EXTRA_DISPLAY_TITLE).orEmpty().trim()
+        val nextAllowExternal = intent.getBooleanExtra(EXTRA_ALLOW_EXTERNAL_HTTPS, false)
+        val nextFileName = AttachmentFileHelpers.sanitizeAttachmentFileName(
+            intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { "catlink_file" }
+        )
+        val nextMime = AttachmentFileHelpers.resolveMimeType(nextFileName, intent.getStringExtra(EXTRA_MIME))
+        val nextBytes = intent.getLongExtra(EXTRA_BYTES, 0L).coerceAtLeast(0L)
+
+        // If tapping the notification for the exact file already open or loading here, stay put cleanly.
+        if (nextInlinePath.isBlank() &&
+            inlineTempFilePath.isBlank() &&
+            nextRawUrl.isNotEmpty() &&
+            nextRawUrl == rawUrl &&
+            nextFileName == fileName &&
+            (cachedFile != null || activeDownloadHandle?.isRunning() == true)
+        ) {
+            return
+        }
+
+        val prevHandle = activeDownloadHandle
+        activeDownloadHandle = null
+        if (prevHandle != null) {
+            if (isSocialMediaPreview) {
+                prevHandle.cancelDownload()
+            } else {
+                prevHandle.detachToBackground()
+            }
+        }
+        if (bucketId.isNotBlank()) {
+            CatLinkAttachmentManager.unmarkBucketActive(bucketId)
+            if (isSocialMediaPreview) {
+                CatLinkAttachmentManager.cleanupSocialPreviewBucket(applicationContext, bucketId)
+            }
+        }
+
+        rawUrl = nextRawUrl
+        inlineTempFilePath = nextInlinePath
+        displayTitleOverride = nextDisplayTitle
+        allowExternalHttps = nextAllowExternal
+        fileName = nextFileName
+        mimeType = nextMime
+        expectedBytes = nextBytes
+        cachedFile = null
+        lastMarkdownText = null
+        isSocialMediaPreview = AttachmentFileHelpers.canonicalizeCacheUrl(rawUrl)?.startsWith("/social-media/") == true
+        bucketId = if (inlineTempFilePath.isNotBlank()) {
+            "inline_widgets"
+        } else {
+            CatLinkAttachmentManager.resolveBucketId(applicationContext, rawUrl, fileName)
+        }
+        CatLinkAttachmentManager.markBucketActive(bucketId)
+
+        titleView.text = displayTitleOverride.ifBlank { fileName }
+        loadingTitleView.text = fileName
+        subtitleView.text = buildSubtitle(expectedBytes, "准备打开...")
+
+        if (inlineTempFilePath.isNotBlank()) {
+            val inlineFile = resolveValidatedInlineFile(inlineTempFilePath)
+            if (inlineFile == null || !inlineFile.isFile) {
+                showErrorCard("内联交互网页缓存不可用，请返回后重试")
+                return
+            }
+            cachedFile = inlineFile
+            expectedBytes = inlineFile.length()
+            renderStandaloneHtmlWebGl(inlineFile)
+            return
+        }
+        if (rawUrl.isBlank()) {
+            showErrorCard("文件链接无效，无法打开")
+            return
+        }
+        startLoadAndRender(forceRedownload = false)
+    }
+
     override fun onResume() {
         super.onResume()
-        isActivityResumed = true
+        if (!isActivityResumed) {
+            isActivityResumed = true
+            CatLinkAttachmentManager.onViewerResumed()
+        }
         try {
             viewerWebView?.onResume()
         } catch (_: Exception) {
@@ -355,7 +442,10 @@ class AttachmentViewerActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        isActivityResumed = false
+        if (isActivityResumed) {
+            isActivityResumed = false
+            CatLinkAttachmentManager.onViewerPaused()
+        }
         try {
             viewerWebView?.onPause()
         } catch (_: Exception) {
@@ -416,8 +506,15 @@ class AttachmentViewerActivity : ComponentActivity() {
         destroyed.set(true)
         lastMarkdownText = null
         loadGeneration.incrementAndGet()
-        activeCancelHandle?.cancel()
-        activeCancelHandle = null
+        val dlHandle = activeDownloadHandle
+        activeDownloadHandle = null
+        if (dlHandle != null) {
+            if (isSocialMediaPreview || explicitCancelRequested) {
+                dlHandle.cancelDownload()
+            } else {
+                dlHandle.detachToBackground()
+            }
+        }
         mainHandler.removeCallbacksAndMessages(null)
         CatLinkAttachmentManager.unmarkBucketActive(bucketId)
         if (isSocialMediaPreview && bucketId.isNotBlank()) {
@@ -486,7 +583,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         }
 
         val backBtn = makeTopBarButton("←", fgColor, "返回") {
-            finish()
+            handleViewerCloseRequested()
         }
         topBar.addView(backBtn)
 
@@ -567,7 +664,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
-        val loadingTitle = TextView(this).apply {
+        loadingTitleView = TextView(this).apply {
             text = fileName
             setTextColor(fgColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
@@ -596,9 +693,60 @@ class AttachmentViewerActivity : ComponentActivity() {
                 topMargin = dp(10)
             }
         }
-        loadingContainer.addView(loadingTitle)
+        loadingContainer.addView(loadingTitleView)
         loadingContainer.addView(loadingProgressBar)
         loadingContainer.addView(loadingStatusText)
+
+        if (!isSocialMediaPreview && inlineTempFilePath.isBlank()) {
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    topMargin = dp(20)
+                }
+            }
+            val bgBtn = TextView(this).apply {
+                text = "后台继续下载"
+                setTextColor(if (isDarkMode) Color.parseColor("#38bdf8") else Color.parseColor("#0284c7"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(if (isDarkMode) Color.parseColor("#2638bdf8") else Color.parseColor("#1a0284c7"))
+                    cornerRadius = dp(18).toFloat()
+                    setStroke(dp(1), if (isDarkMode) Color.parseColor("#5538bdf8") else Color.parseColor("#440284c7"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginEnd = dp(10)
+                }
+                setOnClickListener { moveDownloadToBackgroundAndFinish() }
+            }
+            val cancelBtn = TextView(this).apply {
+                text = "取消下载"
+                setTextColor(if (isDarkMode) Color.parseColor("#fca5a5") else Color.parseColor("#b91c1c"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(if (isDarkMode) Color.parseColor("#24ef4444") else Color.parseColor("#14dc2626"))
+                    cornerRadius = dp(18).toFloat()
+                    setStroke(dp(1), if (isDarkMode) Color.parseColor("#44ef4444") else Color.parseColor("#33dc2626"))
+                }
+                setOnClickListener { explicitCancelAndFinish() }
+            }
+            actionsRow.addView(bgBtn)
+            actionsRow.addView(cancelBtn)
+            loadingActionsRow = actionsRow
+            loadingContainer.addView(actionsRow)
+        }
         contentHost.addView(loadingContainer)
 
         mainColumn.addView(contentHost)
@@ -1141,11 +1289,50 @@ class AttachmentViewerActivity : ComponentActivity() {
             .joinToString(" · ")
     }
 
+    private fun handleViewerCloseRequested() {
+        val handle = activeDownloadHandle
+        if (cachedFile == null && !isSocialMediaPreview && handle != null && handle.isRunning()) {
+            moveDownloadToBackgroundAndFinish()
+            return
+        }
+        finish()
+    }
+
+    private fun moveDownloadToBackgroundAndFinish() {
+        val handle = activeDownloadHandle
+        activeDownloadHandle = null
+        val keptInBackground = handle?.detachToBackground() == true
+        if (keptInBackground) {
+            Toast.makeText(
+                applicationContext,
+                "已转入后台继续下载，可在聊天和通知栏查看进度",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        finish()
+    }
+
+    private fun explicitCancelAndFinish() {
+        explicitCancelRequested = true
+        val handle = activeDownloadHandle
+        activeDownloadHandle = null
+        handle?.cancelDownload()
+        Toast.makeText(applicationContext, "已取消下载", Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
     private fun startLoadAndRender(forceRedownload: Boolean) {
         val gen = loadGeneration.incrementAndGet()
-        activeCancelHandle?.cancel()
-        val cancelHandle = CatLinkAttachmentManager.DownloadCancelHandle()
-        activeCancelHandle = cancelHandle
+        explicitCancelRequested = false
+        val prevHandle = activeDownloadHandle
+        activeDownloadHandle = null
+        if (prevHandle != null) {
+            if (forceRedownload || isSocialMediaPreview) {
+                prevHandle.cancelDownload()
+            } else {
+                prevHandle.detachToBackground()
+            }
+        }
         if (forceRedownload) {
             cachedFile = null
         }
@@ -1157,8 +1344,9 @@ class AttachmentViewerActivity : ComponentActivity() {
             releaseAudioPlayer()
             destroyViewerWebView()
             contentHost.removeAllViews()
-            loadingProgressBar.progress = 4
+            loadingProgressBar.progress = 2
             loadingStatusText.text = if (forceRedownload) "正在重新下载文件..." else "正在准备文件..."
+            loadingActionsRow?.visibility = if (isSocialMediaPreview) View.GONE else View.VISIBLE
             contentHost.addView(loadingContainer)
             subtitleView.text = buildSubtitle(expectedBytes, "加载中...")
         }
@@ -1171,33 +1359,77 @@ class AttachmentViewerActivity : ComponentActivity() {
         val bytesCopy = expectedBytes
         val darkCopy = isDarkMode
 
-        workerExecutor.execute {
-            try {
-                val file = CatLinkAttachmentManager.ensureCachedBlocking(
-                    context = appCtx,
-                    rawUrl = urlCopy,
-                    fileName = nameCopy,
-                    expectedBytes = bytesCopy,
-                    forceRedownload = forceRedownload,
-                    cancelHandle = cancelHandle,
-                ) { prog ->
-                    val act = weakSelf.get() ?: return@ensureCachedBlocking
-                    if (act.destroyed.get() || gen != act.loadGeneration.get()) return@ensureCachedBlocking
-                    act.runOnUiThread {
-                        if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
-                        act.loadingProgressBar.progress = prog.percent.coerceIn(1, 100)
-                        act.loadingStatusText.text = prog.message
-                        act.subtitleView.text = act.buildSubtitle(
-                            if (prog.totalBytes > 0L) prog.totalBytes else bytesCopy,
-                            if (prog.phase == "downloading") "下载中 ${prog.percent}%" else "渲染中...",
-                        )
+        val observer = object : CatLinkAttachmentManager.DownloadObserver {
+            override fun onProgress(progress: CatLinkAttachmentManager.DownloadProgress) {
+                val act = weakSelf.get() ?: return
+                if (act.destroyed.get() || gen != act.loadGeneration.get()) return
+                act.runOnUiThread {
+                    if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
+                    act.loadingProgressBar.progress = progress.percent.coerceIn(1, 100)
+                    act.loadingStatusText.text = progress.message
+                    act.subtitleView.text = act.buildSubtitle(
+                        if (progress.totalBytes > 0L) progress.totalBytes else bytesCopy,
+                        if (progress.phase == "downloading") "下载中 ${progress.percent}%" else "渲染中...",
+                    )
+                }
+            }
+
+            override fun onComplete(file: File) {
+                val act = weakSelf.get() ?: return
+                if (act.destroyed.get() || gen != act.loadGeneration.get()) return
+                act.activeDownloadHandle = null
+                act.workerExecutor.execute {
+                    try {
+                        act.renderLoadedFileOnWorker(appCtx, file, mimeCopy, darkCopy, gen)
+                    } catch (t: Throwable) {
+                        if (t is OutOfMemoryError) throw t
+                        if (act.destroyed.get() || gen != act.loadGeneration.get()) return@execute
+                        CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Render failed: ${t.javaClass.simpleName}: ${t.message}")
+                        act.runOnUiThread {
+                            if (!act.destroyed.get() && gen == act.loadGeneration.get()) {
+                                act.showErrorCard(t.message ?: "解析或预览文件失败，请稍后重试")
+                            }
+                        }
                     }
                 }
-                val act = weakSelf.get() ?: return@execute
-                if (act.destroyed.get() || gen != act.loadGeneration.get()) return@execute
-                act.cachedFile = file
-                val mode = AttachmentFileHelpers.resolveViewerMode(file.name, mimeCopy)
-                when (mode) {
+            }
+
+            override fun onError(error: Throwable, cancelled: Boolean) {
+                val act = weakSelf.get() ?: return
+                if (cancelled || act.destroyed.get() || gen != act.loadGeneration.get()) return
+                act.activeDownloadHandle = null
+                CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Load failed: ${error.javaClass.simpleName}: ${error.message}")
+                act.runOnUiThread {
+                    if (!act.destroyed.get() && gen == act.loadGeneration.get()) {
+                        act.showErrorCard(error.message ?: "下载或打开文件失败，请检查网络后重试")
+                    }
+                }
+            }
+        }
+
+        activeDownloadHandle = CatLinkAttachmentManager.startOrAttachViewerDownload(
+            context = appCtx,
+            rawUrl = urlCopy,
+            fileName = nameCopy,
+            mimeType = mimeCopy,
+            expectedBytes = bytesCopy,
+            forceRedownload = forceRedownload,
+            observer = observer,
+        )
+    }
+
+    private fun renderLoadedFileOnWorker(
+        appCtx: Context,
+        file: File,
+        mimeCopy: String,
+        darkCopy: Boolean,
+        gen: Int,
+    ) {
+        val act = this
+        if (act.destroyed.get() || gen != act.loadGeneration.get()) return
+        act.cachedFile = file
+        val mode = AttachmentFileHelpers.resolveViewerMode(file.name, mimeCopy)
+        when (mode) {
                     AttachmentFileHelpers.ViewerMode.HTML_WEBGL -> {
                         act.runOnUiThread {
                             if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
@@ -1375,20 +1607,6 @@ class AttachmentViewerActivity : ComponentActivity() {
                         }
                     }
                 }
-            } catch (t: Throwable) {
-                if (t is OutOfMemoryError) throw t
-                val act = weakSelf.get() ?: return@execute
-                if (cancelHandle.isCancelled() || act.destroyed.get() || gen != act.loadGeneration.get()) {
-                    return@execute
-                }
-                CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Load failed: ${t.javaClass.simpleName}: ${t.message}")
-                act.runOnUiThread {
-                    if (!act.destroyed.get() && gen == act.loadGeneration.get()) {
-                        act.showErrorCard(t.message ?: "下载或打开文件失败，请检查网络后重试")
-                    }
-                }
-            }
-        }
     }
 
     private fun isTextualMime(mime: String): Boolean {

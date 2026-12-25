@@ -7,18 +7,25 @@ import {
 } from "../utils/messagePreview";
 import type { CatLinkGatewayClient } from "../api/client";
 import {
+  ackAndroidBackgroundOutboxTask,
+  cancelAndroidBackgroundOutboxTask,
   deleteAndroidOutboxVaultFile,
+  dispatchAndroidBackgroundOutboxTask,
   getAndroidOutboxVaultStats,
+  listAndroidBackgroundOutboxTasks,
   reconcileAndroidOutboxVault,
   stageBlobToAndroidOutboxVault,
+  supportsAndroidBackgroundOutboxDispatch,
   supportsAndroidNativeOutboxVault,
   uploadAndroidOutboxVaultFile,
+  type AndroidBackgroundOutboxTask,
 } from "../api/platform";
 import type {
   BoardPostItem,
   BundleRef,
   ContextReference,
   DirectoryEntity,
+  UploadProgressSnapshot,
 } from "../api/types";
 import {
   evaluateTargetAvailability,
@@ -40,7 +47,11 @@ import {
   type OutboxTargetKind,
 } from "../utils/outboxStore";
 import {
+  CHUNKED_UPLOAD_THRESHOLD_BYTES,
   buildDeterministicOutboxClientUploadId,
+  deleteEphemeralOutboxBlob,
+  getEphemeralOutboxBlob,
+  registerEphemeralOutboxBlob,
   shouldRejectAndroidVaultIdbFallback,
 } from "../utils/chunkedUpload";
 
@@ -55,6 +66,7 @@ export interface UseOutboxControllerParams {
   getThumbCacheScope?: () => string | null;
   createThumbnailBlob?: (blob: Blob, mimeType: string) => Promise<Blob | null>;
   onItemDelivered: (ev: OutboxDeliveredEvent) => void;
+  onUploadProgress?: (progress: UploadProgressSnapshot | null, item: OutboxItem) => void;
   onToast?: (msg: string) => void;
 }
 
@@ -102,6 +114,7 @@ export interface OutboxController {
   items: OutboxItem[];
   itemsByEntity: Record<string, OutboxItem[]>;
   countsByEntity: Record<string, number>;
+  uploadProgressByItemId: Record<string, UploadProgressSnapshot>;
   totalBytes: number;
   enqueueMessage: (params: EnqueueOutboxMessageParams) => Promise<OutboxItem>;
   flushAll: (reason?: string) => Promise<void>;
@@ -109,6 +122,8 @@ export interface OutboxController {
   retryItem: (id: string, options?: { forceRotateDedupe?: boolean }) => Promise<void>;
   retryMatchingDedupeKey: (entityId: string, dedupeKey?: string | null) => Promise<boolean>;
   cancelItem: (id: string) => Promise<void>;
+  reconcileNativeBackgroundTasks: () => Promise<void>;
+  applyNativeBackgroundTask: (task: AndroidBackgroundOutboxTask) => Promise<void>;
   suppressDeliveredByMessage: (entityId: string, dedupeKey?: string | null) => void;
   dismissStaleByDedupeKey: (entityId: string, dedupeKey?: string | null) => void;
   getBlobForPreview: (blobKey: string) => Promise<Blob | null>;
@@ -163,11 +178,15 @@ export function useOutboxController({
   getThumbCacheScope,
   createThumbnailBlob,
   onItemDelivered,
+  onUploadProgress,
   onToast,
 }: UseOutboxControllerParams): OutboxController {
   const [rawItems, setRawItems] = useState<OutboxItem[]>([]);
   const [totalBytes, setTotalBytes] = useState<number>(0);
   const [suppressedDedupeKeys, setSuppressedDedupeKeys] = useState<Set<string>>(() => new Set());
+  const [uploadProgressByItemId, setUploadProgressByItemId] = useState<
+    Record<string, UploadProgressSnapshot>
+  >({});
 
   const mountedRef = useRef(true);
   const authTokenRef = useRef(authToken);
@@ -188,6 +207,8 @@ export function useOutboxController({
   createThumbnailBlobRef.current = createThumbnailBlob;
   const onItemDeliveredRef = useRef(onItemDelivered);
   onItemDeliveredRef.current = onItemDelivered;
+  const onUploadProgressRef = useRef(onUploadProgress);
+  onUploadProgressRef.current = onUploadProgress;
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
 
@@ -241,7 +262,17 @@ export function useOutboxController({
         });
       },
 
-      async uploadBlob({ blob, name, mimeType, scope, targetMachine, blobKey, clientUploadId, signal }) {
+      async uploadBlob({
+        blob,
+        name,
+        mimeType,
+        scope,
+        targetMachine,
+        blobKey,
+        clientUploadId,
+        onProgress,
+        signal,
+      }) {
         const client = clientRef.current;
         if (!client) {
           throw new Error("网关客户端尚未就绪");
@@ -255,6 +286,7 @@ export function useOutboxController({
           scope,
           targetMachine,
           ...(resolvedClientUploadId ? { clientUploadId: resolvedClientUploadId } : {}),
+          ...(onProgress ? { onProgress } : {}),
           signal,
         });
         return {
@@ -279,6 +311,46 @@ export function useOutboxController({
           clientUploadId: `outbox_${vaultId}`,
           signal,
         });
+      },
+
+      async dispatchAndroidBackgroundTask(params) {
+        if (!supportsAndroidBackgroundOutboxDispatch()) {
+          return { ok: false, unsupported: true };
+        }
+        const token =
+          authTokenRef.current.trim() || clientRef.current?.getAuthToken() || "";
+        const { signal, ...payload } = params;
+        return dispatchAndroidBackgroundOutboxTask(payload, {
+          authToken: token,
+          signal,
+        });
+      },
+
+      async listAndroidBackgroundTasks() {
+        if (!supportsAndroidBackgroundOutboxDispatch()) {
+          return { supported: false, tasks: [] };
+        }
+        const token =
+          authTokenRef.current.trim() || clientRef.current?.getAuthToken() || "";
+        return listAndroidBackgroundOutboxTasks({ authToken: token });
+      },
+
+      async cancelAndroidBackgroundTask(taskId) {
+        if (!supportsAndroidBackgroundOutboxDispatch()) {
+          return { ok: false, cancelled: false };
+        }
+        const token =
+          authTokenRef.current.trim() || clientRef.current?.getAuthToken() || "";
+        return cancelAndroidBackgroundOutboxTask(taskId, { authToken: token });
+      },
+
+      async ackAndroidBackgroundTask(taskId) {
+        if (!supportsAndroidBackgroundOutboxDispatch()) {
+          return false;
+        }
+        const token =
+          authTokenRef.current.trim() || clientRef.current?.getAuthToken() || "";
+        return ackAndroidBackgroundOutboxTask(taskId, { authToken: token });
       },
 
       async generateThumbnail(blob, mimeType) {
@@ -456,6 +528,26 @@ export function useOutboxController({
         deleteAndroidOutboxVaultFile(vaultId);
       },
 
+      onUploadProgress(progress, item) {
+        if (mountedRef.current) {
+          setUploadProgressByItemId((prev) => {
+            if (!progress || progress.phase === "done" || progress.phase === "error") {
+              if (!(item.id in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[item.id];
+              return copy;
+            }
+            const enriched: UploadProgressSnapshot = {
+              ...progress,
+              outboxItemId: progress.outboxItemId || item.id,
+              entityId: progress.entityId || item.targetEntityId,
+            };
+            return { ...prev, [item.id]: enriched };
+          });
+        }
+        onUploadProgressRef.current?.(progress, item);
+      },
+
       onItemsChanged(nextItems) {
         syncItemsFromStore(nextItems);
       },
@@ -563,10 +655,36 @@ export function useOutboxController({
       const engine = engineRef.current;
       if (!engine) return;
       await engine.cancelItem(id);
+      if (mountedRef.current) {
+        setUploadProgressByItemId((prev) => {
+          if (!(id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[id];
+          return copy;
+        });
+      }
       await refreshTotalBytes();
     },
     [refreshTotalBytes]
   );
+
+  const reconcileNativeBackgroundTasks = useCallback(async () => {
+    if (bootReadyPromiseRef.current) {
+      await bootReadyPromiseRef.current;
+    }
+    const engine = engineRef.current;
+    if (!engine) return;
+    await engine.reconcileNativeBackgroundTasks();
+  }, []);
+
+  const applyNativeBackgroundTask = useCallback(async (task: AndroidBackgroundOutboxTask) => {
+    if (bootReadyPromiseRef.current) {
+      await bootReadyPromiseRef.current;
+    }
+    const engine = engineRef.current;
+    if (!engine) return;
+    await engine.applyNativeBackgroundTask(task);
+  }, []);
 
   const enqueueMessage = useCallback(
     async (params: EnqueueOutboxMessageParams): Promise<OutboxItem> => {
@@ -586,6 +704,7 @@ export function useOutboxController({
 
       const stagedAttachments: OutboxAttachmentRef[] = [];
       const createdBlobKeys: string[] = [];
+      const createdMemoryBlobKeys: string[] = [];
       const createdVaultIds: string[] = [];
       const canUseAndroidVault = supportsAndroidNativeOutboxVault();
 
@@ -651,22 +770,41 @@ export function useOutboxController({
             }
 
             if (!storedInVault) {
-              const blobKey = `${itemId}_${attId}`;
-              await outboxStore.putBlob(blobKey, rawAtt.blob);
-              createdBlobKeys.push(blobKey);
-              stagedAttachments.push({
-                id: attId,
-                role: rawAtt.role,
-                name: cleanName,
-                mimeType: cleanMime,
-                sizeBytes: fallbackSize,
-                storageKind: "idb_blob",
-                blobKey,
-                ...(rawAtt.voiceMeta ? { voiceMeta: { ...rawAtt.voiceMeta } } : {}),
-                ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
-                ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
-                ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
-              });
+              if (!canUseAndroidVault && rawAtt.blob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+                const memKey = `mem_${itemId}_${attId}`;
+                registerEphemeralOutboxBlob(memKey, rawAtt.blob);
+                createdMemoryBlobKeys.push(memKey);
+                stagedAttachments.push({
+                  id: attId,
+                  role: rawAtt.role,
+                  name: cleanName,
+                  mimeType: cleanMime,
+                  sizeBytes: fallbackSize,
+                  storageKind: "memory_blob",
+                  blobKey: memKey,
+                  ...(rawAtt.voiceMeta ? { voiceMeta: { ...rawAtt.voiceMeta } } : {}),
+                  ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
+                  ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
+                  ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+                });
+              } else {
+                const blobKey = `${itemId}_${attId}`;
+                await outboxStore.putBlob(blobKey, rawAtt.blob);
+                createdBlobKeys.push(blobKey);
+                stagedAttachments.push({
+                  id: attId,
+                  role: rawAtt.role,
+                  name: cleanName,
+                  mimeType: cleanMime,
+                  sizeBytes: fallbackSize,
+                  storageKind: "idb_blob",
+                  blobKey,
+                  ...(rawAtt.voiceMeta ? { voiceMeta: { ...rawAtt.voiceMeta } } : {}),
+                  ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
+                  ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
+                  ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+                });
+              }
             }
             continue;
           }
@@ -688,6 +826,9 @@ export function useOutboxController({
         // Roll back partially staged local files on quota or write error
         for (const key of createdBlobKeys) {
           await outboxStore.deleteBlob(key).catch(() => {});
+        }
+        for (const key of createdMemoryBlobKeys) {
+          deleteEphemeralOutboxBlob(key);
         }
         for (const vid of createdVaultIds) {
           deleteAndroidOutboxVaultFile(vid);
@@ -747,6 +888,9 @@ export function useOutboxController({
         for (const key of createdBlobKeys) {
           await outboxStore.deleteBlob(key).catch(() => {});
         }
+        for (const key of createdMemoryBlobKeys) {
+          deleteEphemeralOutboxBlob(key);
+        }
         for (const vid of createdVaultIds) {
           deleteAndroidOutboxVaultFile(vid);
         }
@@ -799,10 +943,27 @@ export function useOutboxController({
           const vaultIds = target.attachments
             .map((a) => a.vaultId)
             .filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+          for (const att of target.attachments) {
+            if (att.blobKey) deleteEphemeralOutboxBlob(att.blobKey);
+          }
+          if (mountedRef.current) {
+            setUploadProgressByItemId((prev) => {
+              if (!(target.id in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[target.id];
+              return copy;
+            });
+          }
+          onUploadProgressRef.current?.(null, target);
           try {
             await outboxStore.deleteItem(target.id);
           } catch {
             // ignore delete races
+          }
+          if (target.nativeBackgroundManaged && supportsAndroidBackgroundOutboxDispatch()) {
+            const token =
+              authTokenRef.current.trim() || clientRef.current?.getAuthToken() || "";
+            void ackAndroidBackgroundOutboxTask(target.id, { authToken: token });
           }
           for (const vid of vaultIds) {
             deleteAndroidOutboxVaultFile(vid);
@@ -856,18 +1017,20 @@ export function useOutboxController({
   );
 
   const getBlobForPreview = useCallback((blobKey: string): Promise<Blob | null> => {
+    const ephemeral = getEphemeralOutboxBlob(blobKey);
+    if (ephemeral) return Promise.resolve(ephemeral);
     return outboxStore.getBlob(blobKey);
   }, []);
 
-  // Boot lifecycle: recover stuck "sending" -> "uncertain", hydrate list, clean orphan blobs & Android vault files
+  // Boot lifecycle: reconcile active Android background tasks first (so running tasks stay "sending"),
+  // recover remaining stuck "sending" -> "uncertain", hydrate list, clean orphan blobs & Android vault files
   useEffect(() => {
     mountedRef.current = true;
     const bootTask = (async () => {
       try {
-        await outboxStore.recoverStuckSendingItems();
-        const items = await outboxStore.listItems();
+        const engine = engineRef.current!;
+        const items = await engine.recoverOnBoot();
         syncItemsFromStore(items);
-        await outboxStore.reconcileOrphanBlobs();
         if (supportsAndroidNativeOutboxVault()) {
           reconcileAndroidOutboxVault(collectActiveVaultIds(items));
         }
@@ -927,7 +1090,9 @@ export function useOutboxController({
     if (typeof document === "undefined" || typeof window === "undefined") return;
     const handleVisibility = () => {
       if (document.visibilityState === "visible") {
-        void flushAll("visibility");
+        void reconcileNativeBackgroundTasks().finally(() => {
+          void flushAll("visibility");
+        });
       }
     };
     const handleOnline = () => {
@@ -939,7 +1104,7 @@ export function useOutboxController({
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("online", handleOnline);
     };
-  }, [flushAll]);
+  }, [flushAll, reconcileNativeBackgroundTasks]);
 
   const items = useMemo(() => {
     if (suppressedDedupeKeys.size === 0) return rawItems;
@@ -970,6 +1135,7 @@ export function useOutboxController({
     items,
     itemsByEntity,
     countsByEntity,
+    uploadProgressByItemId,
     totalBytes,
     enqueueMessage,
     flushAll,
@@ -977,6 +1143,8 @@ export function useOutboxController({
     retryItem,
     retryMatchingDedupeKey,
     cancelItem,
+    reconcileNativeBackgroundTasks,
+    applyNativeBackgroundTask,
     suppressDeliveredByMessage,
     dismissStaleByDedupeKey,
     getBlobForPreview,

@@ -28,6 +28,7 @@ import {
   MAX_CHUNK_TOTAL_BYTES,
   formatUploadSpeed,
   formatUploadTransportBadge,
+  shouldUseBackgroundOutboxForShare,
 } from "../utils/chunkedUpload";
 import {
   detectPlatform,
@@ -144,6 +145,7 @@ export interface ShareTargetModalProps {
     text: string;
     files: IncomingShareFileItem[];
     isForward: boolean;
+    backgroundUpload?: boolean;
     individualPayloads?: IncomingSharePayload[];
     onUnitSettled?: (unitBatchId: string) => void;
     onProgress?: (label: string) => void;
@@ -505,6 +507,26 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       selectedAvailability?.shouldQueueOutbox &&
       !remoteForwardUnavailable
   );
+  const willUseBackgroundOutbox = useMemo(
+    () =>
+      !willQueueOfflineOutbox &&
+      !remoteForwardUnavailable &&
+      shouldUseBackgroundOutboxForShare({
+        targetIsFriend: selectedTargetIsFriend,
+        targetEntityId: selectedCandidate?.entity_id,
+        files: keptFiles,
+        individualPayloads: isIndividualBatch ? keptIndividualPayloads : undefined,
+      }),
+    [
+      willQueueOfflineOutbox,
+      remoteForwardUnavailable,
+      selectedTargetIsFriend,
+      selectedCandidate?.entity_id,
+      keptFiles,
+      isIndividualBatch,
+      keptIndividualPayloads,
+    ]
+  );
 
   const hasContentToSend = isIndividualBatch
     ? keptIndividualPayloads.length > 0
@@ -556,9 +578,27 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
       );
     };
 
-    if (mode === "send" && !targetIsFriend && selectedAvailability?.shouldQueueOutbox) {
+    const shouldEnqueueBackgroundOnline = Boolean(
+      mode === "send" &&
+        !targetIsFriend &&
+        !selectedAvailability?.shouldQueueOutbox &&
+        !remoteForwardUnavailable &&
+        shouldUseBackgroundOutboxForShare({
+          targetIsFriend,
+          targetEntityId,
+          files: keptFiles,
+          individualPayloads: isIndividualBatch ? keptIndividualPayloads : undefined,
+        })
+    );
+
+    if (
+      mode === "send" &&
+      !targetIsFriend &&
+      (selectedAvailability?.shouldQueueOutbox || shouldEnqueueBackgroundOnline)
+    ) {
+      const isBackgroundOnlineMode = !selectedAvailability?.shouldQueueOutbox && shouldEnqueueBackgroundOnline;
       if (!onEnqueueOfflineShare) {
-        if (!connected) {
+        if (!connected && !isBackgroundOnlineMode) {
           setErrorMsg(
             effectiveFilesForRemoteCheck.length > 0
               ? "当前尚未连接到猫猫连线网关，请稍候连线恢复后重试"
@@ -575,7 +615,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
         setBusyMode("send");
         setErrorMsg(null);
         setInfoTip(null);
-        setProgressLabel("正在暂存待发...");
+        setProgressLabel(isBackgroundOnlineMode ? "正在加入后台上传..." : "正在暂存待发...");
         sendStageRef.current = "upload";
         try {
           await onEnqueueOfflineShare({
@@ -584,6 +624,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
             text: trimmedText,
             files: keptFiles,
             isForward,
+            backgroundUpload: isBackgroundOnlineMode,
             ...(isIndividualBatch
               ? { individualPayloads: keptIndividualPayloads, onUnitSettled: handleUnitSettled }
               : {}),
@@ -598,7 +639,12 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           if (isAbortLikeError(err) || userCancelledRef.current) {
             return;
           }
-          const rawMsg = err instanceof Error ? err.message : "暂存待发失败，请重试";
+          const rawMsg =
+            err instanceof Error
+              ? err.message
+              : isBackgroundOnlineMode
+                ? "加入后台上传失败，请重试"
+                : "暂存待发失败，请重试";
           setErrorMsg(
             isIndividualBatch && settledUnitsInRun > 0
               ? `已成功暂存前 ${settledUnitsInRun} 条，第 ${settledUnitsInRun + 1} 条失败：${rawMsg}（点击按钮将仅重试剩余项）`
@@ -1321,7 +1367,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                 color: "var(--accent-strong)",
               }}
             >
-              大文件将自动并行分片流式传输，无需载入整份文件到内存，支持断点续传与实时进度。
+              {willUseBackgroundOutbox
+                ? "大文件将在后台并行分片上传，点击发送后自动关闭弹窗，可切走看消息或放后台，支持断点续传与实时进度。"
+                : "大文件将自动并行分片流式传输，无需载入整份文件到内存，支持断点续传与实时进度。"}
             </div>
           ) : null}
 
@@ -1379,13 +1427,19 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                     : uploadProgress.phase === "completing" || uploadProgress.phase === "done"
                       ? 100
                       : 0;
-                const isLan = uploadProgress.transport === "lan";
-                const transportLabel = formatUploadTransportBadge(uploadProgress.transport);
+                const isLan =
+                  uploadProgress.transport === "lan" || uploadProgress.transport === "direct";
+                const transportLabel = formatUploadTransportBadge(
+                  uploadProgress.transport,
+                  uploadProgress.totalParts
+                );
                 const speedLabel =
                   uploadProgress.phase === "completing"
                     ? "校验合并中..."
                     : uploadProgress.phase === "init"
-                      ? "准备分片..."
+                      ? uploadProgress.totalParts > 1
+                        ? "准备分片..."
+                        : "准备上传..."
                       : formatUploadSpeed(uploadProgress.speedBps);
                 const batchSuffix =
                   uploadProgress.fileCount && uploadProgress.fileCount > 1

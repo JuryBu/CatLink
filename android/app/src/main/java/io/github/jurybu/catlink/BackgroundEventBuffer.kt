@@ -220,6 +220,8 @@ class BackgroundEventBuffer(
             "tenant_kicked",
             "delegation_revoked",
             "remote_privacy_state",
+            "outbox_bg_task_update",
+            "attachment_cached",
         )
 
         /**
@@ -240,12 +242,14 @@ class BackgroundEventBuffer(
             "pong",
             "subscribed",
             "upload_progress",
+            "attachment_progress",
         )
 
         private val SILENT_DROP_IN_BG_TYPES = setOf(
             "pong",
             "subscribed",
             "upload_progress",
+            "attachment_progress",
         )
 
         private val REFRESH_HINT_EVENT_TYPES = setOf(
@@ -264,6 +268,7 @@ class BackgroundEventBuffer(
             "connection_config_updated",
             "tenant_grant_updated",
             "tenant_kicked",
+            "outbox_bg_task_update",
         )
 
         fun classify(rawJson: String): BackgroundEventDisposition {
@@ -342,6 +347,14 @@ class BackgroundEventBuffer(
                 "remote_privacy_state" -> {
                     val mid = optCleanString(data, "machine_id")
                     if (mid.isNotEmpty()) "remote_privacy_state:$mid" else "remote_privacy_state"
+                }
+                "outbox_bg_task_update" -> {
+                    val tid = optCleanString(data, "task_id")
+                    if (tid.isNotEmpty()) "outbox_bg_task_update:$tid" else null
+                }
+                "attachment_cached" -> {
+                    val key = optCleanString(data, "url").ifEmpty { optCleanString(data, "key") }
+                    if (key.isNotEmpty()) "attachment_cached:$key" else null
                 }
                 else -> null
             }

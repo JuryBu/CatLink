@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.jurybu.catlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 70
-        versionName = "0.9.17"
+        versionCode = 71
+        versionName = "0.9.18"
 
         ndk {
             abiFilters += "arm64-v8a"

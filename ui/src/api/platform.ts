@@ -3427,3 +3427,390 @@ export async function uploadAndroidSharedInboxFile(
     }
   }
 }
+
+export function getAndroidLocalBridgeInfo(): { baseUrl: string; secret: string } | null {
+  if (detectPlatform() !== "android") return null;
+  const baseUrl = getAndroidLocalBridgeUrl().trim().replace(/\/+$/, "");
+  const secret = getAndroidLocalBridgeSecret().trim();
+  if (!baseUrl || !secret) return null;
+  return { baseUrl, secret };
+}
+
+export interface AndroidBackgroundOutboxUploadedFile {
+  id: string;
+  file_id: string;
+  name: string;
+  bytes: number;
+  mime_type?: string;
+  handled_by_machine?: string;
+  preview_url?: string;
+  sha256?: string;
+}
+
+export interface AndroidBackgroundOutboxTask {
+  task_id: string;
+  dedupe_key: string;
+  target_entity_id: string;
+  status: "running" | "delivered" | "failed" | "cancelled";
+  handled_by_machine?: string;
+  uploaded_files?: AndroidBackgroundOutboxUploadedFile[];
+  message?: Record<string, unknown>;
+  post?: Record<string, unknown>;
+  error_status?: number;
+  error_code?: string;
+  error_message?: string;
+  progress?: Record<string, unknown> | null;
+  updated_at_ms?: number;
+}
+
+export interface AndroidBackgroundOutboxDispatchPayload {
+  task_id: string;
+  dedupe_key: string;
+  target_entity_id: string;
+  target_kind: "conversation" | "transfer" | "board" | "inbox";
+  target_machine_id?: string;
+  target_title?: string;
+  scope: "uploads" | "transfer";
+  body: string;
+  in_reply_to?: string | null;
+  recipients?: string[];
+  mentions?: string[];
+  context_refs?: unknown[];
+  delivery_mode?: "auto" | "interrupt" | "queue";
+  bundle_ref?: Record<string, unknown> | null;
+  meta?: Record<string, unknown>;
+  attachments: Array<{
+    id: string;
+    role: "attachment" | "voice";
+    name: string;
+    mime_type: string;
+    size_bytes: number;
+    vault_id?: string;
+    uploaded_file_id?: string;
+    uploaded_by_machine?: string;
+    voice_meta?: { duration_ms: number; mime_type: string; name: string } | null;
+  }>;
+}
+
+export type AndroidBackgroundOutboxDispatchResult =
+  | { ok: true; task_id: string; status: string; already_delivered?: boolean }
+  | {
+      ok: false;
+      unsupported: boolean;
+      status?: number;
+      errorCode?: string;
+      errorMessage?: string;
+    };
+
+export function normalizeAndroidBackgroundOutboxTask(
+  raw: unknown
+): AndroidBackgroundOutboxTask | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const taskId = typeof r.task_id === "string" ? r.task_id.trim() : "";
+  const rawStatus = typeof r.status === "string" ? r.status.trim().toLowerCase() : "";
+  if (
+    !taskId ||
+    (rawStatus !== "running" &&
+      rawStatus !== "delivered" &&
+      rawStatus !== "failed" &&
+      rawStatus !== "cancelled")
+  ) {
+    return null;
+  }
+  const uploadedFiles: AndroidBackgroundOutboxUploadedFile[] = [];
+  if (Array.isArray(r.uploaded_files)) {
+    for (const item of r.uploaded_files) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const u = item as Record<string, unknown>;
+      const fileId = typeof u.file_id === "string" ? u.file_id.trim() : "";
+      if (!fileId) continue;
+      uploadedFiles.push({
+        id: typeof u.id === "string" ? u.id.trim() : "",
+        file_id: fileId,
+        name: typeof u.name === "string" ? u.name : "",
+        bytes: typeof u.bytes === "number" && Number.isFinite(u.bytes) ? Math.max(0, Math.floor(u.bytes)) : 0,
+        ...(typeof u.mime_type === "string" && u.mime_type.trim() ? { mime_type: u.mime_type.trim() } : {}),
+        ...(typeof u.handled_by_machine === "string" && u.handled_by_machine.trim()
+          ? { handled_by_machine: u.handled_by_machine.trim() }
+          : {}),
+        ...(typeof u.preview_url === "string" && u.preview_url.trim()
+          ? { preview_url: u.preview_url.trim() }
+          : {}),
+        ...(typeof u.sha256 === "string" && u.sha256.trim() ? { sha256: u.sha256.trim() } : {}),
+      });
+    }
+  }
+  return {
+    task_id: taskId,
+    dedupe_key: typeof r.dedupe_key === "string" ? r.dedupe_key.trim() : "",
+    target_entity_id: typeof r.target_entity_id === "string" ? r.target_entity_id.trim() : "",
+    status: rawStatus,
+    ...(typeof r.handled_by_machine === "string" && r.handled_by_machine.trim()
+      ? { handled_by_machine: r.handled_by_machine.trim() }
+      : {}),
+    ...(uploadedFiles.length > 0 ? { uploaded_files: uploadedFiles } : {}),
+    ...(r.message && typeof r.message === "object" && !Array.isArray(r.message)
+      ? { message: r.message as Record<string, unknown> }
+      : {}),
+    ...(r.post && typeof r.post === "object" && !Array.isArray(r.post)
+      ? { post: r.post as Record<string, unknown> }
+      : {}),
+    ...(typeof r.error_status === "number" && Number.isFinite(r.error_status)
+      ? { error_status: Math.floor(r.error_status) }
+      : {}),
+    ...(typeof r.error_code === "string" && r.error_code.trim()
+      ? { error_code: r.error_code.trim() }
+      : {}),
+    ...(typeof r.error_message === "string" && r.error_message.trim()
+      ? { error_message: r.error_message.trim() }
+      : {}),
+    ...(r.progress && typeof r.progress === "object" && !Array.isArray(r.progress)
+      ? { progress: r.progress as Record<string, unknown> }
+      : {}),
+    ...(typeof r.updated_at_ms === "number" && Number.isFinite(r.updated_at_ms)
+      ? { updated_at_ms: Math.floor(r.updated_at_ms) }
+      : {}),
+  };
+}
+
+export function supportsAndroidBackgroundOutboxDispatch(): boolean {
+  return supportsAndroidNativeOutboxVault() && getAndroidLocalBridgeInfo() !== null;
+}
+
+export async function dispatchAndroidBackgroundOutboxTask(
+  payload: AndroidBackgroundOutboxDispatchPayload,
+  options: {
+    authToken: string;
+    signal?: AbortSignal;
+  }
+): Promise<AndroidBackgroundOutboxDispatchResult> {
+  const info = getAndroidLocalBridgeInfo();
+  if (!info) {
+    return { ok: false, unsupported: true };
+  }
+  const cleanToken = options.authToken.trim();
+  if (!cleanToken) {
+    return {
+      ok: false,
+      unsupported: false,
+      status: 401,
+      errorCode: "UNAUTHORIZED",
+      errorMessage: "尚未配置访问令牌，请先完成网关配对",
+    };
+  }
+  if (options.signal?.aborted) {
+    const abortErr = new Error("操作已取消");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+  try {
+    const resp = await fetch(`${info.baseUrl}/_local/outbox/dispatch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        "X-CatLink-Local-Secret": info.secret,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: JSON.stringify(payload),
+      signal: options.signal,
+    });
+    const raw = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    const errCodeRaw = typeof json?.error_code === "string" ? json.error_code.trim() : "";
+    const isRouteMissing404 =
+      resp.status === 404 && (!errCodeRaw || errCodeRaw.toUpperCase() === "NOT_FOUND");
+    if (resp.status === 405 || resp.status === 501 || isRouteMissing404) {
+      return { ok: false, unsupported: true, status: resp.status };
+    }
+    const data =
+      json?.data && typeof json.data === "object" && !Array.isArray(json.data)
+        ? (json.data as Record<string, unknown>)
+        : null;
+    if (resp.ok && json?.ok === true) {
+      return {
+        ok: true,
+        task_id:
+          typeof data?.task_id === "string" && data.task_id.trim()
+            ? data.task_id.trim()
+            : payload.task_id,
+        status:
+          typeof data?.status === "string" && data.status.trim()
+            ? data.status.trim()
+            : "running",
+        ...(data?.already_delivered === true ? { already_delivered: true } : {}),
+      };
+    }
+    return {
+      ok: false,
+      unsupported: false,
+      status: resp.status,
+      errorCode: typeof json?.error_code === "string" ? json.error_code : undefined,
+      errorMessage:
+        (typeof json?.error_message === "string" && json.error_message) ||
+        (typeof json?.error_code === "string" && json.error_code) ||
+        `提交后台上传任务失败 (HTTP ${resp.status})`,
+    };
+  } catch (err) {
+    if (options.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    return {
+      ok: false,
+      unsupported: false,
+      errorMessage: err instanceof Error ? err.message : "提交后台上传任务失败",
+    };
+  }
+}
+
+export async function listAndroidBackgroundOutboxTasks(options: {
+  authToken?: string;
+  signal?: AbortSignal;
+} = {}): Promise<{ supported: boolean; tasks: AndroidBackgroundOutboxTask[] }> {
+  const info = getAndroidLocalBridgeInfo();
+  if (!info) {
+    return { supported: false, tasks: [] };
+  }
+  const cleanToken = (options.authToken || "").trim();
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) {
+      return { supported: false, tasks: [] };
+    }
+    options.signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const timer = globalThis.setTimeout(() => controller.abort(), 8_000);
+  try {
+    const resp = await fetch(`${info.baseUrl}/_local/outbox/tasks`, {
+      method: "GET",
+      headers: {
+        "X-CatLink-Local-Secret": info.secret,
+        ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
+      },
+      signal: controller.signal,
+    });
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      return { supported: false, tasks: [] };
+    }
+    const raw = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    if (!resp.ok || json?.ok !== true) {
+      return { supported: false, tasks: [] };
+    }
+    const data =
+      json.data && typeof json.data === "object" && !Array.isArray(json.data)
+        ? (json.data as Record<string, unknown>)
+        : null;
+    const rawTasks = Array.isArray(data?.tasks) ? data.tasks : [];
+    const tasks: AndroidBackgroundOutboxTask[] = [];
+    for (const item of rawTasks) {
+      const normalized = normalizeAndroidBackgroundOutboxTask(item);
+      if (normalized) tasks.push(normalized);
+    }
+    return { supported: true, tasks };
+  } catch {
+    return { supported: false, tasks: [] };
+  } finally {
+    globalThis.clearTimeout(timer);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onOuterAbort);
+    }
+  }
+}
+
+export async function cancelAndroidBackgroundOutboxTask(
+  taskId: string,
+  options: { authToken?: string } = {}
+): Promise<{ ok: boolean; cancelled: boolean }> {
+  const cleanId = taskId.trim();
+  const info = getAndroidLocalBridgeInfo();
+  if (!cleanId || !info) {
+    return { ok: false, cancelled: false };
+  }
+  const cleanToken = (options.authToken || "").trim();
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), 5_000);
+  try {
+    const resp = await fetch(
+      `${info.baseUrl}/_local/outbox/tasks/${encodeURIComponent(cleanId)}`,
+      {
+        method: "DELETE",
+        headers: {
+          "X-CatLink-Local-Secret": info.secret,
+          ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
+        },
+        signal: controller.signal,
+      }
+    );
+    const raw = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    const data =
+      json?.data && typeof json.data === "object" && !Array.isArray(json.data)
+        ? (json.data as Record<string, unknown>)
+        : null;
+    const cancelled = Boolean(json?.cancelled ?? data?.cancelled);
+    return {
+      ok: resp.ok && json?.ok === true,
+      cancelled,
+    };
+  } catch {
+    return { ok: false, cancelled: false };
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+export async function ackAndroidBackgroundOutboxTask(
+  taskId: string,
+  options: { authToken?: string } = {}
+): Promise<boolean> {
+  const cleanId = taskId.trim();
+  const info = getAndroidLocalBridgeInfo();
+  if (!cleanId || !info) {
+    return false;
+  }
+  const cleanToken = (options.authToken || "").trim();
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), 5_000);
+  try {
+    const resp = await fetch(
+      `${info.baseUrl}/_local/outbox/tasks/${encodeURIComponent(cleanId)}/ack`,
+      {
+        method: "POST",
+        headers: {
+          "X-CatLink-Local-Secret": info.secret,
+          ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
+        },
+        signal: controller.signal,
+      }
+    );
+    const raw = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    return Boolean(resp.ok && json?.ok === true);
+  } catch {
+    return false;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}

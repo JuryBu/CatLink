@@ -1439,6 +1439,7 @@ class MainActivity : ComponentActivity() {
             obj.put("supports_incoming_share", true)
             obj.put("supports_social_v2", true)
             obj.put("supports_logical_array_v3", true)
+            obj.put("supports_native_bg_upload", true)
             obj.put("sdk", Build.VERSION.SDK_INT)
             obj.put("model", Build.MODEL)
             return obj.toString()
@@ -2076,6 +2077,9 @@ class MainActivity : ComponentActivity() {
         fun deleteOutboxVaultFile(vaultId: String?): Boolean {
             val clean = vaultId?.trim().orEmpty()
             if (clean.isEmpty()) return false
+            if (RelayPushService.getActiveRunningOutboxVaultIds().contains(clean)) {
+                return false
+            }
             return try {
                 RelayPushService.getOutboxVault(applicationContext).delete(clean)
             } catch (_: Throwable) {
@@ -2095,6 +2099,7 @@ class MainActivity : ComponentActivity() {
                         if (id.isNotEmpty()) activeIds.add(id)
                     }
                 }
+                activeIds.addAll(RelayPushService.getProtectedOutboxVaultIds())
                 RelayPushService.getOutboxVault(applicationContext).reconcileOrphans(activeIds)
             } catch (_: Throwable) {
                 0

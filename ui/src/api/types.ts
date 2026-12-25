@@ -689,8 +689,12 @@ export interface UploadProgressSnapshot {
   confirmedParts: number;
   totalParts: number;
   speedBps: number;
-  transport?: "lan" | "5g" | "direct" | "chunked" | string;
+  transport?: "lan" | "5g" | "cloud_5g" | "direct" | "chunked" | string;
   phase: UploadProgressPhase;
+  /** Optional linked OutboxItem id when uploading via the durable background outbox */
+  outboxItemId?: string;
+  /** Optional linked target conversation/entity id */
+  entityId?: string;
   /** Optional 1-based batch index when uploading multiple files sequentially */
   fileIndex?: number;
   /** Optional batch total file count */

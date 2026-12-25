@@ -5,6 +5,7 @@ import {
   FileCode2,
   FileImage,
   FileText,
+  Film,
   FolderArchive,
   Loader2,
   Mic,
@@ -12,7 +13,9 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { buildAndroidOutboxVaultPreviewUrl } from "../api/platform";
+import { buildAndroidOutboxVaultPreviewUrl, detectPlatform } from "../api/platform";
+import type { UploadProgressSnapshot } from "../api/types";
+import { formatUploadSpeed, formatUploadTransportBadge } from "../utils/chunkedUpload";
 import { formatMessageBubbleTime } from "../utils/dateFormat";
 import {
   extractEntityMachineId,
@@ -33,12 +36,22 @@ export interface OutboxBubbleListProps {
   compactBubbles?: boolean;
   ownerAvatarDataUrl?: string | null;
   ownerDisplayName?: string;
+  uploadProgressByItemId?: Record<string, UploadProgressSnapshot>;
+  activeUploadProgress?: UploadProgressSnapshot | null;
   onRetryItem: (id: string) => void;
   onCancelItem: (id: string) => void;
   getBlobForPreview?: (blobKey: string) => Promise<Blob | null>;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|mkv|webm|avi|flv|wmv|3gp|ts)$/i;
+
+function isVideoAttachment(att: OutboxAttachmentRef): boolean {
+  if (att.role === "voice") return false;
+  const mime = (att.mimeType || "").toLowerCase();
+  if (mime.startsWith("video/")) return true;
+  return VIDEO_EXT_RE.test(att.name || "");
+}
 
 function isImageAttachment(att: OutboxAttachmentRef): boolean {
   if (att.role === "voice") return false;
@@ -65,6 +78,9 @@ function renderFileChipIcon(att: OutboxAttachmentRef) {
   const mime = (att.mimeType || "").toLowerCase();
   if (isImageAttachment(att)) {
     return <FileImage className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />;
+  }
+  if (isVideoAttachment(att)) {
+    return <Film className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />;
   }
   if (/\.(zip|tar|gz|7z|rar|apk)$/i.test(lower) || mime.includes("zip") || mime.includes("archive")) {
     return <FolderArchive className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--warn)" }} />;
@@ -221,6 +237,8 @@ export function OutboxBubbleList({
   compactBubbles = false,
   ownerAvatarDataUrl = null,
   ownerDisplayName = "主人",
+  uploadProgressByItemId,
+  activeUploadProgress = null,
   onRetryItem,
   onCancelItem,
   getBlobForPreview,
@@ -230,6 +248,12 @@ export function OutboxBubbleList({
     if (!deliveredDedupeKeys || deliveredDedupeKeys.size === 0) return items;
     return items.filter((item) => !deliveredDedupeKeys.has(item.dedupeKey));
   }, [items, deliveredDedupeKeys]);
+
+  const sendingItemCount = useMemo(
+    () => visibleItems.filter((item) => item.status === "sending").length,
+    [visibleItems]
+  );
+  const isAndroidPlatform = detectPlatform() === "android";
 
   if (visibleItems.length === 0) {
     return null;
@@ -241,6 +265,30 @@ export function OutboxBubbleList({
         const isSending = item.status === "sending";
         const isFailed = item.status === "failed";
         const isUncertain = item.status === "uncertain";
+
+        const rawMatchedProgress = isSending
+          ? uploadProgressByItemId?.[item.id] ??
+            (sendingItemCount === 1 &&
+            activeUploadProgress &&
+            Boolean(activeUploadProgress.outboxItemId) &&
+            activeUploadProgress.outboxItemId === item.id &&
+            (!activeUploadProgress.entityId || activeUploadProgress.entityId === item.targetEntityId)
+              ? activeUploadProgress
+              : null)
+          : null;
+        const isMultiFileBetweenSteps = Boolean(
+          rawMatchedProgress &&
+            rawMatchedProgress.phase === "done" &&
+            rawMatchedProgress.fileCount &&
+            rawMatchedProgress.fileCount > 1 &&
+            (rawMatchedProgress.fileIndex ?? 0) < rawMatchedProgress.fileCount
+        );
+        const itemUploadProgress =
+          rawMatchedProgress &&
+          rawMatchedProgress.phase !== "error" &&
+          (rawMatchedProgress.phase !== "done" || isMultiFileBetweenSteps)
+            ? rawMatchedProgress
+            : null;
 
         const borderColor = isFailed
           ? "rgba(229, 72, 77, 0.52)"
@@ -266,15 +314,22 @@ export function OutboxBubbleList({
             ? "rgba(47, 155, 244, 0.16)"
             : "rgba(var(--surface-rgb), 0.72)";
 
+        const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+        const hasUploadActivity = Boolean(
+          isSending && (itemUploadProgress || item.nativeBackgroundManaged || attachments.length > 0)
+        );
         const statusText = isSending
-          ? "正在发送..."
+          ? hasUploadActivity
+            ? isAndroidPlatform
+              ? "后台上传中，切走或放后台不中断"
+              : "上传中，可切走看其他消息"
+            : "正在发送..."
           : isFailed
             ? item.lastError || "发送失败"
             : isUncertain
               ? "网络波动，恢复后自动确认"
               : formatQueuedStatusText(item, machineNames, connected, targetMachineOffline);
 
-        const attachments = Array.isArray(item.attachments) ? item.attachments : [];
         const voiceAttachments = attachments.filter((att) => att.role === "voice");
         const imageAttachments = attachments.filter((att) => isImageAttachment(att));
         const fileAttachments = attachments.filter(
@@ -306,9 +361,9 @@ export function OutboxBubbleList({
           >
             <div className="flex flex-col items-end min-w-0 max-w-[82%] md:max-w-[74%]">
               <div
-                className={`glass-bubble-out relative max-w-full min-w-0 rounded-[20px] rounded-tr-[6px] ${
+                className={`glass-bubble-out relative max-w-full min-w-0 overflow-hidden rounded-[20px] rounded-tr-[6px] ${
                   compactBubbles ? "px-3 py-2" : "px-3.5 py-2.5"
-                } ${isSending ? "animate-pulse" : ""}`}
+                }`}
                 style={{
                   border: `1px solid ${borderColor}`,
                   boxShadow,
@@ -492,6 +547,128 @@ export function OutboxBubbleList({
                   </div>
                 )}
 
+                {/* Real-time in-bubble chunked upload progress card */}
+                {isSending && itemUploadProgress && (() => {
+                  const pct =
+                    itemUploadProgress.totalBytes > 0
+                      ? Math.min(
+                          100,
+                          Math.max(
+                            0,
+                            Math.round(
+                              (itemUploadProgress.uploadedBytes / itemUploadProgress.totalBytes) * 100
+                            )
+                          )
+                        )
+                      : itemUploadProgress.phase === "completing"
+                        ? 100
+                        : 0;
+                  const normTransport = (itemUploadProgress.transport || "").trim().toLowerCase();
+                  const isLan = normTransport === "lan" || normTransport === "direct";
+                  const isCompleting = itemUploadProgress.phase === "completing";
+                  const isTransitioningNext = itemUploadProgress.phase === "done";
+                  const transportLabel = isCompleting
+                    ? "合并校验"
+                    : isTransitioningNext
+                      ? "准备下份"
+                      : formatUploadTransportBadge(
+                          itemUploadProgress.transport,
+                          itemUploadProgress.totalParts
+                        );
+                  const speedLabel = isCompleting
+                    ? "校验合并中..."
+                    : isTransitioningNext
+                      ? "准备下一文件..."
+                      : itemUploadProgress.phase === "init"
+                        ? itemUploadProgress.totalParts > 1
+                          ? "准备分片..."
+                          : "准备上传..."
+                        : formatUploadSpeed(itemUploadProgress.speedBps);
+                  const batchSuffix =
+                    itemUploadProgress.fileCount && itemUploadProgress.fileCount > 1
+                      ? `(${itemUploadProgress.fileIndex ?? 1}/${itemUploadProgress.fileCount})`
+                      : "";
+                  return (
+                    <div
+                      data-outbox-upload-progress="1"
+                      className="mt-2 px-2.5 py-2 rounded-xl border space-y-1.5 min-w-0 max-w-full overflow-hidden"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.56)",
+                        borderColor: isLan
+                          ? "rgba(18, 184, 134, 0.34)"
+                          : "rgba(47, 155, 244, 0.34)",
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[11.5px] font-medium truncate min-w-0 flex-1">
+                          {itemUploadProgress.fileName}
+                        </span>
+                        {batchSuffix && (
+                          <span
+                            className="text-[10.5px] font-medium tabular-nums shrink-0 whitespace-nowrap"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {batchSuffix}
+                          </span>
+                        )}
+                        <span
+                          className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0 whitespace-nowrap"
+                          style={
+                            isLan && !isCompleting
+                              ? {
+                                  background: "rgba(18, 184, 134, 0.16)",
+                                  color: "var(--ok)",
+                                }
+                              : {
+                                  background: "rgba(47, 155, 244, 0.16)",
+                                  color: "var(--accent-strong)",
+                                }
+                          }
+                        >
+                          {transportLabel}
+                        </span>
+                        <span
+                          className="text-[11px] font-semibold tabular-nums shrink-0 whitespace-nowrap"
+                          style={{
+                            color: isLan && !isCompleting ? "var(--ok)" : "var(--accent-strong)",
+                          }}
+                        >
+                          {pct}%
+                        </span>
+                      </div>
+                      <div
+                        className="w-full h-1.5 rounded-full overflow-hidden"
+                        style={{ background: "rgba(var(--surface-muted-rgb), 0.9)" }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-150"
+                          style={{
+                            width: `${Math.max(pct, itemUploadProgress.phase === "init" ? 4 : 0)}%`,
+                            background: isLan && !isCompleting ? "var(--ok)" : "var(--accent)",
+                          }}
+                        />
+                      </div>
+                      <div
+                        className="flex items-center justify-between gap-2 text-[10.5px] min-w-0"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <span className="truncate min-w-0 tabular-nums">
+                          {formatBytes(itemUploadProgress.uploadedBytes)} /{" "}
+                          {formatBytes(itemUploadProgress.totalBytes)}
+                          {itemUploadProgress.totalParts > 1
+                            ? ` · ${itemUploadProgress.confirmedParts}/${itemUploadProgress.totalParts} 片`
+                            : ""}
+                        </span>
+                        {speedLabel && (
+                          <span className="shrink-0 tabular-nums font-medium whitespace-nowrap">
+                            {speedLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Status row & compact actions */}
                 <div
                   className="mt-2 pt-1.5 border-t flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0"
@@ -519,21 +696,22 @@ export function OutboxBubbleList({
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isSending}
-                      onClick={() => onRetryItem(item.id)}
-                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                      style={{
-                        background: "rgba(var(--surface-rgb), 0.72)",
-                        borderColor: "var(--border-subtle)",
-                        color: "var(--text-primary)",
-                      }}
-                      title="立即重试发送"
-                    >
-                      <RotateCcw className="w-2.5 h-2.5 shrink-0" />
-                      <span>重试</span>
-                    </button>
+                    {!isSending && (
+                      <button
+                        type="button"
+                        onClick={() => onRetryItem(item.id)}
+                        className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border cursor-pointer whitespace-nowrap"
+                        style={{
+                          background: "rgba(var(--surface-rgb), 0.72)",
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                        title="立即重试发送"
+                      >
+                        <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+                        <span>重试</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onCancelItem(item.id)}
