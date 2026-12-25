@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
@@ -51,6 +51,18 @@ const UDP_PEER_TABLE_CAPACITY: usize = 32;
 const HIGH_PRIO_CHANNEL_CAP: usize = 512;
 const HIGH_PRIO_MAX_QUEUED_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard byte cap
 const PER_STREAM_DOWNLINK_CAP: usize = 128;
+const TLS_READ_BUF_BYTES: usize = 128 * 1024;
+const TLS_WRITE_BUF_BYTES: usize = 64 * 1024;
+const TLS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const TLS_WRITE_COALESCE_MAX_FRAMES: usize = 32;
+const TLS_WRITE_COALESCE_MAX_BYTES: usize = 32 * 1024;
+const UDP_SOCKET_BUF_CANDIDATES: [usize; 4] = [
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+];
 
 #[derive(Debug, Clone)]
 pub struct RelayTunnelConfig {
@@ -111,12 +123,21 @@ pub struct RelayFrame {
     pub payload: Vec<u8>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuxFrame {
     pub op: u8,
     pub target_port: u16,
     pub stream_id: u32,
     pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MuxFrameRef<'a> {
+    op: u8,
+    target_port: u16,
+    stream_id: u32,
+    body: &'a [u8],
 }
 
 enum TcpDownlinkMsg {
@@ -361,25 +382,61 @@ pub fn encode_mux_relay_frame(
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn decode_mux_payload(payload: &[u8]) -> Option<MuxFrame> {
+    let r = decode_mux_payload_ref(payload)?;
+    Some(MuxFrame {
+        op: r.op,
+        target_port: r.target_port,
+        stream_id: r.stream_id,
+        body: r.body.to_vec(),
+    })
+}
+
+fn decode_mux_payload_ref(payload: &[u8]) -> Option<MuxFrameRef<'_>> {
     if payload.len() < MUX_HEADER_BYTES {
         return None;
     }
     let op = payload[0];
     let target_port = u16::from_be_bytes([payload[2], payload[3]]);
     let stream_id = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let body = payload[MUX_HEADER_BYTES..].to_vec();
-    Some(MuxFrame {
+    Some(MuxFrameRef {
         op,
         target_port,
         stream_id,
-        body,
+        body: &payload[MUX_HEADER_BYTES..],
     })
 }
 
-pub async fn read_relay_frame<R: AsyncRead + Unpin>(
+/// Expands loopback UDP socket SO_RCVBUF / SO_SNDBUF from Windows' default 64 KiB
+/// so 2K/120fps IDR keyframe bursts (150-250 packets) never drop silently in kernel buffers.
+/// Returns the actual OS-applied `(recv_bytes, send_bytes)` via getsockopt (accounting for
+/// silent kernel clamping such as Linux `net.core.rmem_max`).
+fn configure_udp_socket_buffers(sock: &UdpSocket) -> (Option<usize>, Option<usize>) {
+    let sock_ref = socket2::SockRef::from(sock);
+    let mut recv_ok = false;
+    let mut send_ok = false;
+    for &bytes in &UDP_SOCKET_BUF_CANDIDATES {
+        if !recv_ok && sock_ref.set_recv_buffer_size(bytes).is_ok() {
+            recv_ok = true;
+        }
+        if !send_ok && sock_ref.set_send_buffer_size(bytes).is_ok() {
+            send_ok = true;
+        }
+        if recv_ok && send_ok {
+            break;
+        }
+    }
+    (
+        sock_ref.recv_buffer_size().ok(),
+        sock_ref.send_buffer_size().ok(),
+    )
+}
+
+async fn read_relay_frame_into<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> io::Result<Option<RelayFrame>> {
+    payload_buf: &mut Vec<u8>,
+) -> io::Result<Option<u8>> {
     let mut first = [0u8; 1];
     match reader.read(&mut first).await? {
         0 => return Ok(None),
@@ -394,14 +451,22 @@ pub async fn read_relay_frame<R: AsyncRead + Unpin>(
             format!("inbound relay frame length {payload_len} exceeds max {MAX_DATA_FRAME_BYTES}"),
         ));
     }
-    let mut payload = vec![0u8; payload_len];
+    payload_buf.resize(payload_len, 0);
     if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
+        reader.read_exact(payload_buf.as_mut_slice()).await?;
     }
-    Ok(Some(RelayFrame {
-        flags: first[0],
-        payload,
-    }))
+    Ok(Some(first[0]))
+}
+
+#[allow(dead_code)]
+pub async fn read_relay_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<RelayFrame>> {
+    let mut payload = Vec::new();
+    let Some(flags) = read_relay_frame_into(reader, &mut payload).await? else {
+        return Ok(None);
+    };
+    Ok(Some(RelayFrame { flags, payload }))
 }
 
 /// Per-UDP-port bounded LRU peer table mapping local client `SocketAddr` <-> `stream_id`.
@@ -518,7 +583,10 @@ async fn bind_loopback_port_set(
         if ok {
             for &port in udp_ports {
                 match UdpSocket::bind(SocketAddr::from((ip, port))).await {
-                    Ok(sock) => bound_udp.push((port, Arc::new(sock))),
+                    Ok(sock) => {
+                        let _ = configure_udp_socket_buffers(&sock);
+                        bound_udp.push((port, Arc::new(sock)));
+                    }
                     Err(e) => {
                         last_err = format!("UDP {ip}:{port} -> {e}");
                         ok = false;
@@ -851,7 +919,7 @@ impl RelayTunnelHandle {
         }
 
         let (tls_read, tls_write) = tokio::io::split(tls_stream);
-        let mut tls_buf_read = BufReader::with_capacity(64 * 1024, tls_read);
+        let mut tls_buf_read = BufReader::with_capacity(TLS_READ_BUF_BYTES, tls_read);
 
         let reply = tokio::select! {
             biased;
@@ -921,7 +989,7 @@ impl RelayTunnelHandle {
 
         // 4a. Relay TLS writer task (client -> host frames are all high-priority: TCP, UDP input/probes, PING/PONG)
         {
-            let mut tls_writer = tls_write;
+            let mut tls_writer = BufWriter::with_capacity(TLS_WRITE_BUF_BYTES, tls_write);
             let mut writer_shutdown = shutdown_rx.clone();
             let writer_closed = Arc::clone(&closed);
             let writer_shutdown_tx = shutdown_tx.clone();
@@ -942,22 +1010,41 @@ impl RelayTunnelHandle {
                             }
                         }
                     };
+                    let mut batch_bytes = frame.len();
                     release_queued_bytes(&writer_queued_bytes, &writer_space_notify, frame.len());
 
-                    if tls_writer.write_all(&frame).await.is_err() {
+                    let write_first_ok = tokio::select! {
+                        biased;
+                        _ = wait_watch_true_or_closed(&mut writer_shutdown) => false,
+                        res = tokio::time::timeout(TLS_WRITE_TIMEOUT, tls_writer.write_all(&frame)) => {
+                            matches!(res, Ok(Ok(())))
+                        }
+                    };
+                    if !write_first_ok {
                         break;
                     }
-                    // Coalesce immediately-ready high-priority frames before flushing
+                    // Coalesce immediately-ready high-priority frames into one buffered TLS flush
                     let mut write_failed = false;
-                    for _ in 0..16 {
+                    for _ in 1..TLS_WRITE_COALESCE_MAX_FRAMES {
+                        if batch_bytes >= TLS_WRITE_COALESCE_MAX_BYTES {
+                            break;
+                        }
                         match high_rx.try_recv() {
                             Ok(extra) => {
+                                batch_bytes = batch_bytes.saturating_add(extra.len());
                                 release_queued_bytes(
                                     &writer_queued_bytes,
                                     &writer_space_notify,
                                     extra.len(),
                                 );
-                                if tls_writer.write_all(&extra).await.is_err() {
+                                let extra_ok = tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true_or_closed(&mut writer_shutdown) => false,
+                                    res = tokio::time::timeout(TLS_WRITE_TIMEOUT, tls_writer.write_all(&extra)) => {
+                                        matches!(res, Ok(Ok(())))
+                                    }
+                                };
+                                if !extra_ok {
                                     write_failed = true;
                                     break;
                                 }
@@ -965,7 +1052,17 @@ impl RelayTunnelHandle {
                             Err(_) => break,
                         }
                     }
-                    if write_failed || tls_writer.flush().await.is_err() {
+                    if write_failed {
+                        break;
+                    }
+                    let flush_ok = tokio::select! {
+                        biased;
+                        _ = wait_watch_true_or_closed(&mut writer_shutdown) => false,
+                        res = tokio::time::timeout(TLS_WRITE_TIMEOUT, tls_writer.flush()) => {
+                            matches!(res, Ok(Ok(())))
+                        }
+                    };
+                    if !flush_ok {
                         break;
                     }
                 }
@@ -975,7 +1072,7 @@ impl RelayTunnelHandle {
                 while high_rx.recv().await.is_some() {}
                 writer_queued_bytes.store(0, Ordering::Release);
                 writer_space_notify.notify_waiters();
-                let _ = tls_writer.shutdown().await;
+                let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, tls_writer.shutdown()).await;
             });
             register_handle(&abort_handles, jh.abort_handle());
         }
@@ -992,6 +1089,7 @@ impl RelayTunnelHandle {
             let reader_pending_pings = Arc::clone(&pending_pings);
 
             let jh = tokio::spawn(async move {
+                let mut payload_buf: Vec<u8> = Vec::with_capacity(2048);
                 loop {
                     if *reader_shutdown.borrow_and_update() {
                         break;
@@ -999,33 +1097,33 @@ impl RelayTunnelHandle {
                     let frame_res = tokio::select! {
                         biased;
                         _ = wait_watch_true_or_closed(&mut reader_shutdown) => break,
-                        res = read_relay_frame(&mut tls_buf_read) => res,
+                        res = read_relay_frame_into(&mut tls_buf_read, &mut payload_buf) => res,
                     };
 
-                    let frame = match frame_res {
+                    let flags = match frame_res {
                         Ok(Some(f)) => f,
                         Ok(None) | Err(_) => break,
                     };
 
                     reader_last_inbound.store(now_epoch_ms(), Ordering::Relaxed);
 
-                    match frame.flags {
+                    match flags {
                         FLAG_PING => {
-                            if frame.payload.len() <= MAX_PING_PAYLOAD_BYTES {
-                                if let Ok(pong) = encode_relay_frame(FLAG_PONG, &frame.payload) {
+                            if payload_buf.len() <= MAX_PING_PAYLOAD_BYTES {
+                                if let Ok(pong) = encode_relay_frame(FLAG_PONG, &payload_buf) {
                                     let _ = reader_high_tx.try_send(pong);
                                 }
                             }
                         }
                         FLAG_PONG => {
-                            if let Ok(key) = std::str::from_utf8(&frame.payload) {
+                            if let Ok(key) = std::str::from_utf8(&payload_buf) {
                                 if let Ok(mut map) = reader_pending_pings.lock() {
                                     let _ = map.remove(key);
                                 }
                             }
                         }
                         FLAG_HIGH_PRIO | FLAG_VIDEO_DROPPABLE => {
-                            let Some(mux) = decode_mux_payload(&frame.payload) else {
+                            let Some(mux) = decode_mux_payload_ref(&payload_buf) else {
                                 continue;
                             };
                             match mux.op {
@@ -1038,7 +1136,7 @@ impl RelayTunnelHandle {
                                         .ok()
                                         .and_then(|m| m.get(&mux.stream_id).cloned());
                                     if let Some(tx) = tx_opt {
-                                        if tx.try_send(TcpDownlinkMsg::Data(mux.body)).is_err() {
+                                        if tx.try_send(TcpDownlinkMsg::Data(mux.body.to_vec())).is_err() {
                                             // Slow/closed local TCP stream: drop and notify remote without stalling reader
                                             if let Ok(mut m) = reader_tcp_streams.lock() {
                                                 m.remove(&mux.stream_id);
@@ -1081,7 +1179,7 @@ impl RelayTunnelHandle {
                                             .ok()
                                             .and_then(|mut tbl| tbl.lookup(mux.stream_id));
                                         if let Some(peer_addr) = peer_opt {
-                                            let _ = slot.socket.send_to(&mux.body, peer_addr).await;
+                                            let _ = slot.socket.send_to(mux.body, peer_addr).await;
                                         }
                                     }
                                 }
@@ -1706,5 +1804,114 @@ mod tests {
         assert_eq!(tbl.lookup(extra_sid), Some(extra));
         // Second entry (stream_id = 2) was LRU and must be evicted
         assert_eq!(tbl.lookup(2), None);
+    }
+
+    #[tokio::test]
+    async fn udp_loopback_buffers_expand_and_sustain_200_packet_idr_burst_without_loss() {
+        let sender = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind sender");
+        let receiver = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind receiver");
+
+        let (s_rx, s_tx) = configure_udp_socket_buffers(&sender);
+        let (r_rx, r_tx) = configure_udp_socket_buffers(&receiver);
+        let min_expected = if cfg!(windows) {
+            512 * 1024
+        } else {
+            128 * 1024
+        };
+        assert!(
+            s_rx.unwrap_or(0) >= min_expected && s_tx.unwrap_or(0) >= min_expected,
+            "sender UDP buffers below floor: rx={s_rx:?} tx={s_tx:?}"
+        );
+        assert!(
+            r_rx.unwrap_or(0) >= min_expected && r_tx.unwrap_or(0) >= min_expected,
+            "receiver UDP buffers below floor: rx={r_rx:?} tx={r_tx:?}"
+        );
+
+        let dst = receiver.local_addr().expect("receiver local_addr");
+        const BURST_PACKETS: u32 = 200;
+
+        #[cfg(windows)]
+        {
+            // On Windows, 4 MiB SO_RCVBUF must absorb an entire unconsumed 200-packet 2K IDR burst synchronously
+            let mut pkt = vec![0x5Au8; 1024];
+            for seq in 0..BURST_PACKETS {
+                pkt[0..4].copy_from_slice(&seq.to_be_bytes());
+                sender.send_to(&pkt, dst).await.expect("send idr packet");
+            }
+
+            let mut received = vec![false; BURST_PACKETS as usize];
+            let mut buf = vec![0u8; 2048];
+            for _ in 0..BURST_PACKETS {
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+                        .await
+                        .expect("timed out waiting for IDR packet")
+                        .expect("recv_from failed");
+                assert_eq!(n, 1024);
+                let seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                assert!(seq < BURST_PACKETS as usize);
+                received[seq] = true;
+            }
+            assert!(
+                received.iter().all(|&seen| seen),
+                "all 200 IDR burst packets must arrive with 0% loss"
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Standard Linux clamps unprivileged SO_RCVBUF to 2*rmem_max (~416 KiB); drain concurrently.
+            let rx_task = tokio::spawn(async move {
+                let mut received = vec![false; BURST_PACKETS as usize];
+                let mut buf = vec![0u8; 2048];
+                for _ in 0..BURST_PACKETS {
+                    let (n, _) =
+                        tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+                            .await
+                            .expect("timed out waiting for IDR packet")
+                            .expect("recv_from failed");
+                    assert_eq!(n, 1024);
+                    let seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    assert!(seq < BURST_PACKETS as usize);
+                    received[seq] = true;
+                }
+                received
+            });
+
+            let mut pkt = vec![0x5Au8; 1024];
+            for seq in 0..BURST_PACKETS {
+                pkt[0..4].copy_from_slice(&seq.to_be_bytes());
+                sender.send_to(&pkt, dst).await.expect("send idr packet");
+            }
+            let received = rx_task.await.expect("receiver task panicked");
+            assert!(
+                received.iter().all(|&seen| seen),
+                "all 200 IDR burst packets must arrive with 0% loss"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_mux_payload_ref_matches_owned_decode() {
+        let body = b"video-slice-payload";
+        let wire = encode_mux_relay_frame(
+            FLAG_VIDEO_DROPPABLE,
+            MUX_OP_UDP_DGRAM,
+            47998,
+            77,
+            body,
+        )
+        .expect("encode mux frame");
+        let payload = &wire[5..];
+        let owned = decode_mux_payload(payload).expect("owned decode");
+        let borrowed = decode_mux_payload_ref(payload).expect("borrowed decode");
+        assert_eq!(borrowed.op, owned.op);
+        assert_eq!(borrowed.target_port, owned.target_port);
+        assert_eq!(borrowed.stream_id, owned.stream_id);
+        assert_eq!(borrowed.body, owned.body.as_slice());
     }
 }

@@ -772,6 +772,9 @@ pub fn build_moonlight_stream_args(
     args.push("--bitrate".to_string());
     args.push(bitrate.to_string());
 
+    // Keep Moonlight's native 1392B loopback UDP payload even on 443 relay: because host, relay,
+    // and client now coalesce frames into full 16 KiB TLS records over TCP, shrinking to 1024B
+    // would only inflate 2K IDR packet count and syscall/FEC overhead by ~37%.
     args.push("--display-mode".to_string());
     args.push(display_mode_flag.to_string());
 
@@ -2762,6 +2765,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--resolution", "2560x1440"]));
         assert!(args.windows(2).any(|w| w == ["--fps", "120"]));
         assert!(args.windows(2).any(|w| w == ["--bitrate", "35000"]));
+        assert!(!args.iter().any(|a| a == "--packet-size"));
         assert!(args.windows(2).any(|w| w == ["--display-mode", "borderless"]));
         assert!(!args.iter().any(|a| a == "--no-vsync"));
         assert!(!args.iter().any(|a| a == "--no-frame-pacing"));
@@ -2777,6 +2781,7 @@ mod tests {
         // Relay 443 clamping: high relay cap clamps to 20_000, lower cap respects cap, zero cap defaults to 18_000
         let relay_high_cap = build_moonlight_stream_args("127.0.0.2", "Desktop", &spec, Some(45_000));
         assert!(relay_high_cap.windows(2).any(|w| w == ["--bitrate", "20000"]));
+        assert!(!relay_high_cap.iter().any(|a| a == "--packet-size"));
 
         let relay_low_cap = build_moonlight_stream_args("127.0.0.2", "Desktop", &spec, Some(12_000));
         assert!(relay_low_cap.windows(2).any(|w| w == ["--bitrate", "12000"]));

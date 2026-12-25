@@ -126,6 +126,100 @@ class RemoteTunnelProtocolTest {
         q.close()
         assertFalse(q.tryEnqueueHigh(byteArrayOf(1)))
         assertNull(q.takeNext())
+        assertNull(q.pollNextNonBlocking())
+    }
+
+    @Test
+    fun defaultDualPriorityQueueAbsorbs200Packet2kIdrBurstWithoutDropsAndSupportsCoalescePoll() {
+        val q = RemoteTunnelProtocol.DualPriorityFrameQueue()
+        val samplePkt = ByteArray(1024 + 13) { 0x3C }
+        for (i in 0 until 200) {
+            assertTrue(q.enqueue(RemoteTunnelProtocol.FLAG_VIDEO_DROPPABLE, samplePkt))
+        }
+        assertEquals(0L, q.droppedVideoFrames())
+
+        // High-priority control frame must still preempt all 200 queued video packets
+        val ctrl = byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x01, 0x7F)
+        assertTrue(q.tryEnqueueHigh(ctrl))
+        assertArrayEquals(ctrl, q.pollNextNonBlocking())
+
+        var drained = 0
+        while (q.pollNextNonBlocking() != null) {
+            drained += 1
+        }
+        assertEquals(200, drained)
+        assertNull(q.pollNextNonBlocking())
+        q.close()
+    }
+
+    @Test
+    fun pollNextNonBlockingWakesBlockedHighPriorityProducerAndReclaimsBytes() {
+        val q = RemoteTunnelProtocol.DualPriorityFrameQueue(
+            maxVideoFrames = 4,
+            maxVideoBytes = 1024,
+            maxHighFrames = 2,
+            maxHighBytes = 16,
+        )
+        assertTrue(q.enqueue(RemoteTunnelProtocol.FLAG_HIGH_PRIO, ByteArray(10) { 1 }))
+        assertTrue(q.enqueue(RemoteTunnelProtocol.FLAG_HIGH_PRIO, ByteArray(6) { 2 }))
+
+        val producerStarted = CountDownLatch(1)
+        val producerFinished = CountDownLatch(1)
+        val producer = Thread {
+            producerStarted.countDown()
+            assertTrue(q.enqueue(RemoteTunnelProtocol.FLAG_HIGH_PRIO, ByteArray(8) { 3 }))
+            producerFinished.countDown()
+        }.apply { isDaemon = true; start() }
+
+        assertTrue(producerStarted.await(1, TimeUnit.SECONDS))
+        Thread.sleep(25)
+        assertEquals(1L, producerFinished.count)
+
+        // Draining via pollNextNonBlocking must reclaim highBytes and signal notFullHigh
+        assertEquals(10, q.pollNextNonBlocking()?.size)
+        assertTrue("Blocked high-priority producer must wake after pollNextNonBlocking", producerFinished.await(2, TimeUnit.SECONDS))
+        assertEquals(6, q.pollNextNonBlocking()?.size)
+        assertEquals(8, q.pollNextNonBlocking()?.size)
+        assertNull(q.pollNextNonBlocking())
+        producer.join(1_000)
+        q.close()
+    }
+
+    @Test
+    fun readRelayFrameIntoReusesBufferAndClampsSpecToRelayCap() {
+        val body = "ZERO_COPY_UDP_PAYLOAD".toByteArray(Charsets.UTF_8)
+        val wire = RemoteTunnelProtocol.encodeMuxRelayFrame(
+            flags = RemoteTunnelProtocol.FLAG_VIDEO_DROPPABLE,
+            op = RemoteTunnelProtocol.MUX_OP_UDP_DGRAM,
+            targetPort = 47998,
+            streamId = 99,
+            body = body,
+        )
+        val reusable = RemoteTunnelProtocol.ReusableRelayFrame()
+        val input = ByteArrayInputStream(wire)
+        assertTrue(RemoteTunnelProtocol.readRelayFrameInto(input, reusable))
+        assertEquals(RemoteTunnelProtocol.FLAG_VIDEO_DROPPABLE, reusable.flags)
+        assertEquals(RemoteTunnelProtocol.MUX_OP_UDP_DGRAM, reusable.muxOp)
+        assertEquals(47998, reusable.muxTargetPort)
+        assertEquals(99, reusable.muxStreamId)
+        assertEquals(body.size, reusable.muxBodyLength)
+        assertArrayEquals(
+            body,
+            reusable.payload.copyOfRange(RemoteTunnelProtocol.MUX_HEADER_BYTES, reusable.payloadLength),
+        )
+        assertFalse(RemoteTunnelProtocol.readRelayFrameInto(input, reusable))
+
+        val spec = RemoteSessionConfig.SessionLaunchSpec(
+            deviceId = "dev_test",
+            deviceName = "Training",
+            hostAddress = "203.0.113.10",
+            transport = RemoteSessionConfig.TransportKind.RELAY_443,
+            bitrateKbps = 20_000,
+        )
+        assertEquals(12_000, RemoteTunnelProxy.clampSpecToRelayCap(spec, 12_000).bitrateKbps)
+        assertEquals(20_000, RemoteTunnelProxy.clampSpecToRelayCap(spec, 0).bitrateKbps)
+        assertEquals(20_000, RemoteTunnelProxy.clampSpecToRelayCap(spec, 45_000).bitrateKbps)
+        assertEquals(RemoteSessionConfig.MIN_BITRATE_KBPS, RemoteTunnelProxy.clampSpecToRelayCap(spec, 500).bitrateKbps)
     }
 
     @Test

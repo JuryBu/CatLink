@@ -222,8 +222,10 @@ class RemoteVideoDecoder(
                 // Submit CSD separately with BUFFER_FLAG_CODEC_CONFIG when combined payload won't fit
                 if (csdBuffer.size() > 0) {
                     val csd = csdBuffer.toByteArray()
-                    val inIdx = dec.dequeueInputBuffer(5_000L)
-                    if (inIdx < 0) return MoonBridge.DR_NEED_IDR
+                    val inIdx = dequeueInputBufferBounded(dec)
+                    if (inIdx < 0) {
+                        return if (!running.get() || stopped.get()) MoonBridge.DR_OK else MoonBridge.DR_NEED_IDR
+                    }
                     val inBuf = dec.getInputBuffer(inIdx)
                     if (inBuf == null) {
                         dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
@@ -249,9 +251,9 @@ class RemoteVideoDecoder(
                     }
                 }
 
-                val inIdx = dec.dequeueInputBuffer(5_000L)
+                val inIdx = dequeueInputBufferBounded(dec)
                 if (inIdx < 0) {
-                    return MoonBridge.DR_NEED_IDR
+                    return if (!running.get() || stopped.get()) MoonBridge.DR_OK else MoonBridge.DR_NEED_IDR
                 }
                 val inBuf = dec.getInputBuffer(inIdx)
                 if (inBuf == null) {
@@ -278,6 +280,19 @@ class RemoteVideoDecoder(
                 MoonBridge.DR_NEED_IDR
             }
         }
+    }
+
+    private fun dequeueInputBufferBounded(dec: MediaCodec): Int {
+        // Bounded interruptible retry (up to 40ms across 10ms slices) prevents brief 6-12ms 2K HEVC
+        // decode spikes or 443 jitter bursts from triggering spurious DR_NEED_IDR keyframe storms.
+        val deadlineNs = System.nanoTime() + INPUT_DEQUEUE_MAX_BUDGET_NS
+        while (running.get() && !stopped.get()) {
+            val remainingUs = ((deadlineNs - System.nanoTime()) / 1_000L).coerceAtMost(INPUT_DEQUEUE_SLICE_US)
+            if (remainingUs <= 0L) break
+            val idx = dec.dequeueInputBuffer(remainingUs)
+            if (idx >= 0) return idx
+        }
+        return -1
     }
 
     override fun stop() {
@@ -320,5 +335,10 @@ class RemoteVideoDecoder(
 
     override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {
         // SDR high-refresh primary path
+    }
+
+    companion object {
+        private const val INPUT_DEQUEUE_SLICE_US = 10_000L
+        private const val INPUT_DEQUEUE_MAX_BUDGET_NS = 40_000_000L
     }
 }

@@ -74,6 +74,27 @@ object RemoteTunnelProtocol {
         val body: ByteArray,
     )
 
+    /**
+     * Reusable frame holder for the hot 120Hz downlink video reader loop (zero per-packet heap alloc).
+     */
+    class ReusableRelayFrame {
+        var flags: Byte = 0
+        var payloadLength: Int = 0
+        val payload: ByteArray = ByteArray(MAX_DATA_FRAME_BYTES)
+
+        val muxOp: Byte
+            get() = payload[0]
+
+        val muxTargetPort: Int
+            get() = ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
+
+        val muxStreamId: Int
+            get() = readU32BE(payload, 4)
+
+        val muxBodyLength: Int
+            get() = (payloadLength - MUX_HEADER_BYTES).coerceAtLeast(0)
+    }
+
     fun normalizePinHex(raw: String?): String? {
         val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return if (PIN_HEX_REGEX.matches(clean)) clean else null
@@ -249,6 +270,32 @@ object RemoteTunnelProtocol {
         return RelayFrame(flags = flags, payload = payload)
     }
 
+    /**
+     * Zero-allocation variant of `readRelayFrame` that writes directly into `dst.payload`.
+     * Returns false on clean EOF at frame boundary; throws IOException on mid-frame EOF or >64KiB.
+     */
+    @Throws(IOException::class)
+    fun readRelayFrameInto(
+        input: InputStream,
+        dst: ReusableRelayFrame,
+        hdrScratch: ByteArray = ByteArray(5),
+    ): Boolean {
+        val first = input.read()
+        if (first < 0) return false
+        hdrScratch[0] = first.toByte()
+        readFullyStrict(input, hdrScratch, 1, 4)
+        val payloadLen = readU32BE(hdrScratch, 1)
+        if (payloadLen < 0 || payloadLen > MAX_DATA_FRAME_BYTES) {
+            throw IOException("Inbound relay frame length $payloadLen exceeds max $MAX_DATA_FRAME_BYTES")
+        }
+        if (payloadLen > 0) {
+            readFullyStrict(input, dst.payload, 0, payloadLen)
+        }
+        dst.flags = hdrScratch[0]
+        dst.payloadLength = payloadLen
+        return true
+    }
+
     @Throws(IOException::class)
     private fun readFullyStrict(input: InputStream, buf: ByteArray, offset: Int, len: Int) {
         var pos = 0
@@ -281,8 +328,8 @@ object RemoteTunnelProtocol {
      * - Droppable video frames evict the OLDEST queued frame when congested.
      */
     class DualPriorityFrameQueue(
-        private val maxVideoFrames: Int = 64,
-        private val maxVideoBytes: Int = 256 * 1024,
+        private val maxVideoFrames: Int = 512,
+        private val maxVideoBytes: Int = 1_536 * 1024,
         private val maxHighFrames: Int = 512,
         private val maxHighBytes: Int = 1024 * 1024,
     ) {
@@ -363,6 +410,28 @@ object RemoteTunnelProtocol {
                         return null
                     }
                 }
+                if (closed) return null
+                if (highQueue.isNotEmpty()) {
+                    val next = highQueue.pollFirst()
+                    if (next != null) {
+                        highBytes = (highBytes - next.size).coerceAtLeast(0)
+                    }
+                    notFullHigh.signalAll()
+                    return next
+                }
+                val v = videoQueue.pollFirst()
+                if (v != null) {
+                    videoBytes = (videoBytes - v.size).coerceAtLeast(0)
+                }
+                return v
+            }
+        }
+
+        /**
+         * Non-blocking dequeue for writer-side TLS record coalescing.
+         */
+        fun pollNextNonBlocking(): ByteArray? {
+            lock.withLock {
                 if (closed) return null
                 if (highQueue.isNotEmpty()) {
                     val next = highQueue.pollFirst()

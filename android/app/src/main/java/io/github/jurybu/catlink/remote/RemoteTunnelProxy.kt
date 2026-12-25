@@ -3,6 +3,7 @@ package io.github.jurybu.catlink.remote
 import android.annotation.SuppressLint
 import io.github.jurybu.catlink.CatLinkDiagLogger
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -41,7 +42,7 @@ import javax.net.ssl.X509TrustManager
  * - Graceful TCP half-close (`shutdownOutput()` + 2s linger) + per-stream bounded async write
  *   queue so short-lived HTTP/RTSP responses never get truncated by TCP RST and slow TCP streams
  *   never stall UDP video/input dispatch or deadlock `runRelayReader`.
- * - 64 KiB buffered reader + 65s socket read timeout + 60s inbound watchdog to kill silent 5G
+ * - 128 KiB buffered reader + 65s socket read timeout + 60s inbound watchdog to kill silent 5G
  *   half-open dead tunnels instead of falsely reusing them.
  */
 class RemoteTunnelProxy : Closeable {
@@ -112,10 +113,11 @@ class RemoteTunnelProxy : Closeable {
                 existing.httpsPort == spec.httpsPort &&
                 bitrateFitsCap
             ) {
+                val clampedReuseSpec = clampSpecToRelayCap(spec, existing.capKbps)
                 CatLinkDiagLogger.log(
                     "INFO",
                     "RemoteTunnel",
-                    "Reusing live 443 relay tunnel sid=${existing.sid} cap=${existing.capKbps}kbps"
+                    "Reusing live 443 relay tunnel sid=${existing.sid} cap=${existing.capKbps}kbps bitrate=${clampedReuseSpec.bitrateKbps}kbps"
                 )
                 return ResolvedEndpoint(
                     host = "127.0.0.1",
@@ -123,7 +125,7 @@ class RemoteTunnelProxy : Closeable {
                     httpsPort = spec.httpsPort,
                     effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
                     statusHint = "云阵列 443 加密隧道（复连）",
-                    effectiveSpec = spec,
+                    effectiveSpec = clampedReuseSpec,
                 )
             }
         }
@@ -218,18 +220,19 @@ class RemoteTunnelProxy : Closeable {
             throw IOException("远控会话已退出")
         }
 
+        val clampedSpec = clampSpecToRelayCap(effectiveSpec, session.capKbps)
         CatLinkDiagLogger.log(
             "INFO",
             "RemoteTunnel",
-            "Stage 4 443 tunnel paired sid=${session.sid} node=$relayHost:$relayPort sni=$relaySni cap=${session.capKbps}kbps"
+            "Stage 4 443 tunnel paired sid=${session.sid} node=$relayHost:$relayPort sni=$relaySni cap=${session.capKbps}kbps bitrate=${clampedSpec.bitrateKbps}kbps"
         )
         return ResolvedEndpoint(
             host = "127.0.0.1",
-            httpPort = effectiveSpec.httpPort,
-            httpsPort = effectiveSpec.httpsPort,
+            httpPort = clampedSpec.httpPort,
+            httpsPort = clampedSpec.httpsPort,
             effectiveTransport = RemoteSessionConfig.TransportKind.RELAY_443,
             statusHint = "云阵列 443 加密隧道",
-            effectiveSpec = effectiveSpec,
+            effectiveSpec = clampedSpec,
         )
     }
 
@@ -353,7 +356,7 @@ class RemoteTunnelProxy : Closeable {
             ssl.outputStream.write(hsBytes)
             ssl.outputStream.flush()
 
-            val bufferedIn = BufferedInputStream(ssl.inputStream, 64 * 1024)
+            val bufferedIn = BufferedInputStream(ssl.inputStream, 128 * 1024)
             val reply = RemoteTunnelProtocol.readHandshakeReply(bufferedIn)
             if (!reply.ok || !reply.paired) {
                 val reason = reply.errorMessage.ifBlank { reply.errorCode.ifBlank { "RELAY_REJECTED" } }
@@ -643,18 +646,48 @@ class RemoteTunnelProxy : Closeable {
             var bound: DatagramSocket? = null
             for (attempt in 0 until 10) {
                 if (closed.get()) throw IOException("Cancelled during UDP bind")
+                var candidate: DatagramSocket? = null
                 try {
                     val sock = DatagramSocket(null)
+                    candidate = sock
                     sock.reuseAddress = true
-                    try {
-                        sock.receiveBufferSize = 2 * 1024 * 1024
-                        sock.sendBufferSize = 2 * 1024 * 1024
-                    } catch (_: Exception) {
+                    var recvConfigured = false
+                    var sendConfigured = false
+                    for (bufBytes in UDP_SOCKET_BUF_CANDIDATES) {
+                        if (!recvConfigured) {
+                            try {
+                                sock.receiveBufferSize = bufBytes
+                                recvConfigured = true
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (!sendConfigured) {
+                            try {
+                                sock.sendBufferSize = bufBytes
+                                sendConfigured = true
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (recvConfigured && sendConfigured) break
                     }
                     sock.bind(InetSocketAddress(loopback, port))
+                    if (port == RemoteTunnelProtocol.DEFAULT_VIDEO_UDP_PORT) {
+                        try {
+                            CatLinkDiagLogger.log(
+                                "INFO",
+                                "RemoteTunnel",
+                                "Video UDP loopback :$port buffers applied rx=${sock.receiveBufferSize}B tx=${sock.sendBufferSize}B"
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
                     bound = sock
                     break
                 } catch (e: IOException) {
+                    try {
+                        candidate?.close()
+                    } catch (_: Exception) {
+                    }
                     lastErr = e
                     try {
                         Thread.sleep(100L)
@@ -714,10 +747,18 @@ class RemoteTunnelProxy : Closeable {
 
         private fun runRelayWriter(ssl: SSLSocket) {
             try {
-                val out = ssl.outputStream
+                val out = BufferedOutputStream(ssl.outputStream, 64 * 1024)
                 while (!closed.get() && !ssl.isClosed) {
-                    val frame = queue.takeNext() ?: break
-                    out.write(frame)
+                    val first = queue.takeNext() ?: break
+                    out.write(first)
+                    var batchBytes = first.size
+                    var count = 1
+                    while (count < WRITE_COALESCE_MAX_FRAMES && batchBytes < WRITE_COALESCE_MAX_BYTES) {
+                        val extra = queue.pollNextNonBlocking() ?: break
+                        out.write(extra)
+                        batchBytes += extra.size
+                        count += 1
+                    }
                     out.flush()
                 }
             } catch (_: IOException) {
@@ -727,14 +768,20 @@ class RemoteTunnelProxy : Closeable {
         }
 
         private fun runRelayReader(ssl: SSLSocket, bufferedIn: BufferedInputStream) {
+            try {
+                Thread.currentThread().priority = Thread.MAX_PRIORITY
+            } catch (_: Exception) {
+            }
             val hdrScratch = ByteArray(5)
+            val frame = RemoteTunnelProtocol.ReusableRelayFrame()
+            val udpPacket = DatagramPacket(frame.payload, 0)
             try {
                 while (!closed.get() && !ssl.isClosed) {
-                    val frame = RemoteTunnelProtocol.readRelayFrame(bufferedIn, hdrScratch) ?: break
+                    if (!RemoteTunnelProtocol.readRelayFrameInto(bufferedIn, frame, hdrScratch)) break
                     lastInboundAtMs = System.currentTimeMillis()
                     when (frame.flags) {
                         RemoteTunnelProtocol.FLAG_PONG -> {
-                            val key = String(frame.payload, Charsets.UTF_8)
+                            val key = String(frame.payload, 0, frame.payloadLength, Charsets.UTF_8)
                             val sentAt = pendingPings.remove(key)
                             if (sentAt != null) {
                                 val rtt = ((System.nanoTime() - sentAt) / 1_000_000L).toInt().coerceIn(0, 9999)
@@ -742,15 +789,20 @@ class RemoteTunnelProxy : Closeable {
                             }
                         }
                         RemoteTunnelProtocol.FLAG_PING -> {
-                            if (frame.payload.size <= RemoteTunnelProtocol.MAX_PING_PAYLOAD_BYTES) {
-                                val pong = RemoteTunnelProtocol.encodeRelayFrame(RemoteTunnelProtocol.FLAG_PONG, frame.payload)
+                            if (frame.payloadLength <= RemoteTunnelProtocol.MAX_PING_PAYLOAD_BYTES) {
+                                val pong = RemoteTunnelProtocol.encodeRelayFrame(
+                                    RemoteTunnelProtocol.FLAG_PONG,
+                                    frame.payload,
+                                    0,
+                                    frame.payloadLength,
+                                )
                                 queue.tryEnqueueHigh(pong)
                             }
                         }
                         RemoteTunnelProtocol.FLAG_HIGH_PRIO,
                         RemoteTunnelProtocol.FLAG_VIDEO_DROPPABLE -> {
-                            val mux = RemoteTunnelProtocol.decodeMuxPayload(frame.payload) ?: continue
-                            dispatchInboundMux(mux)
+                            if (frame.payloadLength < RemoteTunnelProtocol.MUX_HEADER_BYTES) continue
+                            dispatchInboundMuxZeroCopy(frame, udpPacket)
                         }
                         else -> {
                             // Ignore unknown outer frame flags safely (aligned with Rust remote_relay.rs)
@@ -766,32 +818,45 @@ class RemoteTunnelProxy : Closeable {
             }
         }
 
-        private fun dispatchInboundMux(mux: RemoteTunnelProtocol.MuxFrame) {
-            when (mux.op) {
+        private fun dispatchInboundMuxZeroCopy(
+            frame: RemoteTunnelProtocol.ReusableRelayFrame,
+            udpPacket: DatagramPacket,
+        ) {
+            val op = frame.muxOp
+            val targetPort = frame.muxTargetPort
+            val streamId = frame.muxStreamId
+            val bodyLen = frame.muxBodyLength
+            when (op) {
                 RemoteTunnelProtocol.MUX_OP_TCP_DATA -> {
-                    val entry = tcpStreams[mux.streamId] ?: return
-                    if (mux.body.isEmpty() || entry.fullyClosed.get()) return
+                    val entry = tcpStreams[streamId] ?: return
+                    if (bodyLen <= 0 || entry.fullyClosed.get()) return
+                    val bodyCopy = frame.payload.copyOfRange(
+                        RemoteTunnelProtocol.MUX_HEADER_BYTES,
+                        frame.payloadLength,
+                    )
                     // Non-blocking enqueue into per-stream writer queue; close slow stream if overflowing
-                    if (!entry.outboundQueue.offer(mux.body)) {
-                        CatLinkDiagLogger.log("WARN", "RemoteTunnel", "Slow local TCP stream=${mux.streamId} overflow; closing stream")
-                        closeLocalTcpFully(mux.streamId, entry, notifyRemote = true)
+                    if (!entry.outboundQueue.offer(bodyCopy)) {
+                        CatLinkDiagLogger.log("WARN", "RemoteTunnel", "Slow local TCP stream=$streamId overflow; closing stream")
+                        closeLocalTcpFully(streamId, entry, notifyRemote = true)
                     }
                 }
                 RemoteTunnelProtocol.MUX_OP_TCP_CLOSE -> {
-                    val entry = tcpStreams[mux.streamId] ?: return
+                    val entry = tcpStreams[streamId] ?: return
                     entry.remoteHalfClosed.set(true)
                     // Enqueue graceful FIN sentinel after all queued tail bytes so short HTTP/RTSP never see RST
                     if (!entry.outboundQueue.offer(TCP_EOF_SENTINEL)) {
-                        closeLocalTcpFully(mux.streamId, entry, notifyRemote = false)
+                        closeLocalTcpFully(streamId, entry, notifyRemote = false)
                     }
                 }
                 RemoteTunnelProtocol.MUX_OP_UDP_DGRAM -> {
-                    val udp = udpEntries[mux.targetPort] ?: return
-                    val peer = udp.peers.lookupByStreamId(mux.streamId) ?: return
-                    if (mux.body.isEmpty() || mux.body.size > RemoteTunnelProtocol.MAX_UDP_PAYLOAD_BYTES) return
+                    val udp = udpEntries[targetPort] ?: return
+                    val peer = udp.peers.lookupByStreamId(streamId) ?: return
+                    if (bodyLen <= 0 || bodyLen > RemoteTunnelProtocol.MAX_UDP_PAYLOAD_BYTES) return
                     try {
-                        val pkt = DatagramPacket(mux.body, mux.body.size, peer.address, peer.port)
-                        udp.socket.send(pkt)
+                        udpPacket.setData(frame.payload, RemoteTunnelProtocol.MUX_HEADER_BYTES, bodyLen)
+                        udpPacket.address = peer.address
+                        udpPacket.port = peer.port
+                        udp.socket.send(udpPacket)
                     } catch (_: IOException) {
                     }
                 }
@@ -916,7 +981,29 @@ class RemoteTunnelProxy : Closeable {
         private const val READ_IDLE_TIMEOUT_MS = 65_000
         private const val TCP_HALF_CLOSE_LINGER_MS = 2_000L
         private const val MAX_TCP_STREAMS = 32
+        private const val WRITE_COALESCE_MAX_FRAMES = 32
+        private const val WRITE_COALESCE_MAX_BYTES = 32 * 1024
+        private val UDP_SOCKET_BUF_CANDIDATES = intArrayOf(
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+            512 * 1024,
+        )
         private val TCP_EOF_SENTINEL = ByteArray(0)
+
+        /**
+         * Clamps the resolved launch spec's bitrate to the relay handshake's negotiated `cap_kbps`
+         * so a rate-limited relay node is never flooded with unthrottled video bitrate.
+         */
+        internal fun clampSpecToRelayCap(
+            spec: RemoteSessionConfig.SessionLaunchSpec,
+            capKbps: Int,
+        ): RemoteSessionConfig.SessionLaunchSpec {
+            if (capKbps <= 0) return spec
+            val clamped = minOf(spec.effectiveBitrateKbps(), capKbps)
+                .coerceAtLeast(RemoteSessionConfig.MIN_BITRATE_KBPS)
+            return if (clamped == spec.bitrateKbps) spec else spec.copy(bitrateKbps = clamped)
+        }
 
         // Process-wide singleton loopback port owner so rapid exit + re-entry never collides on 127.0.0.1 ports
         private val globalLock = Any()
