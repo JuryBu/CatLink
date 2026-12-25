@@ -996,6 +996,14 @@ class LocalHttpProxyBridge(
             var stagedUploadFile: File? = null
             var smallBodyBytes: ByteArray? = null
             var headersSent = false
+            val lanClientUploadId = if (isUploadRoute && contentLength > 0L) {
+                headers["x-catlink-client-upload-id"]?.trim()?.takeIf {
+                    io.github.jurybu.catlink.files.ChunkedTransferEngine.isValidClientUploadId(it)
+                }
+            } else {
+                null
+            }
+            val lanUploadCancelFlag = if (lanClientUploadId != null) AtomicBoolean(false) else null
 
             try {
                 val reqBuilder = try {
@@ -1022,14 +1030,6 @@ class LocalHttpProxyBridge(
                 headers["if-none-match"]?.let { reqBuilder.header("If-None-Match", it) }
 
                 val upstreamWriteStarted = AtomicBoolean(false)
-                val lanClientUploadId = if (isUploadRoute && contentLength > 0L) {
-                    headers["x-catlink-client-upload-id"]?.trim()?.takeIf {
-                        io.github.jurybu.catlink.files.ChunkedTransferEngine.isValidClientUploadId(it)
-                    }
-                } else {
-                    null
-                }
-                val lanUploadCancelFlag = if (lanClientUploadId != null) AtomicBoolean(false) else null
                 if (lanClientUploadId != null && lanUploadCancelFlag != null) {
                     activeUploadCancels.put(lanClientUploadId, lanUploadCancelFlag)?.set(true)
                 }
