@@ -624,7 +624,7 @@ export function RemoteToolbarOverlay() {
   );
 
   const handleTogglePrivacy = useCallback(async () => {
-    if (togglingPrivacy) return;
+    if (togglingPrivacy || (!toolbarState.privacy_supported && isTauriRuntime())) return;
     const nextEnabled = !toolbarState.privacy_active;
     setTogglingPrivacy(true);
     setPrivacyError(null);
@@ -1050,7 +1050,7 @@ export function RemoteToolbarOverlay() {
           <div className="flex items-center gap-[3px] shrink-0">
             <button
               type="button"
-              disabled={togglingPrivacy}
+              disabled={togglingPrivacy || (!toolbarState.privacy_supported && isTauriRuntime())}
               onMouseDown={preventFocusSteal}
               onMouseEnter={() => setHoveredBtn("privacy")}
               onMouseLeave={() => setHoveredBtn(null)}

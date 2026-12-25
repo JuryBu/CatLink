@@ -9,6 +9,7 @@ import {
   Loader2,
   Monitor,
   RefreshCw,
+  ShieldCheck,
   Terminal,
   Wifi,
 } from "lucide-react";
@@ -82,6 +83,7 @@ interface DevicesPageProps {
   onDismissRemotePrivacyAlert?: (deviceId: string) => void;
   onOpenRemoteTerminal?: (device: RemoteDeviceCard) => void;
   onOpenTransferAssistant?: () => void;
+  prelogonRescueInstalled?: boolean | null;
 }
 
 function formatNodeState(state: string): string {
@@ -135,6 +137,7 @@ export function DevicesPage({
   onDismissRemotePrivacyAlert,
   onOpenRemoteTerminal,
   onOpenTransferAssistant,
+  prelogonRescueInstalled = null,
 }: DevicesPageProps) {
   const [uncontrolledDeviceId, setUncontrolledDeviceId] = useState<string | null>(null);
   const selectedDeviceId = controlledDeviceId !== undefined ? controlledDeviceId : uncontrolledDeviceId;
@@ -155,8 +158,14 @@ export function DevicesPage({
   const remotePrefs = controlledRemotePrefs ?? uncontrolledRemotePrefs;
 
   const effectiveDevices = useMemo<RemoteDeviceCard[]>(
-    () => resolveEffectiveRemoteDevices(remoteDevices, status?.machine_id, connected),
-    [remoteDevices, status?.machine_id, connected]
+    () =>
+      resolveEffectiveRemoteDevices(
+        remoteDevices,
+        status?.machine_id,
+        connected,
+        status?.online_peers
+      ),
+    [remoteDevices, status?.machine_id, connected, status?.online_peers]
   );
 
   const { remoteTargets, localHost } = useMemo(
@@ -227,9 +236,11 @@ export function DevicesPage({
 
   if (selectedDevice) {
     const wpSrc =
-      (selectedDevice.wallpaper_b64 ? `data:image/webp;base64,${selectedDevice.wallpaper_b64}` : null) ||
-      resolveWallpaperUrl?.(selectedDevice) ||
-      null;
+      selectedDevice.lockscreen_rescue || selectedDevice.is_fallback
+        ? null
+        : (selectedDevice.wallpaper_b64 ? `data:image/webp;base64,${selectedDevice.wallpaper_b64}` : null) ||
+          resolveWallpaperUrl?.(selectedDevice) ||
+          null;
     return (
       <main
         className={`catlink-mobile-page-fade flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-4 md:px-6 ${MOBILE_FLOATING_NAV_SAFE_PB_CLASS} md:pb-6`}
@@ -274,14 +285,19 @@ export function DevicesPage({
 
   const renderDeviceCard = (dev: RemoteDeviceCard) => {
     const primaryDisp = dev.displays?.find((d) => d.primary) || dev.displays?.[0];
+    const isLockscreenRescue = Boolean(dev.lockscreen_rescue);
     const remoteReady = isDeviceRemoteReady(dev);
     const remoteDisabled = isDeviceRemoteExplicitlyDisabled(dev, remoteDevicesLoading);
     const wpSrc =
-      (dev.wallpaper_b64 ? `data:image/webp;base64,${dev.wallpaper_b64}` : null) ||
-      (!remoteDisabled ? resolveWallpaperUrl?.(dev) || null : null);
-    const fallbackBg = dev.online
-      ? "linear-gradient(135deg, rgba(56,189,248,0.48), rgba(129,140,248,0.52))"
-      : "linear-gradient(135deg, rgba(100,116,139,0.35), rgba(71,85,105,0.42))";
+      isLockscreenRescue || dev.is_fallback
+        ? null
+        : (dev.wallpaper_b64 ? `data:image/webp;base64,${dev.wallpaper_b64}` : null) ||
+          (!remoteDisabled ? resolveWallpaperUrl?.(dev) || null : null);
+    const fallbackBg = isLockscreenRescue
+      ? "linear-gradient(135deg, rgba(14,116,144,0.72), rgba(30,64,175,0.78))"
+      : dev.online
+        ? "linear-gradient(135deg, rgba(56,189,248,0.48), rgba(129,140,248,0.52))"
+        : "linear-gradient(135deg, rgba(100,116,139,0.35), rgba(71,85,105,0.42))";
     const canOpenTerminal = Boolean(onOpenRemoteTerminal && canDeviceOpenTerminal(dev));
     return (
       <div
@@ -301,7 +317,11 @@ export function DevicesPage({
             }}
           >
             {!wpSrc ? (
-              <Monitor className="w-5 h-5 absolute bottom-2 right-2.5 text-white/75 pointer-events-none" />
+              isLockscreenRescue ? (
+                <ShieldCheck className="w-5 h-5 absolute bottom-2 right-2.5 text-amber-200/90 pointer-events-none" />
+              ) : (
+                <Monitor className="w-5 h-5 absolute bottom-2 right-2.5 text-white/75 pointer-events-none" />
+              )
             ) : null}
             <span
               className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 backdrop-blur-md"
@@ -321,6 +341,20 @@ export function DevicesPage({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="font-bold text-[14.5px] truncate max-w-full">{dev.name}</span>
+              {isLockscreenRescue && !remoteDisabled ? (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.18)",
+                    color: "var(--warn)",
+                    border: "1px solid rgba(245, 158, 11, 0.38)",
+                  }}
+                  title="目标电脑已开机但尚未登录 Windows 桌面，可直接点击远控输入密码解锁"
+                >
+                  <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                  <span>锁屏救援 · 可直连输密码</span>
+                </span>
+              ) : null}
               {dev.privacy_active ? (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
@@ -381,18 +415,20 @@ export function DevicesPage({
             <div className="text-[11.5px] mt-1 truncate" style={{ color: "var(--text-secondary)" }}>
               {dev.is_fallback && remoteDevicesLoading
                 ? "正在同步设备规格与远控状态…"
-                : remoteDisabled
-                  ? dev.online
-                    ? primaryDisp
-                      ? `已在线 · 未开远控 · ${primaryDisp.width}×${primaryDisp.height}`
-                      : "已在线 · 消息与文件同步就绪"
-                    : "当前离线 · 未启用远控"
-                  : primaryDisp
-                    ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
-                    : dev.online
-                      ? "点击进入高刷原画桌面"
-                      : "当前离线"}
-              {dev.gpu_name ? ` · ${dev.gpu_name}` : ""}
+                : isLockscreenRescue
+                  ? "已开机停在 Windows 锁屏界面 · 点击直连输入密码解锁"
+                  : remoteDisabled
+                    ? dev.online
+                      ? primaryDisp
+                        ? `已在线 · 未开远控 · ${primaryDisp.width}×${primaryDisp.height}`
+                        : "已在线 · 消息与文件同步就绪"
+                      : "当前离线 · 未启用远控"
+                    : primaryDisp
+                      ? `${primaryDisp.width}×${primaryDisp.height} · ${primaryDisp.refresh_hz}Hz`
+                      : dev.online
+                        ? "点击进入高刷原画桌面"
+                        : "当前离线"}
+              {!isLockscreenRescue && dev.gpu_name ? ` · ${dev.gpu_name}` : ""}
             </div>
           </div>
 
@@ -546,6 +582,20 @@ export function DevicesPage({
                   }}
                 >
                   UAC 就绪
+                </span>
+              ) : null}
+              {localHost.prelogon_rescue_installed ?? prelogonRescueInstalled ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[10.5px] px-2 py-0.5 rounded-full shrink-0"
+                  style={{
+                    background: "rgba(18, 184, 134, 0.14)",
+                    color: "var(--ok)",
+                    border: "1px solid rgba(18, 184, 134, 0.3)",
+                  }}
+                  title="重启停在 Windows 锁屏界面时也支持猫猫连线直连输密码"
+                >
+                  <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                  <span>锁屏救援就绪</span>
                 </span>
               ) : null}
               {localHost.privacy_active ? (

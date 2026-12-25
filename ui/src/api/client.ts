@@ -964,6 +964,12 @@ export class CatLinkGatewayClient {
       bridge_name: bridgeName,
       bridge_version: bridgeVersion,
       machine_id: typeof bootstrapData?.machine_id === "string" ? bootstrapData.machine_id : undefined,
+      ...(typeof bootstrapData?.lockscreen_rescue === "boolean"
+        ? { lockscreen_rescue: bootstrapData.lockscreen_rescue }
+        : {}),
+      ...(typeof bootstrapData?.prelogon_rescue_installed === "boolean"
+        ? { prelogon_rescue_installed: bootstrapData.prelogon_rescue_installed }
+        : {}),
       account,
       capabilities: caps,
       ...(chunkedMaxTotalBytes !== undefined ? { chunked_max_total_bytes: chunkedMaxTotalBytes } : {}),
@@ -2653,6 +2659,7 @@ export class CatLinkGatewayClient {
   }
 
   buildRemoteWallpaperUrl(device: RemoteDeviceCard): string | null {
+    if (device.lockscreen_rescue) return null;
     const base = this.getEffectiveBaseUrl();
     if (!base) return null;
     const rawPath =

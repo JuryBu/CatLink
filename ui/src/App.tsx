@@ -851,6 +851,7 @@ export function App() {
   const lastCurrentEntityMsgSyncRef = useRef<{ eid: string; atMs: number }>({ eid: "", atMs: 0 });
   const connectionDetailRef = useRef(connectionDetail);
   const isPageHiddenRef = useRef<boolean>(isPageHidden());
+  const desktopColdBootSyncedRef = useRef<boolean>(false);
   const lastNativeResumedAtRef = useRef<number>(0);
   const boardGlitchGuardedMachinesRef = useRef<Set<string>>(new Set());
   const pendingResumeSyncRef = useRef<boolean>(false);
@@ -3802,11 +3803,20 @@ export function App() {
           ? "reconnected"
           : rawReason;
       const currentlyHidden = isPageEffectivelyHidden();
+      const allowDesktopSilentColdBoot =
+        currentlyHidden &&
+        detectPlatform() === "tauri" &&
+        !desktopColdBootSyncedRef.current &&
+        entitiesRef.current.length === 0;
 
-      if (currentlyHidden && reason !== "force" && !forceDirRefresh) {
+      if (currentlyHidden && reason !== "force" && !forceDirRefresh && !allowDesktopSilentColdBoot) {
         pendingResumeSyncRef.current = true;
         appendDiagLog("INFO", "SYNC", `deferred refreshDirectoryAndStatus(${reason}) while page hidden`);
         return;
+      }
+      if (allowDesktopSilentColdBoot) {
+        desktopColdBootSyncedRef.current = true;
+        appendDiagLog("INFO", "SYNC", `running initial silent desktop cold-boot sync (${reason})`);
       }
 
       const nowMs = Date.now();
@@ -3985,7 +3995,7 @@ export function App() {
         })();
 
         void client
-          .fetchBootstrapCapabilities(false, { signal: abortController.signal })
+          .fetchBootstrapCapabilities(forceDirRefresh, { signal: abortController.signal })
           .then((bootRes) => {
             if (
               bootRes &&
@@ -5246,6 +5256,13 @@ export function App() {
       }
       if (isPageHiddenRef.current || isPageHidden()) {
         pendingResumeSyncRef.current = true;
+        if (
+          detectPlatform() === "tauri" &&
+          !desktopColdBootSyncedRef.current &&
+          entitiesRef.current.length === 0
+        ) {
+          void refreshDirectoryAndStatus(client, false, { reason: "reconnected" });
+        }
       } else {
         const refreshReason: DirectoryRefreshReason =
           !wasUiConnected || !wasTransportConnected ? "reconnected" : "normal";
@@ -6268,6 +6285,9 @@ export function App() {
                 d.machine_id.toLowerCase() === lowDevId
               ) {
                 matchedKeys.add(d.device_id);
+                if (d.lockscreen_rescue) {
+                  return d;
+                }
                 return {
                   ...d,
                   privacy_supported: true,
@@ -7120,8 +7140,14 @@ export function App() {
   }, [activeTab, connected, onlineMachinesKey, selectedRemoteDeviceId, refreshRemoteDevicesNow]);
 
   const effectiveRemoteDevices = useMemo(
-    () => resolveEffectiveRemoteDevices(remoteDevices, gatewayStatus?.machine_id, connected),
-    [remoteDevices, gatewayStatus?.machine_id, connected]
+    () =>
+      resolveEffectiveRemoteDevices(
+        remoteDevices,
+        gatewayStatus?.machine_id,
+        connected,
+        gatewayStatus?.online_peers
+      ),
+    [remoteDevices, gatewayStatus?.machine_id, connected, gatewayStatus?.online_peers]
   );
   const { remoteTargets: remoteSelectableDevices, localHost: localDesktopHost } = useMemo(
     () =>
@@ -7478,6 +7504,9 @@ export function App() {
             d.machine_id.toLowerCase() === lowDevId
           ) {
             matchedKeys.add(d.device_id);
+            if (d.lockscreen_rescue) {
+              return d;
+            }
             return {
               ...d,
               privacy_supported: true,
@@ -7706,7 +7735,9 @@ export function App() {
         .then((res) => {
           if (disposed) return;
           if (!res.supported) {
-            remoteWarmupUnsupportedRef.current = true;
+            if (!selectedRemoteDeviceRef.current?.lockscreen_rescue) {
+              remoteWarmupUnsupportedRef.current = true;
+            }
             if (remoteWarmupSessionRef.current === session) {
               remoteWarmupSessionRef.current = null;
             }
@@ -8103,12 +8134,18 @@ export function App() {
             gateway_token: client.getAuthToken(),
             mirror_prefix: personalizationRef.current.update_mirror_prefix || "",
             theme_mode: resolvedTheme,
-            privacy_supported: Boolean(
-              device.privacy_supported || (device.privacy_modes && device.privacy_modes.length > 0)
-            ),
-            privacy_active: Boolean(prepared.privacy_active ?? device.privacy_active),
-            privacy_mode: prepared.privacy_mode || device.privacy_mode || "none",
-            privacy_warning: preparedPrivacyWarn,
+            privacy_supported: device.lockscreen_rescue
+              ? false
+              : Boolean(
+                  device.privacy_supported || (device.privacy_modes && device.privacy_modes.length > 0)
+                ),
+            privacy_active: device.lockscreen_rescue
+              ? false
+              : Boolean(prepared.privacy_active ?? device.privacy_active),
+            privacy_mode: device.lockscreen_rescue
+              ? "none"
+              : prepared.privacy_mode || device.privacy_mode || "none",
+            privacy_warning: device.lockscreen_rescue ? null : preparedPrivacyWarn,
             recommended_app_name: prepared.recommended_app_name ?? null,
           });
           if (remoteLaunchSeqRef.current !== launchSeq) {
@@ -8195,11 +8232,17 @@ export function App() {
           relay_sni: relayEp?.sni || "catremote-v1.internal",
           relay_cert_sha256: relayEp?.cert_sha256 || "",
           relay_node_id: relayEp?.node_id || "",
-          privacy_supported: Boolean(
-            device.privacy_supported || (device.privacy_modes && device.privacy_modes.length > 0)
-          ),
-          privacy_active: Boolean(prepared.privacy_active ?? device.privacy_active),
-          privacy_mode: prepared.privacy_mode || device.privacy_mode || "none",
+          privacy_supported: device.lockscreen_rescue
+            ? false
+            : Boolean(
+                device.privacy_supported || (device.privacy_modes && device.privacy_modes.length > 0)
+              ),
+          privacy_active: device.lockscreen_rescue
+            ? false
+            : Boolean(prepared.privacy_active ?? device.privacy_active),
+          privacy_mode: device.lockscreen_rescue
+            ? "none"
+            : prepared.privacy_mode || device.privacy_mode || "none",
           recommended_app_name: prepared.recommended_app_name ?? null,
         });
         if (launchRes.ok) {
@@ -8269,7 +8312,7 @@ export function App() {
         const formattedWarn = formatRemotePrivacyWarning(res.privacy_warning);
         setRemoteDevices((prev) =>
           prev.map((d) =>
-            d.device_id === devId
+            d.device_id === devId && !d.lockscreen_rescue
               ? {
                   ...d,
                   privacy_supported: true,
@@ -13627,6 +13670,11 @@ export function App() {
                   connected && machinePresence.known ? machinePresence.onlineMachines : []
                 }
                 remoteDevices={remoteDevices}
+                prelogonRescueInstalled={
+                  typeof gatewayBootstrap?.prelogon_rescue_installed === "boolean"
+                    ? gatewayBootstrap.prelogon_rescue_installed
+                    : null
+                }
                 remoteDevicesLoading={remoteDevicesLoading}
                 remoteDevicesSupported={remoteDevicesSupported}
                 remoteDevicesError={remoteDevicesError}
@@ -13848,6 +13896,15 @@ export function App() {
               onOpenJoinArrayPass={social.openJoinArrayPass}
               onAfterLeaveArray={() => invalidateLocalMediaCaches(true)}
               onHandleScannedCatLinkUri={social.handleRouteCatLinkUri}
+              prelogonRescueInstalled={
+                typeof gatewayBootstrap?.prelogon_rescue_installed === "boolean"
+                  ? gatewayBootstrap.prelogon_rescue_installed
+                  : remoteDevices.find(
+                      (d) =>
+                        gatewayStatus?.machine_id &&
+                        d.machine_id?.toLowerCase() === gatewayStatus.machine_id.toLowerCase()
+                    )?.prelogon_rescue_installed ?? null
+              }
             />
           )}
         </div>

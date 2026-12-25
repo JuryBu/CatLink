@@ -106,9 +106,14 @@ export function formatRemotePrivacyModeLabel(mode: RemotePrivacyMode | RemotePri
 }
 
 export function deviceSupportsVirtualExclusivePrivacy(
-  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "sudovda_installed"> | null | undefined
+  device:
+    | Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "sudovda_installed" | "lockscreen_rescue">
+    | null
+    | undefined
 ): boolean {
-  if (!device || device.privacy_supported === false) return false;
+  if (!device || device.lockscreen_rescue === true || device.privacy_supported === false) {
+    return false;
+  }
   if (Array.isArray(device.privacy_modes) && device.privacy_modes.length > 0) {
     return device.privacy_modes.includes("virtual_exclusive");
   }
@@ -116,9 +121,11 @@ export function deviceSupportsVirtualExclusivePrivacy(
 }
 
 export function deviceSupportsCurtainPrivacy(
-  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes"> | null | undefined
+  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "lockscreen_rescue"> | null | undefined
 ): boolean {
-  if (!device || device.privacy_supported === false) return false;
+  if (!device || device.lockscreen_rescue === true || device.privacy_supported === false) {
+    return false;
+  }
   if (Array.isArray(device.privacy_modes) && device.privacy_modes.length > 0) {
     return device.privacy_modes.includes("capture_exempt_curtain");
   }
@@ -131,11 +138,16 @@ export function deviceSupportsCurtainPrivacy(
  */
 export function resolveEffectivePrivacyPrefMode(
   prefMode: RemotePrivacyPrefMode | string | undefined,
-  device: Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "sudovda_installed"> | null | undefined
+  device:
+    | Pick<RemoteDeviceCard, "privacy_supported" | "privacy_modes" | "sudovda_installed" | "lockscreen_rescue">
+    | null
+    | undefined
 ): RemotePrivacyPrefMode {
   const norm = normalizeRemotePrivacyPrefMode(prefMode);
   if (norm === "none") return "none";
-  if (!device || device.privacy_supported === false) return "none";
+  if (!device || device.lockscreen_rescue === true || device.privacy_supported === false) {
+    return "none";
+  }
   const hasVirtual = deviceSupportsVirtualExclusivePrivacy(device);
   const hasCurtain = deviceSupportsCurtainPrivacy(device);
   if (!hasVirtual && !hasCurtain) return "none";
@@ -479,11 +491,21 @@ export function formatRemoteMachineLabel(machineId?: string, displayName?: strin
 export function resolveEffectiveRemoteDevices(
   remoteDevices: RemoteDeviceCard[],
   statusMachineId?: string | null,
-  connected = false
+  connected = false,
+  onlinePeers?: ReadonlyArray<{ machine_id?: string; lockscreen_rescue?: boolean }> | null
 ): RemoteDeviceCard[] {
   if (remoteDevices.length > 0) return remoteDevices;
   const machineId = typeof statusMachineId === "string" ? statusMachineId.trim() : "";
   if (!machineId) return [];
+  const lowerMid = machineId.toLowerCase();
+  const isRescue = Boolean(
+    onlinePeers?.some(
+      (p) =>
+        typeof p?.machine_id === "string" &&
+        p.machine_id.trim().toLowerCase() === lowerMid &&
+        p.lockscreen_rescue === true
+    )
+  );
   return [
     {
       device_id: machineId,
@@ -492,6 +514,7 @@ export function resolveEffectiveRemoteDevices(
       platform: "windows",
       online: connected,
       apollo_running: false,
+      ...(isRescue ? { lockscreen_rescue: true, privacy_supported: false } : {}),
       is_fallback: true,
     },
   ];
@@ -737,12 +760,14 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
         )
       )
     : [];
-  const privacySupported =
-    typeof raw.privacy_supported === "boolean"
+  const isLockscreenRescue = raw.lockscreen_rescue === true;
+  const privacySupported = isLockscreenRescue
+    ? false
+    : typeof raw.privacy_supported === "boolean"
       ? raw.privacy_supported
       : rawPrivacyModes.length > 0;
-  const privacyActive = Boolean(raw.privacy_active);
-  const privacyMode = normalizeRemotePrivacyMode(raw.privacy_mode);
+  const privacyActive = isLockscreenRescue ? false : Boolean(raw.privacy_active);
+  const privacyMode = isLockscreenRescue ? "none" : normalizeRemotePrivacyMode(raw.privacy_mode);
   const rawPrivacyWarn =
     typeof raw.privacy_warning === "string" && raw.privacy_warning.trim()
       ? raw.privacy_warning.trim()
@@ -764,6 +789,12 @@ export function normalizeRemoteDeviceCard(raw: Record<string, unknown>): RemoteD
     apollo_running: Boolean(raw.apollo_running),
     uac_service_installed:
       typeof raw.uac_service_installed === "boolean" ? raw.uac_service_installed : undefined,
+    lockscreen_rescue:
+      typeof raw.lockscreen_rescue === "boolean" ? raw.lockscreen_rescue : undefined,
+    prelogon_rescue_installed:
+      typeof raw.prelogon_rescue_installed === "boolean"
+        ? raw.prelogon_rescue_installed
+        : undefined,
     sudovda_installed:
       typeof raw.sudovda_installed === "boolean" ? raw.sudovda_installed : undefined,
     privacy_supported: privacySupported,

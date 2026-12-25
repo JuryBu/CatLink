@@ -81,6 +81,9 @@ function normalizeOnlinePeers(raw: unknown): OnlineBridgePeer[] {
       ...(typeof rec.role === "string" && rec.role.trim() ? { role: rec.role.trim() } : {}),
       ...(rpcEntities ? { rpc_entities: rpcEntities } : {}),
       ...(typeof rec.is_primary === "boolean" ? { is_primary: rec.is_primary } : {}),
+      ...(typeof rec.lockscreen_rescue === "boolean"
+        ? { lockscreen_rescue: rec.lockscreen_rescue }
+        : {}),
     });
   }
   return Array.from(byKey.values());

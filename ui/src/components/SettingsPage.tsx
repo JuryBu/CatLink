@@ -49,15 +49,18 @@ import {
   getAndroidBackgroundKeepAlive,
   getAndroidConnectionState,
   getAndroidNotificationAudioStatus,
+  getDesktopAutostartStatus,
   openAndroidNotificationSettings,
   playSoftNotificationChime,
   readLocalGatewayBootstrap,
   readNativeClipboardText,
   reloadAndroidConnectionConfig,
   setAndroidBackgroundKeepAlive,
+  setDesktopAutostart,
   syncAndroidNotificationSound,
   type AndroidNotificationAudioStatus,
   type AppRuntimeInfo,
+  type DesktopAutostartStatus,
 } from "../api/platform";
 import type {
   BackendStorageStats,
@@ -91,6 +94,7 @@ import {
   type LocalOfflineCacheSummary,
 } from "./settings/SettingsStorageSection";
 import { SettingsAgentGuideSection } from "./settings/SettingsAgentGuideSection";
+import { DesktopAutostartCard } from "./settings/DesktopAutostartCard";
 import { SettingsLogicalArraySection } from "./settings/SettingsLogicalArraySection";
 import { SettingsUpdatesSection } from "./settings/SettingsUpdatesSection";
 import type { FeedbackEnvironmentSummary } from "../utils/offlineFeedback";
@@ -186,6 +190,7 @@ export interface SettingsPageProps {
   onOpenJoinArrayPass?: (initialUri?: string) => void;
   onAfterLeaveArray?: () => Promise<void> | void;
   onHandleScannedCatLinkUri?: (rawUri: string) => boolean;
+  prelogonRescueInstalled?: boolean | null;
 }
 
 const SECTIONS: Array<{
@@ -428,6 +433,7 @@ export function SettingsPage({
   onOpenJoinArrayPass,
   onAfterLeaveArray,
   onHandleScannedCatLinkUri,
+  prelogonRescueInstalled = null,
 }: SettingsPageProps) {
   const platform = detectPlatform();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
@@ -450,6 +456,21 @@ export function SettingsPage({
     Boolean(getAndroidConnectionState()?.has_pending_crash)
   );
   const [androidKeepAlive, setAndroidKeepAlive] = useState(() => getAndroidBackgroundKeepAlive());
+  const [desktopAutostart, setDesktopAutostartState] = useState<DesktopAutostartStatus | null>(null);
+  const [desktopAutostartLoading, setDesktopAutostartLoading] = useState(platform === "tauri");
+  const [desktopAutostartSaving, setDesktopAutostartSaving] = useState(false);
+  const [desktopAutostartError, setDesktopAutostartError] = useState<string | null>(null);
+  const desktopAutostartSavingRef = useRef(false);
+  const desktopAutostartReqSeqRef = useRef(0);
+  const desktopAutostartRef = useRef<DesktopAutostartStatus | null>(null);
+  desktopAutostartRef.current = desktopAutostart;
+  const settingsMountedRef = useRef(true);
+  useEffect(() => {
+    settingsMountedRef.current = true;
+    return () => {
+      settingsMountedRef.current = false;
+    };
+  }, []);
   const [endpointsExpanded, setEndpointsExpanded] = useState(false);
   const [manualInputExpanded, setManualInputExpanded] = useState(false);
   const [androidPairingExpanded, setAndroidPairingExpanded] = useState(false);
@@ -483,6 +504,94 @@ export function SettingsPage({
   useEffect(() => {
     setActiveSection(initialSection);
   }, [initialSection, sectionNavNonce]);
+
+  const loadDesktopAutostart = useCallback(
+    async (opts?: { forceLoading?: boolean }) => {
+      if (platform !== "tauri" || desktopAutostartSavingRef.current) return;
+      const reqSeq = ++desktopAutostartReqSeqRef.current;
+      const shouldShowLoading = opts?.forceLoading || desktopAutostartRef.current === null;
+      if (shouldShowLoading) setDesktopAutostartLoading(true);
+      try {
+        const snap = await getDesktopAutostartStatus();
+        if (!settingsMountedRef.current || desktopAutostartReqSeqRef.current !== reqSeq) return;
+        setDesktopAutostartState(snap);
+        setDesktopAutostartError(snap.error ? snap.error : null);
+      } finally {
+        if (settingsMountedRef.current && desktopAutostartReqSeqRef.current === reqSeq) {
+          setDesktopAutostartLoading(false);
+        }
+      }
+    },
+    [platform]
+  );
+
+  useEffect(() => {
+    if (platform !== "tauri") return;
+    if (activeSection !== "connection" && activeSection !== "general") return;
+    void loadDesktopAutostart();
+  }, [platform, activeSection, loadDesktopAutostart]);
+
+  const applyDesktopAutostart = useCallback(
+    async (nextEnabled: boolean, nextMinimized: boolean, successTip: string) => {
+      if (platform !== "tauri" || desktopAutostartSavingRef.current) return;
+      desktopAutostartSavingRef.current = true;
+      const reqSeq = ++desktopAutostartReqSeqRef.current;
+      setDesktopAutostartSaving(true);
+      setDesktopAutostartError(null);
+      try {
+        const updated = await setDesktopAutostart(nextEnabled, nextMinimized);
+        if (!settingsMountedRef.current || desktopAutostartReqSeqRef.current !== reqSeq) return;
+        setDesktopAutostartState(updated);
+        setDesktopAutostartError(updated.error ? updated.error : null);
+        setTip(successTip);
+      } catch (err) {
+        if (!settingsMountedRef.current || desktopAutostartReqSeqRef.current !== reqSeq) return;
+        const errMsg = `设置开机自启动失败：${err instanceof Error ? err.message : "无法写入当前用户启动项"}`;
+        setDesktopAutostartError(errMsg);
+        setTip(errMsg);
+      } finally {
+        desktopAutostartSavingRef.current = false;
+        if (settingsMountedRef.current && desktopAutostartReqSeqRef.current === reqSeq) {
+          setDesktopAutostartSaving(false);
+        }
+      }
+    },
+    [platform]
+  );
+
+  const handleToggleDesktopAutostartEnabled = useCallback(
+    (nextEnabled: boolean) => {
+      const nextMin = desktopAutostart ? desktopAutostart.start_minimized : true;
+      void applyDesktopAutostart(
+        nextEnabled,
+        nextMin,
+        nextEnabled
+          ? nextMin
+            ? "已开启电脑开机自启动（登录后将静默缩入右下角托盘）"
+            : "已开启电脑开机自启动（登录后自动打开主窗口）"
+          : "已关闭电脑开机自启动"
+      );
+    },
+    [applyDesktopAutostart, desktopAutostart]
+  );
+
+  const handleToggleDesktopAutostartMinimized = useCallback(
+    (nextMinimized: boolean) => {
+      void applyDesktopAutostart(
+        true,
+        nextMinimized,
+        nextMinimized
+          ? "已设为开机静默缩入右下角托盘（不弹大窗打扰）"
+          : "已设为开机直接显示猫猫连线主窗口"
+      );
+    },
+    [applyDesktopAutostart]
+  );
+
+  const handleSyncDesktopAutostartPath = useCallback(() => {
+    const nextMin = desktopAutostart ? desktopAutostart.start_minimized : true;
+    void applyDesktopAutostart(true, nextMin, "已将开机自启动路径更新为当前程序位置");
+  }, [applyDesktopAutostart, desktopAutostart]);
 
   useEffect(() => {
     const btn = mobileSectionBtnRefs.current[activeSection];
@@ -1411,6 +1520,21 @@ export function SettingsPage({
                       </button>
                     )}
                   </div>
+
+                  {/* Desktop Windows Autostart & Pre-Logon Rescue Status */}
+                  {platform === "tauri" && (!desktopAutostart || desktopAutostart.supported) && (
+                    <DesktopAutostartCard
+                      status={desktopAutostart}
+                      loading={desktopAutostartLoading}
+                      saving={desktopAutostartSaving}
+                      error={desktopAutostartError}
+                      prelogonRescueInstalled={prelogonRescueInstalled}
+                      onToggleEnabled={handleToggleDesktopAutostartEnabled}
+                      onToggleMinimized={handleToggleDesktopAutostartMinimized}
+                      onSyncCurrentPath={handleSyncDesktopAutostartPath}
+                      onRetryLoad={() => void loadDesktopAutostart({ forceLoading: true })}
+                    />
+                  )}
 
                   {/* Android Background Power & Exit Policy + Battery Guide */}
                   {platform === "android" && (
@@ -2366,6 +2490,23 @@ export function SettingsPage({
             {/* ==================== 3. GENERAL & CHAT EXPERIENCE ==================== */}
             {activeSection === "general" && (
               <>
+                {platform === "tauri" && (!desktopAutostart || desktopAutostart.supported) && (
+                  <section className="glass-panel rounded-[24px] p-4 space-y-2.5">
+                    <div className="text-[13.5px] font-semibold">桌面客户端开机与托盘行为</div>
+                    <DesktopAutostartCard
+                      status={desktopAutostart}
+                      loading={desktopAutostartLoading}
+                      saving={desktopAutostartSaving}
+                      error={desktopAutostartError}
+                      prelogonRescueInstalled={prelogonRescueInstalled}
+                      onToggleEnabled={handleToggleDesktopAutostartEnabled}
+                      onToggleMinimized={handleToggleDesktopAutostartMinimized}
+                      onSyncCurrentPath={handleSyncDesktopAutostartPath}
+                      onRetryLoad={() => void loadDesktopAutostart({ forceLoading: true })}
+                    />
+                  </section>
+                )}
+
                 {/* QQ-Inspired Real Dual-Bubble Font Size Preview + Slider */}
                 <section className="glass-panel rounded-[24px] p-4 space-y-3.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">

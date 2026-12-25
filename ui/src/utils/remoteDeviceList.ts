@@ -54,7 +54,13 @@ export function mergeRemoteDeviceLists(
     if (!raw || raw.is_fallback) continue;
     const idKey = normKey(raw.device_id);
     const prevDev = idKey ? prevByDeviceId.get(idKey) : undefined;
-    if (
+    if (raw.lockscreen_rescue === true) {
+      out.push({
+        ...raw,
+        wallpaper_b64: null,
+        wallpaper_url: null,
+      });
+    } else if (
       !raw.wallpaper_b64 &&
       prevDev?.wallpaper_b64 &&
       raw.wallpaper_etag &&
@@ -101,6 +107,7 @@ export function mergeRemoteDeviceWallpapers(
 
   let changed = false;
   const next = prev.map((dev) => {
+    if (dev.lockscreen_rescue === true) return dev;
     const idKey = normKey(dev.device_id);
     const wp = idKey ? wpByDeviceId.get(idKey) : undefined;
     if (!wp) return dev;
@@ -138,6 +145,7 @@ export function needsInlineWallpaperHydration(
     (d) =>
       Boolean(d) &&
       !d.is_fallback &&
+      !d.lockscreen_rescue &&
       d.online === true &&
       typeof d.wallpaper_etag === "string" &&
       d.wallpaper_etag.trim().length > 0 &&
@@ -153,7 +161,7 @@ export function computeWallpaperHydrationSignature(devices: readonly RemoteDevic
   const parts: string[] = [];
   for (const d of devices) {
     const etag = typeof d?.wallpaper_etag === "string" ? d.wallpaper_etag.trim() : "";
-    if (!d || d.is_fallback || d.online !== true || !etag || d.wallpaper_b64) {
+    if (!d || d.is_fallback || d.lockscreen_rescue || d.online !== true || !etag || d.wallpaper_b64) {
       continue;
     }
     parts.push(`${normKey(d.device_id)}:${etag}`);

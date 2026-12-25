@@ -179,6 +179,17 @@ export interface LocalBootstrapInfo {
   machine_id?: string | null;
 }
 
+export interface DesktopAutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  start_minimized: boolean;
+  current_exe: string;
+  registered_command?: string | null;
+  path_matches_current: boolean;
+  launched_from_autostart: boolean;
+  error?: string | null;
+}
+
 const STORAGE_KEY_CONN = "catlink.connection.v1";
 const STORAGE_KEY_UI = "catlink.personalization.v1";
 
@@ -664,6 +675,46 @@ export async function readLocalGatewayBootstrap(): Promise<LocalBootstrapInfo> {
     }
   }
   return { found: false };
+}
+
+export async function getDesktopAutostartStatus(): Promise<DesktopAutostartStatus> {
+  if (detectPlatform() === "tauri") {
+    try {
+      return await tauriInvoke<DesktopAutostartStatus>("get_desktop_autostart_status");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "读取开机自启状态失败");
+      return {
+        supported: true,
+        enabled: false,
+        start_minimized: true,
+        current_exe: "",
+        path_matches_current: true,
+        launched_from_autostart: false,
+        error: msg,
+      };
+    }
+  }
+  return {
+    supported: false,
+    enabled: false,
+    start_minimized: true,
+    current_exe: "",
+    path_matches_current: true,
+    launched_from_autostart: false,
+  };
+}
+
+export async function setDesktopAutostart(
+  enabled: boolean,
+  startMinimized = true
+): Promise<DesktopAutostartStatus> {
+  if (detectPlatform() !== "tauri") {
+    throw new Error("仅桌面客户端支持配置开机自启动");
+  }
+  return tauriInvoke<DesktopAutostartStatus>("set_desktop_autostart", {
+    enabled,
+    startMinimized,
+  });
 }
 
 export function getAndroidLocalBridgeUrl(): string {

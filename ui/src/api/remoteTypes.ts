@@ -56,6 +56,10 @@ export interface RemoteDeviceCard {
   apollo_installed?: boolean;
   apollo_running?: boolean;
   uac_service_installed?: boolean;
+  /** True when the host is currently running the pre-logon lockscreen rescue daemon (Session 0) */
+  lockscreen_rescue?: boolean;
+  /** True when the host has the BootTrigger pre-logon rescue scheduled task installed */
+  prelogon_rescue_installed?: boolean;
   sudovda_installed?: boolean;
   privacy_supported?: boolean;
   privacy_modes?: RemotePrivacyMode[];

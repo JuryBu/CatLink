@@ -347,3 +347,131 @@ test("CatLinkGatewayClient.fetchRemoteDevices defaults to fast-path without incl
     globalThis.fetch = origFetch;
   }
 });
+
+test("v0.9.19 lockscreen_rescue and prelogon_rescue_installed propagate cleanly and skip wallpaper fetches", async () => {
+  ensureExtensionlessTsHook();
+  const { CatLinkGatewayClient } = await import("../api/client.ts");
+  const {
+    deviceSupportsCurtainPrivacy,
+    deviceSupportsVirtualExclusivePrivacy,
+    normalizeRemoteDeviceCard,
+    resolveEffectivePrivacyPrefMode,
+    resolveEffectiveRemoteDevices,
+  } = await import("./remotePrefs.ts");
+  const { applyStatusToMachinePresence, INITIAL_MACHINE_PRESENCE_STATE } = await import("./machinePresence.ts");
+  const { canDeviceOpenTerminal } = await import("./remoteTerminal.ts");
+  const origFetch = globalThis.fetch;
+
+  const rescueCard = normalizeRemoteDeviceCard({
+    device_id: "dev_training",
+    machine_id: "training",
+    display_name: "训练机",
+    online: true,
+    remote_ready: true,
+    uac_service_installed: true,
+    lockscreen_rescue: true,
+    prelogon_rescue_installed: true,
+    privacy_modes: ["virtual_exclusive", "capture_exempt_curtain"],
+    privacy_active: true,
+    privacy_mode: "virtual_exclusive",
+    wallpaper_etag: "stale_etag_should_be_ignored",
+    wallpaper_url: null,
+  });
+  assert.equal(rescueCard.lockscreen_rescue, true);
+  assert.equal(rescueCard.prelogon_rescue_installed, true);
+  // P1-1: lockscreen_rescue forces privacy unsupported & mode "none" even if stale fields arrive
+  assert.equal(rescueCard.privacy_supported, false);
+  assert.equal(rescueCard.privacy_active, false);
+  assert.equal(rescueCard.privacy_mode, "none");
+  assert.equal(deviceSupportsVirtualExclusivePrivacy(rescueCard), false);
+  assert.equal(deviceSupportsCurtainPrivacy(rescueCard), false);
+  assert.equal(resolveEffectivePrivacyPrefMode("auto", rescueCard), "none");
+  assert.equal(resolveEffectivePrivacyPrefMode("virtual_exclusive", rescueCard), "none");
+  // P1-2: terminal hidden on lockscreen rescue unless explicitly terminal_supported === true
+  assert.equal(canDeviceOpenTerminal(rescueCard), false);
+  assert.equal(canDeviceOpenTerminal({ ...rescueCard, terminal_supported: true }), true);
+
+  // P1-2: mergeRemoteDeviceLists and mergeRemoteDeviceWallpapers clear & reject stale wallpaper on lockscreen rescue
+  const prevNormal = normalizeRemoteDeviceCard({
+    device_id: "dev_training",
+    machine_id: "training",
+    display_name: "训练机",
+    online: true,
+    wallpaper_etag: "stale_etag_should_be_ignored",
+    wallpaper_b64: "OLD_WALLPAPER_B64",
+  });
+  const mergedToRescue = mergeRemoteDeviceLists([prevNormal], [rescueCard]);
+  assert.equal(mergedToRescue[0].wallpaper_b64, null);
+  assert.equal(mergedToRescue[0].wallpaper_url, null);
+  const afterLateWp = mergeRemoteDeviceWallpapers(mergedToRescue, [prevNormal]);
+  assert.equal(afterLateWp[0].wallpaper_b64, null);
+
+  // P1-2: machinePresence preserves OnlineBridgePeer.lockscreen_rescue and fallback cards inherit it
+  const presence = applyStatusToMachinePresence(
+    INITIAL_MACHINE_PRESENCE_STATE,
+    {
+      peer_id: "P_dev",
+      machine_id: "development",
+      epoch: 1,
+      subscribed_entities: [],
+      nodes: [],
+      online_machines: ["development", "training"],
+      online_peers: [
+        { peer_id: "P_train_rescue", machine_id: "training", lockscreen_rescue: true },
+      ],
+    },
+    "lan_ws"
+  );
+  const trainingPeer = presence.onlinePeers.find((p) => p.machine_id === "training");
+  assert.equal(trainingPeer?.lockscreen_rescue, true);
+  const fallbackCards = resolveEffectiveRemoteDevices([], "training", true, presence.onlinePeers);
+  assert.equal(fallbackCards[0]?.lockscreen_rescue, true);
+  assert.equal(fallbackCards[0]?.privacy_supported, false);
+
+  // Android 5G must NOT attempt inline wallpaper hydration for lockscreen rescue hosts
+  assert.equal(needsInlineWallpaperHydration([rescueCard], "android"), false);
+  assert.equal(computeWallpaperHydrationSignature([rescueCard]), "");
+
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/bootstrap")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              protocol_version: "1.0",
+              bridge_name: "CatLink-Bridge",
+              bridge_version: "3.1.11",
+              machine_id: "development",
+              lockscreen_rescue: false,
+              prelogon_rescue_installed: true,
+              capabilities: { prelogon_rescue_v1: true },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const client = new CatLinkGatewayClient({
+      endpoints: [{ url: "http://127.0.0.1:19800", label: "local" }],
+      auth_token: "test_token_123456",
+      owner_peer_id: "P_owner",
+      muted_entities: [],
+      notifications_enabled: true,
+    });
+
+    assert.equal(client.buildRemoteWallpaperUrl(rescueCard), null);
+    const boot = await client.fetchBootstrapCapabilities(true);
+    assert.equal(boot.lockscreen_rescue, false);
+    assert.equal(boot.prelogon_rescue_installed, true);
+    assert.equal(boot.capabilities?.prelogon_rescue_v1, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

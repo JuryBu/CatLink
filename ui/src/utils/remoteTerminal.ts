@@ -409,7 +409,11 @@ export function formatTerminalExitSummary(
 export function canDeviceOpenTerminal(
   device: RemoteDeviceCard | null | undefined
 ): boolean {
-  return Boolean(device && device.online === true && device.terminal_supported !== false);
+  if (!device || device.online !== true) return false;
+  if (device.lockscreen_rescue === true) {
+    return device.terminal_supported === true;
+  }
+  return device.terminal_supported !== false;
 }
 
 export function formatTerminalShellLabel(

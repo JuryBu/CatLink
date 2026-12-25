@@ -5,11 +5,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.pdf.PdfRenderer
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -673,11 +676,33 @@ class AttachmentViewerActivity : ComponentActivity() {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.MIDDLE
         }
+        val trackBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(5).toFloat()
+            setColor(if (isDarkMode) Color.parseColor("#2A3446") else Color.parseColor("#DDE4EE"))
+        }
+        val fillGradient = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            if (isDarkMode) {
+                intArrayOf(Color.parseColor("#0EA5E9"), Color.parseColor("#38BDF8"))
+            } else {
+                intArrayOf(Color.parseColor("#0284C7"), Color.parseColor("#38BDF8"))
+            },
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(5).toFloat()
+        }
+        val progressClip = ClipDrawable(fillGradient, Gravity.START, ClipDrawable.HORIZONTAL)
+        val barDrawable = LayerDrawable(arrayOf(trackBg, progressClip)).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+        }
         loadingProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 10
+            max = 1000
+            progress = 20
             isIndeterminate = false
-            layoutParams = LinearLayout.LayoutParams(dp(240), dp(12)).apply {
+            progressDrawable = barDrawable
+            layoutParams = LinearLayout.LayoutParams(dp(260), dp(10)).apply {
                 topMargin = dp(18)
             }
         }
@@ -1344,7 +1369,7 @@ class AttachmentViewerActivity : ComponentActivity() {
             releaseAudioPlayer()
             destroyViewerWebView()
             contentHost.removeAllViews()
-            loadingProgressBar.progress = 2
+            loadingProgressBar.progress = 20
             loadingStatusText.text = if (forceRedownload) "正在重新下载文件..." else "正在准备文件..."
             loadingActionsRow?.visibility = if (isSocialMediaPreview) View.GONE else View.VISIBLE
             contentHost.addView(loadingContainer)
@@ -1365,8 +1390,20 @@ class AttachmentViewerActivity : ComponentActivity() {
                 if (act.destroyed.get() || gen != act.loadGeneration.get()) return
                 act.runOnUiThread {
                     if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
-                    act.loadingProgressBar.progress = progress.percent.coerceIn(1, 100)
-                    act.loadingStatusText.text = progress.message
+                    val permille = if (progress.totalBytes > 0L && progress.downloadedBytes > 0L) {
+                        ((progress.downloadedBytes * 1000L) / progress.totalBytes)
+                            .toInt()
+                            .coerceIn(10, 1000)
+                    } else {
+                        (progress.percent * 10).coerceIn(10, 1000)
+                    }
+                    act.loadingProgressBar.progress = permille
+                    val statusMsg = if (progress.phase == "downloading" && !progress.message.contains("%")) {
+                        "${progress.percent}% · ${progress.message}"
+                    } else {
+                        progress.message
+                    }
+                    act.loadingStatusText.text = statusMsg
                     act.subtitleView.text = act.buildSubtitle(
                         if (progress.totalBytes > 0L) progress.totalBytes else bytesCopy,
                         if (progress.phase == "downloading") "下载中 ${progress.percent}%" else "渲染中...",
@@ -2463,6 +2500,11 @@ class AttachmentViewerActivity : ComponentActivity() {
             max = 0
             progress = 0
             isEnabled = false
+            val accentColor = if (isDarkMode) Color.parseColor("#38BDF8") else Color.parseColor("#0284C7")
+            val bgTrackColor = if (isDarkMode) Color.parseColor("#334155") else Color.parseColor("#CBD5E1")
+            progressTintList = ColorStateList.valueOf(accentColor)
+            thumbTintList = ColorStateList.valueOf(accentColor)
+            progressBackgroundTintList = ColorStateList.valueOf(bgTrackColor)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,

@@ -40,6 +40,7 @@ export interface GatewayCapabilities {
   array_access_pass_v3?: boolean;
   remote_relay_tenant_tickets?: boolean;
   chunked_transfer_v1?: boolean;
+  prelogon_rescue_v1?: boolean;
   [extra: string]: boolean | undefined;
 }
 
@@ -67,6 +68,8 @@ export interface GatewayBootstrapPayload {
   bridge_name?: string;
   bridge_version?: string;
   machine_id?: string;
+  lockscreen_rescue?: boolean;
+  prelogon_rescue_installed?: boolean;
   account?: GatewayBootstrapAccountSummary;
   array_summary?: GatewayBootstrapArraySummary;
   capabilities?: GatewayCapabilities;

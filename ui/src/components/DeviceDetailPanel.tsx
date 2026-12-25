@@ -202,6 +202,7 @@ export function DeviceDetailPanel({
   }, [showSettings]);
 
   const isFallbackSyncing = Boolean(device.is_fallback && loadingDevices);
+  const isLockscreenRescue = Boolean(device.lockscreen_rescue);
   const remoteDisabled = isDeviceRemoteExplicitlyDisabled(device, loadingDevices);
   const remoteReady = isDeviceRemoteReady(device);
   const isDesktopClient = platform === "tauri";
@@ -252,7 +253,7 @@ export function DeviceDetailPanel({
     (visibleDeviceWarning ? device.privacy_warning : null);
   const activePrivacyAlert = formatRemotePrivacyWarning(activeAlertSource);
   const criticalPrivacyAlert = isCriticalPrivacyAlert(activeAlertSource);
-  const privacyUnsupported = device.privacy_supported === false;
+  const privacyUnsupported = device.privacy_supported === false || isLockscreenRescue;
   const supportsVirtualExclusive = deviceSupportsVirtualExclusivePrivacy(device);
   const supportsCurtain = deviceSupportsCurtainPrivacy(device);
   const effectivePrivacyMode = resolveEffectivePrivacyPrefMode(prefs.privacy_mode, device);
@@ -351,6 +352,20 @@ export function DeviceDetailPanel({
                 {device.online ? "在线" : "离线"}
               </span>
               <h2 className="text-[15.5px] font-bold truncate max-w-full">{device.name}</h2>
+              {isLockscreenRescue ? (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.18)",
+                    color: "var(--warn)",
+                    border: "1px solid rgba(245, 158, 11, 0.38)",
+                  }}
+                  title="目标电脑已开机但尚未登录 Windows 桌面，支持直接远控输入密码解锁"
+                >
+                  <Shield className="w-2.5 h-2.5 shrink-0" />
+                  <span>锁屏救援态</span>
+                </span>
+              ) : null}
               {device.privacy_active ? (
                 <span
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap"
@@ -382,15 +397,17 @@ export function DeviceDetailPanel({
             <p className="text-[11.5px] truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
               {isFallbackSyncing
                 ? "正在同步显示器与硬件编码信息…"
-                : remoteDisabled
-                  ? device.online
-                    ? "已在线 · 消息与文件同步模式（零占显存）"
-                    : "当前离线 · 未启用远控被控端"
-                  : `${
-                      primaryDisplay
-                        ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
-                        : "自适应高刷桌面"
-                    } · ${encodersText}`}
+                : isLockscreenRescue
+                  ? "已开机未登录桌面 · 锁屏救援直连模式（登录后自动恢复完整桌面能力）"
+                  : remoteDisabled
+                    ? device.online
+                      ? "已在线 · 消息与文件同步模式（零占显存）"
+                      : "当前离线 · 未启用远控被控端"
+                    : `${
+                        primaryDisplay
+                          ? `${primaryDisplay.width}×${primaryDisplay.height} @ ${primaryDisplay.refresh_hz}Hz`
+                          : "自适应高刷桌面"
+                      } · ${encodersText}`}
             </p>
           </div>
         </div>
@@ -422,6 +439,26 @@ export function DeviceDetailPanel({
           </button>
         ) : null}
       </div>
+
+      {/* Lockscreen Pre-Logon Rescue Banner */}
+      {isLockscreenRescue ? (
+        <div
+          className="glass-panel rounded-[22px] px-4 py-3 text-[12px] leading-relaxed flex items-start gap-2.5"
+          style={{
+            background: "rgba(245, 158, 11, 0.12)",
+            border: "1px solid rgba(245, 158, 11, 0.34)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <Shield className="w-4 h-4 shrink-0 mt-0.5" style={{ color: "var(--warn)" }} />
+          <div className="min-w-0">
+            <span className="font-semibold">当前处于开机锁屏救援态：</span>
+            <span>
+              目标电脑已开机但停在 Windows 输密码/更新引导界面，直接点击下方「直连锁屏 / 进入桌面」即可输入密码解锁；登录进桌面后会自动平滑切回完整桌面能力（壁纸、剪贴板与隐私黑屏），期间远控不断线。
+            </span>
+          </div>
+        </div>
+      ) : null}
 
       {/* Hero Wallpaper Preview Card */}
       <section className="glass-panel rounded-[26px] overflow-hidden">
@@ -477,7 +514,9 @@ export function DeviceDetailPanel({
                         ? "客户端一键直连"
                         : isActiveDesktopThisDevice
                           ? "远控窗口运行中 · 重连"
-                          : "进入桌面"}
+                          : isLockscreenRescue
+                            ? "直连锁屏 / 进入桌面"
+                            : "进入桌面"}
                 </span>
               </button>
               {!busy && canOpenTerminal ? (
@@ -916,7 +955,7 @@ export function DeviceDetailPanel({
                     border: "1px solid var(--border-subtle)",
                   }}
                 >
-                  目标端未支持
+                  {isLockscreenRescue ? "锁屏救援态暂不可用" : "目标端未支持"}
                 </span>
               ) : null}
             </div>
@@ -1009,8 +1048,10 @@ export function DeviceDetailPanel({
             className="text-[10.5px] leading-relaxed break-words"
             style={{ color: "var(--text-secondary)" }}
           >
-            {privacyUnsupported
-              ? "目标设备暂未上报隐私黑屏能力（仅 Windows 被控端支持）。"
+            {isLockscreenRescue
+              ? "当前电脑停留在锁屏/登录前救援态，隐私黑屏将在输入密码登录桌面后自动恢复。"
+              : privacyUnsupported
+                ? "目标设备暂未上报隐私黑屏能力（仅 Windows 被控端支持）。"
               : isVirtualDowngradedToCurtain
                 ? "当前偏好为硬件真熄屏，但本机未安装 SudoVDA 驱动，已自动降级为纯黑幕布（0 闪秒切，不遮挡开始菜单、任务栏弹出层与 UAC 弹窗）。"
                 : showCurtainTransparencyHint

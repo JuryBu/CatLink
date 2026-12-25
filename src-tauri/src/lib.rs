@@ -1,3 +1,4 @@
+mod autostart;
 mod desktop_remote;
 mod html_preview;
 mod social;
@@ -22,6 +23,7 @@ use tauri_plugin_notification::NotificationExt;
 const TRAY_ID: &str = "catlink-main-tray";
 const SINGLE_INSTANCE_PORT: u16 = 47831;
 const SINGLE_INSTANCE_TOKEN: &str = "CATLINK_WAKE_V1";
+const SINGLE_INSTANCE_SILENT_TOKEN: &str = "CATLINK_SILENT_V1";
 const SINGLE_INSTANCE_URI_PREFIX: &str = "CATLINK_URI_V1 ";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MIN_DESKTOP_UPDATE_BYTES: u64 = 512 * 1024;
@@ -323,7 +325,10 @@ enum SingleInstanceResult {
 /// Zero-dependency loopback single-instance guard outside Windows dynamic port range (49152-65535).
 /// Prevents duplicate desktop launches & duplicate Windows tray icons;
 /// only exits when handshake confirms another CatLink instance is actually running.
-fn acquire_single_instance_lock(forward_uris: &[String]) -> SingleInstanceResult {
+fn acquire_single_instance_lock(
+    forward_uris: &[String],
+    start_minimized: bool,
+) -> SingleInstanceResult {
     match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
         Ok(listener) => SingleInstanceResult::Acquired(listener),
         Err(_) => {
@@ -335,6 +340,8 @@ fn acquire_single_instance_lock(forward_uris: &[String]) -> SingleInstanceResult
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
                 let wake_line = if let Some(uri) = forward_uris.first() {
                     format!("{SINGLE_INSTANCE_URI_PREFIX}{uri}\n")
+                } else if start_minimized {
+                    format!("{SINGLE_INSTANCE_SILENT_TOKEN}\n")
                 } else {
                     format!("{SINGLE_INSTANCE_TOKEN}\n")
                 };
@@ -342,8 +349,17 @@ fn acquire_single_instance_lock(forward_uris: &[String]) -> SingleInstanceResult
                 let _ = stream.flush();
                 let mut reader = BufReader::new(stream);
                 let mut reply = String::new();
-                if reader.read_line(&mut reply).is_ok() && reply.trim() == "CATLINK_WAKE_OK" {
-                    return SingleInstanceResult::ExistingWoken;
+                match reader.read_line(&mut reply) {
+                    Ok(n) if n > 0 && reply.trim() == "CATLINK_WAKE_OK" => {
+                        return SingleInstanceResult::ExistingWoken;
+                    }
+                    // Backward compatibility: older CatLink instances (<= v0.9.18) drop unknown
+                    // CATLINK_SILENT_V1 lines and cleanly close the socket (0-byte EOF).
+                    // Timeouts or foreign non-empty responses fall through to PortBusyProceed.
+                    Ok(0) if start_minimized && forward_uris.is_empty() => {
+                        return SingleInstanceResult::ExistingWoken;
+                    }
+                    _ => {}
                 }
             }
             SingleInstanceResult::PortBusyProceed
@@ -2453,13 +2469,17 @@ async fn fetch_ip_geo_location() -> solar_geo::SolarGeoResult {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     cleanup_stale_update_artifacts();
-    let launch_uris = social::extract_catlink_uris_from_args(std::env::args().skip(1));
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    let launch_uris = social::extract_catlink_uris_from_args(launch_args.iter().cloned());
+    let start_minimized =
+        autostart::should_start_minimized_from_args(&launch_args, !launch_uris.is_empty());
 
-    let single_instance_listener = match acquire_single_instance_lock(&launch_uris) {
-        SingleInstanceResult::Acquired(listener) => Some(listener),
-        SingleInstanceResult::ExistingWoken => return,
-        SingleInstanceResult::PortBusyProceed => None,
-    };
+    let single_instance_listener =
+        match acquire_single_instance_lock(&launch_uris, start_minimized) {
+            SingleInstanceResult::Acquired(listener) => Some(listener),
+            SingleInstanceResult::ExistingWoken => return,
+            SingleInstanceResult::PortBusyProceed => None,
+        };
 
     tauri::Builder::default()
         .manage(TrayRuntimeState::default())
@@ -2520,6 +2540,9 @@ pub fn run() {
                                 let _ = stream_clone.write_all(b"CATLINK_WAKE_OK\n");
                                 let _ = stream_clone.flush();
                                 show_main_window(&wake_handle);
+                            } else if trimmed == SINGLE_INSTANCE_SILENT_TOKEN {
+                                let _ = stream_clone.write_all(b"CATLINK_WAKE_OK\n");
+                                let _ = stream_clone.flush();
                             } else if let Some(uri_raw) = trimmed.strip_prefix(SINGLE_INSTANCE_URI_PREFIX) {
                                 let uri = uri_raw.trim();
                                 let uris = social::extract_catlink_uris_from_args([uri.to_string()]);
@@ -2597,6 +2620,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            if !start_minimized {
+                show_main_window(app.handle());
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2609,6 +2636,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
+            autostart::get_desktop_autostart_status,
+            autostart::set_desktop_autostart,
             set_tray_state,
             load_user_config,
             save_user_config,

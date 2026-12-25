@@ -447,6 +447,7 @@ export interface OnlineBridgePeer {
   role?: string;
   rpc_entities?: string[];
   is_primary?: boolean;
+  lockscreen_rescue?: boolean;
 }
 
 export interface MachinePresenceEventPayload {
@@ -716,8 +717,11 @@ export interface BootstrapData {
   bridge_name?: string;
   bridge_version?: string;
   machine_id?: string;
+  lockscreen_rescue?: boolean;
+  prelogon_rescue_installed?: boolean;
   capabilities?: {
     chunked_transfer_v1?: boolean;
+    prelogon_rescue_v1?: boolean;
     [extra: string]: boolean | undefined;
   };
   chunked_max_total_bytes?: number;
