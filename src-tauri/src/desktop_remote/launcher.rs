@@ -25,7 +25,8 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 const DEFAULT_APOLLO_HTTP_PORT: u16 = 47989;
 const DEFAULT_APOLLO_HTTPS_PORT: u16 = 47984;
 const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
-const MOONLIGHT_LIST_TIMEOUT: Duration = Duration::from_secs(6);
+const MOONLIGHT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const MOONLIGHT_LIST_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MOONLIGHT_PAIR_TIMEOUT: Duration = Duration::from_secs(20);
 const GATEWAY_CURL_TIMEOUT: Duration = Duration::from_secs(14);
 const PAIR_SUBMIT_BACKOFF_MS: [u64; 6] = [600, 1000, 1400, 1800, 2200, 2600];
@@ -878,8 +879,355 @@ async fn probe_first_reachable_lan_host(
 #[derive(Debug, PartialEq, Eq)]
 enum MoonlightListError {
     NotPaired(String),
+    Timeout(u64),
     Cancelled,
     Fatal(String),
+}
+
+fn moonlight_ini_path(install_dir: &Path) -> std::path::PathBuf {
+    install_dir
+        .join("Moonlight Game Streaming Project")
+        .join("Moonlight.ini")
+}
+
+fn strip_host_port_for_match(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.trim().to_ascii_lowercase();
+        }
+    }
+    if trimmed.matches(':').count() == 1 {
+        if let Some((host, port)) = trimmed.split_once(':') {
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                return host.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn is_loopback_host_str(raw: &str) -> bool {
+    let host = strip_host_port_for_match(raw);
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn parse_moonlight_host_entry_key(key: &str) -> Option<(&str, &str, char)> {
+    let sep = if key.contains('\\') {
+        '\\'
+    } else if key.contains('/') {
+        '/'
+    } else {
+        return None;
+    };
+    let (idx, field) = key.split_once(sep)?;
+    if idx.is_empty()
+        || !idx.chars().all(|c| c.is_ascii_digit())
+        || field.is_empty()
+        || field.contains('\\')
+        || field.contains('/')
+    {
+        return None;
+    }
+    Some((idx, field, sep))
+}
+
+fn trim_ascii_whitespace_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn split_once_byte(haystack: &[u8], needle: u8) -> Option<(&[u8], &[u8])> {
+    let pos = haystack.iter().position(|&b| b == needle)?;
+    Some((&haystack[..pos], &haystack[pos + 1..]))
+}
+
+/// Pure byte-preserving INI transformer: strips stale `remoteaddress`/`localaddress`/`ipv6address`
+/// and non-target stale `manualaddress` cached by Moonlight from Apollo's `/serverinfo` before
+/// running `list`/`stream` over a local 443 relay loopback target (`127.0.0.x`).
+///
+/// Operates line-by-line on raw bytes so non-UTF-8 QSettings lines (such as `@ByteArray(...)`
+/// certificates or local-codepage app names) and UTF-8 BOM are preserved verbatim without skipping
+/// the file. Returns `Some(updated_bytes)` only when at least one byte actually changed.
+pub fn sanitize_moonlight_ini_bytes_for_relay(
+    raw: &[u8],
+    relay_target_host: &str,
+    lan_candidates: &[String],
+) -> Option<Vec<u8>> {
+    const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+    let (bom_prefix, body) = if let Some(rest) = raw.strip_prefix(UTF8_BOM) {
+        (UTF8_BOM, rest)
+    } else {
+        (&[][..], raw)
+    };
+
+    let line_ending: &[u8] = if body.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let had_trailing_newline = body.ends_with(b"\n");
+    let mut lines: Vec<&[u8]> = body
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .collect();
+    if had_trailing_newline && lines.last().copied() == Some(&[][..]) {
+        lines.pop();
+    }
+
+    let target_norm = strip_host_port_for_match(relay_target_host);
+    let lan_norms: Vec<String> = lan_candidates
+        .iter()
+        .map(|s| strip_host_port_for_match(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut matched_indices = std::collections::HashSet::<String>::new();
+    let mut stale_manual_indices = std::collections::HashSet::<String>::new();
+    let mut in_hosts = false;
+    for line in &lines {
+        let trimmed = trim_ascii_whitespace_bytes(line);
+        if trimmed.starts_with(b"[") && trimmed.ends_with(b"]") {
+            in_hosts = trimmed.eq_ignore_ascii_case(b"[hosts]");
+            continue;
+        }
+        if !in_hosts {
+            continue;
+        }
+        let Some((key_bytes, val_bytes)) = split_once_byte(line, b'=') else {
+            continue;
+        };
+        let Ok(key_str) = std::str::from_utf8(trim_ascii_whitespace_bytes(key_bytes)) else {
+            continue;
+        };
+        let Some((idx, field, _)) = parse_moonlight_host_entry_key(key_str) else {
+            continue;
+        };
+        let Ok(val_str) = std::str::from_utf8(val_bytes) else {
+            continue;
+        };
+        let field_lower = field.to_ascii_lowercase();
+        let val_norm = strip_host_port_for_match(val_str);
+        if val_norm.is_empty() {
+            continue;
+        }
+        let is_target_or_loopback = (field_lower == "manualaddress"
+            && (is_loopback_host_str(&val_norm)
+                || (!target_norm.is_empty() && val_norm == target_norm)))
+            || ((field_lower == "localaddress" || field_lower == "manualaddress")
+                && lan_norms.iter().any(|c| c == &val_norm));
+        if is_target_or_loopback {
+            matched_indices.insert(idx.to_string());
+        }
+        if field_lower == "manualaddress"
+            && !target_norm.is_empty()
+            && val_norm != target_norm
+        {
+            stale_manual_indices.insert(idx.to_string());
+        }
+    }
+
+    // If no host entry explicitly matched (e.g. host changed DHCP LAN IP or lan_candidates empty),
+    // clean local/stale addresses across all [hosts] entries so Moonlight never stalls on dead LAN
+    // IPs during relay_443 launch. CatLink always passes the live CLI target explicitly for LAN too.
+    let clean_all_hosts = matched_indices.is_empty();
+
+    let mut changed = false;
+    let mut out_lines: Vec<Vec<u8>> = Vec::with_capacity(lines.len());
+    in_hosts = false;
+    for line in &lines {
+        let trimmed = trim_ascii_whitespace_bytes(line);
+        if trimmed.starts_with(b"[") && trimmed.ends_with(b"]") {
+            in_hosts = trimmed.eq_ignore_ascii_case(b"[hosts]");
+            out_lines.push((*line).to_vec());
+            continue;
+        }
+        if !in_hosts {
+            out_lines.push((*line).to_vec());
+            continue;
+        }
+        let Some((key_raw, val_raw)) = split_once_byte(line, b'=') else {
+            out_lines.push((*line).to_vec());
+            continue;
+        };
+        let Ok(key_trimmed) = std::str::from_utf8(trim_ascii_whitespace_bytes(key_raw)) else {
+            out_lines.push((*line).to_vec());
+            continue;
+        };
+        let Some((idx, field, _)) = parse_moonlight_host_entry_key(key_trimmed) else {
+            out_lines.push((*line).to_vec());
+            continue;
+        };
+        let field_lower = field.to_ascii_lowercase();
+        let is_matched = clean_all_hosts || matched_indices.contains(idx);
+        let has_stale_manual = stale_manual_indices.contains(idx);
+
+        let replacement_val: Option<&[u8]> = if is_matched {
+            match field_lower.as_str() {
+                "localaddress" | "remoteaddress" | "ipv6address" => Some(b""),
+                "localport" | "remoteport" | "ipv6port" => Some(b"0"),
+                "manualaddress" if has_stale_manual => Some(b""),
+                "manualport" if has_stale_manual => Some(b"0"),
+                _ => None,
+            }
+        } else {
+            // Even for unrelated cached hosts, CatLink never dials Moonlight public UPnP/VPN
+            // remoteaddress or stale IPv6 addresses during relay_443 launch.
+            match field_lower.as_str() {
+                "remoteaddress" | "ipv6address" => Some(b""),
+                "remoteport" | "ipv6port" => Some(b"0"),
+                _ => None,
+            }
+        };
+
+        if let Some(new_val) = replacement_val {
+            if trim_ascii_whitespace_bytes(val_raw) != new_val {
+                changed = true;
+                let mut rebuilt = Vec::with_capacity(key_raw.len() + 1 + new_val.len());
+                rebuilt.extend_from_slice(key_raw);
+                rebuilt.push(b'=');
+                rebuilt.extend_from_slice(new_val);
+                out_lines.push(rebuilt);
+                continue;
+            }
+        }
+        out_lines.push((*line).to_vec());
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let mut result = Vec::with_capacity(raw.len());
+    result.extend_from_slice(bom_prefix);
+    for (i, line) in out_lines.iter().enumerate() {
+        if i > 0 {
+            result.extend_from_slice(line_ending);
+        }
+        result.extend_from_slice(line);
+    }
+    if had_trailing_newline {
+        result.extend_from_slice(line_ending);
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+pub fn sanitize_moonlight_ini_content_for_relay(
+    content: &str,
+    relay_target_host: &str,
+    lan_candidates: &[String],
+) -> Option<String> {
+    sanitize_moonlight_ini_bytes_for_relay(content.as_bytes(), relay_target_host, lan_candidates)
+        .map(|bytes| String::from_utf8(bytes).expect("UTF-8 input produces UTF-8 output"))
+}
+
+fn sanitize_moonlight_ini_for_relay(
+    install_dir: &Path,
+    relay_target_host: &str,
+    lan_candidates: &[String],
+) -> Result<bool, String> {
+    let ini_path = moonlight_ini_path(install_dir);
+    let raw_bytes = match std::fs::read(&ini_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("读取 Moonlight.ini 失败：{e}")),
+    };
+    let Some(updated) =
+        sanitize_moonlight_ini_bytes_for_relay(&raw_bytes, relay_target_host, lan_candidates)
+    else {
+        return Ok(false);
+    };
+
+    let parent = ini_path
+        .parent()
+        .ok_or_else(|| "Moonlight.ini 父目录无效".to_string())?;
+    let seq = PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".Moonlight.ini.catlink.{}.{seq}.tmp",
+        std::process::id()
+    ));
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时 Moonlight.ini 失败：{e}"))?;
+        if let Err(e) = f.write_all(&updated).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入临时 Moonlight.ini 失败：{e}"));
+        }
+    }
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp_path, &ini_path) {
+            Ok(()) => return Ok(true),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(format!(
+        "原子替换 Moonlight.ini 失败：{}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    ))
+}
+
+async fn sanitize_moonlight_ini_for_relay_async(
+    install_dir: &Path,
+    relay_target_host: &str,
+    lan_candidates: &[String],
+) {
+    let dir = install_dir.to_path_buf();
+    let target = relay_target_host.to_string();
+    let lans = lan_candidates.to_vec();
+    match tokio::task::spawn_blocking(move || {
+        sanitize_moonlight_ini_for_relay(&dir, &target, &lans)
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!("[catlink][desktop-remote] sanitize Moonlight.ini failed: {e}"),
+        Err(e) => eprintln!("[catlink][desktop-remote] sanitize Moonlight.ini join error: {e}"),
+    }
 }
 
 fn contains_bytes_slice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -965,30 +1313,74 @@ async fn run_moonlight_list(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| MoonlightListError::Fatal(format!("启动 Moonlight list 失败：{e}")))?;
 
-    let output = tokio::select! {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = tokio::select! {
         biased;
         _ = wait_watch_true(&mut cancel_rx) => {
+            kill_and_reap_child(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
             return Err(MoonlightListError::Cancelled);
         }
-        res = tokio::time::timeout(MOONLIGHT_LIST_TIMEOUT, child.wait_with_output()) => {
-            res.map_err(|_| MoonlightListError::Fatal("Moonlight list 检测超时（6s）".to_string()))?
-                .map_err(|e| MoonlightListError::Fatal(format!("等待 Moonlight list 异常：{e}")))?
+        res = tokio::time::timeout(MOONLIGHT_LIST_TIMEOUT, child.wait()) => {
+            match res {
+                Ok(Ok(st)) => st,
+                Ok(Err(e)) => {
+                    kill_and_reap_child(&mut child).await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(MoonlightListError::Fatal(format!("等待 Moonlight list 异常：{e}")));
+                }
+                Err(_) => {
+                    kill_and_reap_child(&mut child).await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(MoonlightListError::Timeout(MOONLIGHT_LIST_TIMEOUT.as_secs()));
+                }
+            }
         }
     };
 
-    if !output.status.success() {
+    let stdout_bytes = tokio::time::timeout(Duration::from_millis(500), stdout_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let stderr_bytes = tokio::time::timeout(Duration::from_millis(500), stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    if !status.success() {
         return Err(classify_moonlight_list_failure_bytes(
-            &output.stdout,
-            &output.stderr,
-            output.status.code(),
+            &stdout_bytes,
+            &stderr_bytes,
+            status.code(),
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     Ok(parse_moonlight_list_output(&stdout))
 }
 
@@ -2128,6 +2520,11 @@ async fn execute_auto_pair_flow(
             return Err(AutoPairError::Cancelled);
         }
 
+        if is_loopback_host_str(target_host) {
+            let lan_candidates = collect_lan_probe_candidates(spec);
+            sanitize_moonlight_ini_for_relay_async(install_dir, target_host, &lan_candidates).await;
+        }
+
         let list_cancel_rx = cancel_rx.clone();
         let list_res = tokio::select! {
             biased;
@@ -2158,6 +2555,9 @@ async fn execute_auto_pair_flow(
                     kill_and_reap_child(&mut pair_child).await;
                 }
                 return Err(AutoPairError::Cancelled);
+            }
+            Err(MoonlightListError::Timeout(secs)) => {
+                last_list_err = format!("Moonlight list 检测超时（{secs}s）");
             }
             Err(MoonlightListError::NotPaired(detail))
             | Err(MoonlightListError::Fatal(detail)) => {
@@ -2375,18 +2775,93 @@ pub async fn launch_desktop_remote<R: Runtime>(
 
     let moonlight_target = format_moonlight_target(&raw_target_host, http_port);
 
-    // 4. Zero-PIN auto-pairing check via `Moonlight.exe list`
-    let mut apps = match run_moonlight_list(
+    if use_relay {
+        sanitize_moonlight_ini_for_relay_async(
+            &runtime_paths.install_dir,
+            &raw_target_host,
+            &lan_candidates,
+        )
+        .await;
+    }
+
+    // 4. Zero-PIN auto-pairing check via `Moonlight.exe list` (with 1 bounded retry on timeout
+    // to absorb cold Apollo startup or first-packet cross-city jitter after sanitizing stale IPs).
+    let first_list_res = run_moonlight_list(
         &runtime_paths.exe_path,
         &runtime_paths.install_dir,
         &moonlight_target,
         cancel_rx.clone(),
     )
-    .await
-    {
+    .await;
+
+    let list_res = match first_list_res {
+        Err(MoonlightListError::Timeout(_)) if !check_cancelled(&cancel_rx) => {
+            emit_desktop_remote_event(
+                app,
+                DesktopRemoteEvent {
+                    phase: if use_relay {
+                        "tunnel_connecting".to_string()
+                    } else {
+                        "launching".to_string()
+                    },
+                    percent: None,
+                    message: Some("被控端串流服务就绪较慢，正在自动重试连接...".to_string()),
+                    device_id: Some(spec.device_id.clone()),
+                    session_id: Some(spec.session_id.clone()),
+                    transport: Some(effective_transport.clone()),
+                    exit_code: None,
+                },
+            );
+            let cancelled_during_wait = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut cancel_rx) => true,
+                _ = tokio::time::sleep(MOONLIGHT_LIST_RETRY_DELAY) => false,
+            };
+            if cancelled_during_wait || check_cancelled(&cancel_rx) {
+                Err(MoonlightListError::Cancelled)
+            } else {
+                if use_relay {
+                    sanitize_moonlight_ini_for_relay_async(
+                        &runtime_paths.install_dir,
+                        &raw_target_host,
+                        &lan_candidates,
+                    )
+                    .await;
+                }
+                run_moonlight_list(
+                    &runtime_paths.exe_path,
+                    &runtime_paths.install_dir,
+                    &moonlight_target,
+                    cancel_rx.clone(),
+                )
+                .await
+            }
+        }
+        other => other,
+    };
+
+    let mut apps = match list_res {
         Ok(list) if !list.is_empty() => list,
         Err(MoonlightListError::Cancelled) => {
             return Err("远控连接已取消".to_string());
+        }
+        Err(MoonlightListError::Timeout(secs)) => {
+            let err = format!("Moonlight list 检测超时（{secs}s）");
+            if !check_cancelled(&cancel_rx) {
+                emit_desktop_remote_event(
+                    app,
+                    DesktopRemoteEvent {
+                        phase: "error".to_string(),
+                        percent: None,
+                        message: Some(err.clone()),
+                        device_id: Some(spec.device_id.clone()),
+                        session_id: Some(spec.session_id.clone()),
+                        transport: Some(effective_transport.clone()),
+                        exit_code: None,
+                    },
+                );
+            }
+            return Err(err);
         }
         Err(MoonlightListError::Fatal(err)) => {
             if !check_cancelled(&cancel_rx) {
@@ -2454,6 +2929,14 @@ pub async fn launch_desktop_remote<R: Runtime>(
             if !paired_apps.is_empty() {
                 paired_apps
             } else {
+                if use_relay {
+                    sanitize_moonlight_ini_for_relay_async(
+                        &runtime_paths.install_dir,
+                        &raw_target_host,
+                        &lan_candidates,
+                    )
+                    .await;
+                }
                 // Re-run list after pairing to confirm available apps (e.g. Virtual Display)
                 run_moonlight_list(
                     &runtime_paths.exe_path,
@@ -2482,6 +2965,17 @@ pub async fn launch_desktop_remote<R: Runtime>(
     );
 
     // 5. Launch visible Moonlight streaming window (NEVER pass CREATE_NO_WINDOW to stream!)
+    // Re-sanitize Moonlight.ini right before `stream` because `list` just queried Apollo
+    // `/serverinfo` and may have written stale remote/LAN IPs back into the host entry.
+    if use_relay {
+        sanitize_moonlight_ini_for_relay_async(
+            &runtime_paths.install_dir,
+            &raw_target_host,
+            &lan_candidates,
+        )
+        .await;
+    }
+
     emit_desktop_remote_event(
         app,
         DesktopRemoteEvent {
@@ -3318,5 +3812,131 @@ mod tests {
         let state = DesktopRemoteState::default();
         assert_eq!(state.privacy_seq.load(Ordering::SeqCst), 0);
         assert_eq!(state.privacy_seq.fetch_add(1, Ordering::SeqCst) + 1, 1);
+    }
+
+    #[test]
+    fn sanitize_moonlight_ini_strips_stale_relay_remote_and_lan_addresses() {
+        let ini = concat!(
+            "[General]\r\n",
+            "certificate=@ByteArray(FAKECERT)\r\n",
+            "latestsupportedversion-v1=99.99.99.99\r\n",
+            "\r\n",
+            "[hosts]\r\n",
+            "1\\hostname=Training-Host\r\n",
+            "1\\uuid=11111111-2222-3333-4444-555555555555\r\n",
+            "1\\localaddress=198.51.100.25\r\n",
+            "1\\localport=47989\r\n",
+            "1\\remoteaddress=203.0.113.132\r\n",
+            "1\\remoteport=47989\r\n",
+            "1\\ipv6address=2001:db8::1\r\n",
+            "1\\ipv6port=47989\r\n",
+            "1\\manualaddress=127.0.0.2\r\n",
+            "1\\manualport=47989\r\n",
+            "1\\srvcert=@ByteArray(SRVCERT)\r\n",
+            "1\\apps\\1\\name=Desktop\r\n",
+            "2\\hostname=Other-LAN-Host\r\n",
+            "2\\localaddress=192.0.2.50\r\n",
+            "2\\localport=47989\r\n",
+            "2\\remoteaddress=203.0.113.99\r\n",
+            "2\\remoteport=47989\r\n",
+            "2\\manualaddress=192.0.2.50\r\n",
+            "size=2\r\n",
+            "\r\n",
+            "[gcmapping]\r\n",
+            "size=0\r\n"
+        );
+
+        let updated = sanitize_moonlight_ini_content_for_relay(
+            ini,
+            "127.0.0.2",
+            &["198.51.100.25".to_string()],
+        )
+        .expect("should sanitize stale relay host addresses");
+
+        // Preserves CRLF line endings, certs, UUID, app entries, and manualaddress
+        assert!(updated.contains("\r\n"));
+        assert!(updated.contains("certificate=@ByteArray(FAKECERT)\r\n"));
+        assert!(updated.contains("1\\srvcert=@ByteArray(SRVCERT)\r\n"));
+        assert!(updated.contains("1\\apps\\1\\name=Desktop\r\n"));
+        assert!(updated.contains("1\\manualaddress=127.0.0.2\r\n"));
+        assert!(updated.contains("1\\manualport=47989\r\n"));
+
+        // Clears stale LAN, VPN remote, and IPv6 addresses on matched relay host 1
+        assert!(updated.contains("1\\localaddress=\r\n"));
+        assert!(updated.contains("1\\localport=0\r\n"));
+        assert!(updated.contains("1\\remoteaddress=\r\n"));
+        assert!(updated.contains("1\\remoteport=0\r\n"));
+        assert!(updated.contains("1\\ipv6address=\r\n"));
+        assert!(updated.contains("1\\ipv6port=0\r\n"));
+
+        // Preserves unrelated host 2's LAN localaddress while still clearing stale remoteaddress
+        assert!(updated.contains("2\\localaddress=192.0.2.50\r\n"));
+        assert!(updated.contains("2\\localport=47989\r\n"));
+        assert!(updated.contains("2\\manualaddress=192.0.2.50\r\n"));
+        assert!(updated.contains("2\\remoteaddress=\r\n"));
+        assert!(updated.contains("2\\remoteport=0\r\n"));
+
+        // Idempotent second pass returns None (zero unnecessary disk writes)
+        assert_eq!(
+            sanitize_moonlight_ini_content_for_relay(
+                &updated,
+                "127.0.0.2",
+                &["198.51.100.25".to_string()],
+            ),
+            None
+        );
+
+        // Disk helper smoke test on temp dir
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catlink-moonlight-ini-test-{}",
+            std::process::id()
+        ));
+        let ini_dir = tmp_dir.join("Moonlight Game Streaming Project");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&ini_dir).unwrap();
+        let ini_file = ini_dir.join("Moonlight.ini");
+        std::fs::write(&ini_file, ini).unwrap();
+
+        assert_eq!(
+            sanitize_moonlight_ini_for_relay(&tmp_dir, "127.0.0.2", &["198.51.100.25".to_string()]),
+            Ok(true)
+        );
+        assert_eq!(
+            sanitize_moonlight_ini_for_relay(&tmp_dir, "127.0.0.2", &["198.51.100.25".to_string()]),
+            Ok(false)
+        );
+        let on_disk = std::fs::read_to_string(&ini_file).unwrap();
+        assert_eq!(on_disk, updated);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sanitize_moonlight_ini_handles_bom_quoted_values_non_utf8_and_stale_lan_manualaddress() {
+        let mut raw = Vec::<u8>::new();
+        raw.extend_from_slice(b"\xEF\xBB\xBF[hosts]\r\n");
+        raw.extend_from_slice(b"1\\hostname=Legacy-LAN-Host\r\n");
+        raw.extend_from_slice(b"1\\localaddress=\"198.51.100.88\"\r\n");
+        raw.extend_from_slice(b"1\\localport=47989\r\n");
+        raw.extend_from_slice(b"1\\remoteaddress=\"203.0.113.77\"\r\n");
+        raw.extend_from_slice(b"1\\remoteport=47989\r\n");
+        raw.extend_from_slice(b"1\\manualaddress=\"198.51.100.88\"\r\n");
+        raw.extend_from_slice(b"1\\manualport=47989\r\n");
+        raw.extend_from_slice(b"1\\apps\\1\\name=");
+        raw.extend_from_slice(&[0xD7, 0xC0, 0xC3, 0xE6]); // raw GBK bytes preserved verbatim
+        raw.extend_from_slice(b"\r\n");
+
+        // Even with empty lan_candidates, stale LAN localaddress/manualaddress/remoteaddress are cleared
+        let out = sanitize_moonlight_ini_bytes_for_relay(&raw, "127.0.0.2", &[])
+            .expect("should sanitize BOM + quoted + non-UTF-8 INI");
+
+        assert!(out.starts_with(b"\xEF\xBB\xBF[hosts]\r\n"));
+        assert!(out.windows(b"1\\localaddress=\r\n".len()).any(|w| w == b"1\\localaddress=\r\n"));
+        assert!(out.windows(b"1\\remoteaddress=\r\n".len()).any(|w| w == b"1\\remoteaddress=\r\n"));
+        assert!(out.windows(b"1\\manualaddress=\r\n".len()).any(|w| w == b"1\\manualaddress=\r\n"));
+        assert!(out.windows(b"1\\manualport=0\r\n".len()).any(|w| w == b"1\\manualport=0\r\n"));
+        // Non-UTF-8 bytes must survive intact
+        assert!(out.windows(4).any(|w| w == [0xD7, 0xC0, 0xC3, 0xE6]));
+        // Second pass is idempotent
+        assert_eq!(sanitize_moonlight_ini_bytes_for_relay(&out, "127.0.0.2", &[]), None);
     }
 }

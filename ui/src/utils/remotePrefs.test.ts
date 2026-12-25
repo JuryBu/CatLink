@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   DEFAULT_REMOTE_PREFS,
   estimateBandwidthMbPerMin,
+  formatBitrateMbps,
   groupRemoteDevices,
   mapTransportForGateway,
   normalizeRemoteDeviceCard,
@@ -91,6 +92,20 @@ test("resolveEffectiveBitrateKbps protects 5G TCP 443 relay ceiling while allowi
 
   const autoPrefs = sanitizeRemotePrefs({ quality_preset: "auto" });
   assert.equal(resolveEffectiveBitrateKbps(autoPrefs, "relay_443"), 10_000);
+
+  const smoothPrefs = sanitizeRemotePrefs({ quality_preset: "smooth_2m" });
+  assert.equal(smoothPrefs.quality_preset, "smooth_2m");
+  assert.equal(resolveEffectiveBitrateKbps(smoothPrefs, "relay_443"), 2_000);
+  assert.equal(resolveEffectiveBitrateKbps(smoothPrefs, "lan"), 2_000);
+
+  const lowCustom = sanitizeRemotePrefs({ quality_preset: "custom", custom_bitrate_kbps: 1_500 });
+  assert.equal(lowCustom.custom_bitrate_kbps, 1_500);
+  assert.equal(resolveEffectiveBitrateKbps(lowCustom, "relay_443"), 1_500);
+  assert.equal(formatBitrateMbps(1_000), "1");
+  assert.equal(formatBitrateMbps(1_500), "1.5");
+  assert.equal(formatBitrateMbps(2_000), "2");
+  assert.equal(formatBitrateMbps(45_000), "45");
+
   assert.equal(estimateBandwidthMbPerMin(8_000), 59);
   assert.equal(estimateBandwidthMbPerMin(30_000), 220);
 });

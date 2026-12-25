@@ -41,7 +41,9 @@ import type {
   RemoteWarmupState,
 } from "../api/remoteTypes";
 import {
+  CUSTOM_BITRATE_QUICK_STEPS_KBPS,
   QUALITY_PRESET_META,
+  formatBitrateMbps,
   REMOTE_ALLOWED_FPS,
   deviceSupportsCurtainPrivacy,
   deviceSupportsVirtualExclusivePrivacy,
@@ -553,12 +555,18 @@ export function DeviceDetailPanel({
                   : isDesktopClient
                     ? `${prefs.fps} 帧 · ${
                         prefs.quality_preset === "custom"
-                          ? `${Math.round(effectiveLanKbps / 1000)}M`
+                          ? prefs.transport_pref === "relay_443" &&
+                              effective5gKbps < effectiveLanKbps
+                            ? `${formatBitrateMbps(effective5gKbps)}M（443封顶）`
+                            : `${formatBitrateMbps(effectiveLanKbps)}M`
                           : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
                       } · 电脑原生硬件解码（免 PIN · 关窗即释内存）`
                     : `${prefs.fps} 帧 · ${
                         prefs.quality_preset === "custom"
-                          ? `${Math.round(effectiveLanKbps / 1000)}M`
+                          ? prefs.transport_pref === "relay_443" &&
+                              effective5gKbps < effectiveLanKbps
+                            ? `${formatBitrateMbps(effective5gKbps)}M（443封顶）`
+                            : `${formatBitrateMbps(effectiveLanKbps)}M`
                           : `${QUALITY_PRESET_META[prefs.quality_preset].label} ${QUALITY_PRESET_META[prefs.quality_preset].badge}`
                       } · 全解锁零会员墙`}
             </div>
@@ -812,7 +820,7 @@ export function DeviceDetailPanel({
             <span className="shrink-0 whitespace-nowrap">画质与码率</span>
             <span className="text-[11px]">5G 中继约 {estMbPerMin5g} MB/分（多云阵列零额外费）</span>
           </div>
-          <div className="grid grid-cols-5 gap-1.5">
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
             {(Object.keys(QUALITY_PRESET_META) as RemoteQualityPreset[]).map((preset) => {
               const meta = QUALITY_PRESET_META[preset];
               const active = prefs.quality_preset === preset;
@@ -821,7 +829,7 @@ export function DeviceDetailPanel({
                   key={preset}
                   type="button"
                   onClick={() => onChangePrefs({ quality_preset: preset })}
-                  className="spring-btn py-1.5 px-1 rounded-xl text-center cursor-pointer"
+                  className="spring-btn min-w-0 py-1.5 px-1 rounded-xl text-center cursor-pointer"
                   style={{
                     background: active ? "var(--accent)" : "rgba(var(--surface-rgb), 0.45)",
                     color: active ? "#ffffff" : "var(--text-primary)",
@@ -836,22 +844,44 @@ export function DeviceDetailPanel({
           </div>
 
           {prefs.quality_preset === "custom" ? (
-            <div className="pt-1 space-y-1">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span style={{ color: "var(--text-secondary)" }}>局域网自定义码率</span>
+            <div className="pt-1 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11.5px]">
+                <span style={{ color: "var(--text-secondary)" }}>
+                  自定义码率（443 中继自动封顶 20M）
+                </span>
                 <span className="font-semibold tabular-nums">
-                  {Math.round(prefs.custom_bitrate_kbps / 1000)} Mbps
+                  {formatBitrateMbps(prefs.custom_bitrate_kbps)} Mbps
                 </span>
               </div>
               <input
                 type="range"
-                min={4000}
+                min={1000}
                 max={80000}
-                step={2000}
+                step={500}
                 value={prefs.custom_bitrate_kbps}
                 onChange={(e) => onChangePrefs({ custom_bitrate_kbps: Number(e.target.value) })}
                 className="w-full accent-[var(--accent)]"
               />
+              <div className="flex flex-wrap gap-1.5">
+                {CUSTOM_BITRATE_QUICK_STEPS_KBPS.map((kbps) => {
+                  const selected = prefs.custom_bitrate_kbps === kbps;
+                  return (
+                    <button
+                      key={kbps}
+                      type="button"
+                      onClick={() => onChangePrefs({ custom_bitrate_kbps: kbps })}
+                      className="spring-btn px-2.5 py-1 rounded-lg text-[10.5px] font-medium cursor-pointer tabular-nums"
+                      style={{
+                        background: selected ? "var(--accent)" : "rgba(var(--surface-rgb), 0.42)",
+                        color: selected ? "#ffffff" : "var(--text-secondary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      {formatBitrateMbps(kbps)}M
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           ) : null}
         </div>

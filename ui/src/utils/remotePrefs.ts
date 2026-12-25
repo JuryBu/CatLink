@@ -30,11 +30,23 @@ export const QUALITY_PRESET_META: Record<
   { label: string; badge: string; kbps: number }
 > = {
   auto: { label: "自动", badge: "智能", kbps: 14_000 },
+  smooth_2m: { label: "流畅", badge: "2M", kbps: 2_000 },
   hd_8m: { label: "高清", badge: "8M", kbps: 8_000 },
   uhd_14m: { label: "超清", badge: "14M", kbps: 14_000 },
   raw_30m: { label: "原画", badge: "30M", kbps: 30_000 },
-  custom: { label: "自定义", badge: "最高80M", kbps: 45_000 },
+  custom: { label: "自定义", badge: "1~80M", kbps: 45_000 },
 };
+
+export const CUSTOM_BITRATE_QUICK_STEPS_KBPS: readonly number[] = [
+  1_000, 1_500, 2_000, 6_000, 12_000, 20_000, 45_000,
+];
+
+export function formatBitrateMbps(kbps: number): string {
+  if (!Number.isFinite(kbps) || kbps <= 0) return "0";
+  const mbps = kbps / 1000;
+  const rounded = Math.round(mbps * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
 
 export const DEFAULT_REMOTE_PREFS: RemoteSessionPrefs = {
   fps: 120,
