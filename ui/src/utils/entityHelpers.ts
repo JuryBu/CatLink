@@ -129,12 +129,16 @@ export function looksLikeRawConversationId(title: string, convId?: string): bool
 const SYNTHETIC_FALLBACK_TITLE_RE =
   /^(?:(?:Antigravity|Codex|Windsurf|WSF|Claude(?:\s|-)?Code|DSH|DeepSeek(?:\s|-)?Harness|AG|CC|会话|对话)(?:\s*·\s*.+?)?\s*(?:会话|对话)?\s*\([0-9a-zA-Z_-]{4,16}\)|(?:开发机|训练机|本机|未知机器)\s+(?:AG|Codex|WSF|CC|DSH|Antigravity|Windsurf)\s*·\s*[0-9a-zA-Z_-]{4,16}|会话\s+[0-9a-f]{6,16})$/i;
 
+const INTERNAL_PEER_OR_CHANNEL_ID_RE =
+  /^(?:P_[A-Za-z0-9._:-]+|L_(?:catlink|board|room)[A-Za-z0-9._:-]*|catlink_[0-9a-f-]{16,})$/;
+
 export function isGenericOrRawTitle(title: string, convId?: string): boolean {
   if (typeof title !== "string") return true;
   const t = title.trim();
   if (!t) return true;
   if (looksLikeRawConversationId(t, convId)) return true;
   if (/^(?:conv|board):[^:\s]+:[^:\s]+/i.test(t)) return true;
+  if (/catlink_bridge/i.test(t) || INTERNAL_PEER_OR_CHANNEL_ID_RE.test(t)) return true;
   if (GENERIC_PLACEHOLDER_TITLES.has(t.toLowerCase())) return true;
   if (SYNTHETIC_FALLBACK_TITLE_RE.test(t)) return true;
   return false;

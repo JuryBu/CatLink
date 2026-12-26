@@ -2,7 +2,9 @@ import type { CleanMessageView, DirectoryEntity, EntityPresenceState } from "../
 import {
   TRANSFER_ENTITY_ID,
   isFriendEntityId,
+  isGenericOrRawTitle,
   isRoomEntityId,
+  parseEntityCoordinates,
 } from "./entityHelpers.ts";
 import {
   CUSTOM_NOTE_GUARD_MS,
@@ -149,6 +151,45 @@ export function mergeDirectoryEntitiesPreservingFresherRealtime(
     const isTransfer = item.entity_id === TRANSFER_ENTITY_ID;
     const isActivelyViewed = Boolean(activelyViewedEntityId && item.entity_id === activelyViewedEntityId);
 
+    const convId =
+      item.conversation_id ||
+      prevItem?.conversation_id ||
+      parseEntityCoordinates(item).conversation_id;
+    const itemTitle = (item.title || "").trim();
+    const prevTitle = (prevItem?.title || "").trim();
+    const itemHasGenericTitle = isGenericOrRawTitle(itemTitle, convId);
+    const prevHasRealTitle = Boolean(prevTitle && !isGenericOrRawTitle(prevTitle, convId));
+    const isDegradedOfflineStub = Boolean(
+      prevItem &&
+        !isTransfer &&
+        !isFriendEntityId(item.entity_id) &&
+        !isRoomEntityId(item.entity_id) &&
+        item.kind === "conversation" &&
+        item.source_kind === "binding" &&
+        (itemHasGenericTitle || !item.workspace)
+    );
+    const preservedTitle = itemHasGenericTitle && prevHasRealTitle ? prevItem!.title : item.title;
+    const preservedMetaFields: Partial<DirectoryEntity> = prevItem
+      ? {
+          title: preservedTitle,
+          workspace: item.workspace || prevItem.workspace,
+          surface: item.surface || prevItem.surface,
+          origin_surface: item.origin_surface || prevItem.origin_surface,
+          session_kind: item.session_kind || prevItem.session_kind,
+          ...(isDegradedOfflineStub
+            ? {
+                alias: item.alias || prevItem.alias,
+                group: item.group || prevItem.group,
+                note: item.note || prevItem.note,
+                source_kind:
+                  prevItem.source_kind && prevItem.source_kind !== "binding"
+                    ? prevItem.source_kind
+                    : item.source_kind,
+              }
+            : {}),
+        }
+      : {};
+
     const prevLastMsgMs = toPositiveTs(prevItem?.last_message_at_ms);
     const incomingLastMsgMs = toPositiveTs(item.last_message_at_ms);
     const hasFresherRealtime = Boolean(prevItem && prevLastMsgMs > 0 && prevLastMsgMs > incomingLastMsgMs);
@@ -165,6 +206,7 @@ export function mergeDirectoryEntitiesPreservingFresherRealtime(
           : Math.max(prevItem.unread_count ?? 0, item.unread_count ?? 0);
       return {
         ...item,
+        ...preservedMetaFields,
         last_preview: prevItem.last_preview ?? item.last_preview,
         last_message_at_ms: prevLastMsgMs,
         last_activity_ms: mergedActivityMs > 0 ? mergedActivityMs : item.last_activity_ms,
@@ -191,6 +233,7 @@ export function mergeDirectoryEntitiesPreservingFresherRealtime(
 
     return {
       ...item,
+      ...preservedMetaFields,
       last_preview: preservedPreview,
       unread_count: unreadCount,
     };

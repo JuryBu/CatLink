@@ -5606,10 +5606,14 @@ export function App() {
             conversation_id: existingEntity?.conversation_id,
           });
           const rawSenderTitle = msg.sender_display?.title?.trim() || "";
+          const safeFromPeer =
+            msg.from_peer && !isGenericOrRawTitle(msg.from_peer, coords.conversation_id)
+              ? msg.from_peer
+              : "";
           const preferredTitle =
             rawSenderTitle && !isGenericOrRawTitle(rawSenderTitle, coords.conversation_id)
               ? rawSenderTitle
-              : existingEntity?.title || msg.from_peer || eid;
+              : existingEntity?.title || safeFromPeer || eid;
           const title = getFriendlyDisplayTitle(
             {
               entity_id: eid,
@@ -5846,7 +5850,10 @@ export function App() {
             body: typeof raw.body === "string" ? raw.body : "",
             meta: raw.meta && typeof raw.meta === "object" ? raw.meta : {},
             sender_display: raw.sender_display || {
-              title: raw.from_peer || "Agent",
+              title:
+                raw.from_peer && !isGenericOrRawTitle(raw.from_peer)
+                  ? raw.from_peer
+                  : "",
               host: "",
               machine_id: raw.from_machine || "local",
             },

@@ -17,6 +17,7 @@ import { resolveAndroidSocialInvokeResult } from "../social/socialClient";
 import {
   TRANSFER_ENTITY_ID,
   hostFilterToApiValue,
+  isGenericOrRawTitle,
   looksLikeRawConversationId as isRawId,
   parseEntityCoordinates,
 } from "../utils/entityHelpers";
@@ -251,10 +252,9 @@ function normalizeDirectoryItem(
   const convId = parsedCoords.conversation_id;
   let title = String(raw.title ?? raw.name ?? entityId);
   if (
-    looksLikeRawConversationId(title, convId) &&
+    isGenericOrRawTitle(title, convId) &&
     lastMsg?.sender_display?.title &&
-    !looksLikeRawConversationId(lastMsg.sender_display.title, convId) &&
-    lastMsg.sender_display.title !== "主人"
+    !isGenericOrRawTitle(lastMsg.sender_display.title, convId)
   ) {
     title = lastMsg.sender_display.title;
   }
@@ -1088,8 +1088,8 @@ export class CatLinkGatewayClient {
           if (!prev) {
             byId.set(item.entity_id, item);
           } else {
-            const prevIsRaw = looksLikeRawConversationId(prev.title, prev.conversation_id);
-            const nextIsRaw = looksLikeRawConversationId(item.title, item.conversation_id);
+            const prevIsRaw = isGenericOrRawTitle(prev.title, prev.conversation_id);
+            const nextIsRaw = isGenericOrRawTitle(item.title, item.conversation_id);
             byId.set(item.entity_id, {
               ...prev,
               ...item,
@@ -1297,15 +1297,26 @@ export class CatLinkGatewayClient {
 
           const inferredKind: DirectoryEntity["kind"] =
             rawEid.startsWith("L_board") || rawEid.startsWith("board:") ? "board" : "conversation";
+          const rawSummarySenderTitle =
+            typeof lastMsg?.sender_display?.title === "string"
+              ? lastMsg.sender_display.title.trim()
+              : "";
+          const rawSummaryTitle =
+            typeof sum.title === "string" ? sum.title.trim() : "";
+          const sumConvId = parseEntityCoordinates({ entity_id: rawEid }).conversation_id;
+          const safeSummaryTitle =
+            rawSummaryTitle && !isGenericOrRawTitle(rawSummaryTitle, sumConvId)
+              ? rawSummaryTitle
+              : rawSummarySenderTitle &&
+                  rawSummarySenderTitle !== lastMsg?.sender_display?.machine_id &&
+                  !isGenericOrRawTitle(rawSummarySenderTitle, sumConvId)
+                ? rawSummarySenderTitle
+                : rawSummaryTitle || rawEid;
           const normalized = normalizeDirectoryItem(
             {
               ...sum,
               entity_id: rawEid,
-              title:
-                sum.title ??
-                (lastMsg?.sender_display?.title && lastMsg.sender_display.title !== lastMsg.sender_display.machine_id
-                  ? lastMsg.sender_display.title
-                  : rawEid),
+              title: safeSummaryTitle,
               machine_id: sum.machine_id ?? lastMsg?.sender_display?.machine_id ?? lastMsg?.from_machine,
               host: sum.host ?? lastMsg?.sender_display?.host,
             },
@@ -2122,6 +2133,7 @@ export class CatLinkGatewayClient {
     const singleStartedMs = Date.now();
     try {
       const scopeQuery = scope === "transfer" ? "&scope=transfer" : "";
+      const isAndroidRuntime = detectPlatform() === "android";
       const resp = await fetch(
         `${base}/api/v1/files/upload?filename=${encodeURIComponent(fileName)}${scopeQuery}`,
         {
@@ -2130,7 +2142,7 @@ export class CatLinkGatewayClient {
             Authorization: `Bearer ${token}`,
             "Content-Type": file.type || "application/octet-stream",
             "X-Filename": encodeURIComponent(fileName),
-            "X-CatLink-Client-Upload-Id": clientUploadId,
+            ...(isAndroidRuntime ? { "X-CatLink-Client-Upload-Id": clientUploadId } : {}),
             ...(scope === "transfer" ? { "X-CatLink-Scope": "transfer" } : {}),
             ...(cleanTarget ? { "X-CatLink-Target-Machine": cleanTarget } : {}),
           },

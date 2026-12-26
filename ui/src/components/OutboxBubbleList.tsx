@@ -103,16 +103,22 @@ export function formatQueuedStatusText(
 ): string {
   const isTransfer = item.targetKind === "transfer" || item.targetEntityId === "owner:transfer";
   const reason = (item.statusReason || "").trim();
-  if (!connected || (reason && NETWORK_RETRY_REASON_RE.test(reason))) {
+  if (!connected) {
     return isTransfer ? "等待网络恢复自动同步" : "等待网络恢复自动发送";
   }
   // When both cloud transport and target machine are confirmed online, suppress stale "offline/waiting-online"
-  // reasons so the bubble never contradicts the green online header.
+  // or misleading "waiting for network recovery" reasons so the bubble never contradicts the green online header.
   if (connected && targetMachineOffline === false) {
+    if (reason && NETWORK_RETRY_REASON_RE.test(reason)) {
+      return isTransfer ? "上传中断，点击重试立即同步" : "发送中断，点击重试立即发送";
+    }
     if (reason && !/[a-z]{4,}/i.test(reason) && !STALE_OFFLINE_REASON_RE.test(reason)) {
       return reason;
     }
     return isTransfer ? "已排队等待同步（点击重试可立即同步）" : "已排队等待发送（点击重试可立即发送）";
+  }
+  if (reason && NETWORK_RETRY_REASON_RE.test(reason)) {
+    return isTransfer ? "等待网络恢复自动同步" : "等待网络恢复自动发送";
   }
   if (reason && !/[a-z]{4,}/i.test(reason)) {
     return reason;
@@ -327,7 +333,9 @@ export function OutboxBubbleList({
           : isFailed
             ? item.lastError || "发送失败"
             : isUncertain
-              ? "网络波动，恢复后自动确认"
+              ? connected && targetMachineOffline === false
+                ? "发送结果待确认，点击重试立即核实"
+                : "网络波动，恢复后自动确认"
               : formatQueuedStatusText(item, machineNames, connected, targetMachineOffline);
 
         const voiceAttachments = attachments.filter((att) => att.role === "voice");

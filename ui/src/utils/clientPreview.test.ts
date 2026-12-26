@@ -9,6 +9,11 @@ import {
   stripContextRefPreviewItems,
 } from "./messagePreview.ts";
 import { mergeDirectoryEntitiesPreservingFresherRealtime } from "./foregroundSync.ts";
+import {
+  getDisplayTitle,
+  isGenericOrRawTitle,
+  sanitizeResolvedTitles,
+} from "./entityHelpers.ts";
 import type { DirectoryEntity } from "../api/types.ts";
 
 describe("deriveLastMessagePreview & wire sanitization", () => {
@@ -270,5 +275,167 @@ describe("deriveLastMessagePreview & wire sanitization", () => {
     assert.match(appSrc, /clearCachedMessagesHistory\(/);
     assert.match(appSrc, /onSwitchCloudReconnect/);
     assert.match(appSrc, /data-testid="social-toast"/);
+  });
+
+  it("keeps desktop cross-origin upload headers strictly inside Bridge CORS allowlist and avoids online false-offline outbox copy", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../..");
+    const read = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+    const bridgeCorsAllowed = new Set([
+      "authorization",
+      "content-type",
+      "x-filename",
+      "x-file-name",
+      "x-mime-type",
+      "x-catlink-scope",
+      "x-catlink-target-machine",
+      "x-clipboard-origin",
+      "x-clipboard-sha256",
+      "x-part-sha256",
+      "range",
+    ]);
+
+    const clientSrc = read("ui/src/api/client.ts");
+    // Single-shot upload must gate X-CatLink-Client-Upload-Id strictly to Android local proxy
+    // so Desktop (http://tauri.localhost -> http://127.0.0.1:19800) never fails CORS preflight.
+    assert.match(
+      clientSrc,
+      /const isAndroidRuntime = detectPlatform\(\) === "android";[\s\S]{0,400}\.\.\.\(isAndroidRuntime \? \{ "X-CatLink-Client-Upload-Id": clientUploadId \} : \{\}\)/
+    );
+    assert.doesNotMatch(
+      clientSrc,
+      /^\s*"X-CatLink-Client-Upload-Id"\s*:/m,
+      "X-CatLink-Client-Upload-Id must never be sent unconditionally on cross-origin desktop requests"
+    );
+
+    // Every unconditional custom X-* request header literal in client.ts must belong to Bridge's CORS allowlist.
+    const headerPropRe = /^\s*"(X-[A-Za-z0-9-]+)"\s*:/gm;
+    for (const m of clientSrc.matchAll(headerPropRe)) {
+      const hdr = m[1].toLowerCase();
+      assert.ok(
+        bridgeCorsAllowed.has(hdr),
+        `Unconditional header "${m[1]}" in ui/src/api/client.ts is not in CatLink-Bridge Access-Control-Allow-Headers`
+      );
+    }
+
+    // OutboxBubbleList must not claim "等待网络恢复" or "网络波动" when both transport and target machine are confirmed online.
+    const outboxListSrc = read("ui/src/components/OutboxBubbleList.tsx");
+    assert.match(
+      outboxListSrc,
+      /if \(connected && targetMachineOffline === false\) \{[\s\S]{0,220}if \(reason && NETWORK_RETRY_REASON_RE\.test\(reason\)\) \{[\s\S]{0,120}上传中断，点击重试立即同步/
+    );
+    assert.match(
+      outboxListSrc,
+      /isUncertain[\s\S]{0,120}connected && targetMachineOffline === false[\s\S]{0,120}发送结果待确认，点击重试立即核实/
+    );
+  });
+
+  it("rejects internal Bridge peer IDs (e.g. P_dev_catlink_bridge) and preserves cached title/workspace during offline failover", () => {
+    const convId = "01a2aad4-5bbd-7202-a7dc-04bce220e3d7";
+    const entityId = `conv:development:codex:${convId}`;
+
+    // 1. Internal bridge/peer/channel IDs must be treated as raw/generic while real titles mentioning CatLink stay valid
+    assert.equal(isGenericOrRawTitle("P_dev_catlink_bridge", convId), true);
+    assert.equal(isGenericOrRawTitle("P_training_catlink_bridge", convId), true);
+    assert.equal(isGenericOrRawTitle("P_owner", convId), true);
+    assert.equal(isGenericOrRawTitle("L_catlink_owner_sync", convId), true);
+    assert.equal(isGenericOrRawTitle("catlink_af31fad9-d65e-4cc5-b577-b393ce17fb03", convId), true);
+    assert.equal(isGenericOrRawTitle("2Piano主线对话", convId), false);
+    assert.equal(isGenericOrRawTitle("CatLink 开发讨论", convId), false);
+
+    // 2. sanitizeResolvedTitles purges already-poisoned P_dev_catlink_bridge entries
+    const cleaned = sanitizeResolvedTitles({
+      [entityId]: "P_dev_catlink_bridge",
+      "conv:development:antigravity:7a128ef8-0f1b-41a2-8e18-ee19a56f29c4": "2Piano项目开发与扒谱",
+    });
+    assert.equal(cleaned[entityId], undefined);
+    assert.equal(
+      cleaned["conv:development:antigravity:7a128ef8-0f1b-41a2-8e18-ee19a56f29c4"],
+      "2Piano项目开发与扒谱"
+    );
+
+    // 3. getDisplayTitle ignores incoming P_dev_catlink_bridge and falls back to cached real title
+    assert.equal(
+      getDisplayTitle(
+        {
+          entity_id: entityId,
+          title: "P_dev_catlink_bridge",
+          machine_id: "development",
+          host: "codex",
+          conversation_id: convId,
+        },
+        {
+          entity_aliases: {},
+          resolved_titles: { [entityId]: "2Piano主线对话" },
+        }
+      ),
+      "2Piano主线对话"
+    );
+
+    // 4. When dev PC goes offline and training PC serves a degraded ring_summary stub,
+    //    cached title, workspace, surface, alias/group/note, and source_kind are all preserved.
+    const prevOnline: DirectoryEntity[] = [
+      {
+        entity_id: entityId,
+        title: "2Piano主线对话",
+        kind: "conversation",
+        machine_id: "development",
+        host: "codex",
+        conversation_id: convId,
+        workspace: "2Piano",
+        surface: "desktop",
+        alias: "2Piano主线",
+        group: "常用项目",
+        source_kind: "recent_live",
+        last_message_at_ms: 1_798_176_324_412,
+        last_preview: "旧消息",
+      },
+    ];
+    const incomingDegradedFailover: DirectoryEntity[] = [
+      {
+        entity_id: entityId,
+        title: "P_dev_catlink_bridge",
+        kind: "conversation",
+        machine_id: "development",
+        host: "codex",
+        conversation_id: convId,
+        source_kind: "binding",
+        last_message_at_ms: 1_798_176_500_000,
+        last_preview: "新消息摘要",
+      },
+    ];
+    const mergedOffline = mergeDirectoryEntitiesPreservingFresherRealtime(
+      prevOnline,
+      incomingDegradedFailover
+    );
+    assert.equal(mergedOffline.length, 1);
+    assert.equal(mergedOffline[0].title, "2Piano主线对话");
+    assert.equal(mergedOffline[0].workspace, "2Piano");
+    assert.equal(mergedOffline[0].surface, "desktop");
+    assert.equal(mergedOffline[0].alias, "2Piano主线");
+    assert.equal(mergedOffline[0].group, "常用项目");
+    assert.equal(mergedOffline[0].source_kind, "recent_live");
+    assert.equal(mergedOffline[0].last_preview, "新消息摘要");
+
+    // 5. Online authoritative rename / alias clear still takes effect normally
+    const incomingAuthoritativeRename: DirectoryEntity[] = [
+      {
+        entity_id: entityId,
+        title: "2Piano新标题",
+        kind: "conversation",
+        machine_id: "development",
+        host: "codex",
+        conversation_id: convId,
+        workspace: "2Piano",
+        source_kind: "recent_live",
+        last_message_at_ms: 1_798_176_600_000,
+      },
+    ];
+    const mergedOnline = mergeDirectoryEntitiesPreservingFresherRealtime(
+      prevOnline,
+      incomingAuthoritativeRename
+    );
+    assert.equal(mergedOnline[0].title, "2Piano新标题");
+    assert.equal(mergedOnline[0].alias, undefined);
   });
 });
