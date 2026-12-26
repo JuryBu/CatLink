@@ -95,7 +95,10 @@ import type { OutboxItem } from "../utils/outboxStore";
 import {
   buildRetryPayloadFromFailedMessage,
   extractMessageDedupeKeyForRetry,
+  filterSupersededFailedMessages,
   findRetriableOutboxMatch,
+  loadSuppressedRetriedMsgIds,
+  rememberSuppressedRetriedMsgId,
 } from "../utils/retryFailedMessage";
 import { OutboxBubbleList } from "./OutboxBubbleList";
 import {
@@ -361,8 +364,15 @@ export interface ChatViewProps {
   machineNames?: Record<string, string>;
   outboxItems?: OutboxItem[];
   suppressedOutboxDedupeKeys?: Set<string>;
-  onRetryOutboxItem?: (id: string) => void;
-  onRetryOutboxByDedupeKey?: (entityId: string, dedupeKey?: string | null) => Promise<boolean>;
+  onRetryOutboxItem?: (
+    id: string,
+    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }
+  ) => void;
+  onRetryOutboxByDedupeKey?: (
+    entityId: string,
+    dedupeKey?: string | null,
+    retryOfMsgId?: string | null
+  ) => Promise<boolean>;
   onCancelOutboxItem?: (id: string) => void;
   onDismissOutboxByDedupeKey?: (entityId: string, dedupeKey?: string | null) => void;
   getOutboxBlobForPreview?: (blobKey: string) => Promise<Blob | null>;
@@ -999,6 +1009,21 @@ export function ChatView({
   const [expandedTrackMsgId, setExpandedTrackMsgId] = useState<string | null>(null);
   const [retryingMsgIds, setRetryingMsgIds] = useState<Set<string>>(() => new Set());
   const retryingMsgIdsRef = useRef<Set<string>>(new Set());
+  const [suppressedRetriedMsgIds, setSuppressedRetriedMsgIds] = useState<Set<string>>(() =>
+    loadSuppressedRetriedMsgIds(cacheScope)
+  );
+  useEffect(() => {
+    setSuppressedRetriedMsgIds(loadSuppressedRetriedMsgIds(cacheScope));
+  }, [cacheScope]);
+  const markRetriedMsgSuppressed = useCallback(
+    (msgId: string) => {
+      const cleanId = msgId.trim();
+      if (!cleanId) return;
+      const next = rememberSuppressedRetriedMsgId(cacheScope, cleanId);
+      setSuppressedRetriedMsgIds(next);
+    },
+    [cacheScope]
+  );
   const [localDoneBannerCollapsed, setLocalDoneBannerCollapsed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isCompactComposer, setIsCompactComposer] = useState(true);
@@ -4054,8 +4079,13 @@ export function ChatView({
         // 1. Prefer waking any matching Outbox item (including temporarily suppressed items that still
         // hold local durable blobs/vault files) with force-rotated dedupeKey so 1 tap really resends.
         if (!targetIsFriend && oldDedupeKey && onRetryOutboxByDedupeKey) {
-          const retriedExisting = await onRetryOutboxByDedupeKey(targetEntityId, oldDedupeKey);
+          const retriedExisting = await onRetryOutboxByDedupeKey(
+            targetEntityId,
+            oldDedupeKey,
+            target.msg_id
+          );
           if (retriedExisting) {
+            markRetriedMsgSuppressed(target.msg_id);
             setExpandedTrackMsgId((prev) => (prev === target.msg_id ? null : prev));
             scrollToBottom("smooth");
             showFileToast("正在重新发送该消息...", "info");
@@ -4064,7 +4094,8 @@ export function ChatView({
         } else {
           const matchingOutbox = findRetriableOutboxMatch(target, outboxItems);
           if (matchingOutbox && onRetryOutboxItem) {
-            onRetryOutboxItem(matchingOutbox.id);
+            onRetryOutboxItem(matchingOutbox.id, { retryOfMsgId: target.msg_id });
+            markRetriedMsgSuppressed(target.msg_id);
             setExpandedTrackMsgId((prev) => (prev === target.msg_id ? null : prev));
             showFileToast("正在重新发送该消息...", "info");
             return;
@@ -4095,6 +4126,7 @@ export function ChatView({
           return;
         }
         if (outcome === "queued_outbox") {
+          markRetriedMsgSuppressed(target.msg_id);
           const liveAvailability = evaluateTargetAvailability({
             entityId: targetEntityId,
             entity,
@@ -4112,6 +4144,7 @@ export function ChatView({
           return;
         }
         if (outcome === "sent" || outcome === undefined) {
+          markRetriedMsgSuppressed(target.msg_id);
           showFileToast("已重新发送", "success");
         }
       } catch (err) {
@@ -4131,6 +4164,7 @@ export function ChatView({
       entity,
       machineNames,
       machinePresence,
+      markRetriedMsgSuppressed,
       onDismissOutboxByDedupeKey,
       onRetryOutboxByDedupeKey,
       onRetryOutboxItem,
@@ -4510,6 +4544,26 @@ export function ChatView({
             }, clearDelay);
             fileProgressTimersRef.current.set(k, t);
           }
+        } else if (ev.phase === "downloading") {
+          // Watchdog: clear stale downloading spinners (e.g. stuck at 2%) if native stops emitting
+          // progress or terminal events for 70 seconds (native read timeout is bounded at 60s).
+          for (const k of matchedKeys) {
+            const oldTimer = fileProgressTimersRef.current.get(k);
+            if (oldTimer !== undefined) {
+              window.clearTimeout(oldTimer);
+            }
+            const t = window.setTimeout(() => {
+              fileProgressTimersRef.current.delete(k);
+              if (!mountedRef.current) return;
+              setFileProgressByKey((prev) => {
+                if (prev[k]?.phase !== "downloading") return prev;
+                const copy = { ...prev };
+                delete copy[k];
+                return copy;
+              });
+            }, 70_000);
+            fileProgressTimersRef.current.set(k, t);
+          }
         }
       }
 
@@ -4758,14 +4812,26 @@ export function ChatView({
     [outboxItems, suppressedOutboxDedupeKeys]
   );
 
+  const visibleMessages = useMemo(
+    () =>
+      filterSupersededFailedMessages(messages, {
+        ownerPeerId,
+        selfUid,
+        isFriendChat,
+        outboxItems,
+        localSuppressedIds: suppressedRetriedMsgIds,
+      }),
+    [isFriendChat, messages, outboxItems, ownerPeerId, selfUid, suppressedRetriedMsgIds]
+  );
+
   // MUST stay above `if (!entity) return` so React hook count stays strictly constant across renders!
   const selectedMsgIdSet = useMemo(() => new Set(selectedMsgIds), [selectedMsgIds]);
   const selectedMessagesChronological = useMemo(
     () =>
       multiSelectMode
-        ? sortSelectedMessagesChronologically(messages, selectedMsgIdSet)
+        ? sortSelectedMessagesChronologically(visibleMessages, selectedMsgIdSet)
         : [],
-    [messages, multiSelectMode, selectedMsgIdSet]
+    [multiSelectMode, selectedMsgIdSet, visibleMessages]
   );
 
   if (!entity) {
@@ -5599,7 +5665,7 @@ export function ChatView({
           </div>
         )}
 
-        {messages.length === 0 && visibleOutboxItems.length === 0 ? (
+        {visibleMessages.length === 0 && visibleOutboxItems.length === 0 ? (
           isFriendBlocked ? (
             <div className="flex justify-center py-12">
               <div className="glass-chrome px-4 py-2 rounded-full text-[12px] opacity-80">
@@ -5753,7 +5819,7 @@ export function ChatView({
             </div>
           )
         ) : (
-          messages.map((msg, idx) => {
+          visibleMessages.map((msg, idx) => {
             const isOut = isOwnerMessage(msg, ownerPeerId, selfUid);
             const effectiveReplyTargetId =
               (typeof msg.in_reply_to === "string" && msg.in_reply_to.trim()) ||
@@ -5766,7 +5832,7 @@ export function ChatView({
               msg.created_at_ms,
               (msg as unknown as { client_created_at_ms?: unknown }).client_created_at_ms
             );
-            const prevMsg = idx > 0 ? messages[idx - 1] : null;
+            const prevMsg = idx > 0 ? visibleMessages[idx - 1] : null;
             const prevEffectiveTs = prevMsg
               ? resolveValidClientCreatedAtMs(
                   prevMsg.meta,

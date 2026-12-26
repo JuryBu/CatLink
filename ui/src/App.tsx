@@ -365,6 +365,7 @@ import {
   sanitizeOutgoingMetaContextRefs,
   stripContextRefPreviewItems,
 } from "./utils/messagePreview";
+import { clearSuppressedRetriedMsgIds } from "./utils/retryFailedMessage";
 import {
   DEFAULT_QUOTE_EXCERPT_MAX_ITEMS,
   addQuoteExcerptItem,
@@ -2419,6 +2420,9 @@ export function App() {
         resetRemoteDevicesRuntimeState({ clearDevices: true, clearGatewayAndTerminal: true });
       }
       if (clearScopeHint || clearPersistentOffline) {
+        if (clearScopeHint) {
+          clearSuppressedRetriedMsgIds();
+        }
         prefetchedThumbStateRef.current.clear();
         prefetchInFlightRef.current.clear();
         prefetchedOrigStateRef.current.clear();
@@ -13432,7 +13436,7 @@ export function App() {
                   machineNames={machineDisplayNames}
                   outboxItems={selectedEntityId ? outbox.itemsByEntity[selectedEntityId] : undefined}
                   suppressedOutboxDedupeKeys={outbox.suppressedDedupeKeys}
-                  onRetryOutboxItem={(id) => void outbox.retryItem(id)}
+                  onRetryOutboxItem={(id, opts) => void outbox.retryItem(id, opts)}
                   onRetryOutboxByDedupeKey={outbox.retryMatchingDedupeKey}
                   onCancelOutboxItem={(id) => {
                     applyUploadProgressSnapshot(null, { outboxItemId: id });

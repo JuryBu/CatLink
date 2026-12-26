@@ -27,6 +27,7 @@ import {
   getEphemeralOutboxBlob,
   normalizeUploadProgressEvent,
 } from "./chunkedUpload.ts";
+import { mergeRetryOfMsgIdsIntoMeta } from "./retryFailedMessage.ts";
 
 export interface OutboxUploadedFileResult {
   file_id: string;
@@ -1120,11 +1121,17 @@ export class OutboxEngine {
    * Manually retries a queued, uncertain, or failed item.
    * For items confirmed as terminal server delivery failures, rotates `dedupeKey` safely before resending.
    */
-  async retryItem(id: string, options?: { forceRotateDedupe?: boolean }): Promise<void> {
+  async retryItem(
+    id: string,
+    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }
+  ): Promise<void> {
     const existing = await this.store.getItem(id);
     if (!existing) return;
 
     const shouldForceRotate = Boolean(options?.forceRotateDedupe);
+    const mergedMeta = options?.retryOfMsgId
+      ? mergeRetryOfMsgIdsIntoMeta(existing.meta, options.retryOfMsgId)
+      : existing.meta;
     if (existing.status === "failed" || (shouldForceRotate && existing.status !== "sending")) {
       const nextDedupeKey =
         shouldForceRotate || existing.rotateDedupeOnRetry
@@ -1136,6 +1143,13 @@ export class OutboxEngine {
         statusReason: undefined,
         lastError: undefined,
         rotateDedupeOnRetry: false,
+        ...(mergedMeta !== existing.meta ? { meta: mergedMeta } : {}),
+        updatedAtMs: this.now(),
+      });
+      await this.notifyItemsChanged();
+    } else if (mergedMeta !== existing.meta) {
+      await this.store.patchItem(id, {
+        meta: mergedMeta,
         updatedAtMs: this.now(),
       });
       await this.notifyItemsChanged();

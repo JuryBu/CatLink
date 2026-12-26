@@ -300,7 +300,7 @@ describe("deriveLastMessagePreview & wire sanitization", () => {
     // so Desktop (http://tauri.localhost -> http://127.0.0.1:19800) never fails CORS preflight.
     assert.match(
       clientSrc,
-      /const isAndroidRuntime = detectPlatform\(\) === "android";[\s\S]{0,400}\.\.\.\(isAndroidRuntime \? \{ "X-CatLink-Client-Upload-Id": clientUploadId \} : \{\}\)/
+      /const isAndroidRuntime = detectPlatform\(\) === "android";[\s\S]{0,1200}\.\.\.\(isAndroidRuntime \? \{ "X-CatLink-Client-Upload-Id": clientUploadId \} : \{\}\)/
     );
     assert.doesNotMatch(
       clientSrc,
@@ -437,5 +437,16 @@ describe("deriveLastMessagePreview & wire sanitization", () => {
     );
     assert.equal(mergedOnline[0].title, "2Piano新标题");
     assert.equal(mergedOnline[0].alias, undefined);
+  });
+
+  it("bounds desktop local single-upload timeout so small files fail fast when local bridge hangs", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../..");
+    const clientSrc = fs.readFileSync(path.join(repoRoot, "ui/src/api/client.ts"), "utf8");
+    assert.match(clientSrc, /export function computeSingleUploadTimeoutMs/);
+    assert.match(clientSrc, /isDesktopLocalLoopback/);
+    assert.match(clientSrc, /本机后台网关超时无响应/);
+    // Verify fast-fail constants for desktop loopback <= 4 MiB (20s) and <= 16 MiB (45s)
+    assert.match(clientSrc, /if \(safeBytes <= 4 \* MiB\) return 20_000;/);
+    assert.match(clientSrc, /if \(safeBytes <= 16 \* MiB\) return 45_000;/);
   });
 });

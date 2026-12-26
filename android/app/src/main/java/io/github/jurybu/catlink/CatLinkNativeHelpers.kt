@@ -678,6 +678,61 @@ object CatLinkNativeHelpers {
         return false
     }
 
+    fun isTimeoutExceptionChain(error: Throwable?): Boolean {
+        var cur: Throwable? = error
+        var depth = 0
+        val visited = ArrayList<Throwable>(8)
+        while (cur != null && depth < 8) {
+            if (visited.any { it === cur }) break
+            visited.add(cur)
+            if (cur is java.net.SocketTimeoutException || cur is java.util.concurrent.TimeoutException) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /**
+     * Computes a bounded per-request OkHttp read timeout for direct LAN proxy calls so a frozen
+     * local desktop gateway (TCP accepts, 0 HTTP bytes returned) fails over or errors out in
+     * ~25s instead of hanging for 300s.
+     */
+    fun computeLanRequestReadTimeoutMs(
+        method: String,
+        pathOnly: String,
+        contentLength: Long = 0L,
+        expectedBytesHint: Long = 0L,
+    ): Long {
+        val upper = method.trim().uppercase(Locale.ROOT)
+        val cleanPath = pathOnly.trim()
+        val mib = 1024L * 1024L
+        if (upper == "POST" && cleanPath.startsWith("/api/v1/files/uploads/") && cleanPath.endsWith("/complete")) {
+            return 120_000L
+        }
+        val isUpload = (upper == "POST" && (cleanPath == "/api/v1/files/upload" || cleanPath == "/api/v1/uploads")) ||
+            (upper == "PUT" && cleanPath.startsWith("/api/v1/files/uploads/") && cleanPath.contains("/parts/"))
+        if (isUpload) {
+            val sz = contentLength.coerceAtLeast(0L)
+            return when {
+                sz <= 4L * mib -> 25_000L
+                sz <= 16L * mib -> 45_000L
+                else -> 90_000L
+            }
+        }
+        val isFileDownload = (upper == "GET" || upper == "HEAD") && cleanPath.startsWith("/api/v1/files/")
+        if (isFileDownload) {
+            val hint = expectedBytesHint.coerceAtLeast(0L)
+            return when {
+                hint in 1L..(4L * mib) -> 25_000L
+                hint in 1L..(16L * mib) -> 45_000L
+                else -> 60_000L
+            }
+        }
+        return 25_000L
+    }
+
     fun shouldPauseWebViewOnPause(isPickingExternalFile: Boolean): Boolean = !isPickingExternalFile
 
     fun <T> normalizeFileChooserUris(uris: List<T>?): List<T>? =

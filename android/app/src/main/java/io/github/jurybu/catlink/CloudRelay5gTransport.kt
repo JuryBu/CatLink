@@ -1914,6 +1914,7 @@ class CloudRelay5gTransport(
         allowChunked413Passthrough: Boolean = false,
         downloadId: String? = null,
         isCancelled: (() -> Boolean)? = null,
+        expectedBytesHint: Long = 0L,
     ): DownloadedFileResult {
         if (!connected.get()) {
             throw IllegalStateException("云阵列 443 加密通道尚未就绪")
@@ -1921,7 +1922,7 @@ class CloudRelay5gTransport(
         if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
             throw IOException("下载已取消")
         }
-        NativeDownloadProgressBus.report(downloadId, 0L, 0L, "preparing")
+        NativeDownloadProgressBus.report(downloadId, 0L, expectedBytesHint.coerceAtLeast(0L), "preparing")
         val targetNodeId = currentNodeId
         val isTenantV3 = clusterSecret.isBlank()
         val effectiveReceiverPeer = if (isTenantV3) {
@@ -1937,13 +1938,15 @@ class CloudRelay5gTransport(
         )
         val rpcQuery = CatLinkNativeHelpers.buildExportBundleRpcQuery(query)
         val exportPath = "/api/v1/files/$fileId/export-bundle"
+        val isThumbRequest = query["variant"]?.trim().equals("thumb", ignoreCase = true)
+        val exportTimeoutMs = computeExportBundleTimeoutMs(expectedBytesHint, isThumbRequest)
         val rpcResp = dispatchExportBundleRpcWithFallback(
             fileId = fileId,
             exportPath = exportPath,
             rpcQuery = rpcQuery,
             reqBody = reqBody,
             pinnedMachineId = pinnedMachineId,
-            timeoutMs = 120_000L,
+            timeoutMs = exportTimeoutMs,
             isCancelled = isCancelled,
         )
         if (rpcResp.status !in 200..299) {
@@ -2333,17 +2336,20 @@ class CloudRelay5gTransport(
 
             try {
                 val rpcFileId = exportPath.removePrefix("/api/v1/files/").removeSuffix("/export-bundle")
+                val sliceTimeoutMs = computeExportBundleTimeoutMs(rangeLength, isThumb = false)
                 val rpcResp = dispatchExportBundleRpcWithFallback(
                     fileId = rpcFileId,
                     exportPath = exportPath,
                     rpcQuery = rpcQuery,
                     reqBody = reqBody,
                     pinnedMachineId = lockedMachine,
-                    timeoutMs = 120_000L,
+                    timeoutMs = sliceTimeoutMs,
                     isCancelled = isCancelled,
                 )
                 if (rpcResp.status !in 200..299) {
-                    val isRetryableHttp = rpcResp.status == 429 || rpcResp.status == 502 || rpcResp.status == 503 || rpcResp.status == 504
+                    val isExplicitOffline = rpcResp.status == 503 && isSourceMachineOfflineResponse(rpcResp.bodyJson)
+                    val isRetryableHttp = !isExplicitOffline &&
+                        (rpcResp.status == 429 || rpcResp.status == 502 || rpcResp.status == 503 || rpcResp.status == 504)
                     if (isRetryableHttp && attempt < maxAttempts) {
                         Thread.sleep(600L * attempt)
                         continue
@@ -2519,7 +2525,15 @@ class CloudRelay5gTransport(
                 if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
                     throw IOException("下载已取消", t)
                 }
-                if (attempt < maxAttempts) {
+                val timedOut = isTimeoutThrowable(t)
+                // Avoid stacking 3x full timeouts when a pinned machine gateway is already frozen;
+                // small slices fail fast on first timeout, larger slices retry at most once.
+                val effectiveMaxAttempts = when {
+                    timedOut && !lockedMachine.isNullOrBlank() && rangeLength <= 1L * 1024L * 1024L -> 1
+                    timedOut -> minOf(maxAttempts, 2)
+                    else -> maxAttempts
+                }
+                if (attempt < effectiveMaxAttempts) {
                     if (!connected.get()) {
                         if (!awaitConnectedForDownloadRetry(3_000L, isCancelled)) {
                             throw t
@@ -5350,6 +5364,17 @@ class CloudRelay5gTransport(
             if (originKind == "system_control") return RevokedEnvelopeDecision.DROP
             if (!op.isNullOrBlank() && op.startsWith("catlink_")) return RevokedEnvelopeDecision.DROP
             return RevokedEnvelopeDecision.ALLOW_READONLY_HISTORY
+        }
+
+        internal fun computeExportBundleTimeoutMs(expectedBytes: Long, isThumb: Boolean = false): Long {
+            if (isThumb) return 15_000L
+            val safeBytes = expectedBytes.coerceAtLeast(0L)
+            if (safeBytes in 1L..(1L * 1024L * 1024L)) return 22_000L
+            if (safeBytes in 1L..(4L * 1024L * 1024L)) return 35_000L
+            if (safeBytes in 1L..(16L * 1024L * 1024L)) return 55_000L
+            if (safeBytes == 0L) return 60_000L
+            val extraSteps = ((safeBytes - 16L * 1024L * 1024L) + (16L * 1024L * 1024L - 1L)) / (16L * 1024L * 1024L)
+            return (55_000L + extraSteps * 10_000L).coerceAtMost(75_000L)
         }
 
         private const val PROTOCOL_VERSION = "CAT-RELAY-V1"

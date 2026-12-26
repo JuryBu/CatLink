@@ -5,7 +5,10 @@ import type { OutboxItem } from "./outboxStore.ts";
 import {
   buildRetryPayloadFromFailedMessage,
   canRetryFailedMessage,
+  extractSupersededFailedMsgIds,
+  filterSupersededFailedMessages,
   findRetriableOutboxMatch,
+  mergeRetryOfMsgIdsIntoMeta,
 } from "./retryFailedMessage.ts";
 import { summarizeMessageStage } from "./themeSchedule.ts";
 
@@ -246,4 +249,72 @@ test("findRetriableOutboxMatch locates non-sending outbox item with matching ded
 
   const sendingOnly = [{ ...outbox[0], status: "sending" as const }];
   assert.equal(findRetriableOutboxMatch(failed, sendingOnly), null);
+});
+
+test("v0.9.21: retry payload records retry_of_msg_id chain and hides superseded failed bubbles safely", () => {
+  const failed1 = makeFailedConvMsg({ msg_id: "msg_fail_1", body: "第一次失败" });
+  const retry1 = buildRetryPayloadFromFailedMessage(failed1, failed1.target_entity);
+  assert.equal(retry1.ok, true);
+  if (!retry1.ok) return;
+  assert.equal(retry1.payload.meta?.retry_of_msg_id, "msg_fail_1");
+  assert.deepEqual(retry1.payload.meta?.retry_of_msg_ids, ["msg_fail_1"]);
+
+  // Second retry chains both failed msg ids so multi-failure history never leaves ghost bubbles
+  const failed2 = makeFailedConvMsg({
+    msg_id: "msg_fail_2",
+    body: "第一次失败",
+    meta: { ...retry1.payload.meta },
+  });
+  const retry2 = buildRetryPayloadFromFailedMessage(failed2, failed2.target_entity);
+  assert.equal(retry2.ok, true);
+  if (!retry2.ok) return;
+  assert.equal(retry2.payload.meta?.retry_of_msg_id, "msg_fail_2");
+  assert.deepEqual(retry2.payload.meta?.retry_of_msg_ids, ["msg_fail_1", "msg_fail_2"]);
+  assert.deepEqual(extractSupersededFailedMsgIds(retry2.payload.meta), ["msg_fail_1", "msg_fail_2"]);
+
+  // Delivered normal message and assistant message are NEVER hidden even if referenced
+  const deliveredMsg = makeFailedConvMsg({
+    msg_id: "msg_delivered_3",
+    body: "第一次失败",
+    meta: { ...retry2.payload.meta },
+    states: [{ stage: "delivery", result: "done", updated_at_ms: 2000 }],
+  });
+  const incomingAssistant = makeFailedConvMsg({
+    msg_id: "msg_ai_reply",
+    from_peer: "antigravity:dev",
+    origin_kind: "agent_message",
+    states: [],
+  });
+
+  const visible = filterSupersededFailedMessages(
+    [failed1, incomingAssistant, failed2, deliveredMsg],
+    {
+      ownerPeerId: "P_owner",
+      selfUid: null,
+      isFriendChat: false,
+    }
+  );
+  assert.deepEqual(
+    visible.map((m) => m.msg_id),
+    ["msg_ai_reply", "msg_delivered_3"]
+  );
+
+  // Local immediate suppression hides failed bubble before server confirms,
+  // but never hides a delivered message even if its id were mistakenly present
+  const onlyFailedAndDelivered = filterSupersededFailedMessages([failed1, deliveredMsg], {
+    ownerPeerId: "P_owner",
+    selfUid: null,
+    isFriendChat: false,
+    localSuppressedIds: new Set(["msg_fail_1", "msg_delivered_3"]),
+  });
+  assert.deepEqual(
+    onlyFailedAndDelivered.map((m) => m.msg_id),
+    ["msg_delivered_3"]
+  );
+
+  // Outbox retry helper merges retry lineage into existing outbox meta
+  const mergedMeta = mergeRetryOfMsgIdsIntoMeta({ custom: 1 }, "msg_fail_9");
+  assert.equal(mergedMeta?.custom, 1);
+  assert.equal(mergedMeta?.retry_of_msg_id, "msg_fail_9");
+  assert.deepEqual(mergedMeta?.retry_of_msg_ids, ["msg_fail_9"]);
 });

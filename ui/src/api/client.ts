@@ -130,6 +130,28 @@ function createAbortError(message = "操作已取消"): Error {
   return err;
 }
 
+/**
+ * Computes bounded single-shot upload timeout so small uploads fail fast when a local desktop
+ * gateway or remote peer is frozen instead of sitting at 0% for 90+ seconds.
+ */
+export function computeSingleUploadTimeoutMs(
+  fileBytes: number,
+  isDesktopLocalLoopback: boolean
+): number {
+  const safeBytes = Math.max(0, Number.isFinite(fileBytes) ? fileBytes : 0);
+  const MiB = 1024 * 1024;
+  if (isDesktopLocalLoopback) {
+    if (safeBytes <= 4 * MiB) return 20_000;
+    if (safeBytes <= 16 * MiB) return 45_000;
+    const extraSteps = Math.ceil((safeBytes - 16 * MiB) / (10 * MiB));
+    return Math.min(180_000, 45_000 + extraSteps * 20_000);
+  }
+  if (safeBytes <= 2 * MiB) return 35_000;
+  if (safeBytes <= 16 * MiB) return 75_000;
+  const extraSteps = Math.ceil((safeBytes - 16 * MiB) / (10 * MiB));
+  return Math.min(240_000, 75_000 + extraSteps * 25_000);
+}
+
 export interface GatewayEnvelope<T> {
   ok: boolean;
   data?: T;
@@ -2112,10 +2134,10 @@ export class CatLinkGatewayClient {
       }
     }
 
-    const dynamicTimeoutMs = Math.min(
-      300_000,
-      90_000 + Math.ceil(Math.max(0, file.size) / (10 * 1024 * 1024)) * 30_000
-    );
+    const isAndroidRuntime = detectPlatform() === "android";
+    const isDesktopLocalLoopback =
+      !isAndroidRuntime && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(base);
+    const dynamicTimeoutMs = computeSingleUploadTimeoutMs(file.size, isDesktopLocalLoopback);
     const controller = new AbortController();
     let externallyAborted = false;
     const onExternalAbort = () => {
@@ -2133,7 +2155,6 @@ export class CatLinkGatewayClient {
     const singleStartedMs = Date.now();
     try {
       const scopeQuery = scope === "transfer" ? "&scope=transfer" : "";
-      const isAndroidRuntime = detectPlatform() === "android";
       const resp = await fetch(
         `${base}/api/v1/files/upload?filename=${encodeURIComponent(fileName)}${scopeQuery}`,
         {
@@ -2220,7 +2241,11 @@ export class CatLinkGatewayClient {
         }
       }
       if (timedOut || isAbortError(err)) {
-        throw new Error("上传超时，请检查网络连接");
+        throw new Error(
+          isDesktopLocalLoopback
+            ? "本机后台网关超时无响应，请稍后重试"
+            : "上传超时，请检查网络连接或目标电脑状态"
+        );
       }
       throw err;
     } finally {

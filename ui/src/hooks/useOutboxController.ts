@@ -119,8 +119,15 @@ export interface OutboxController {
   enqueueMessage: (params: EnqueueOutboxMessageParams) => Promise<OutboxItem>;
   flushAll: (reason?: string) => Promise<void>;
   flushEntity: (entityId: string) => Promise<void>;
-  retryItem: (id: string, options?: { forceRotateDedupe?: boolean }) => Promise<void>;
-  retryMatchingDedupeKey: (entityId: string, dedupeKey?: string | null) => Promise<boolean>;
+  retryItem: (
+    id: string,
+    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }
+  ) => Promise<void>;
+  retryMatchingDedupeKey: (
+    entityId: string,
+    dedupeKey?: string | null,
+    retryOfMsgId?: string | null
+  ) => Promise<boolean>;
   cancelItem: (id: string) => Promise<void>;
   reconcileNativeBackgroundTasks: () => Promise<void>;
   applyNativeBackgroundTask: (task: AndroidBackgroundOutboxTask) => Promise<void>;
@@ -598,7 +605,7 @@ export function useOutboxController({
   }, []);
 
   const retryItem = useCallback(
-    async (id: string, options?: { forceRotateDedupe?: boolean }) => {
+    async (id: string, options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }) => {
       if (!id) return;
       if (bootReadyPromiseRef.current) {
         await bootReadyPromiseRef.current;
@@ -616,7 +623,11 @@ export function useOutboxController({
    * so a single tap immediately resends while preserving any durable local attachment copies.
    */
   const retryMatchingDedupeKey = useCallback(
-    async (entityId: string, dedupeKey?: string | null): Promise<boolean> => {
+    async (
+      entityId: string,
+      dedupeKey?: string | null,
+      retryOfMsgId?: string | null
+    ): Promise<boolean> => {
       const cleanKey = typeof dedupeKey === "string" ? dedupeKey.trim() : "";
       if (!cleanKey) return false;
       if (bootReadyPromiseRef.current) {
@@ -640,7 +651,11 @@ export function useOutboxController({
       }
       const engine = engineRef.current;
       if (!engine) return false;
-      await engine.retryItem(match.id, { forceRotateDedupe: true });
+      const cleanRetryOf = typeof retryOfMsgId === "string" ? retryOfMsgId.trim() : "";
+      await engine.retryItem(match.id, {
+        forceRotateDedupe: true,
+        ...(cleanRetryOf ? { retryOfMsgId: cleanRetryOf } : {}),
+      });
       return true;
     },
     []

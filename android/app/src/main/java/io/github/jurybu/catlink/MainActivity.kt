@@ -2159,7 +2159,7 @@ class MainActivity : ComponentActivity() {
         private val localDownloadClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(300, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)

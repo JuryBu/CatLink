@@ -1151,4 +1151,58 @@ class CatLinkNativeHelpersTest {
         assertFalse(cleanDirty.has("floor_number"))
         assertEquals(1, cleanDirty.optJSONArray("recipients")?.length())
     }
+
+    @Test
+    fun v0921BoundedDownloadAndLanTimeoutsPreventFiveMinuteStall() {
+        val mib = 1024L * 1024L
+
+        // 1. 5G export-bundle timeouts scale by expected size instead of flat 120s
+        assertEquals(15_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(7_293L, isThumb = true))
+        assertEquals(22_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(7_293L, isThumb = false))
+        assertEquals(22_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(1L * mib, isThumb = false))
+        assertEquals(35_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(4L * mib, isThumb = false))
+        assertEquals(55_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(8L * mib, isThumb = false))
+        assertEquals(60_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(0L, isThumb = false))
+        assertEquals(75_000L, CloudRelay5gTransport.computeExportBundleTimeoutMs(64L * mib, isThumb = false))
+
+        // 2. Direct LAN per-request readTimeout bounds frozen local gateway stalls (~25s for small files/JSON)
+        assertEquals(
+            25_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("GET", "/api/v1/files/f_abc", expectedBytesHint = 7_293L)
+        )
+        assertEquals(
+            45_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("GET", "/api/v1/files/f_abc", expectedBytesHint = 10L * mib)
+        )
+        assertEquals(
+            60_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("GET", "/api/v1/files/f_abc", expectedBytesHint = 0L)
+        )
+        assertEquals(
+            25_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("POST", "/api/v1/files/upload", contentLength = 2_491L)
+        )
+        assertEquals(
+            45_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("POST", "/api/v1/files/upload", contentLength = 12L * mib)
+        )
+        assertEquals(
+            120_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("POST", "/api/v1/files/uploads/up_1/complete", contentLength = 64L)
+        )
+        assertEquals(
+            25_000L,
+            CatLinkNativeHelpers.computeLanRequestReadTimeoutMs("POST", "/api/v1/messages", contentLength = 512L)
+        )
+
+        // 3. Timeout chain detector catches direct & wrapped SocketTimeoutException / TimeoutException
+        assertTrue(CatLinkNativeHelpers.isTimeoutExceptionChain(java.net.SocketTimeoutException("timeout")))
+        assertTrue(
+            CatLinkNativeHelpers.isTimeoutExceptionChain(
+                RuntimeException("wrapper", java.util.concurrent.TimeoutException("rpc timeout"))
+            )
+        )
+        assertFalse(CatLinkNativeHelpers.isTimeoutExceptionChain(java.io.IOException("connection reset")))
+        assertFalse(CatLinkNativeHelpers.isTimeoutExceptionChain(null))
+    }
 }

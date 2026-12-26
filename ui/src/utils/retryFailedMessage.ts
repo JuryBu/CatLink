@@ -8,6 +8,7 @@ import {
   sanitizeOutgoingMetaContextRefs,
   stripContextRefPreviewItems,
 } from "./messagePreview.ts";
+import { isOwnerMessage } from "./entityHelpers.ts";
 import { extractReplyPreviewMeta } from "./messageMerge.ts";
 import type { OutboxItem } from "./outboxStore.ts";
 import { summarizeMessageStage, type StageSummary } from "./themeSchedule.ts";
@@ -64,7 +65,196 @@ const EPHEMERAL_META_KEYS = new Set<string>([
   "cloud_sync",
   "logical_entity",
   "conversation_entity",
+  "retry_of_msg_id",
+  "retry_of_msg_ids",
 ]);
+
+const MAX_RETRY_CHAIN_IDS = 16;
+const SUPPRESSED_RETRIED_STORAGE_PREFIX = "catlink.suppressed_retried_msgs.v1:";
+const MAX_SUPPRESSED_RETRIED_IDS = 300;
+
+export function extractSupersededFailedMsgIds(
+  meta: Record<string, unknown> | null | undefined
+): string[] {
+  if (!meta || typeof meta !== "object") return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushId = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const id = raw.trim();
+    if (!id || id.length > 200 || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  if (Array.isArray(meta.retry_of_msg_ids)) {
+    for (const item of meta.retry_of_msg_ids) {
+      pushId(item);
+      if (out.length >= MAX_RETRY_CHAIN_IDS) break;
+    }
+  }
+  if (out.length < MAX_RETRY_CHAIN_IDS) {
+    pushId(meta.retry_of_msg_id);
+  }
+  return out;
+}
+
+export function mergeRetryOfMsgIdsIntoMeta(
+  existingMeta: Record<string, unknown> | null | undefined,
+  retryOfMsgId: string | null | undefined
+): Record<string, unknown> | undefined {
+  const cleanId = typeof retryOfMsgId === "string" ? retryOfMsgId.trim() : "";
+  const base: Record<string, unknown> =
+    existingMeta && typeof existingMeta === "object" ? { ...existingMeta } : {};
+  if (!cleanId) {
+    return Object.keys(base).length > 0 ? base : undefined;
+  }
+  const chain = extractSupersededFailedMsgIds(base);
+  if (!chain.includes(cleanId)) {
+    chain.push(cleanId);
+  }
+  const bounded = chain.slice(-MAX_RETRY_CHAIN_IDS);
+  base.retry_of_msg_id = cleanId;
+  base.retry_of_msg_ids = bounded;
+  return base;
+}
+
+export function collectSupersededFailedMsgIds(
+  messages: readonly CleanMessageView[],
+  options?: {
+    outboxItems?: readonly OutboxItem[] | null;
+    localSuppressedIds?: ReadonlySet<string> | null;
+  }
+): Set<string> {
+  const superseded = new Set<string>();
+  if (options?.localSuppressedIds) {
+    for (const id of options.localSuppressedIds) {
+      if (typeof id === "string" && id.trim()) superseded.add(id.trim());
+    }
+  }
+  for (const msg of messages) {
+    const meta = msg.meta && typeof msg.meta === "object" ? msg.meta : null;
+    for (const oldId of extractSupersededFailedMsgIds(meta)) {
+      if (oldId !== msg.msg_id) {
+        superseded.add(oldId);
+      }
+    }
+  }
+  if (Array.isArray(options?.outboxItems)) {
+    for (const item of options.outboxItems) {
+      const meta = item.meta && typeof item.meta === "object" ? item.meta : null;
+      for (const oldId of extractSupersededFailedMsgIds(meta)) {
+        superseded.add(oldId);
+      }
+    }
+  }
+  return superseded;
+}
+
+/**
+ * Hides outgoing failed messages that have already been superseded by a retried send
+ * (either via durable `meta.retry_of_msg_id(s)` on a subsequent message / queued outbox item,
+ * or via local immediate suppression after retry handoff). Never hides non-owner or delivered messages.
+ */
+export function filterSupersededFailedMessages(
+  messages: readonly CleanMessageView[],
+  options: {
+    ownerPeerId?: string | null;
+    selfUid?: string | null;
+    isFriendChat?: boolean;
+    outboxItems?: readonly OutboxItem[] | null;
+    localSuppressedIds?: ReadonlySet<string> | null;
+  }
+): CleanMessageView[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const supersededIds = collectSupersededFailedMsgIds(messages, {
+    outboxItems: options.outboxItems,
+    localSuppressedIds: options.localSuppressedIds,
+  });
+  if (supersededIds.size === 0) {
+    return messages as CleanMessageView[];
+  }
+  let changed = false;
+  const filtered: CleanMessageView[] = [];
+  for (const msg of messages) {
+    if (
+      supersededIds.has(msg.msg_id) &&
+      isOwnerMessage(msg, options.ownerPeerId, options.selfUid) &&
+      isMessageDeliveryFailed(msg, { isFriendChat: options.isFriendChat })
+    ) {
+      changed = true;
+      continue;
+    }
+    filtered.push(msg);
+  }
+  return changed ? filtered : (messages as CleanMessageView[]);
+}
+
+function resolveSuppressedStorageKey(scope: string | null | undefined): string {
+  const clean = typeof scope === "string" ? scope.trim() : "";
+  return `${SUPPRESSED_RETRIED_STORAGE_PREFIX}${clean || "default"}`;
+}
+
+export function loadSuppressedRetriedMsgIds(scope: string | null | undefined): Set<string> {
+  if (typeof window === "undefined" || !window.localStorage) return new Set();
+  try {
+    const raw = window.localStorage.getItem(resolveSuppressedStorageKey(scope));
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    const out = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item === "string" && item.trim()) {
+        out.add(item.trim());
+      }
+    }
+    return out;
+  } catch {
+    return new Set();
+  }
+}
+
+export function rememberSuppressedRetriedMsgId(
+  scope: string | null | undefined,
+  msgId: string
+): Set<string> {
+  const cleanId = msgId.trim();
+  const next = loadSuppressedRetriedMsgIds(scope);
+  if (!cleanId) return next;
+  next.delete(cleanId);
+  next.add(cleanId);
+  const arr = Array.from(next).slice(-MAX_SUPPRESSED_RETRIED_IDS);
+  const bounded = new Set(arr);
+  if (typeof window !== "undefined" && window.localStorage) {
+    try {
+      window.localStorage.setItem(resolveSuppressedStorageKey(scope), JSON.stringify(arr));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return bounded;
+}
+
+export function clearSuppressedRetriedMsgIds(scope?: string | null): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    if (scope && scope.trim()) {
+      window.localStorage.removeItem(resolveSuppressedStorageKey(scope));
+      return;
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(SUPPRESSED_RETRIED_STORAGE_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function extractUploadedAttachmentSeeds(
   msg: CleanMessageView,
@@ -292,6 +482,17 @@ export function buildRetryPayloadFromFailedMessage(
 
   const sanitizedMeta =
     sanitizeOutgoingMetaContextRefs(cleanedMeta, { dropContextRefs: isFriendChat }) ?? {};
+
+  // Carry cross-device retry lineage for non-friend messages so both mobile and desktop
+  // automatically hide the superseded failed bubble once the retried message lands.
+  if (!isFriendChat && typeof msg.msg_id === "string" && msg.msg_id.trim()) {
+    const priorChain = extractSupersededFailedMsgIds(rawMeta);
+    const nextChain = [...priorChain.filter((id) => id !== msg.msg_id.trim()), msg.msg_id.trim()].slice(
+      -MAX_RETRY_CHAIN_IDS
+    );
+    sanitizedMeta.retry_of_msg_id = msg.msg_id.trim();
+    sanitizedMeta.retry_of_msg_ids = nextChain;
+  }
 
   const hasSticker = Boolean(sanitizedMeta.sticker && typeof sanitizedMeta.sticker === "object");
   const hasVoice = !isFriendChat && Boolean(sanitizedMeta.voice && typeof sanitizedMeta.voice === "object");

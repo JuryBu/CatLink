@@ -250,6 +250,25 @@ interface Proxy5gTransport {
         downloadId = downloadId,
     )
 
+    fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String?,
+        allowChunked413Passthrough: Boolean,
+        downloadId: String?,
+        isCancelled: (() -> Boolean)?,
+        expectedBytesHint: Long,
+    ): DownloadedFileResult = downloadFileOver5g(
+        fileId = fileId,
+        query = query,
+        tempDir = tempDir,
+        pinnedMachineId = pinnedMachineId,
+        allowChunked413Passthrough = allowChunked413Passthrough,
+        downloadId = downloadId,
+        isCancelled = isCancelled,
+    )
+
     fun streamLargeFileChunkedOver5g(
         method: String,
         fileId: String,
@@ -444,6 +463,26 @@ private class CloudRelay5gTransportAdapter(
         allowChunked413Passthrough = allowChunked413Passthrough,
         downloadId = downloadId,
         isCancelled = isCancelled,
+    )
+
+    override fun downloadFileOver5g(
+        fileId: String,
+        query: Map<String, String>,
+        tempDir: File,
+        pinnedMachineId: String?,
+        allowChunked413Passthrough: Boolean,
+        downloadId: String?,
+        isCancelled: (() -> Boolean)?,
+        expectedBytesHint: Long,
+    ): DownloadedFileResult = delegate.downloadFileOver5g(
+        fileId = fileId,
+        query = query,
+        tempDir = tempDir,
+        pinnedMachineId = pinnedMachineId,
+        allowChunked413Passthrough = allowChunked413Passthrough,
+        downloadId = downloadId,
+        isCancelled = isCancelled,
+        expectedBytesHint = expectedBytesHint,
     )
 
     override fun streamLargeFileChunkedOver5g(
@@ -1167,6 +1206,13 @@ class LocalHttpProxyBridge(
                 fun executeWithStalePoolRecovery(): Response {
                     val baseClient = clientProvider(endpoint)
                     val canRetryStalePool = streamingBody == null
+                    val lanExpectedBytesHint = headers["x-catlink-expected-bytes"]?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    val lanReadTimeoutMs = CatLinkNativeHelpers.computeLanRequestReadTimeoutMs(
+                        method = method,
+                        pathOnly = pathOnly,
+                        contentLength = contentLength,
+                        expectedBytesHint = lanExpectedBytesHint,
+                    )
                     var attempt = 0
                     if (lanClientUploadId != null) {
                         emitLanSingleProgress(0L, "uploading", force = true)
@@ -1177,6 +1223,7 @@ class LocalHttpProxyBridge(
                         lanUploadedBytes.set(0L)
                         val usedFreshConnection = AtomicBoolean(false)
                         val callClient = baseClient.newBuilder()
+                            .readTimeout(lanReadTimeoutMs, TimeUnit.MILLISECONDS)
                             .eventListener(object : EventListener() {
                                 override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
                                     usedFreshConnection.set(true)
@@ -2480,6 +2527,11 @@ class LocalHttpProxyBridge(
                 val mediaType = mimeType.toMediaTypeOrNull()
 
                 val baseClient = clientProvider(endpoint)
+                val lanUploadReadTimeoutMs = CatLinkNativeHelpers.computeLanRequestReadTimeoutMs(
+                    method = "POST",
+                    pathOnly = "/api/v1/files/upload",
+                    contentLength = fileLen,
+                )
                 fun executeLanSingleUpload(): Response {
                     var attempt = 0
                     while (true) {
@@ -2488,6 +2540,7 @@ class LocalHttpProxyBridge(
                         singleUploadedBytes.set(0L)
                         val usedFreshConn = AtomicBoolean(false)
                         val callClient = baseClient.newBuilder()
+                            .readTimeout(lanUploadReadTimeoutMs, TimeUnit.MILLISECONDS)
                             .eventListener(object : EventListener() {
                                 override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
                                     usedFreshConn.set(true)
@@ -3185,7 +3238,7 @@ class LocalHttpProxyBridge(
                             legacyFallbackNeeded = true
                             break
                         }
-                        if (chunkAttempt < 2) {
+                        if (chunkAttempt < 2 && !CatLinkNativeHelpers.isTimeoutExceptionChain(e)) {
                             val recovered = awaitRpc5gConnected(
                                 maxWaitMs = 2_500L,
                                 clientSocket = socket,
@@ -3219,6 +3272,7 @@ class LocalHttpProxyBridge(
                         allowChunked413Passthrough = true,
                         downloadId = downloadId,
                         isCancelled = isCancelRequested,
+                        expectedBytesHint = expectedBytesHint,
                     ).use { dl ->
                         if (dl.status == 413 && !isThumbQuery && dl.errorBodyJson != null) {
                             val errCode = try {
@@ -3348,7 +3402,12 @@ class LocalHttpProxyBridge(
                         }
                     }
                 } catch (e: Exception) {
-                    if (headersSent || clientWriteFailed.get() || isCancelRequested() || dlAttempt >= 2) {
+                    if (headersSent ||
+                        clientWriteFailed.get() ||
+                        isCancelRequested() ||
+                        dlAttempt >= 2 ||
+                        CatLinkNativeHelpers.isTimeoutExceptionChain(e)
+                    ) {
                         throw e
                     }
                     // If the cloud 443 socket dropped mid-RPC before headers were written, wait briefly
