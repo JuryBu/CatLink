@@ -455,4 +455,117 @@ class AdbAuthorizationStateTest {
         )!!
         assertFalse(fsm.onIncomingRequest(staleReq, nowMs = now).ok)
     }
+
+    @Test
+    fun v0925PairAssistArmingUpgradeToPairAndTimeoutHelpers() {
+        // 1. Pair code strict 6-digit normalization
+        assertEquals("123456", WirelessAdbDiscovery.normalizePairCode("123456"))
+        assertEquals("009876", WirelessAdbDiscovery.normalizePairCode(" 009-876 "))
+        assertEquals("654321", WirelessAdbDiscovery.normalizePairCode("654 321"))
+        assertNull(WirelessAdbDiscovery.normalizePairCode("12345"))
+        assertNull(WirelessAdbDiscovery.normalizePairCode("1234567"))
+        assertNull(WirelessAdbDiscovery.normalizePairCode("12a456"))
+        assertNull(WirelessAdbDiscovery.normalizePairCode(""))
+        assertNull(WirelessAdbDiscovery.normalizePairCode(null))
+
+        // 2. Android 7-day adb_allowed_connection_time read-only classifier
+        assertFalse(WirelessAdbDiscovery.isAdbAuthTimeoutEnabled(null))
+        assertFalse(WirelessAdbDiscovery.isAdbAuthTimeoutEnabled(0L))
+        assertTrue(WirelessAdbDiscovery.isAdbAuthTimeoutEnabled(604_800_000L))
+        assertEquals(7, WirelessAdbDiscovery.formatAdbAuthTimeoutDays(604_800_000L))
+        assertEquals(1, WirelessAdbDiscovery.formatAdbAuthTimeoutDays(86_400_000L))
+        assertNull(WirelessAdbDiscovery.formatAdbAuthTimeoutDays(0L))
+
+        // 3. State machine: foreground arming strictly requires pending pair session,
+        //    and active connect session can atomically upgrade to a pending pair session
+        val token = "adb_v0925_test_token_0123456789"
+        val now = 1_765_000_050_000L
+        val fsm = AdbSessionStateMachine()
+        val connReq = AdbAuthProtocol.parseAuthRequest(
+            sampleAuthMeta(
+                token,
+                sessionId = "adb_conn_exp_01",
+                mode = "connect",
+                requestedAtMs = now - 1_000L,
+                expiresAtMs = now + 179_000L,
+            )
+        )!!
+        assertTrue(fsm.onIncomingRequest(connReq, nowMs = now).ok)
+        // Cannot arm pair assist for a connect-mode session
+        assertFalse(fsm.armPairAssist(connReq.sessionId, nowMs = now).ok)
+        assertFalse(fsm.isPairAssistArmed())
+
+        // Transition connect session to ACTIVE with keyExpiredNeedPair = true
+        assertTrue(fsm.beginApproval(connReq.sessionId, nowMs = now + 100L).first.ok)
+        val activeExpired = ActiveAdbSession(
+            sessionId = connReq.sessionId,
+            requesterMachine = connReq.requesterMachine,
+            purpose = connReq.purpose,
+            mode = "connect",
+            adbPort = 38361,
+            adbPairPort = null,
+            relayNodeId = "relay-a",
+            connectedAtMs = now + 500L,
+            expiresAtMs = now + 900_500L,
+            localPort = 62671,
+            autoConnected = false,
+            keyExpiredNeedPair = true,
+            statusHint = "旧无线调试授权已过期",
+        )
+        assertTrue(fsm.markActive(activeExpired, nowMs = now + 500L).ok)
+
+        val activeJson = JSONObject(
+            AdbAuthProtocol.buildSanitizedStateJson(
+                status = fsm.currentStatus(),
+                pending = fsm.pendingRequest(),
+                active = fsm.activeSession(),
+                discoveryJson = JSONObject().put("adb_auth_timeout_ms", 604_800_000L),
+                lastError = null,
+                updatedAtMs = now + 500L,
+                tunnelAlive = true,
+                pairAssistActive = fsm.isPairAssistArmed(),
+            )
+        )
+        assertTrue(activeJson.getJSONObject("active_session").getBoolean("key_expired_need_pair"))
+        assertFalse(activeJson.getJSONObject("active_session").getBoolean("auto_connected"))
+        assertFalse(activeJson.getBoolean("pair_assist_active"))
+
+        // Upgrade active connect session -> pending pair session atomically
+        val pairReq = AdbAuthProtocol.parseAuthRequest(
+            sampleAuthMeta(
+                token,
+                sessionId = "adb_pair_upg_02",
+                mode = "pair",
+                requestedAtMs = now + 1_000L,
+                expiresAtMs = now + 181_000L,
+            )
+        )!!
+        // Reject same sessionId & stale requestedAtMs & clamp overly long expiresAtMs on upgrade
+        val sameIdPairReq = pairReq.copy(sessionId = connReq.sessionId)
+        assertFalse(fsm.replaceActiveWithUpgradedRequest(connReq.sessionId, sameIdPairReq, nowMs = now + 1_200L).ok)
+        val stalePairReq = pairReq.copy(sessionId = "adb_pair_stale", requestedAtMs = now - 6 * 60 * 1000L)
+        assertFalse(fsm.replaceActiveWithUpgradedRequest(connReq.sessionId, stalePairReq, nowMs = now + 1_200L).ok)
+
+        val longTtlPairReq = pairReq.copy(expiresAtMs = now + 60 * 60 * 1000L)
+        assertFalse(fsm.replaceActiveWithUpgradedRequest("adb_wrong_id", longTtlPairReq, nowMs = now + 1_200L).ok)
+        assertTrue(fsm.replaceActiveWithUpgradedRequest(connReq.sessionId, longTtlPairReq, nowMs = now + 1_200L).ok)
+        assertEquals(AdbSessionStatus.PENDING_APPROVAL, fsm.currentStatus())
+        assertEquals("pair", fsm.pendingRequest()?.mode)
+        assertTrue((fsm.pendingRequest()?.expiresAtMs ?: Long.MAX_VALUE) <= longTtlPairReq.requestedAtMs + 10 * 60 * 1000L)
+        assertNull(fsm.activeSession())
+
+        // Old connect session id is now terminal and cannot be replayed
+        assertFalse(fsm.onIncomingRequest(connReq, nowMs = now + 1_300L).ok)
+
+        // Arm foreground pair assist for the upgraded pair session
+        assertTrue(fsm.armPairAssist(pairReq.sessionId, nowMs = now + 1_500L).ok)
+        assertTrue(fsm.isPairAssistArmed())
+        assertTrue(fsm.isPairAssistArmedFor(pairReq.sessionId))
+        assertFalse(fsm.isPairAssistArmedFor("adb_other"))
+
+        // Beginning approval clears armed state automatically
+        assertTrue(fsm.beginApproval(pairReq.sessionId, nowMs = now + 2_000L).first.ok)
+        assertFalse(fsm.isPairAssistArmed())
+        assertFalse(fsm.isPairAssistArmedFor(pairReq.sessionId))
+    }
 }

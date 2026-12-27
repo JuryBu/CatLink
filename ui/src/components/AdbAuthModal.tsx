@@ -1,9 +1,11 @@
 import {
   AlertCircle,
+  BellRing,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cloud,
+  KeyRound,
   RefreshCw,
   ShieldCheck,
   Sliders,
@@ -13,15 +15,18 @@ import {
 import { useEffect, useRef, useState, type JSX } from "react";
 import { hasCatLinkBackHandlerAbove, registerCatLinkBackHandler } from "../api/platform";
 import {
+  formatAdbAuthTimeoutHint,
   formatAdbMachineLabel,
   formatAdbModeLabel,
+  normalizeAdbPairCode,
   type AndroidAdbStateSnapshot,
 } from "../utils/phoneAdb";
 
 export interface AdbAuthModalProps {
   state: AndroidAdbStateSnapshot;
   busy?: boolean;
-  onApprove: (sessionId: string, opts?: { connectPort?: number; pairPort?: number }) => void;
+  onApprove: (sessionId: string, opts?: { connectPort?: number; pairPort?: number; pairCode?: string }) => void;
+  onStartPairAssist?: (sessionId: string) => void;
   onDeny: (sessionId: string) => void;
   onRefreshDiscovery: () => void;
   onOpenWirelessSettings: () => void;
@@ -46,6 +51,7 @@ export function AdbAuthModal({
   state,
   busy = false,
   onApprove,
+  onStartPairAssist,
   onDeny,
   onRefreshDiscovery,
   onOpenWirelessSettings,
@@ -59,7 +65,9 @@ export function AdbAuthModal({
   const [manualOpen, setManualOpen] = useState(false);
   const [connectPortInput, setConnectPortInput] = useState("");
   const [pairPortInput, setPairPortInput] = useState("");
+  const [pairCodeInput, setPairCodeInput] = useState("");
   const [portInputError, setPortInputError] = useState<string | null>(null);
+  const [pairCodeError, setPairCodeError] = useState<string | null>(null);
 
   const isSubmittingRef = useRef(isSubmitting);
   isSubmittingRef.current = isSubmitting;
@@ -74,7 +82,9 @@ export function AdbAuthModal({
     setManualOpen(false);
     setConnectPortInput("");
     setPairPortInput("");
+    setPairCodeInput("");
     setPortInputError(null);
+    setPairCodeError(null);
   }, [req?.session_id]);
 
   useEffect(() => {
@@ -128,6 +138,8 @@ export function AdbAuthModal({
     (discovery?.tcpip_5555_open ? 5555 : null);
   const detectedPairPort = discovery?.best_pair_port ?? discovery?.pair_ports[0] ?? null;
   const isPairMode = req.mode === "pair";
+  const isPairAssistActive = Boolean(isPairMode && state.pair_assist_active);
+  const authTimeoutHint = formatAdbAuthTimeoutHint(discovery);
   const hasDetectedTargetPort = isPairMode
     ? Boolean(detectedPairPort)
     : Boolean(detectedConnectPort);
@@ -153,16 +165,33 @@ export function AdbAuthModal({
       setPortInputError(pairParsed.error || "配对端口无效");
       return;
     }
+    let normalizedPairCode: string | undefined;
+    if (isPairMode && pairCodeInput.trim().length > 0) {
+      const code = normalizeAdbPairCode(pairCodeInput);
+      if (!code) {
+        setPairCodeError("配对码必须为 6 位纯数字");
+        return;
+      }
+      normalizedPairCode = code;
+    }
 
     setPortInputError(null);
-    const opts: { connectPort?: number; pairPort?: number } = {};
+    setPairCodeError(null);
+    const opts: { connectPort?: number; pairPort?: number; pairCode?: string } = {};
     if (connectParsed.port !== undefined) {
       opts.connectPort = connectParsed.port;
     }
     if (pairParsed.port !== undefined) {
       opts.pairPort = pairParsed.port;
     }
-    if (opts.connectPort !== undefined || opts.pairPort !== undefined) {
+    if (normalizedPairCode !== undefined) {
+      opts.pairCode = normalizedPairCode;
+    }
+    if (
+      opts.connectPort !== undefined ||
+      opts.pairPort !== undefined ||
+      opts.pairCode !== undefined
+    ) {
       onApprove(req.session_id, opts);
     } else {
       onApprove(req.session_id);
@@ -325,6 +354,137 @@ export function AdbAuthModal({
             </div>
           </div>
         </div>
+
+        {/* Android 7-Day Authorization Timeout Tip */}
+        {authTimeoutHint && (
+          <div
+            className="rounded-2xl px-3 py-2.5 flex items-start justify-between gap-2 text-[11.5px] leading-snug"
+            style={{
+              background: "rgba(56, 189, 248, 0.12)",
+              border: "1px solid rgba(56, 189, 248, 0.34)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div className="min-w-0 flex-1 break-words">{authTimeoutHint}</div>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onOpenWirelessSettings}
+              className="spring-btn shrink-0 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
+              style={{
+                background: "rgba(var(--surface-rgb), 0.85)",
+                border: "1px solid rgba(56, 189, 248, 0.42)",
+                color: "var(--accent-strong)",
+              }}
+            >
+              去开启
+            </button>
+          </div>
+        )}
+
+        {/* Shizuku-Style Zero-Switch Pairing Assist Card (Pair Mode) */}
+        {isPairMode && onStartPairAssist && (
+          <div
+            className="rounded-2xl p-3.5 space-y-2.5"
+            style={{
+              background: isPairAssistActive
+                ? "rgba(16, 185, 129, 0.13)"
+                : "rgba(14, 165, 233, 0.11)",
+              border: isPairAssistActive
+                ? "1px solid rgba(16, 185, 129, 0.38)"
+                : "1px solid rgba(14, 165, 233, 0.34)",
+            }}
+          >
+            <div className="flex items-start gap-2">
+              <BellRing
+                className="w-4 h-4 shrink-0 mt-0.5"
+                style={{ color: isPairAssistActive ? "var(--ok)" : "var(--accent-strong)" }}
+              />
+              <div className="min-w-0 space-y-1 text-[11.5px] leading-relaxed">
+                <p className="text-[12.5px] font-semibold leading-snug">
+                  {isPairAssistActive
+                    ? "已开启免切屏配对监听（正在监测配对端口）"
+                    : "推荐：免切屏自动配对（无需切回本应用）"}
+                </p>
+                <p style={{ color: "var(--text-secondary)" }}>
+                  1. 点下方按钮去「开发者选项 → 无线调试 → 使用配对码配对设备」；
+                  <br />
+                  2. <strong>停在系统配对弹窗别切走</strong>，顶部通知会自动弹出输入框；
+                  <br />
+                  3. 直接在通知里敲 6 位配对码发送，电脑自动完成配对并连上。
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => onStartPairAssist(req.session_id)}
+              className="spring-btn w-full min-h-[40px] px-3 py-2 rounded-xl text-[12.5px] font-semibold flex items-center justify-center gap-1.5 text-center leading-snug cursor-pointer disabled:opacity-55 shadow-sm"
+              style={{
+                background: isPairAssistActive
+                  ? "rgba(16, 185, 129, 0.2)"
+                  : "var(--accent)",
+                border: isPairAssistActive
+                  ? "1px solid rgba(16, 185, 129, 0.48)"
+                  : "1px solid transparent",
+                color: isPairAssistActive ? "var(--ok)" : "var(--accent-text)",
+              }}
+            >
+              <Sliders className="w-3.5 h-3.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                {isPairAssistActive
+                  ? "再次跳去系统「无线调试」"
+                  : "去无线调试配对（通知栏输 6 位码）"}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Inline 6-Digit Pair Code Input (for split-screen or when pair port is already visible) */}
+        {isPairMode && (hasDetectedTargetPort || manualOpen) && (
+          <div
+            className="rounded-2xl p-3 space-y-1.5"
+            style={{
+              background: "rgba(var(--surface-rgb), 0.62)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <label className="block space-y-1.5 min-w-0">
+              <span className="flex items-center gap-1.5 text-[12px] font-semibold">
+                <KeyRound className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-strong)" }} />
+                <span>6 位无线配对码（填后电脑自动完成配对并连接）</span>
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                disabled={isSubmitting}
+                value={pairCodeInput}
+                onChange={(e) => {
+                  setPairCodeInput(e.target.value.replace(/[^\d]/g, "").slice(0, 6));
+                  if (pairCodeError) setPairCodeError(null);
+                  if (portInputError) setPortInputError(null);
+                }}
+                placeholder="输入 6 位数字（可留空走手动配对）"
+                className="w-full min-w-0 rounded-xl px-3 py-2 text-[14px] font-mono tracking-[0.2em] placeholder:tracking-normal placeholder:text-[12px] placeholder:font-sans tabular-nums outline-none"
+                style={{
+                  background: "rgba(var(--surface-elevated-rgb), 0.92)",
+                  border: pairCodeError
+                    ? "1px solid rgba(229, 72, 77, 0.56)"
+                    : "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              />
+            </label>
+            {pairCodeError && (
+              <p className="text-[11px] font-medium" style={{ color: "var(--danger)" }}>
+                {pairCodeError}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Local Wireless ADB Discovery Card */}
         {hasDetectedTargetPort ? (
@@ -601,7 +761,13 @@ export function AdbAuthModal({
           >
             {isSubmitting && <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" />}
             <span>
-              {isSubmitting ? "正在穿云建链…" : `允许连接（${durationMinutes} 分钟）`}
+              {isSubmitting
+                ? "正在穿云建链…"
+                : isPairMode
+                  ? pairCodeInput.trim().length === 6
+                    ? "自动配对并连接"
+                    : "允许配对连接"
+                  : `允许连接（${durationMinutes} 分钟）`}
             </span>
           </button>
         </div>

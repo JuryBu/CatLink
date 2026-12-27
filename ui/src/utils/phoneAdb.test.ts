@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   EMPTY_ANDROID_ADB_STATE,
+  formatAdbAuthTimeoutHint,
   formatAdbCountdown,
   formatAdbMachineLabel,
   formatAdbModeLabel,
+  isAdbAuthTimeoutRisk,
+  normalizeAdbPairCode,
   normalizeAndroidAdbState,
   summarizePhoneDiagProbe,
 } from "./phoneAdb.ts";
@@ -362,4 +365,85 @@ test("summarizePhoneDiagProbe matches exact Kotlin PhoneDiagnosticProbe output s
   assert.equal(summary.batteryLabel, "已豁免省电优化 · 省电划卡即退");
   assert.equal(summary.adbPortsLabel, "连接 :38475, :5555(待命)");
   assert.equal(summary.collectedAtMs, 1_765_000_999_000);
+});
+
+test("v0.9.25 wireless ADB pair code, timeout risk hints, pair_assist_active & key_expired_need_pair", () => {
+  assert.equal(normalizeAdbPairCode("123456"), "123456");
+  assert.equal(normalizeAdbPairCode(" 045-890 "), "045890");
+  assert.equal(normalizeAdbPairCode("12345"), null);
+  assert.equal(normalizeAdbPairCode("1234567"), null);
+  assert.equal(normalizeAdbPairCode("abc123"), null);
+
+  assert.equal(isAdbAuthTimeoutRisk(null), false);
+  assert.equal(
+    isAdbAuthTimeoutRisk({
+      connect_ports: [],
+      pair_ports: [],
+      tcpip_5555_open: false,
+      best_connect_port: null,
+      best_pair_port: null,
+      scanned_at_ms: 1,
+      has_wifi: true,
+      adb_auth_timeout_ms: 0,
+    }),
+    false
+  );
+  const riskDiscovery = {
+    connect_ports: [38361],
+    pair_ports: [],
+    tcpip_5555_open: false,
+    best_connect_port: 38361,
+    best_pair_port: null,
+    scanned_at_ms: 1,
+    has_wifi: true,
+    adb_auth_timeout_ms: 604_800_000,
+  };
+  assert.equal(isAdbAuthTimeoutRisk(riskDiscovery), true);
+  assert.ok(formatAdbAuthTimeoutHint(riskDiscovery)?.includes("7 天"));
+  assert.ok(formatAdbAuthTimeoutHint(riskDiscovery)?.includes("停用 adb 授权超时功能"));
+
+  const expiredActive = normalizeAndroidAdbState({
+    status: "active",
+    active_session: {
+      session_id: "adb_exp_1",
+      requester_machine: "development",
+      purpose: "test",
+      mode: "connect",
+      adb_port: 38361,
+      adb_pair_port: null,
+      relay_node_id: "aliyun-sh-1",
+      connected_at_ms: 1_765_000_000_000,
+      expires_at_ms: 1_765_000_900_000,
+      auto_connected: false,
+      key_expired_need_pair: true,
+      status_hint: "旧无线调试授权已过期",
+    },
+    discovery: riskDiscovery,
+    pair_assist_active: true,
+    updated_at_ms: 1_765_000_000_100,
+  });
+  assert.equal(expiredActive.status, "active");
+  assert.equal(expiredActive.active_session?.key_expired_need_pair, true);
+  assert.equal(expiredActive.active_session?.auto_connected, false);
+  assert.equal(expiredActive.discovery?.adb_auth_timeout_ms, 604_800_000);
+  // pair_assist_active only stays true in pending_approval
+  assert.equal(expiredActive.pair_assist_active, undefined);
+
+  const pendingAssist = normalizeAndroidAdbState({
+    status: "pending_approval",
+    pending_request: {
+      session_id: "adb_pair_2",
+      requester_machine: "development",
+      purpose: "re-pair",
+      mode: "pair",
+      duration_sec: 900,
+      requested_at_ms: 1_765_000_000_000,
+      expires_at_ms: 1_765_000_180_000,
+      relay_node_count: 1,
+      relay_nodes: [{ node_id: "aliyun-sh-1" }],
+    },
+    pair_assist_active: true,
+    updated_at_ms: 1_765_000_000_200,
+  });
+  assert.equal(pendingAssist.pair_assist_active, true);
 });

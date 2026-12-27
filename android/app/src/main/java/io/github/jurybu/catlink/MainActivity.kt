@@ -1810,18 +1810,63 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun approveWirelessAdb(sessionId: String?, connectPort: Int, pairPort: Int): String {
+            return approveWirelessAdbWithCode(sessionId, connectPort, pairPort, "")
+        }
+
+        @JavascriptInterface
+        fun approveWirelessAdbWithCode(
+            sessionId: String?,
+            connectPort: Int,
+            pairPort: Int,
+            pairCode: String?,
+        ): String {
             return try {
                 io.github.jurybu.catlink.adb.AdbAuthorizationManager.approvePendingSessionAsync(
                     context = applicationContext,
                     sessionId = sessionId.orEmpty().trim(),
                     overrideConnectPort = connectPort,
                     overridePairPort = pairPort,
+                    pairCode = pairCode.orEmpty().trim(),
                     emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
                 ).toString()
             } catch (t: Throwable) {
                 JSONObject()
                     .put("ok", false)
                     .put("error", t.message ?: "批准无线调试失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun startWirelessAdbPairAssist(sessionId: String?): String {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.startPairModeAssistAsync(
+                    context = this@MainActivity,
+                    sessionId = sessionId.orEmpty().trim(),
+                    openSettings = true,
+                    emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
+                ).toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "启动配对监听失败")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun upgradeWirelessAdbToPair(sessionId: String?): String {
+            return try {
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.upgradeActiveSessionToPairAsync(
+                    context = this@MainActivity,
+                    sessionId = sessionId.orEmpty().trim(),
+                    autoArmAndOpenSettings = true,
+                    emitEvent = { raw -> RelayPushService.broadcastRealtimeEvent(raw) },
+                ).toString()
+            } catch (t: Throwable) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "切换无线配对失败")
                     .toString()
             }
         }

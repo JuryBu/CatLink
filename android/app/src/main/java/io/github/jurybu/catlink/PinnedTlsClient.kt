@@ -3658,11 +3658,12 @@ class LocalHttpProxyBridge(
         when {
             pathOnly.startsWith("/api/v1/files/uploads/") && pathOnly.endsWith("/complete") -> 120_000L
             pathOnly == "/api/v1/files/uploads/init" -> 25_000L
-            pathOnly.endsWith("/adb/respond") -> 40_000L
+            pathOnly.endsWith("/adb/respond") -> 50_000L
             pathOnly.endsWith("/remote/session/prepare") ||
                 pathOnly.endsWith("/remote/session/stop") -> 35_000L
             pathOnly.endsWith("/adb/revoke") ||
                 pathOnly.endsWith("/adb/request") ||
+                pathOnly.endsWith("/adb/upgrade-to-pair") ||
                 pathOnly.endsWith("/phone/diagnostics/request") ||
                 pathOnly.endsWith("/terminal/open") ||
                 pathOnly.endsWith("/terminal/poll") -> 25_000L

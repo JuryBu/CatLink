@@ -48,6 +48,7 @@ import {
   runAndroidPhoneDiagnosticProbeAsync,
   saveStoredState,
   shareAttachmentToApps,
+  startAndroidWirelessAdbPairAssist,
   startNativeSelfUpdate,
   stopDesktopRemoteSession,
   subscribeAndroidAttachmentCached,
@@ -61,6 +62,7 @@ import {
   notifyDesktopRemoteClipboard,
   syncSystemStatusBar,
   syncTrayStatus,
+  upgradeAndroidWirelessAdbToPair,
   uploadAndroidSharedInboxFile,
   writeNativeRemoteGesturePrefs,
   type AppRuntimeInfo,
@@ -717,6 +719,7 @@ export function App() {
   const pendingIncomingShareRef = useRef<IncomingSharePayload | null>(pendingIncomingShare);
   pendingIncomingShareRef.current = pendingIncomingShare;
   const [adbActionBusy, setAdbActionBusy] = useState(false);
+  const [adbUpgradingBusy, setAdbUpgradingBusy] = useState(false);
   const [adbToastError, setAdbToastError] = useState<string | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceCard[]>([]);
   const remoteDevicesRef = useRef<RemoteDeviceCard[]>([]);
@@ -6572,7 +6575,8 @@ export function App() {
         const nextAdb = normalizeAndroidAdbState(ev.data);
         setAndroidAdbState(nextAdb);
         setAdbActionBusy(false);
-        if (nextAdb.status === "idle" && nextAdb.last_error) {
+        setAdbUpgradingBusy(false);
+        if ((nextAdb.status === "idle" || nextAdb.status === "active") && nextAdb.last_error) {
           setAdbToastError(nextAdb.last_error);
         } else if (nextAdb.status === "active") {
           setAdbToastError(null);
@@ -13074,6 +13078,20 @@ export function App() {
             <AdbActiveBanner
               session={androidAdbState.active_session}
               revoking={adbActionBusy}
+              upgrading={adbUpgradingBusy}
+              onUpgradeToPair={(sid) => {
+                setAdbUpgradingBusy(true);
+                const res = upgradeAndroidWirelessAdbToPair(sid);
+                if (!res.ok) {
+                  setAdbUpgradingBusy(false);
+                  const errMsg = res.error || "切换无线配对失败";
+                  setAndroidAdbState((prev) => ({
+                    ...prev,
+                    last_error: errMsg,
+                  }));
+                  setAdbToastError(errMsg);
+                }
+              }}
               onRevoke={(sid) => {
                 setAdbActionBusy(true);
                 const res = revokeAndroidWirelessAdb(sid);
@@ -13978,6 +13996,15 @@ export function App() {
             setAndroidAdbState((prev) => ({
               ...prev,
               last_error: res.error || "批准无线调试失败",
+            }));
+          }
+        }}
+        onStartPairAssist={(sid) => {
+          const res = startAndroidWirelessAdbPairAssist(sid);
+          if (!res.ok) {
+            setAndroidAdbState((prev) => ({
+              ...prev,
+              last_error: res.error || "启动免切屏配对监听失败",
             }));
           }
         }}

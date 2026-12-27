@@ -13,6 +13,7 @@ import io.github.jurybu.catlink.CatLinkDiagLogger
 import io.github.jurybu.catlink.RelayPushService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.Closeable
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -20,9 +21,13 @@ import java.net.Socket
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -76,6 +81,7 @@ object WirelessAdbDiscovery {
         val scannedAtMs: Long,
         val hasWifi: Boolean,
         val error: String?,
+        val adbAuthTimeoutMs: Long? = null,
     ) {
         fun toJson(): JSONObject {
             val connectArr = JSONArray()
@@ -91,7 +97,46 @@ object WirelessAdbDiscovery {
                 .put("scanned_at_ms", scannedAtMs)
                 .put("has_wifi", hasWifi)
                 .put("error", error ?: JSONObject.NULL)
+                .put("adb_auth_timeout_ms", adbAuthTimeoutMs ?: JSONObject.NULL)
         }
+    }
+
+    private val watcherScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "catlink-adb-watch-tmr").apply { isDaemon = true }
+    }
+
+    private val PAIR_CODE_RE = Regex("^\\d{6}$")
+
+    /**
+     * Normalizes a user-entered 6-digit Android Wireless Debugging pairing code.
+     * Strips spaces and dashes and returns the strict 6-digit string or null if invalid.
+     */
+    fun normalizePairCode(raw: String?): String? {
+        val cleaned = raw?.trim().orEmpty().replace(Regex("[\\s-]+"), "")
+        return if (PAIR_CODE_RE.matches(cleaned)) cleaned else null
+    }
+
+    /**
+     * Read-only lookup of Android's global `adb_allowed_connection_time` setting (milliseconds).
+     * Returns 0 when "Disable adb authorization timeout" is enabled (never auto-revokes),
+     * positive milliseconds (typically 604800000 = 7 days) when auto-revocation is enabled,
+     * or null if unavailable on the device.
+     */
+    fun readAdbAllowedConnectionTimeMs(context: Context): Long? {
+        return try {
+            val v = Settings.Global.getLong(context.contentResolver, "adb_allowed_connection_time", -1L)
+            if (v >= 0L) v else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun isAdbAuthTimeoutEnabled(timeoutMs: Long?): Boolean = timeoutMs != null && timeoutMs > 0L
+
+    fun formatAdbAuthTimeoutDays(timeoutMs: Long?): Int? {
+        if (timeoutMs == null || timeoutMs <= 0L) return null
+        val days = ((timeoutMs + 43_200_000L) / 86_400_000L).toInt()
+        return days.coerceAtLeast(1)
     }
 
     private val scanLock = Any()
@@ -372,6 +417,7 @@ object WirelessAdbDiscovery {
             val tcpip5555Open = tcpip5555OpenRef.get()
             val bestConnect = pickBestAdbConnectPort(connectList, tcpip5555Open)
             val bestPair = pickBestAdbPairPort(pairList)
+            val authTimeoutMs = readAdbAllowedConnectionTimeMs(appCtx)
             val snapshot = AdbDiscoverySnapshot(
                 connectPorts = connectList,
                 pairPorts = pairList,
@@ -381,15 +427,285 @@ object WirelessAdbDiscovery {
                 scannedAtMs = System.currentTimeMillis(),
                 hasWifi = hasWifi,
                 error = firstErrorRef.get(),
+                adbAuthTimeoutMs = authTimeoutMs,
             )
             latestSnapshot = snapshot
             CatLinkDiagLogger.log(
                 "INFO",
                 "AdbDisc",
-                "Scan complete connect=$connectList pair=$pairList tcp5555=$tcpip5555Open bestConnect=$bestConnect bestPair=$bestPair"
+                "Scan complete connect=$connectList pair=$pairList tcp5555=$tcpip5555Open bestConnect=$bestConnect bestPair=$bestPair authTimeoutMs=$authTimeoutMs"
             )
             return snapshot
         }
+    }
+
+    /**
+     * Bounded, low-power live NSD watcher for Shizuku-style zero-task-switch pairing.
+     * Watches both `_adb-tls-pairing._tcp.` and `_adb-tls-connect._tcp.` on the local device so
+     * that as soon as the owner opens "Pair device with pairing code" in Android Settings, the
+     * newest pairing port is detected immediately without leaving the system dialog.
+     * Always auto-stops after [maxDurationMs] or upon [Closeable.close].
+     */
+    fun startPairingPortWatcher(
+        context: Context,
+        maxDurationMs: Long = 180_000L,
+        onPortsUpdated: (AdbDiscoverySnapshot, Int?) -> Unit,
+    ): Closeable {
+        val appCtx = context.applicationContext
+        val boundedDurationMs = maxDurationMs.coerceIn(5_000L, 300_000L)
+        val closed = AtomicBoolean(false)
+        val portsLock = Any()
+        val connectByService = LinkedHashMap<String, Int>()
+        val pairByService = LinkedHashMap<String, Int>()
+        val tcpip5555OpenRef = AtomicBoolean(false)
+        val activeListeners = CopyOnWriteArrayList<NsdManager.DiscoveryListener>()
+        val api34Unregisters = ConcurrentHashMap<String, () -> Unit>()
+        val legacyQueue = ArrayDeque<Pair<NsdServiceInfo, Boolean>>()
+        val legacyLock = Any()
+        var legacyInFlight = false
+        val timeoutFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+
+        val nsdManager = try {
+            appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        } catch (_: Throwable) {
+            null
+        }
+
+        fun publishSnapshot(newlyFoundPairPort: Int?) {
+            if (closed.get()) return
+            val connectList: List<Int>
+            val pairList: List<Int>
+            synchronized(portsLock) {
+                // Most recently discovered port first so reopened pairing dialogs always win
+                connectList = connectByService.values.toList().asReversed().distinct()
+                pairList = pairByService.values.toList().asReversed().distinct()
+            }
+            val tcp5555 = tcpip5555OpenRef.get()
+            val bestConnect = pickBestAdbConnectPort(connectList, tcp5555)
+            val bestPair = pickBestAdbPairPort(pairList)
+            val snap = AdbDiscoverySnapshot(
+                connectPorts = connectList,
+                pairPorts = pairList,
+                tcpip5555Open = tcp5555,
+                bestConnectPort = bestConnect,
+                bestPairPort = bestPair,
+                scannedAtMs = System.currentTimeMillis(),
+                hasWifi = isWifiActive(appCtx),
+                error = null,
+                adbAuthTimeoutMs = readAdbAllowedConnectionTimeMs(appCtx),
+            )
+            latestSnapshot = snap
+            try {
+                onPortsUpdated(snap, newlyFoundPairPort)
+            } catch (_: Throwable) {
+            }
+        }
+
+        fun recordResolved(serviceName: String, isPair: Boolean, hosts: List<String>, port: Int) {
+            if (closed.get() || !isValidAdbPort(port)) return
+            val localIps = collectLocalInterfaceIps()
+            if (!hosts.any { isLocalDeviceAddress(it, localIps) }) return
+            val key = serviceName.ifBlank { "${if (isPair) "pair" else "conn"}:$port" }
+            var changed = false
+            var newPairPort: Int? = null
+            synchronized(portsLock) {
+                val targetMap = if (isPair) pairByService else connectByService
+                val prev = targetMap.remove(key)
+                targetMap[key] = port
+                if (prev != port) {
+                    changed = true
+                    if (isPair) newPairPort = port
+                }
+            }
+            if (changed) {
+                CatLinkDiagLogger.log(
+                    "INFO",
+                    "AdbWatch",
+                    "Detected local ${if (isPair) "pair" else "connect"} port=$port"
+                )
+                publishSnapshot(newPairPort)
+            }
+        }
+
+        fun removeService(serviceName: String, isPair: Boolean) {
+            if (closed.get() || serviceName.isBlank()) return
+            val removed = synchronized(portsLock) {
+                val targetMap = if (isPair) pairByService else connectByService
+                targetMap.remove(serviceName) != null
+            }
+            api34Unregisters.remove("${if (isPair) "p" else "c"}:$serviceName")?.let {
+                try {
+                    it.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+            if (removed) {
+                publishSnapshot(null)
+            }
+        }
+
+        fun drainLegacyQueue(mgr: NsdManager) {
+            val next: Pair<NsdServiceInfo, Boolean>
+            synchronized(legacyLock) {
+                if (closed.get() || legacyInFlight || legacyQueue.isEmpty()) return
+                next = legacyQueue.removeFirst()
+                legacyInFlight = true
+            }
+            val (info, isPair) = next
+            try {
+                @Suppress("DEPRECATION")
+                mgr.resolveService(info, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(failedInfo: NsdServiceInfo, errorCode: Int) {
+                        synchronized(legacyLock) { legacyInFlight = false }
+                        drainLegacyQueue(mgr)
+                    }
+
+                    override fun onServiceResolved(resolvedInfo: NsdServiceInfo) {
+                        try {
+                            recordResolved(
+                                serviceName = resolvedInfo.serviceName.orEmpty(),
+                                isPair = isPair,
+                                hosts = extractHostsCompat(resolvedInfo),
+                                port = resolvedInfo.port,
+                            )
+                        } finally {
+                            synchronized(legacyLock) { legacyInFlight = false }
+                            drainLegacyQueue(mgr)
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+                synchronized(legacyLock) { legacyInFlight = false }
+                drainLegacyQueue(mgr)
+            }
+        }
+
+        fun resolveFound(mgr: NsdManager, info: NsdServiceInfo, isPair: Boolean) {
+            if (closed.get()) return
+            val svcName = info.serviceName.orEmpty()
+            val regKey = "${if (isPair) "p" else "c"}:$svcName"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val cleanup = tryRegisterApi34ServiceInfoCallback(
+                    nsdManager = mgr,
+                    serviceInfo = info,
+                    executor = safeNsdCallbackExecutor,
+                    onResolved = { hosts, port ->
+                        if (!closed.get()) {
+                            recordResolved(svcName, isPair, hosts, port)
+                        }
+                    },
+                )
+                if (cleanup != null) {
+                    val prev = api34Unregisters.put(regKey, cleanup)
+                    if (prev != null) {
+                        try {
+                            prev.invoke()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    if (closed.get()) {
+                        api34Unregisters.remove(regKey)?.invoke()
+                    }
+                    return
+                }
+            }
+            synchronized(legacyLock) {
+                if (legacyQueue.size < MAX_PENDING_LEGACY_RESOLVES) {
+                    legacyQueue.addLast(info to isPair)
+                }
+            }
+            drainLegacyQueue(mgr)
+        }
+
+        fun startListener(mgr: NsdManager, serviceType: String, isPair: Boolean) {
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onStartDiscoveryFailed(type: String, errorCode: Int) {
+                }
+
+                override fun onStopDiscoveryFailed(type: String, errorCode: Int) {
+                }
+
+                override fun onDiscoveryStarted(regType: String) {
+                }
+
+                override fun onDiscoveryStopped(type: String) {
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (closed.get()) return
+                    resolveFound(mgr, serviceInfo, isPair)
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                    if (closed.get()) return
+                    removeService(serviceInfo.serviceName.orEmpty(), isPair)
+                }
+            }
+            try {
+                mgr.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+                activeListeners.add(listener)
+            } catch (_: Throwable) {
+            }
+        }
+
+        val closeable = Closeable {
+            if (!closed.compareAndSet(false, true)) return@Closeable
+            try {
+                timeoutFutureRef.getAndSet(null)?.cancel(false)
+            } catch (_: Throwable) {
+            }
+            if (nsdManager != null) {
+                for (l in activeListeners) {
+                    try {
+                        nsdManager.stopServiceDiscovery(l)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            activeListeners.clear()
+            for (k in api34Unregisters.keys.toList()) {
+                api34Unregisters.remove(k)?.let {
+                    try {
+                        it.invoke()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            synchronized(legacyLock) {
+                legacyQueue.clear()
+            }
+            CatLinkDiagLogger.log("INFO", "AdbWatch", "Stopped live wireless ADB pairing watcher")
+        }
+
+        // Seed tcpip 5555 probe asynchronously and start bounded NSD watchers
+        Thread({
+            if (!closed.get()) {
+                val open = probeLoopbackPortOpen(DEFAULT_TCPIP_PORT, 350)
+                tcpip5555OpenRef.set(open)
+                if (open) publishSnapshot(null)
+            }
+        }, "catlink-adb-watch-5555").apply {
+            isDaemon = true
+            start()
+        }
+
+        if (nsdManager != null) {
+            startListener(nsdManager, SERVICE_TYPE_ADB_PAIRING, isPair = true)
+            startListener(nsdManager, SERVICE_TYPE_ADB_CONNECT, isPair = false)
+        }
+
+        val scheduledTimeout = try {
+            watcherScheduler.schedule({ closeable.close() }, boundedDurationMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            null
+        }
+        timeoutFutureRef.set(scheduledTimeout)
+        if (closed.get()) {
+            timeoutFutureRef.getAndSet(null)?.cancel(false)
+        }
+
+        CatLinkDiagLogger.log("INFO", "AdbWatch", "Started live wireless ADB pairing watcher (${boundedDurationMs}ms max)")
+        return closeable
     }
 
     fun cachedSnapshot(context: Context): AdbDiscoverySnapshot {
@@ -404,6 +720,7 @@ object WirelessAdbDiscovery {
             scannedAtMs = 0L,
             hasWifi = isWifiActive(context.applicationContext),
             error = null,
+            adbAuthTimeoutMs = readAdbAllowedConnectionTimeMs(context.applicationContext),
         )
     }
 

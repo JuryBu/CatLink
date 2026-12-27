@@ -106,6 +106,9 @@ interface AndroidBridge {
   getWirelessAdbStateJson?(): string;
   refreshWirelessAdbDiscovery?(): boolean;
   approveWirelessAdb?(sessionId: string, connectPort: number, pairPort: number): string;
+  approveWirelessAdbWithCode?(sessionId: string, connectPort: number, pairPort: number, pairCode: string): string;
+  startWirelessAdbPairAssist?(sessionId: string): string;
+  upgradeWirelessAdbToPair?(sessionId: string): string;
   denyWirelessAdb?(sessionId: string): string;
   revokeWirelessAdb?(sessionId: string): string;
   openWirelessDebuggingSettings?(): boolean;
@@ -2638,15 +2641,23 @@ export function refreshAndroidWirelessAdbDiscovery(): boolean {
 
 export function approveAndroidWirelessAdb(
   sessionId: string,
-  opts?: { connectPort?: number; pairPort?: number }
+  opts?: { connectPort?: number; pairPort?: number; pairCode?: string }
 ): { ok: boolean; status?: string; error?: string } {
-  if (detectPlatform() !== "android" || typeof window.CatLinkAndroid?.approveWirelessAdb !== "function") {
+  if (
+    detectPlatform() !== "android" ||
+    (typeof window.CatLinkAndroid?.approveWirelessAdbWithCode !== "function" &&
+      typeof window.CatLinkAndroid?.approveWirelessAdb !== "function")
+  ) {
     return { ok: false, error: "当前客户端不支持原生无线调试授权" };
   }
   try {
     const connectPort = typeof opts?.connectPort === "number" && Number.isInteger(opts.connectPort) ? opts.connectPort : 0;
     const pairPort = typeof opts?.pairPort === "number" && Number.isInteger(opts.pairPort) ? opts.pairPort : 0;
-    const raw = window.CatLinkAndroid.approveWirelessAdb(sessionId, connectPort, pairPort);
+    const pairCode = typeof opts?.pairCode === "string" ? opts.pairCode.trim() : "";
+    const raw =
+      typeof window.CatLinkAndroid?.approveWirelessAdbWithCode === "function"
+        ? window.CatLinkAndroid.approveWirelessAdbWithCode(sessionId, connectPort, pairPort, pairCode)
+        : window.CatLinkAndroid!.approveWirelessAdb!(sessionId, connectPort, pairPort);
     const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; status?: string; error?: string; message?: string }) : null;
     if (parsed && typeof parsed.ok === "boolean") {
       return { ok: parsed.ok, status: parsed.status, error: parsed.error || parsed.message };
@@ -2654,6 +2665,42 @@ export function approveAndroidWirelessAdb(
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "批准无线调试失败" };
+  }
+}
+
+export function startAndroidWirelessAdbPairAssist(
+  sessionId: string
+): { ok: boolean; error?: string } {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.startWirelessAdbPairAssist !== "function"
+  ) {
+    return { ok: false, error: "当前客户端版本不支持免切屏配对监听，请更新最新版" };
+  }
+  try {
+    const raw = window.CatLinkAndroid.startWirelessAdbPairAssist(sessionId);
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; error?: string }) : null;
+    return { ok: parsed?.ok !== false, error: parsed?.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "启动配对监听失败" };
+  }
+}
+
+export function upgradeAndroidWirelessAdbToPair(
+  sessionId: string
+): { ok: boolean; error?: string } {
+  if (
+    detectPlatform() !== "android" ||
+    typeof window.CatLinkAndroid?.upgradeWirelessAdbToPair !== "function"
+  ) {
+    return { ok: false, error: "当前客户端版本不支持一键重新配对，请更新最新版" };
+  }
+  try {
+    const raw = window.CatLinkAndroid.upgradeWirelessAdbToPair(sessionId);
+    const parsed = raw ? (JSON.parse(raw) as { ok?: boolean; error?: string }) : null;
+    return { ok: parsed?.ok !== false, error: parsed?.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "一键切换配对失败" };
   }
 }
 

@@ -676,8 +676,9 @@ test("Stage 3 phone read-only diagnostic probe & popup-authorized cross-cloud wi
   assert.ok(pushSvcKt.includes('evType == "adb_revoked"'));
   assert.ok(pushSvcKt.includes("AdbAuthorizationManager.shutdownAll(this)"));
 
-  // 3. PinnedTlsClient 5G RPC timeout covers /adb/respond 30s pairing window
-  assert.ok(pinnedTlsKt.includes('pathOnly.endsWith("/adb/respond") -> 40_000L'));
+  // 3. PinnedTlsClient 5G RPC timeout covers /adb/respond pairing + auto-pair window & /adb/upgrade-to-pair
+  assert.ok(pinnedTlsKt.includes('pathOnly.endsWith("/adb/respond") -> 50_000L'));
+  assert.ok(pinnedTlsKt.includes('pathOnly.endsWith("/adb/upgrade-to-pair")'));
   assert.ok(pinnedTlsKt.includes('pathOnly.endsWith("/terminal/poll")'));
 
   // 4. Reverse ADB tunnel supports host role and restricts forwarding strictly to 127.0.0.1 allowlisted ports
@@ -685,10 +686,14 @@ test("Stage 3 phone read-only diagnostic probe & popup-authorized cross-cloud wi
   assert.ok(adbTunnelKt.includes('buildRoleHandshakeBytes("host"'));
   assert.ok(adbTunnelKt.includes("127.0.0.1") && adbTunnelKt.includes("allowedPorts"));
   assert.ok(adbMgrKt.includes("PENDING_APPROVAL") && adbMgrKt.includes("verifyAuthRequestProof"));
+  assert.ok(adbMgrKt.includes("ACTION_ADB_SUBMIT_PAIR_CODE") && adbMgrKt.includes("armPairAssist"));
+  assert.ok(adbMgrKt.includes("upgradeActiveSessionToPairAsync") && adbMgrKt.includes("/api/v1/adb/upgrade-to-pair"));
+  assert.ok(pushSvcKt.includes("ACTION_ADB_SUBMIT_PAIR_CODE") && pushSvcKt.includes("RemoteInput.getResultsFromIntent"));
   assert.ok(probeKt.includes("catlink_phone_diag_request") && probeKt.includes("/api/v1/diagnostics/client-logs"));
 
   // 5. MainActivity JS bridge & App.tsx UI surfaces wired
   assert.ok(mainActKt.includes("fun approveWirelessAdb(") && mainActKt.includes("fun revokeWirelessAdb("));
+  assert.ok(mainActKt.includes("fun startWirelessAdbPairAssist(") && mainActKt.includes("fun upgradeWirelessAdbToPair("));
   assert.ok(appTsx.includes("<AdbAuthModal") && appTsx.includes("<AdbActiveBanner"));
 });
 

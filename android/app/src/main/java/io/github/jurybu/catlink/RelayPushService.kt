@@ -238,6 +238,20 @@ class RelayPushService : Service() {
                     emitEvent = { dispatchEventToUi(it) },
                 )
             }
+            io.github.jurybu.catlink.adb.AdbAuthorizationManager.ACTION_ADB_SUBMIT_PAIR_CODE -> {
+                val sid = intent?.getStringExtra(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_ADB_SESSION_ID).orEmpty()
+                val rawCode = intent?.let {
+                    androidx.core.app.RemoteInput.getResultsFromIntent(it)
+                        ?.getCharSequence(io.github.jurybu.catlink.adb.AdbAuthorizationManager.EXTRA_ADB_PAIR_CODE_KEY)
+                        ?.toString()
+                }.orEmpty()
+                io.github.jurybu.catlink.adb.AdbAuthorizationManager.submitPairCodeFromNotificationAsync(
+                    context = this,
+                    sessionId = sid,
+                    rawPairCode = rawCode,
+                    emitEvent = { dispatchEventToUi(it) },
+                )
+            }
             ACTION_CANCEL_BG_UPLOAD -> {
                 val tid = intent?.getStringExtra(EXTRA_BG_UPLOAD_TASK_ID)?.trim().orEmpty()
                 if (tid.isNotEmpty()) {

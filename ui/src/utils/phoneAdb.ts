@@ -27,6 +27,10 @@ export interface AdbActiveSessionView {
   relay_node_id: string;
   connected_at_ms: number;
   expires_at_ms: number;
+  auto_connected?: boolean | null;
+  key_expired_need_pair?: boolean;
+  auto_paired?: boolean | null;
+  status_hint?: string | null;
 }
 
 export interface AdbDiscoverySnapshot {
@@ -38,6 +42,7 @@ export interface AdbDiscoverySnapshot {
   scanned_at_ms: number;
   has_wifi: boolean;
   error?: string | null;
+  adb_auth_timeout_ms?: number | null;
 }
 
 export interface AndroidAdbStateSnapshot {
@@ -47,6 +52,7 @@ export interface AndroidAdbStateSnapshot {
   discovery: AdbDiscoverySnapshot | null;
   last_error: string | null;
   updated_at_ms: number;
+  pair_assist_active?: boolean;
 }
 
 export interface PhoneDiagProbeReport {
@@ -221,7 +227,7 @@ function normalizeActiveSession(raw: unknown): AdbActiveSessionView | null {
   const connectedAtMs = sanitizeTimestampMs(raw.connected_at_ms);
   const expiresAtMs = sanitizeTimestampMs(raw.expires_at_ms);
 
-  return {
+  const out: AdbActiveSessionView = {
     session_id: sessionId,
     requester_machine: requesterMachine,
     purpose,
@@ -232,6 +238,20 @@ function normalizeActiveSession(raw: unknown): AdbActiveSessionView | null {
     connected_at_ms: connectedAtMs,
     expires_at_ms: expiresAtMs,
   };
+  if (typeof raw.auto_connected === "boolean") {
+    out.auto_connected = raw.auto_connected;
+  }
+  if (raw.key_expired_need_pair === true) {
+    out.key_expired_need_pair = true;
+  }
+  if (typeof raw.auto_paired === "boolean") {
+    out.auto_paired = raw.auto_paired;
+  }
+  const statusHint = cleanNullableString(raw.status_hint);
+  if (statusHint !== null) {
+    out.status_hint = statusHint;
+  }
+  return out;
 }
 
 function normalizeDiscovery(raw: unknown): AdbDiscoverySnapshot | null {
@@ -247,8 +267,7 @@ function normalizeDiscovery(raw: unknown): AdbDiscoverySnapshot | null {
   const scannedAtMs = sanitizeTimestampMs(raw.scanned_at_ms);
   const hasWifi = Boolean(raw.has_wifi);
   const error = cleanNullableString(raw.error);
-
-  return {
+  const out: AdbDiscoverySnapshot = {
     connect_ports: connectPorts,
     pair_ports: pairPorts,
     tcpip_5555_open: tcpip5555Open,
@@ -258,6 +277,11 @@ function normalizeDiscovery(raw: unknown): AdbDiscoverySnapshot | null {
     has_wifi: hasWifi,
     error,
   };
+  const timeoutMs = parseFiniteNumber(raw.adb_auth_timeout_ms);
+  if (timeoutMs !== null && timeoutMs >= 0) {
+    out.adb_auth_timeout_ms = Math.floor(timeoutMs);
+  }
+  return out;
 }
 
 function createEmptyState(): AndroidAdbStateSnapshot {
@@ -328,7 +352,7 @@ export function normalizeAndroidAdbState(raw: unknown): AndroidAdbStateSnapshot 
     status = "pending_approval";
   }
 
-  return {
+  const out: AndroidAdbStateSnapshot = {
     status,
     pending_request: pendingRequest,
     active_session: activeSession,
@@ -336,6 +360,27 @@ export function normalizeAndroidAdbState(raw: unknown): AndroidAdbStateSnapshot 
     last_error: lastError,
     updated_at_ms: updatedAtMs,
   };
+  if (parsed.pair_assist_active === true && status === "pending_approval") {
+    out.pair_assist_active = true;
+  }
+  return out;
+}
+
+export function normalizeAdbPairCode(raw: string | null | undefined): string | null {
+  const cleaned = cleanString(raw).replace(/[\s-]+/g, "");
+  return /^\d{6}$/.test(cleaned) ? cleaned : null;
+}
+
+export function isAdbAuthTimeoutRisk(discovery: AdbDiscoverySnapshot | null | undefined): boolean {
+  const ms = discovery?.adb_auth_timeout_ms;
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0;
+}
+
+export function formatAdbAuthTimeoutHint(discovery: AdbDiscoverySnapshot | null | undefined): string | null {
+  if (!isAdbAuthTimeoutRisk(discovery)) return null;
+  const ms = discovery!.adb_auth_timeout_ms!;
+  const days = Math.max(1, Math.round(ms / 86_400_000));
+  return `系统已开启 ${days} 天未连自动撤销 ADB 授权，建议在开发者选项打开「停用 adb 授权超时功能」即可永不过期`;
 }
 
 export function formatAdbCountdown(remainingMs: number): string {
