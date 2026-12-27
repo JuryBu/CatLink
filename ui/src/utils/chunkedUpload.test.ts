@@ -1287,3 +1287,38 @@ test("v0.9.22: mergeMonotonicUploadProgress and native monotonic download guards
   assert.match(viewerKt, /uiHighWaterPermille/);
   assert.match(chunkKt, /highWaterUploadedBytes/);
 });
+
+test("v0.9.26: Android background download notification prevents onCreate 1% freeze and trailing-edge drops", () => {
+  const androidBase = path.resolve(
+    process.cwd(),
+    "android/app/src/main/java/io/github/jurybu/catlink"
+  );
+  const helpersKt = fs.readFileSync(path.resolve(androidBase, "files/AttachmentFileHelpers.kt"), "utf8");
+  const attMgrKt = fs.readFileSync(path.resolve(androidBase, "files/CatLinkAttachmentManager.kt"), "utf8");
+  const viewerKt = fs.readFileSync(path.resolve(androidBase, "files/AttachmentViewerActivity.kt"), "utf8");
+  const pushSvcKt = fs.readFileSync(path.resolve(androidBase, "RelayPushService.kt"), "utf8");
+  const relay5gKt = fs.readFileSync(path.resolve(androidBase, "CloudRelay5gTransport.kt"), "utf8");
+
+  assert.match(helpersKt, /fun formatBytesCompact/);
+  assert.match(helpersKt, /fun formatBackgroundDownloadNotification/);
+  assert.match(helpersKt, /fun computeDownloadNotificationKey/);
+  assert.match(helpersKt, /正在后台准备下载/);
+  assert.match(viewerKt, /setViewerForegroundActive\(true\)\s*\n\s*startLoadAndRender\(forceRedownload = false\)/);
+  assert.match(viewerKt, /private fun setViewerForegroundActive/);
+  assert.match(viewerKt, /override fun onStop\(\)/);
+  assert.match(attMgrKt, /fun buildCurrentDownloadNotificationSnapshot/);
+  assert.match(attMgrKt, /fun refreshDownloadNotification/);
+  assert.match(attMgrKt, /syncPowerSaveModeForUiForeground/);
+  assert.match(attMgrKt, /effectiveExpectedBytes/);
+  assert.match(pushSvcKt, /downloadNotifFlushRunnable/);
+  assert.match(pushSvcKt, /uploadNotifFlushRunnable/);
+  assert.match(pushSvcKt, /updateBackgroundDownloadNotificationLocked/);
+  assert.match(pushSvcKt, /updateBackgroundUploadNotificationLocked/);
+  assert.match(pushSvcKt, /powerSaveDebounceRunnable/);
+  assert.match(pushSvcKt, /indeterminateChanged/);
+  assert.match(pushSvcKt, /applyPowerSaveForCurrentUiForeground/);
+  assert.match(relay5gKt, /onSliceByteProgress = sliceProgressCb/);
+  assert.match(relay5gKt, /onFileTotalKnown/);
+  assert.doesNotMatch(pushSvcKt, /WakeLock/);
+  assert.doesNotMatch(attMgrKt, /WakeLock/);
+});

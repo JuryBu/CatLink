@@ -1836,6 +1836,104 @@ object AttachmentFileHelpers {
         val message: String,
     )
 
+    data class DownloadNotificationText(
+        val title: String,
+        val contentText: String,
+        val indeterminate: Boolean,
+        val progressPercent: Int,
+    )
+
+    fun formatBytesCompact(bytes: Long): String {
+        val b = bytes.coerceAtLeast(0L)
+        return when {
+            b >= 1024L * 1024L * 1024L -> String.format(Locale.ROOT, "%.2f GB", b / (1024.0 * 1024.0 * 1024.0))
+            b >= 1024L * 1024L -> String.format(Locale.ROOT, "%.1f MB", b / (1024.0 * 1024.0))
+            b >= 1024L -> String.format(Locale.ROOT, "%.0f KB", b / 1024.0)
+            else -> "$b B"
+        }
+    }
+
+    /**
+     * Builds the Android notification bar title, detail text, and determinate/indeterminate progress
+     * state for background attachment downloads.
+     *
+     * Avoids displaying a misleading fixed "(1%)" title alongside an indeterminate progress bar
+     * before the first payload byte arrives, and immediately switches to determinate progress once
+     * real bytes flow or progress advances beyond initial preparation.
+     */
+    fun formatBackgroundDownloadNotification(
+        activeCount: Int,
+        primaryFileName: String,
+        percent: Int,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        speedBps: Long,
+        message: String,
+    ): DownloadNotificationText {
+        val safeCount = activeCount.coerceAtLeast(1)
+        val safeName = primaryFileName.trim().ifBlank { "附件" }
+        val safeDownloaded = downloadedBytes.coerceAtLeast(0L)
+        val safeTotal = totalBytes.coerceAtLeast(0L)
+        val safeSpeed = speedBps.coerceAtLeast(0L)
+        val clampedInputPct = percent.coerceIn(0, 100)
+        val byteDerivedPct = if (safeDownloaded > 0L && safeTotal > 0L) {
+            ((safeDownloaded.coerceAtMost(safeTotal) * 99L) / safeTotal).toInt().coerceIn(1, 99)
+        } else {
+            0
+        }
+        val effectivePct = maxOf(clampedInputPct, byteDerivedPct).coerceIn(0, 100)
+        val indeterminate = safeDownloaded <= 0L && effectivePct <= 2
+
+        val title = if (indeterminate) {
+            if (safeCount > 1) {
+                "正在后台下载 $safeCount 个文件"
+            } else {
+                "正在后台准备下载..."
+            }
+        } else {
+            val shownPct = effectivePct.coerceIn(1, 100)
+            if (safeCount > 1) {
+                "正在后台下载 $safeCount 个文件（${shownPct}%）"
+            } else {
+                "正在后台下载（${shownPct}%）"
+            }
+        }
+
+        val speedText = if (safeSpeed > 0L) " · ${formatBytesCompact(safeSpeed)}/s" else ""
+        val detail = when {
+            safeDownloaded > 0L && safeTotal > 0L ->
+                "${formatBytesCompact(safeDownloaded)}/${formatBytesCompact(safeTotal)}"
+            safeDownloaded > 0L ->
+                formatBytesCompact(safeDownloaded)
+            safeTotal > 0L -> {
+                val hint = message.trim().ifBlank { "正在连接加密通道..." }
+                "${formatBytesCompact(safeTotal)} · $hint"
+            }
+            else ->
+                message.trim().ifBlank { "正在连接加密通道..." }
+        }
+        val contentText = "$safeName · $detail$speedText"
+        val progressPercent = if (indeterminate) 0 else effectivePct.coerceIn(1, 100)
+        return DownloadNotificationText(
+            title = title,
+            contentText = contentText,
+            indeterminate = indeterminate,
+            progressPercent = progressPercent,
+        )
+    }
+
+    fun computeDownloadNotificationKey(
+        activeCount: Int,
+        primaryBucketId: String,
+        primaryFileName: String,
+        progressPercent: Int,
+        indeterminate: Boolean,
+        message: String,
+    ): String {
+        val stagePart = if (indeterminate) message.trim().take(24) else ""
+        return "$activeCount|$primaryBucketId|$primaryFileName|$indeterminate|$progressPercent|$stagePart"
+    }
+
     /**
      * Unified single-source-of-truth progress bar formula shared by viewer ProgressBar and
      * download progress tracker so visual bar fill, percentage text, and byte counter never disagree.
@@ -1976,7 +2074,7 @@ object AttachmentFileHelpers {
                 val nextPermille = maxOf(highWaterPermille, computeLinearPermille(clamped, effTotal))
                 val nextPct = maxOf(highWaterPct, (nextPermille / 10).coerceIn(1, 99))
                 val pctAdvanced = nextPct > highWaterPct
-                if (!pctAdvanced && nowMs - lastEmitMs < 160L && nextPct < 99) {
+                if (!pctAdvanced && nowMs - lastEmitMs < 160L) {
                     return null
                 }
                 highWaterBytes = clamped

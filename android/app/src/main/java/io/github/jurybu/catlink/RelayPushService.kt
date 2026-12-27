@@ -50,9 +50,43 @@ class RelayPushService : Service() {
     private val transferNotifLock = Any()
     @Volatile private var lastUploadNotifAtMs: Long = 0L
     @Volatile private var lastUploadNotifKey: String = ""
+    @Volatile private var pendingUploadNotifSnapshot: io.github.jurybu.catlink.files.NativeBackgroundUploadManager.NotificationSnapshot? = null
+    @Volatile private var uploadNotifFlushScheduled: Boolean = false
+    @Volatile private var uploadNotifFlushDueAtMs: Long = 0L
     @Volatile private var lastDownloadNotifAtMs: Long = 0L
     @Volatile private var lastDownloadNotifKey: String = ""
+    @Volatile private var lastDownloadNotifIndeterminate: Boolean? = null
+    @Volatile private var downloadNotifFlushScheduled: Boolean = false
+    @Volatile private var downloadNotifFlushDueAtMs: Long = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val powerSaveDebounceRunnable = Runnable {
+        if (isDestroyedFlag) return@Runnable
+        val anyUiForeground = isAppForeground || io.github.jurybu.catlink.files.CatLinkAttachmentManager.hasForegroundViewer()
+        if (!anyUiForeground) {
+            cloud5gTransport?.setPowerSaveMode(true)
+            io.github.jurybu.catlink.social.SocialManager.setPowerSaveModeAsync(true)
+        }
+    }
+    private val uploadNotifFlushRunnable = Runnable {
+        synchronized(transferNotifLock) {
+            uploadNotifFlushScheduled = false
+            uploadNotifFlushDueAtMs = 0L
+            val pending = pendingUploadNotifSnapshot
+            pendingUploadNotifSnapshot = null
+            if (!isDestroyedFlag && pending != null) {
+                updateBackgroundUploadNotificationLocked(pending)
+            }
+        }
+    }
+    private val downloadNotifFlushRunnable = Runnable {
+        synchronized(transferNotifLock) {
+            downloadNotifFlushScheduled = false
+            downloadNotifFlushDueAtMs = 0L
+            if (!isDestroyedFlag) {
+                updateBackgroundDownloadNotificationLocked()
+            }
+        }
+    }
     private val clientCache = ConcurrentHashMap<String, OkHttpClient>()
     @Volatile private var localBridge: LocalHttpProxyBridge? = null
     private val cloud5gLock = Any()
@@ -357,6 +391,14 @@ class RelayPushService : Service() {
         synchronized(transferNotifLock) {
             if (isDestroyedFlag) return
             isDestroyedFlag = true
+            pendingUploadNotifSnapshot = null
+            uploadNotifFlushScheduled = false
+            uploadNotifFlushDueAtMs = 0L
+            downloadNotifFlushScheduled = false
+            downloadNotifFlushDueAtMs = 0L
+            mainHandler.removeCallbacks(powerSaveDebounceRunnable)
+            mainHandler.removeCallbacks(uploadNotifFlushRunnable)
+            mainHandler.removeCallbacks(downloadNotifFlushRunnable)
             try {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(NOTIF_ID_UPLOAD)
@@ -426,6 +468,14 @@ class RelayPushService : Service() {
     override fun onDestroy() {
         synchronized(transferNotifLock) {
             isDestroyedFlag = true
+            pendingUploadNotifSnapshot = null
+            uploadNotifFlushScheduled = false
+            uploadNotifFlushDueAtMs = 0L
+            downloadNotifFlushScheduled = false
+            downloadNotifFlushDueAtMs = 0L
+            mainHandler.removeCallbacks(powerSaveDebounceRunnable)
+            mainHandler.removeCallbacks(uploadNotifFlushRunnable)
+            mainHandler.removeCallbacks(downloadNotifFlushRunnable)
             try {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(NOTIF_ID_UPLOAD)
@@ -474,6 +524,18 @@ class RelayPushService : Service() {
         super.onDestroy()
     }
 
+    private fun applyPowerSaveForCurrentUiForeground() {
+        val anyUiForeground = isAppForeground || io.github.jurybu.catlink.files.CatLinkAttachmentManager.hasForegroundViewer()
+        mainHandler.removeCallbacks(powerSaveDebounceRunnable)
+        if (anyUiForeground) {
+            cloud5gTransport?.setPowerSaveMode(false)
+            io.github.jurybu.catlink.social.SocialManager.setPowerSaveModeAsync(false)
+        } else if (!isDestroyedFlag) {
+            // Brief debounce avoids transient background=true churn during MainActivity -> AttachmentViewerActivity handoff.
+            mainHandler.postDelayed(powerSaveDebounceRunnable, 500L)
+        }
+    }
+
     private fun onAppForegroundChanged(foreground: Boolean) {
         if (foreground) {
             pendingShutdownAfterTransfers = false
@@ -485,9 +547,8 @@ class RelayPushService : Service() {
             } catch (_: Throwable) {
             }
         }
-        val powerSave = !foreground
-        cloud5gTransport?.setPowerSaveMode(powerSave)
-        io.github.jurybu.catlink.social.SocialManager.setPowerSaveModeAsync(powerSave)
+        applyPowerSaveForCurrentUiForeground()
+        io.github.jurybu.catlink.files.CatLinkAttachmentManager.refreshDownloadNotification()
         if (foreground && !isDestroyedFlag && (!lanWsConnected && !cloud5gConnected || !socialConnected)) {
             mainHandler.post {
                 if (isDestroyedFlag) return@post
@@ -1045,92 +1106,120 @@ class RelayPushService : Service() {
 
     private fun updateBackgroundUploadNotification(snapshot: io.github.jurybu.catlink.files.NativeBackgroundUploadManager.NotificationSnapshot) {
         synchronized(transferNotifLock) {
-            if (isDestroyedFlag) return
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            if (snapshot.activeCount <= 0 || (backgroundUploadManager?.activeTaskCount() ?: 0) <= 0) {
-                lastUploadNotifKey = ""
-                lastUploadNotifAtMs = 0L
-                try {
-                    nm.cancel(NOTIF_ID_UPLOAD)
-                } catch (_: Throwable) {
+            updateBackgroundUploadNotificationLocked(snapshot)
+        }
+    }
+
+    private fun updateBackgroundUploadNotificationLocked(snapshot: io.github.jurybu.catlink.files.NativeBackgroundUploadManager.NotificationSnapshot) {
+        if (isDestroyedFlag) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (snapshot.activeCount <= 0 || (backgroundUploadManager?.activeTaskCount() ?: 0) <= 0) {
+            lastUploadNotifKey = ""
+            lastUploadNotifAtMs = 0L
+            pendingUploadNotifSnapshot = null
+            uploadNotifFlushScheduled = false
+            uploadNotifFlushDueAtMs = 0L
+            mainHandler.removeCallbacks(uploadNotifFlushRunnable)
+            try {
+                nm.cancel(NOTIF_ID_UPLOAD)
+            } catch (_: Throwable) {
+            }
+            return
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val key = "${snapshot.activeCount}|${snapshot.primaryTaskId}|${snapshot.primaryFileName}|${snapshot.transport}|${snapshot.phase}|${snapshot.percent}|${snapshot.confirmedParts}"
+        val phaseChanged = !lastUploadNotifKey.startsWith("${snapshot.activeCount}|${snapshot.primaryTaskId}|${snapshot.primaryFileName}|${snapshot.transport}|${snapshot.phase}|")
+        val elapsedMs = nowMs - lastUploadNotifAtMs
+        val throttleMs = when {
+            phaseChanged || (snapshot.percent >= 99 && key != lastUploadNotifKey) -> 0L
+            key == lastUploadNotifKey -> 1_000L
+            else -> 350L
+        }
+        if (throttleMs > 0L && elapsedMs in 0L until throttleMs) {
+            pendingUploadNotifSnapshot = snapshot
+            val delayMs = (throttleMs - elapsedMs).coerceAtLeast(50L)
+            val desiredDueAt = nowMs + delayMs
+            if (!uploadNotifFlushScheduled || desiredDueAt + 20L < uploadNotifFlushDueAtMs) {
+                mainHandler.removeCallbacks(uploadNotifFlushRunnable)
+                uploadNotifFlushScheduled = true
+                uploadNotifFlushDueAtMs = desiredDueAt
+                mainHandler.postDelayed(uploadNotifFlushRunnable, delayMs)
+            }
+            return
+        }
+        pendingUploadNotifSnapshot = null
+        uploadNotifFlushScheduled = false
+        uploadNotifFlushDueAtMs = 0L
+        mainHandler.removeCallbacks(uploadNotifFlushRunnable)
+        lastUploadNotifAtMs = nowMs
+        lastUploadNotifKey = key
+
+        try {
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (snapshot.primaryEntityId.isNotBlank()) {
+                    putExtra(EXTRA_TARGET_ENTITY, snapshot.primaryEntityId)
                 }
+            }
+            val openPi = PendingIntent.getActivity(
+                this,
+                102,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val cancelIntent = Intent(this, RelayPushService::class.java).apply {
+                action = ACTION_CANCEL_BG_UPLOAD
+                if (snapshot.activeCount == 1 && snapshot.primaryTaskId.isNotBlank()) {
+                    putExtra(EXTRA_BG_UPLOAD_TASK_ID, snapshot.primaryTaskId)
+                }
+            }
+            val cancelPi = PendingIntent.getService(
+                this,
+                103,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val title = when {
+                snapshot.phase == "dispatching" -> "正在发送消息至 ${snapshot.primaryTargetTitle}"
+                snapshot.phase == "completing" -> "正在合并校验 · ${snapshot.primaryFileName}"
+                snapshot.activeCount > 1 -> "正在后台上传 ${snapshot.activeCount} 项任务（${snapshot.percent}%）"
+                else -> "正在后台上传（${snapshot.percent}%）"
+            }
+            val transportTag = if (snapshot.totalParts <= 1) {
+                if (snapshot.transport == "lan") "局域网直传" else "5G 上传"
+            } else {
+                if (snapshot.transport == "lan") "局域网秒传" else "5G 分片"
+            }
+            val speedText = if (snapshot.speedBps > 0L) " · ${formatCompactBytes(snapshot.speedBps)}/s" else ""
+            val partsText = if (snapshot.totalParts > 1) " · ${snapshot.confirmedParts}/${snapshot.totalParts} 片" else ""
+            val contentText = when (snapshot.phase) {
+                "dispatching" -> "${snapshot.primaryFileName} 上传完毕，正在正式投递..."
+                "completing" -> "${snapshot.primaryFileName}（${formatCompactBytes(snapshot.totalBytes)}）"
+                else -> "${snapshot.primaryFileName} · ${formatCompactBytes(snapshot.uploadedBytes)}/${formatCompactBytes(snapshot.totalBytes)}$partsText$speedText · $transportTag"
+            }
+            val indeterminate = snapshot.phase == "init" || snapshot.phase == "completing" || snapshot.phase == "dispatching"
+            val cancelLabel = if (snapshot.activeCount > 1) "取消全部" else "取消上传"
+
+            if (isDestroyedFlag || (backgroundUploadManager?.activeTaskCount() ?: 0) <= 0) {
+                nm.cancel(NOTIF_ID_UPLOAD)
                 return
             }
-
-            val nowMs = System.currentTimeMillis()
-            val key = "${snapshot.activeCount}|${snapshot.primaryTaskId}|${snapshot.primaryFileName}|${snapshot.transport}|${snapshot.phase}|${snapshot.percent}|${snapshot.confirmedParts}"
-            val phaseChanged = !lastUploadNotifKey.startsWith("${snapshot.activeCount}|${snapshot.primaryTaskId}|${snapshot.primaryFileName}|${snapshot.transport}|${snapshot.phase}|")
-            if (!phaseChanged && key == lastUploadNotifKey && nowMs - lastUploadNotifAtMs < 1_000L) return
-            if (!phaseChanged && nowMs - lastUploadNotifAtMs < 350L) return
-            lastUploadNotifAtMs = nowMs
-            lastUploadNotifKey = key
-
-            try {
-                val openIntent = Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    if (snapshot.primaryEntityId.isNotBlank()) {
-                        putExtra(EXTRA_TARGET_ENTITY, snapshot.primaryEntityId)
-                    }
-                }
-                val openPi = PendingIntent.getActivity(
-                    this,
-                    102,
-                    openIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-                val cancelIntent = Intent(this, RelayPushService::class.java).apply {
-                    action = ACTION_CANCEL_BG_UPLOAD
-                    if (snapshot.activeCount == 1 && snapshot.primaryTaskId.isNotBlank()) {
-                        putExtra(EXTRA_BG_UPLOAD_TASK_ID, snapshot.primaryTaskId)
-                    }
-                }
-                val cancelPi = PendingIntent.getService(
-                    this,
-                    103,
-                    cancelIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-
-                val title = when {
-                    snapshot.phase == "dispatching" -> "正在发送消息至 ${snapshot.primaryTargetTitle}"
-                    snapshot.phase == "completing" -> "正在合并校验 · ${snapshot.primaryFileName}"
-                    snapshot.activeCount > 1 -> "正在后台上传 ${snapshot.activeCount} 项任务（${snapshot.percent}%）"
-                    else -> "正在后台上传（${snapshot.percent}%）"
-                }
-                val transportTag = if (snapshot.totalParts <= 1) {
-                    if (snapshot.transport == "lan") "局域网直传" else "5G 上传"
-                } else {
-                    if (snapshot.transport == "lan") "局域网秒传" else "5G 分片"
-                }
-                val speedText = if (snapshot.speedBps > 0L) " · ${formatCompactBytes(snapshot.speedBps)}/s" else ""
-                val partsText = if (snapshot.totalParts > 1) " · ${snapshot.confirmedParts}/${snapshot.totalParts} 片" else ""
-                val contentText = when (snapshot.phase) {
-                    "dispatching" -> "${snapshot.primaryFileName} 上传完毕，正在正式投递..."
-                    "completing" -> "${snapshot.primaryFileName}（${formatCompactBytes(snapshot.totalBytes)}）"
-                    else -> "${snapshot.primaryFileName} · ${formatCompactBytes(snapshot.uploadedBytes)}/${formatCompactBytes(snapshot.totalBytes)}$partsText$speedText · $transportTag"
-                }
-                val indeterminate = snapshot.phase == "init" || snapshot.phase == "completing" || snapshot.phase == "dispatching"
-                val cancelLabel = if (snapshot.activeCount > 1) "取消全部" else "取消上传"
-
-                if (isDestroyedFlag || (backgroundUploadManager?.activeTaskCount() ?: 0) <= 0) {
-                    nm.cancel(NOTIF_ID_UPLOAD)
-                    return
-                }
-                val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
-                    .setSmallIcon(R.drawable.ic_notif_catlink)
-                    .setContentTitle(title)
-                    .setContentText(contentText)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setSilent(true)
-                    .setProgress(100, snapshot.percent.coerceIn(0, 100), indeterminate)
-                    .setContentIntent(openPi)
-                    .addAction(0, cancelLabel, cancelPi)
-                    .build()
-                nm.notify(NOTIF_ID_UPLOAD, notif)
-            } catch (t: Throwable) {
-                CatLinkDiagLogger.log("WARN", "PushSvc", "updateBackgroundUploadNotification failed: ${t.javaClass.simpleName}")
-            }
+            val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                .setSmallIcon(R.drawable.ic_notif_catlink)
+                .setContentTitle(title)
+                .setContentText(contentText)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setProgress(100, snapshot.percent.coerceIn(0, 100), indeterminate)
+                .setContentIntent(openPi)
+                .addAction(0, cancelLabel, cancelPi)
+                .build()
+            nm.notify(NOTIF_ID_UPLOAD, notif)
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "PushSvc", "updateBackgroundUploadNotification failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -1186,94 +1275,130 @@ class RelayPushService : Service() {
     }
 
     private fun updateBackgroundDownloadNotification(
-        snapshot: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadNotificationSnapshot,
+        @Suppress("UNUSED_PARAMETER") snapshot: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadNotificationSnapshot,
     ) {
         synchronized(transferNotifLock) {
-            if (isDestroyedFlag) return
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            if (snapshot.activeCount <= 0 || io.github.jurybu.catlink.files.CatLinkAttachmentManager.activeBackgroundDownloadCount() <= 0) {
-                lastDownloadNotifKey = ""
-                lastDownloadNotifAtMs = 0L
-                try {
-                    nm.cancel(NOTIF_ID_DOWNLOAD)
-                } catch (_: Throwable) {
+            updateBackgroundDownloadNotificationLocked()
+        }
+    }
+
+    /**
+     * Always reads the latest authoritative eligible-download snapshot under [transferNotifLock]
+     * (strict lock order: transferNotifLock -> activeDownloadsLock) so cross-thread out-of-order
+     * progress callbacks, completion gaps, and delayed trailing flushes can never resurrect a
+     * cancelled foreground notification, regress progress, or cancel a newly started task.
+     */
+    private fun updateBackgroundDownloadNotificationLocked() {
+        if (isDestroyedFlag) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val snapshot = io.github.jurybu.catlink.files.CatLinkAttachmentManager.buildCurrentDownloadNotificationSnapshot()
+        if (snapshot.activeCount <= 0) {
+            lastDownloadNotifKey = ""
+            lastDownloadNotifAtMs = 0L
+            lastDownloadNotifIndeterminate = null
+            downloadNotifFlushScheduled = false
+            downloadNotifFlushDueAtMs = 0L
+            mainHandler.removeCallbacks(downloadNotifFlushRunnable)
+            try {
+                nm.cancel(NOTIF_ID_DOWNLOAD)
+            } catch (_: Throwable) {
+            }
+            return
+        }
+
+        val formatted = io.github.jurybu.catlink.files.AttachmentFileHelpers.formatBackgroundDownloadNotification(
+            activeCount = snapshot.activeCount,
+            primaryFileName = snapshot.primaryFileName,
+            percent = snapshot.percent,
+            downloadedBytes = snapshot.downloadedBytes,
+            totalBytes = snapshot.totalBytes,
+            speedBps = snapshot.speedBps,
+            message = snapshot.message,
+        )
+        val nowMs = System.currentTimeMillis()
+        val key = io.github.jurybu.catlink.files.AttachmentFileHelpers.computeDownloadNotificationKey(
+            activeCount = snapshot.activeCount,
+            primaryBucketId = snapshot.primaryBucketId,
+            primaryFileName = snapshot.primaryFileName,
+            progressPercent = formatted.progressPercent,
+            indeterminate = formatted.indeterminate,
+            message = snapshot.message,
+        )
+        val taskChanged = !lastDownloadNotifKey.startsWith("${snapshot.activeCount}|${snapshot.primaryBucketId}|${snapshot.primaryFileName}|")
+        val indeterminateChanged = lastDownloadNotifIndeterminate != null && lastDownloadNotifIndeterminate != formatted.indeterminate
+        val elapsedMs = nowMs - lastDownloadNotifAtMs
+        val throttleMs = when {
+            taskChanged || indeterminateChanged || (formatted.progressPercent >= 99 && key != lastDownloadNotifKey) -> 0L
+            key == lastDownloadNotifKey -> 1_000L
+            else -> 350L
+        }
+        if (throttleMs > 0L && elapsedMs in 0L until throttleMs) {
+            val delayMs = (throttleMs - elapsedMs).coerceAtLeast(50L)
+            val desiredDueAt = nowMs + delayMs
+            if (!downloadNotifFlushScheduled || desiredDueAt + 20L < downloadNotifFlushDueAtMs) {
+                mainHandler.removeCallbacks(downloadNotifFlushRunnable)
+                downloadNotifFlushScheduled = true
+                downloadNotifFlushDueAtMs = desiredDueAt
+                mainHandler.postDelayed(downloadNotifFlushRunnable, delayMs)
+            }
+            return
+        }
+        downloadNotifFlushScheduled = false
+        downloadNotifFlushDueAtMs = 0L
+        mainHandler.removeCallbacks(downloadNotifFlushRunnable)
+        lastDownloadNotifAtMs = nowMs
+        lastDownloadNotifKey = key
+        lastDownloadNotifIndeterminate = formatted.indeterminate
+
+        try {
+            val openIntent = io.github.jurybu.catlink.files.AttachmentViewerActivity.createLaunchIntent(
+                context = this,
+                rawUrl = snapshot.primaryRawUrl,
+                fileName = snapshot.primaryFileName,
+                mimeType = snapshot.primaryMimeType,
+                expectedBytes = snapshot.primaryExpectedBytes,
+            ).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val openPi = PendingIntent.getActivity(
+                this,
+                105,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val cancelIntent = Intent(this, RelayPushService::class.java).apply {
+                action = ACTION_CANCEL_BG_DOWNLOAD
+                if (snapshot.activeCount == 1 && snapshot.primaryBucketId.isNotBlank()) {
+                    putExtra(EXTRA_BG_DOWNLOAD_BUCKET_ID, snapshot.primaryBucketId)
                 }
+            }
+            val cancelPi = PendingIntent.getService(
+                this,
+                106,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val cancelLabel = if (snapshot.activeCount > 1) "取消全部" else "取消下载"
+
+            if (isDestroyedFlag || io.github.jurybu.catlink.files.CatLinkAttachmentManager.buildCurrentDownloadNotificationSnapshot().activeCount <= 0) {
+                nm.cancel(NOTIF_ID_DOWNLOAD)
                 return
             }
-
-            val nowMs = System.currentTimeMillis()
-            val key = "${snapshot.activeCount}|${snapshot.primaryBucketId}|${snapshot.primaryFileName}|${snapshot.percent}"
-            val taskChanged = !lastDownloadNotifKey.startsWith("${snapshot.activeCount}|${snapshot.primaryBucketId}|${snapshot.primaryFileName}|")
-            if (!taskChanged && key == lastDownloadNotifKey && nowMs - lastDownloadNotifAtMs < 1_000L) return
-            if (!taskChanged && nowMs - lastDownloadNotifAtMs < 350L) return
-            lastDownloadNotifAtMs = nowMs
-            lastDownloadNotifKey = key
-
-            try {
-                val openIntent = io.github.jurybu.catlink.files.AttachmentViewerActivity.createLaunchIntent(
-                    context = this,
-                    rawUrl = snapshot.primaryRawUrl,
-                    fileName = snapshot.primaryFileName,
-                    mimeType = snapshot.primaryMimeType,
-                    expectedBytes = snapshot.primaryExpectedBytes,
-                ).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                }
-                val openPi = PendingIntent.getActivity(
-                    this,
-                    105,
-                    openIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-                val cancelIntent = Intent(this, RelayPushService::class.java).apply {
-                    action = ACTION_CANCEL_BG_DOWNLOAD
-                    if (snapshot.activeCount == 1 && snapshot.primaryBucketId.isNotBlank()) {
-                        putExtra(EXTRA_BG_DOWNLOAD_BUCKET_ID, snapshot.primaryBucketId)
-                    }
-                }
-                val cancelPi = PendingIntent.getService(
-                    this,
-                    106,
-                    cancelIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-
-                val title = if (snapshot.activeCount > 1) {
-                    "正在后台下载 ${snapshot.activeCount} 个文件（${snapshot.percent}%）"
-                } else {
-                    "正在后台下载（${snapshot.percent}%）"
-                }
-                val speedText = if (snapshot.speedBps > 0L) " · ${formatCompactBytes(snapshot.speedBps)}/s" else ""
-                val bytesText = if (snapshot.totalBytes > 0L) {
-                    "${formatCompactBytes(snapshot.downloadedBytes)}/${formatCompactBytes(snapshot.totalBytes)}"
-                } else if (snapshot.downloadedBytes > 0L) {
-                    formatCompactBytes(snapshot.downloadedBytes)
-                } else {
-                    snapshot.message
-                }
-                val contentText = "${snapshot.primaryFileName} · $bytesText$speedText"
-                val indeterminate = snapshot.percent <= 2 && snapshot.downloadedBytes <= 0L
-                val cancelLabel = if (snapshot.activeCount > 1) "取消全部" else "取消下载"
-
-                if (isDestroyedFlag || io.github.jurybu.catlink.files.CatLinkAttachmentManager.activeBackgroundDownloadCount() <= 0) {
-                    nm.cancel(NOTIF_ID_DOWNLOAD)
-                    return
-                }
-                val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
-                    .setSmallIcon(R.drawable.ic_notif_catlink)
-                    .setContentTitle(title)
-                    .setContentText(contentText)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setSilent(true)
-                    .setProgress(100, snapshot.percent.coerceIn(0, 100), indeterminate)
-                    .setContentIntent(openPi)
-                    .addAction(0, cancelLabel, cancelPi)
-                    .build()
-                nm.notify(NOTIF_ID_DOWNLOAD, notif)
-            } catch (t: Throwable) {
-                CatLinkDiagLogger.log("WARN", "PushSvc", "updateBackgroundDownloadNotification failed: ${t.javaClass.simpleName}")
-            }
+            val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE)
+                .setSmallIcon(R.drawable.ic_notif_catlink)
+                .setContentTitle(formatted.title)
+                .setContentText(formatted.contentText)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setProgress(100, formatted.progressPercent, formatted.indeterminate)
+                .setContentIntent(openPi)
+                .addAction(0, cancelLabel, cancelPi)
+                .build()
+            nm.notify(NOTIF_ID_DOWNLOAD, notif)
+        } catch (t: Throwable) {
+            CatLinkDiagLogger.log("WARN", "PushSvc", "updateBackgroundDownloadNotification failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -2690,6 +2815,18 @@ class RelayPushService : Service() {
             notice: io.github.jurybu.catlink.files.CatLinkAttachmentManager.DownloadTerminalNotice,
         ) {
             activeInstance?.handleBackgroundDownloadTerminal(notice)
+        }
+
+        fun syncPowerSaveModeForUiForeground() {
+            val svc = activeInstance ?: return
+            if (io.github.jurybu.catlink.files.CatLinkAttachmentManager.hasForegroundViewer()) {
+                try {
+                    val nm = svc.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIF_ID_DOWNLOAD_DONE)
+                } catch (_: Throwable) {
+                }
+            }
+            svc.applyPowerSaveForCurrentUiForeground()
         }
 
         fun onSocialRealtimeEvent(rawJson: String, allowNativeNotify: Boolean = true) {

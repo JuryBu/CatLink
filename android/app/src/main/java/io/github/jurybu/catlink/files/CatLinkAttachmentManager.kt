@@ -174,6 +174,8 @@ object CatLinkAttachmentManager {
 
     fun onViewerResumed() {
         foregroundViewerCount.incrementAndGet()
+        refreshDownloadNotification()
+        RelayPushService.syncPowerSaveModeForUiForeground()
     }
 
     fun onViewerPaused() {
@@ -182,9 +184,33 @@ object CatLinkAttachmentManager {
             if (cur <= 0) break
             if (foregroundViewerCount.compareAndSet(cur, cur - 1)) break
         }
+        refreshDownloadNotification()
+        RelayPushService.syncPowerSaveModeForUiForeground()
     }
 
     fun hasForegroundViewer(): Boolean = foregroundViewerCount.get() > 0
+
+    /**
+     * Authoritative read-only snapshot of downloads currently eligible for the Android
+     * notification bar (respecting foreground/background UI state). Safe to invoke while
+     * holding [RelayPushService] notification lock (strict lock order: transferNotifLock ->
+     * activeDownloadsLock).
+     */
+    fun buildCurrentDownloadNotificationSnapshot(): DownloadNotificationSnapshot {
+        return synchronized(activeDownloadsLock) {
+            buildDownloadNotificationSnapshotLocked()
+        }
+    }
+
+    /**
+     * Re-evaluates active downloads against current foreground/background UI state and immediately
+     * posts or cancels the Android notification bar progress entry. Called outside locks to avoid
+     * lock-ordering inversion with [RelayPushService].
+     */
+    fun refreshDownloadNotification() {
+        val snap = buildCurrentDownloadNotificationSnapshot()
+        RelayPushService.onBackgroundDownloadProgress(snap)
+    }
 
     data class DownloadNotificationSnapshot(
         val activeCount: Int,
@@ -499,39 +525,74 @@ object CatLinkAttachmentManager {
                         forceRedownload = forceRedownload,
                         cancelHandle = task.cancelHandle,
                     ) { prog ->
-                        val now = System.currentTimeMillis()
-                        val dtMs = now - task.lastBytesSampleAtMs
-                        if (dtMs >= 500L && prog.downloadedBytes >= task.lastBytesSampleValue) {
-                            val dBytes = prog.downloadedBytes - task.lastBytesSampleValue
-                            val instantBps = (dBytes * 1000L) / dtMs
-                            task.lastSpeedBps = if (task.lastSpeedBps > 0L) {
-                                (task.lastSpeedBps * 2L + instantBps) / 3L
+                        val (effectiveProg, snapToPublish) = synchronized(activeDownloadsLock) {
+                            val now = System.currentTimeMillis()
+                            val prevProg = task.lastProgress
+                            val mergedProg = if (
+                                prog.phase == "downloading" &&
+                                prevProg.phase == "downloading" &&
+                                prog.downloadedBytes <= prevProg.downloadedBytes &&
+                                prog.percent < prevProg.percent
+                            ) {
+                                prevProg
+                            } else if (
+                                prog.phase == "downloading" &&
+                                prevProg.phase == "downloading" &&
+                                (prog.percent < prevProg.percent || prog.downloadedBytes < prevProg.downloadedBytes)
+                            ) {
+                                val mergedBytes = maxOf(prevProg.downloadedBytes, prog.downloadedBytes)
+                                val mergedTotal = maxOf(prevProg.totalBytes, prog.totalBytes)
+                                val mergedPct = maxOf(prevProg.percent, prog.percent)
+                                val mergedMsg = if (
+                                    mergedBytes > prog.downloadedBytes &&
+                                    mergedTotal > 0L &&
+                                    prog.message.startsWith("正在下载 ")
+                                ) {
+                                    "正在下载 ${AttachmentFileHelpers.formatBytesReadable(mergedBytes)} / ${AttachmentFileHelpers.formatBytesReadable(mergedTotal)}"
+                                } else {
+                                    prog.message
+                                }
+                                prog.copy(
+                                    percent = mergedPct,
+                                    downloadedBytes = mergedBytes,
+                                    totalBytes = mergedTotal,
+                                    message = mergedMsg,
+                                )
                             } else {
-                                instantBps
+                                prog
                             }
-                            task.lastBytesSampleAtMs = now
-                            task.lastBytesSampleValue = prog.downloadedBytes
-                        } else if (prog.downloadedBytes > 0L && task.lastSpeedBps == 0L) {
-                            val elapsed = (now - task.startedAtMs).coerceAtLeast(200L)
-                            task.lastSpeedBps = (prog.downloadedBytes * 1000L) / elapsed
-                        }
-                        task.lastProgress = prog
-                        for (l in task.listeners) {
-                            try {
-                                l.onProgress(prog)
-                            } catch (_: Throwable) {
+                            val dtMs = now - task.lastBytesSampleAtMs
+                            if (dtMs >= 500L && mergedProg.downloadedBytes >= task.lastBytesSampleValue) {
+                                val dBytes = mergedProg.downloadedBytes - task.lastBytesSampleValue
+                                val instantBps = (dBytes * 1000L) / dtMs
+                                task.lastSpeedBps = if (task.lastSpeedBps > 0L) {
+                                    (task.lastSpeedBps * 2L + instantBps) / 3L
+                                } else {
+                                    instantBps
+                                }
+                                task.lastBytesSampleAtMs = now
+                                task.lastBytesSampleValue = mergedProg.downloadedBytes
+                            } else if (mergedProg.downloadedBytes > 0L && task.lastSpeedBps == 0L) {
+                                val elapsed = (now - task.startedAtMs).coerceAtLeast(200L)
+                                task.lastSpeedBps = (mergedProg.downloadedBytes * 1000L) / elapsed
                             }
-                        }
-                        RelayPushService.broadcastRealtimeEvent(prog.toEventJson())
-                        val snapToPublish = synchronized(activeDownloadsLock) {
-                            if (activeDownloadsByBucket[slot.bucketId] === task &&
-                                shouldPublishDownloadNotification(task, prog)
+                            task.lastProgress = mergedProg
+                            val snap = if (activeDownloadsByBucket[slot.bucketId] === task &&
+                                shouldPublishDownloadNotification(task, mergedProg)
                             ) {
                                 buildDownloadNotificationSnapshotLocked()
                             } else {
                                 null
                             }
+                            mergedProg to snap
                         }
+                        for (l in task.listeners) {
+                            try {
+                                l.onProgress(effectiveProg)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        RelayPushService.broadcastRealtimeEvent(effectiveProg.toEventJson())
                         if (snapToPublish != null) {
                             RelayPushService.onBackgroundDownloadProgress(snapToPublish)
                         }
@@ -655,6 +716,11 @@ object CatLinkAttachmentManager {
                     }
                 }
                 if (snap != null) {
+                    CatLinkDiagLogger.log(
+                        "INFO",
+                        "Attachment",
+                        "Download detached to background ext=${AttachmentFileHelpers.extractExtension(safeName).ifBlank { "none" }} pct=${snap.percent} downloaded=${snap.downloadedBytes} total=${snap.totalBytes}"
+                    )
                     RelayPushService.onBackgroundDownloadProgress(snap)
                     return true
                 }
@@ -1312,6 +1378,19 @@ object CatLinkAttachmentManager {
         }
         val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName(fileName)
         val slot = resolveCacheSlot(appCtx, rawUrl, safeName)
+        val canonicalForHint = if (slot.isPersistent) AttachmentFileHelpers.canonicalizeCacheUrl(cleanUrl) else null
+        val effectiveExpectedBytes = when {
+            expectedBytes > 0L -> {
+                if (slot.isPersistent && canonicalForHint != null) {
+                    recordExpectedBytesHint(slot.cacheScope, cleanUrl, expectedBytes)
+                }
+                expectedBytes
+            }
+            slot.isPersistent && canonicalForHint != null -> {
+                expectedBytesByCanonical["${slot.cacheScope}|$canonicalForHint"] ?: 0L
+            }
+            else -> 0L
+        }
         val bucketId = slot.bucketId
         val targetFile = slot.targetFile
         val bucketDir = targetFile.parentFile ?: File(slot.rootDir, bucketId)
@@ -1331,9 +1410,9 @@ object CatLinkAttachmentManager {
                 if (cancelHandle?.isCancelled() == true) {
                     throw IOException("下载已取消")
                 }
-                if (!forceRedownload && isCachedFileIntactForSlot(slot, expectedBytes)) {
+                if (!forceRedownload && isCachedFileIntactForSlot(slot, effectiveExpectedBytes)) {
                     if (slot.isPersistent) {
-                        rememberProxyCacheEntry(slot.cacheScope, cleanUrl, targetFile, expectedBytes)
+                        rememberProxyCacheEntry(slot.cacheScope, cleanUrl, targetFile, effectiveExpectedBytes)
                     }
                     val now = System.currentTimeMillis()
                     targetFile.setLastModified(now)
@@ -1353,7 +1432,7 @@ object CatLinkAttachmentManager {
                 }
 
                 // If a stale truncated remnant sits on disk, evict it before redownloading cleanly
-                if (targetFile.isFile && (forceRedownload || !isCachedFileIntactForSlot(slot, expectedBytes))) {
+                if (targetFile.isFile && (forceRedownload || !isCachedFileIntactForSlot(slot, effectiveExpectedBytes))) {
                     verifiedBytesByBucket.remove(bucketId)
                     if (slot.isPersistent) {
                         AttachmentFileHelpers.canonicalizeCacheUrl(cleanUrl)?.let { canon ->
@@ -1481,7 +1560,7 @@ object CatLinkAttachmentManager {
                         phase = "downloading",
                         percent = 1,
                         downloadedBytes = 0L,
-                        totalBytes = expectedBytes.coerceAtLeast(0L),
+                        totalBytes = effectiveExpectedBytes.coerceAtLeast(0L),
                         message = "正在通过加密通道拉取文件...",
                     )
                 )
@@ -1491,11 +1570,11 @@ object CatLinkAttachmentManager {
                 if (bearerToken.isNotEmpty()) {
                     reqBuilder.header("Authorization", "Bearer $bearerToken")
                 }
-                if (expectedBytes > 0L) {
-                    reqBuilder.header("X-CatLink-Expected-Bytes", expectedBytes.toString())
+                if (effectiveExpectedBytes > 0L) {
+                    reqBuilder.header("X-CatLink-Expected-Bytes", effectiveExpectedBytes.toString())
                 }
 
-                val progressTracker = AttachmentFileHelpers.MonotonicDownloadProgressTracker(expectedBytes)
+                val progressTracker = AttachmentFileHelpers.MonotonicDownloadProgressTracker(effectiveExpectedBytes)
                 val downloadId = if (onProgress != null || cancelHandle != null) {
                     "dl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                 } else {
@@ -1538,7 +1617,7 @@ object CatLinkAttachmentManager {
                         }
                         val body = resp.body ?: throw IOException("响应内容为空")
                         val declaredRespLen = body.contentLength()
-                        val contentLen = declaredRespLen.let { if (it > 0L) it else expectedBytes.coerceAtLeast(0L) }
+                        val contentLen = declaredRespLen.let { if (it > 0L) it else effectiveExpectedBytes.coerceAtLeast(0L) }
                         if (contentLen > MAX_SINGLE_FILE_BYTES) {
                             throw IOException("文件大小超过安全下载上限 (${AttachmentFileHelpers.formatBytesReadable(MAX_SINGLE_FILE_BYTES)})")
                         }
@@ -1599,9 +1678,9 @@ object CatLinkAttachmentManager {
                                 "文件下载不完整（已收到 ${AttachmentFileHelpers.formatBytesReadable(downloaded)} / ${AttachmentFileHelpers.formatBytesReadable(declaredRespLen)}），请重试"
                             )
                         }
-                        if (declaredRespLen <= 0L && expectedBytes > 0L && downloaded < expectedBytes) {
+                        if (declaredRespLen <= 0L && effectiveExpectedBytes > 0L && downloaded < effectiveExpectedBytes) {
                             throw IOException(
-                                "文件下载不完整（已收到 ${AttachmentFileHelpers.formatBytesReadable(downloaded)} / ${AttachmentFileHelpers.formatBytesReadable(expectedBytes)}），请重试"
+                                "文件下载不完整（已收到 ${AttachmentFileHelpers.formatBytesReadable(downloaded)} / ${AttachmentFileHelpers.formatBytesReadable(effectiveExpectedBytes)}），请重试"
                             )
                         }
                         if (startGen != cacheClearGeneration.get()) {
@@ -1617,7 +1696,7 @@ object CatLinkAttachmentManager {
                         bucketDir.setLastModified(now)
                         verifiedBytesByBucket[bucketId] = downloaded
                         if (slot.isPersistent) {
-                            rememberProxyCacheEntry(slot.cacheScope, cleanUrl, targetFile, expectedBytes)
+                            rememberProxyCacheEntry(slot.cacheScope, cleanUrl, targetFile, effectiveExpectedBytes)
                         }
                         ok = true
                         onProgress?.invoke(

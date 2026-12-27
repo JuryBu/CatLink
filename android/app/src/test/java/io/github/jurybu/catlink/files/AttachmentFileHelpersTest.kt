@@ -2,6 +2,7 @@ package io.github.jurybu.catlink.files
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -866,6 +867,88 @@ class AttachmentFileHelpersTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun v0926BackgroundDownloadNotificationFormattingAndKeyTransitions() {
+        // 1. Preparation stage (0 bytes received, percent <= 2) must show honest preparing title
+        //    instead of a misleading frozen "(1%)" alongside an indeterminate progress bar.
+        val prepSingle = AttachmentFileHelpers.formatBackgroundDownloadNotification(
+            activeCount = 1,
+            primaryFileName = "demo_video.mp4",
+            percent = 1,
+            downloadedBytes = 0L,
+            totalBytes = 40_890_015L,
+            speedBps = 0L,
+            message = "正在通过加密通道拉取文件...",
+        )
+        assertTrue(prepSingle.indeterminate)
+        assertEquals(0, prepSingle.progressPercent)
+        assertEquals("正在后台准备下载...", prepSingle.title)
+        assertFalse(prepSingle.title.contains("1%"))
+        assertTrue(prepSingle.contentText.contains("demo_video.mp4"))
+        assertTrue(prepSingle.contentText.contains("正在通过加密通道拉取文件..."))
+
+        val prepMulti = AttachmentFileHelpers.formatBackgroundDownloadNotification(
+            activeCount = 2,
+            primaryFileName = "track.flac",
+            percent = 2,
+            downloadedBytes = 0L,
+            totalBytes = 35_329_893L,
+            speedBps = 0L,
+            message = "正在从电脑打包加密...",
+        )
+        assertTrue(prepMulti.indeterminate)
+        assertEquals("正在后台下载 2 个文件", prepMulti.title)
+
+        // 2. First payload bytes immediately switch to determinate mode and surface real percent & speed
+        val firstChunk = AttachmentFileHelpers.formatBackgroundDownloadNotification(
+            activeCount = 1,
+            primaryFileName = "demo_video.mp4",
+            percent = 1,
+            downloadedBytes = 512L * 1024L,
+            totalBytes = 40_890_015L,
+            speedBps = 3L * 1024L * 1024L,
+            message = "正在下载",
+        )
+        assertFalse(firstChunk.indeterminate)
+        assertEquals(1, firstChunk.progressPercent)
+        assertEquals("正在后台下载（1%）", firstChunk.title)
+        assertTrue(firstChunk.contentText.contains("512 KB/39.0 MB"))
+        assertTrue(firstChunk.contentText.contains("/s"))
+
+        // 3. Notification percentage never lags behind actual downloaded bytes
+        val mid = AttachmentFileHelpers.formatBackgroundDownloadNotification(
+            activeCount = 1,
+            primaryFileName = "demo_video.mp4",
+            percent = 12,
+            downloadedBytes = 20_445_008L,
+            totalBytes = 40_890_015L,
+            speedBps = 4_200_000L,
+            message = "正在下载",
+        )
+        assertFalse(mid.indeterminate)
+        assertTrue(mid.progressPercent >= 49)
+        assertEquals("正在后台下载（${mid.progressPercent}%）", mid.title)
+
+        // 4. Key distinguishes indeterminate -> determinate transition even at 1%
+        val kPrep = AttachmentFileHelpers.computeDownloadNotificationKey(
+            activeCount = 1,
+            primaryBucketId = "b_1",
+            primaryFileName = "demo_video.mp4",
+            progressPercent = prepSingle.progressPercent,
+            indeterminate = prepSingle.indeterminate,
+            message = "正在通过加密通道拉取文件...",
+        )
+        val kFlow = AttachmentFileHelpers.computeDownloadNotificationKey(
+            activeCount = 1,
+            primaryBucketId = "b_1",
+            primaryFileName = "demo_video.mp4",
+            progressPercent = firstChunk.progressPercent,
+            indeterminate = firstChunk.indeterminate,
+            message = "正在下载",
+        )
+        assertNotEquals(kPrep, kFlow)
     }
 
     private fun writeZip(target: File, entries: Map<String, String>) {

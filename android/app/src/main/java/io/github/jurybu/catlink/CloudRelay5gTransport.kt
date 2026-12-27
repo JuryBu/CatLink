@@ -1977,6 +1977,9 @@ class CloudRelay5gTransport(
                         query = query,
                         tempDir = tempDir,
                         pinnedMachineId = lockedMachine,
+                        downloadId = downloadId,
+                        isCancelled = isCancelled,
+                        expectedBytesHint = expectedBytesHint,
                     )
                 }
             }
@@ -2313,6 +2316,7 @@ class CloudRelay5gTransport(
         tempPlainDest: File,
         sliceTag: String,
         onSliceByteProgress: ((Long, Long) -> Unit)? = null,
+        onFileTotalKnown: ((Long) -> Unit)? = null,
         isCancelled: (() -> Boolean)? = null,
     ): Pair<RpcHttpResponse, ExportedRangeSliceMeta?> {
         var lastError: Throwable? = null
@@ -2367,6 +2371,12 @@ class CloudRelay5gTransport(
                 val mimeCandidate = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mime_type")
                     .ifBlank { io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mime") }
                 val fileTotal = data.optLong("file_total_bytes", -1L)
+                if (fileTotal > 0L) {
+                    try {
+                        onFileTotalKnown?.invoke(fileTotal)
+                    } catch (_: Throwable) {
+                    }
+                }
                 val fileSha = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "file_sha256").lowercase(Locale.ROOT)
                 val mode = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "mode").lowercase(Locale.ROOT)
                 val expectedSliceSha = io.github.jurybu.catlink.social.LogicalArrayCodec.optCleanString(data, "plain_sha256").lowercase(Locale.ROOT)
@@ -2789,12 +2799,13 @@ class CloudRelay5gTransport(
                 if (reqLen <= 0L) break
 
                 val sliceBaseOffset = nextOffset
-                val knownTotalForProgress = totalBytes
+                val knownTotalRef = java.util.concurrent.atomic.AtomicLong(totalBytes)
                 val sliceProgressCb: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
                     { sliceGot, _ ->
                         // Never fabricate an artificially small total equal to slice 0 length (which
                         // would prematurely latch highestEmittedPct at 94% on unknown-size files).
-                        val effTot = if (knownTotalForProgress > 0L) knownTotalForProgress else progressHintBytes
+                        val discoveredTotal = knownTotalRef.get()
+                        val effTot = if (discoveredTotal > 0L) discoveredTotal else progressHintBytes
                         val rawGot = sliceBaseOffset + minOf(sliceGot, reqLen)
                         val clampedGot = if (effTot > 0L) rawGot.coerceAtMost(effTot) else rawGot
                         NativeDownloadProgressBus.report(downloadId, clampedGot, effTot, "downloading")
@@ -2816,6 +2827,9 @@ class CloudRelay5gTransport(
                     tempPlainDest = tempSlicePlain,
                     sliceTag = "${suffix}_g$sliceIdx",
                     onSliceByteProgress = sliceProgressCb,
+                    onFileTotalKnown = { known ->
+                        if (known > 0L) knownTotalRef.set(known)
+                    },
                     isCancelled = isCancelled,
                 )
                 if (sliceMeta == null) {
@@ -2917,6 +2931,9 @@ class CloudRelay5gTransport(
         query: Map<String, String>,
         tempDir: File,
         pinnedMachineId: String?,
+        downloadId: String? = null,
+        isCancelled: (() -> Boolean)? = null,
+        expectedBytesHint: Long = 0L,
     ): DownloadedFileResult {
         val isTenantV3 = clusterSecret.isBlank()
         val effectiveReceiverPeer = if (isTenantV3) {
@@ -2949,6 +2966,22 @@ class CloudRelay5gTransport(
 
             FileOutputStream(assembledFile, false).use { assembledOut ->
                 while (true) {
+                    if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                        throw IOException("下载已取消")
+                    }
+                    val sliceBaseOffset = nextOffset
+                    val knownTotalRef = java.util.concurrent.atomic.AtomicLong(expectedTotalBytes)
+                    val sliceProgressCb: ((Long, Long) -> Unit)? = if (!downloadId.isNullOrBlank()) {
+                        { sliceGot, _ ->
+                            val discoveredTotal = knownTotalRef.get()
+                            val effTot = if (discoveredTotal > 0L) discoveredTotal else expectedBytesHint.coerceAtLeast(0L)
+                            val rawGot = sliceBaseOffset + minOf(sliceGot, rangeChunkBytes)
+                            val clampedGot = if (effTot > 0L) rawGot.coerceAtMost(effTot) else rawGot
+                            NativeDownloadProgressBus.report(downloadId, clampedGot, effTot, "downloading")
+                        }
+                    } else {
+                        null
+                    }
                     val (sliceResp, sliceMeta) = fetchAndDecryptRangeSliceToTempFile(
                         exportPath = exportPath,
                         rpcQuery = rpcQuery,
@@ -2962,6 +2995,11 @@ class CloudRelay5gTransport(
                         tempDir = tempDir,
                         tempPlainDest = tempSlicePlain,
                         sliceTag = "${suffix}_f$sliceIdx",
+                        onSliceByteProgress = sliceProgressCb,
+                        onFileTotalKnown = { known ->
+                            if (known > 0L) knownTotalRef.set(known)
+                        },
+                        isCancelled = isCancelled,
                     )
                     if (sliceMeta == null) {
                         val errBytes = sliceResp.bodyJson.toByteArray(Charsets.UTF_8)
@@ -2987,6 +3025,9 @@ class CloudRelay5gTransport(
                     }
                     FileInputStream(tempSlicePlain).use { sin ->
                         while (true) {
+                            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                                throw IOException("下载已取消")
+                            }
                             val n = sin.read(copyBuf)
                             if (n < 0) break
                             if (n > 0) {
@@ -2999,6 +3040,15 @@ class CloudRelay5gTransport(
 
                     nextOffset += slicePlainBytes
                     sliceIdx += 1
+                    if (!downloadId.isNullOrBlank()) {
+                        val effTot = if (expectedTotalBytes > 0L) expectedTotalBytes else expectedBytesHint.coerceAtLeast(0L)
+                        NativeDownloadProgressBus.report(
+                            downloadId,
+                            if (effTot > 0L) nextOffset.coerceAtMost(effTot) else nextOffset,
+                            effTot,
+                            "downloading",
+                        )
+                    }
                     val hasMore = sliceMeta.hasMore || (expectedTotalBytes > 0L && nextOffset < expectedTotalBytes)
                     if (!hasMore || (expectedTotalBytes > 0L && nextOffset >= expectedTotalBytes)) {
                         break

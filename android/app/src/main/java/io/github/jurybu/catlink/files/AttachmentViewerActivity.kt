@@ -339,7 +339,25 @@ class AttachmentViewerActivity : ComponentActivity() {
             showErrorCard("文件链接无效，无法打开")
             return
         }
+        // Mark viewer foreground BEFORE starting the download so the MainActivity.onPause ->
+        // AttachmentViewerActivity.onCreate -> onResume handoff never posts a stale 1%
+        // "downloading in background" notification that then gets frozen during foreground viewing.
+        setViewerForegroundActive(true)
         startLoadAndRender(forceRedownload = false)
+    }
+
+    private fun setViewerForegroundActive(active: Boolean) {
+        if (active) {
+            if (!isActivityResumed && !destroyed.get() && !isFinishing) {
+                isActivityResumed = true
+                CatLinkAttachmentManager.onViewerResumed()
+            }
+        } else {
+            if (isActivityResumed) {
+                isActivityResumed = false
+                CatLinkAttachmentManager.onViewerPaused()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -418,15 +436,15 @@ class AttachmentViewerActivity : ComponentActivity() {
             showErrorCard("文件链接无效，无法打开")
             return
         }
+        // Mark viewer foreground BEFORE starting the download so onNewIntent -> onResume
+        // never posts or keeps a stale background notification for the active foreground file.
+        setViewerForegroundActive(true)
         startLoadAndRender(forceRedownload = false)
     }
 
     override fun onResume() {
         super.onResume()
-        if (!isActivityResumed) {
-            isActivityResumed = true
-            CatLinkAttachmentManager.onViewerResumed()
-        }
+        setViewerForegroundActive(true)
         try {
             viewerWebView?.onResume()
         } catch (_: Exception) {
@@ -470,10 +488,7 @@ class AttachmentViewerActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        if (isActivityResumed) {
-            isActivityResumed = false
-            CatLinkAttachmentManager.onViewerPaused()
-        }
+        setViewerForegroundActive(false)
         try {
             viewerWebView?.onPause()
         } catch (_: Exception) {
@@ -511,6 +526,11 @@ class AttachmentViewerActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        setViewerForegroundActive(false)
+        super.onStop()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         ViewCompat.requestApplyInsets(rootFrame)
@@ -533,6 +553,7 @@ class AttachmentViewerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         destroyed.set(true)
+        setViewerForegroundActive(false)
         lastMarkdownText = null
         loadGeneration.incrementAndGet()
         val dlHandle = activeDownloadHandle
