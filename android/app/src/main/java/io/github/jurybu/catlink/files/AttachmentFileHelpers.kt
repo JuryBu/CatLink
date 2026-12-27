@@ -509,7 +509,7 @@ object AttachmentFileHelpers {
      * a canonical `/api/v1/files/<id>` path under the active account/domain `cacheScope` without
      * needing the original filename up front (enables 0ms offline playback for WebView `<audio>`).
      *
-     * Strictly refuses `/social-media/*`, `?variant=thumb`, traversal paths, and unscoped lookups.
+     * Strictly refuses `/social-media/` paths, `?variant=thumb`, traversal paths, and unscoped lookups.
      */
     fun findPersistentCachedFileByCanonicalPath(
         persistentRoot: File,

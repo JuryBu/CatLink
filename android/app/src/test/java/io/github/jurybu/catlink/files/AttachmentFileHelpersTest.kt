@@ -817,7 +817,7 @@ class AttachmentFileHelpersTest {
             val scopeA = "sc_owner_a1"
             val scopeB = "sc_owner_b2"
             val canonical = "/api/v1/files/f_my5f6moo_630dc0db9aeceaf8"
-            val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName("光-星尘_v6.mp3")
+            val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName("demo_audio_track_v6.mp3")
             val bucketA = AttachmentFileHelpers.computeScopedCacheBucketId(canonical, safeName, scopeA)
             val dirA = File(tempRoot, bucketA).apply { mkdirs() }
             val cachedMp3 = File(dirA, safeName).apply { writeBytes(ByteArray(2048) { (it and 0xFF).toByte() }) }
