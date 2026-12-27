@@ -18,6 +18,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -120,6 +121,7 @@ class AttachmentViewerActivity : ComponentActivity() {
 
     private var audioPlayer: MediaPlayer? = null
     private var audioPrepared: Boolean = false
+    private var audioShouldAutoPlay: Boolean = false
     private var audioUserSeeking: Boolean = false
     private var audioSeekBar: SeekBar? = null
     private var audioCurrentTimeView: TextView? = null
@@ -442,6 +444,29 @@ class AttachmentViewerActivity : ComponentActivity() {
             } catch (_: Exception) {
             }
         }
+        val mp = audioPlayer
+        if (mp != null && audioPrepared && audioShouldAutoPlay) {
+            try {
+                if (!mp.isPlaying) {
+                    requestMediaAudioFocus()
+                    mp.start()
+                    audioPlayPauseBtn?.text = "❚❚ 暂停"
+                    val cachedBytes = cachedFile?.length() ?: 0L
+                    audioStatusView?.text = if (cachedBytes > 0L) {
+                        "正在播放 · ${AttachmentFileHelpers.formatBytesReadable(cachedBytes)}"
+                    } else {
+                        "正在播放"
+                    }
+                    mainHandler.removeCallbacks(audioProgressTickRunnable)
+                    mainHandler.post(audioProgressTickRunnable)
+                }
+            } catch (_: Exception) {
+                abandonMediaAudioFocus()
+                audioShouldAutoPlay = false
+                audioPlayPauseBtn?.text = "▶ 播放"
+                audioStatusView?.text = "已就绪 · 点击播放"
+            }
+        }
     }
 
     override fun onPause() {
@@ -471,6 +496,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         }
         val mp = audioPlayer
         if (mp != null && audioPrepared) {
+            audioShouldAutoPlay = false
             mainHandler.removeCallbacks(audioProgressTickRunnable)
             try {
                 if (mp.isPlaying) {
@@ -1500,6 +1526,12 @@ class AttachmentViewerActivity : ComponentActivity() {
         if (act.destroyed.get() || gen != act.loadGeneration.get()) return
         act.cachedFile = file
         val mode = AttachmentFileHelpers.resolveViewerMode(file.name, mimeCopy)
+        val ext = AttachmentFileHelpers.extractExtension(file.name).ifBlank { "none" }
+        CatLinkDiagLogger.log(
+            "INFO",
+            "AttachmentViewer",
+            "Render start mode=$mode ext=$ext bytes=${file.length()} expected=$expectedBytes"
+        )
         when (mode) {
                     AttachmentFileHelpers.ViewerMode.HTML_WEBGL -> {
                         act.runOnUiThread {
@@ -1643,7 +1675,11 @@ class AttachmentViewerActivity : ComponentActivity() {
                             if (zipRes.ok) {
                                 act.renderReaderHtml(file, zipRes.htmlDocument, zipRes.summary)
                             } else {
-                                act.renderUnsupportedCard(file, "压缩包可能已加密或结构受限，建议使用外部解压应用打开查看。")
+                                act.renderUnsupportedCard(
+                                    file,
+                                    "压缩包可能已加密或结构受限，建议使用外部解压应用打开查看。",
+                                    allowRedownload = true,
+                                )
                             }
                         }
                     }
@@ -2370,9 +2406,13 @@ class AttachmentViewerActivity : ComponentActivity() {
 
         vv.setOnErrorListener { _, what, extra ->
             if (destroyed.get() || videoView !== vv) return@setOnErrorListener true
-            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "VideoView error what=$what extra=$extra file=${file.name}")
+            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "VideoView error what=$what extra=$extra bytes=${file.length()}")
             releaseVideoPlayer()
-            renderUnsupportedCard(file, "当前视频编码格式暂不支持应用内播放，可点击下方一键切换系统播放器打开。")
+            renderUnsupportedCard(
+                file,
+                "当前视频未能应用内解码（what=$what），可点「重新下载」刷新缓存或切换系统播放器打开。",
+                allowRedownload = true,
+            )
             true
         }
 
@@ -2390,11 +2430,17 @@ class AttachmentViewerActivity : ComponentActivity() {
         contentHost.addView(container)
         subtitleView.text = buildSubtitle(file.length(), "正在加载视频...")
         try {
-            vv.setVideoPath(file.absolutePath)
+            // Use Uri.fromFile so filenames containing #, %, or ? are percent-encoded properly
+            // instead of being truncated as URI fragments by VideoView.setVideoPath(Uri.parse).
+            vv.setVideoURI(Uri.fromFile(file))
         } catch (t: Throwable) {
-            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "setVideoPath failed: ${t.message}")
+            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "setVideoURI failed: ${t.javaClass.simpleName}: ${t.message}")
             releaseVideoPlayer()
-            renderUnsupportedCard(file, "无法初始化视频播放器，建议使用外部播放器打开。")
+            renderUnsupportedCard(
+                file,
+                "无法初始化视频播放器，可尝试重新下载或使用外部播放器打开。",
+                allowRedownload = true,
+            )
         }
     }
 
@@ -2618,6 +2664,7 @@ class AttachmentViewerActivity : ComponentActivity() {
             if (!audioPrepared) return@makeAudioCtrlPill
             try {
                 if (mp.isPlaying) {
+                    audioShouldAutoPlay = false
                     mp.pause()
                     abandonMediaAudioFocus()
                     mainHandler.removeCallbacks(audioProgressTickRunnable)
@@ -2627,6 +2674,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                     if (mp.duration > 0 && mp.currentPosition >= mp.duration - 250) {
                         mp.seekTo(0)
                     }
+                    audioShouldAutoPlay = true
                     requestMediaAudioFocus()
                     mp.start()
                     audioPlayPauseBtn?.text = "❚❚ 暂停"
@@ -2706,6 +2754,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         val mp = MediaPlayer()
         audioPlayer = mp
         audioPrepared = false
+        audioShouldAutoPlay = true
         try {
             mp.setAudioAttributes(
                 AudioAttributes.Builder()
@@ -2724,7 +2773,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                     file.length(),
                     if (dur > 0) "音频 · ${AttachmentFileHelpers.formatMediaDurationMs(dur.toLong())}" else "音频播放",
                 )
-                if (isActivityResumed && !destroyed.get()) {
+                if (isActivityResumed && audioShouldAutoPlay && !destroyed.get()) {
                     try {
                         requestMediaAudioFocus()
                         player.start()
@@ -2734,6 +2783,7 @@ class AttachmentViewerActivity : ComponentActivity() {
                         mainHandler.post(audioProgressTickRunnable)
                     } catch (_: Exception) {
                         abandonMediaAudioFocus()
+                        audioShouldAutoPlay = false
                         playPauseBtn.text = "▶ 播放"
                         statusTv.text = "已就绪 · 点击播放"
                     }
@@ -2744,6 +2794,7 @@ class AttachmentViewerActivity : ComponentActivity() {
             }
             mp.setOnCompletionListener { player ->
                 if (destroyed.get() || audioPlayer !== player) return@setOnCompletionListener
+                audioShouldAutoPlay = false
                 mainHandler.removeCallbacks(audioProgressTickRunnable)
                 abandonMediaAudioFocus()
                 val dur = try {
@@ -2758,17 +2809,28 @@ class AttachmentViewerActivity : ComponentActivity() {
             }
             mp.setOnErrorListener { player, what, extra ->
                 if (destroyed.get() || audioPlayer !== player) return@setOnErrorListener true
-                CatLinkDiagLogger.log("WARN", "AttachmentViewer", "MediaPlayer error what=$what extra=$extra file=${file.name}")
+                CatLinkDiagLogger.log("WARN", "AttachmentViewer", "MediaPlayer error what=$what extra=$extra bytes=${file.length()}")
                 releaseAudioPlayer()
-                renderUnsupportedCard(file, "当前音频编码格式暂不支持应用内解码，可点击下方使用系统音乐或第三方播放器打开。")
+                renderUnsupportedCard(
+                    file,
+                    "当前音频未能应用内解码（what=$what），可点「重新下载」刷新缓存或切换外部播放器打开。",
+                    allowRedownload = true,
+                )
                 true
             }
-            mp.setDataSource(file.absolutePath)
+            // Prefer FileDescriptor data source to bypass path/URI encoding quirks in OEM MediaPlayer
+            FileInputStream(file).use { fis ->
+                mp.setDataSource(fis.fd)
+            }
             mp.prepareAsync()
         } catch (t: Throwable) {
-            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Audio MediaPlayer init failed: ${t.message}")
+            CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Audio MediaPlayer init failed: ${t.javaClass.simpleName}: ${t.message}")
             releaseAudioPlayer()
-            renderUnsupportedCard(file, "无法初始化音频播放器，建议使用外部应用打开。")
+            renderUnsupportedCard(
+                file,
+                "无法初始化音频播放器，可尝试重新下载或使用外部应用打开。",
+                allowRedownload = true,
+            )
         }
     }
 
@@ -2778,6 +2840,7 @@ class AttachmentViewerActivity : ComponentActivity() {
         val mp = audioPlayer
         audioPlayer = null
         audioPrepared = false
+        audioShouldAutoPlay = false
         audioUserSeeking = false
         audioSeekBar = null
         audioCurrentTimeView = null
@@ -2821,7 +2884,16 @@ class AttachmentViewerActivity : ComponentActivity() {
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd)
         } catch (t: Throwable) {
-            renderUnsupportedCard(file, "该 PDF 可能已加密或格式受限（${t.message ?: "无法解码"}），建议点击下方用外部应用打开。")
+            CatLinkDiagLogger.log(
+                "WARN",
+                "AttachmentViewer",
+                "PdfRenderer open failed (bytes=${file.length()}): ${t.javaClass.simpleName}: ${t.message}"
+            )
+            renderUnsupportedCard(
+                file,
+                "该 PDF 缓存可能已损坏、已加密或格式受限（${t.message ?: "无法解码"}），可点「重新下载」或用外部应用打开。",
+                allowRedownload = true,
+            )
             return
         }
 
@@ -3165,9 +3237,18 @@ class AttachmentViewerActivity : ComponentActivity() {
         }
     }
 
-    private fun renderUnsupportedCard(file: File, customHint: String? = null) {
+    private fun renderUnsupportedCard(
+        file: File,
+        customHint: String? = null,
+        allowRedownload: Boolean = false,
+    ) {
+        CatLinkDiagLogger.log(
+            "INFO",
+            "AttachmentViewer",
+            "Unsupported/fallback card shown ext=${AttachmentFileHelpers.extractExtension(file.name)} bytes=${file.length()} redownload=$allowRedownload"
+        )
         contentHost.removeAllViews()
-        subtitleView.text = buildSubtitle(file.length(), "已下载缓存")
+        subtitleView.text = buildSubtitle(file.length(), if (allowRedownload) "应用内解码受限" else "已下载缓存")
 
         val fgColor = if (isDarkMode) Color.parseColor("#f1f5f9") else Color.parseColor("#0f172a")
         val mutedColor = if (isDarkMode) Color.parseColor("#94a3b8") else Color.parseColor("#64748b")
@@ -3243,6 +3324,12 @@ class AttachmentViewerActivity : ComponentActivity() {
         box.addView(badge)
         box.addView(nameTv)
         box.addView(infoTv)
+        if (allowRedownload && inlineTempFilePath.isBlank() && rawUrl.isNotBlank()) {
+            val redownloadBtn = makeActionButton("重新下载并打开", Color.parseColor("#f59e0b"), Color.WHITE) {
+                startLoadAndRender(forceRedownload = true)
+            }
+            box.addView(redownloadBtn)
+        }
         box.addView(forwardInAppBtn)
         box.addView(primaryBtn)
         box.addView(saveBtn)
@@ -3251,6 +3338,7 @@ class AttachmentViewerActivity : ComponentActivity() {
     }
 
     private fun showErrorCard(message: String) {
+        CatLinkDiagLogger.log("WARN", "AttachmentViewer", "Error card shown: ${message.take(120)}")
         contentHost.removeAllViews()
         val isOfflineErr = message.contains("离线")
         val isTimeoutErr = !isOfflineErr && message.contains("超时")

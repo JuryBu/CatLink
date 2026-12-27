@@ -136,6 +136,12 @@ class RelayPushService : Service() {
             hasConfigured5gProvider = { hasCloud5gConfigured(store.loadConnectionConfig()) },
             lanMachineIdProvider = { lastLanMachineId },
             backgroundUploadManagerProvider = { backgroundUploadManager },
+            persistentCachedFileResolver = { canonicalPath ->
+                io.github.jurybu.catlink.files.CatLinkAttachmentManager.resolvePersistentCachedFileForProxy(
+                    applicationContext,
+                    canonicalPath,
+                )
+            },
         ).also {
             localBridgePort = it.start()
             localBridgeSecret = it.localBridgeSecret

@@ -450,6 +450,110 @@ object AttachmentFileHelpers {
     }
 
     /**
+     * Validates whether a cached attachment file on disk is intact against known size metadata.
+     * Rejects truncated remnants (`actualBytes < expectedBytes`) unless the exact byte length was
+     * already verified against an authoritative HTTP `Content-Length` during this session.
+     */
+    fun isCachedFileSizeIntact(
+        actualBytes: Long,
+        expectedBytes: Long = 0L,
+        verifiedBytes: Long = 0L,
+    ): Boolean {
+        if (actualBytes <= 0L) return false
+        if (verifiedBytes > 0L) return actualBytes == verifiedBytes
+        if (expectedBytes > 0L && actualBytes < expectedBytes) return false
+        return true
+    }
+
+    /**
+     * Rewrites a safe loopback or relative bridge file/bundle URL to the currently bound ephemeral
+     * local proxy port while preserving safe query parameters (`variant`, `source_machine`) and
+     * stripping volatile tokens. Returns null for social media or unrecognized paths.
+     */
+    fun rewriteLoopbackBridgeFileUrl(rawUrl: String?, currentLocalBridgePort: Int): String? {
+        if (currentLocalBridgePort !in 1..65535) return null
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty() || !isSafeOfflineCacheLookupUrl(trimmed)) return null
+        val canonical = canonicalizeCacheUrl(trimmed) ?: return null
+        if (!canonical.startsWith("/api/v1/files/") && !canonical.startsWith("/api/v1/bundles/")) {
+            return null
+        }
+        val rawQuery = try {
+            if (trimmed.startsWith("/")) {
+                trimmed.substringBefore('#').substringAfter('?', "")
+            } else {
+                java.net.URI(trimmed).rawQuery.orEmpty()
+            }
+        } catch (_: Exception) {
+            ""
+        }
+        val pathOnly = canonical.substringBefore('?')
+        val preservedParams = ArrayList<String>(2)
+        if (rawQuery.isNotEmpty()) {
+            for (pair in rawQuery.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val key = pair.substring(0, eq).trim().lowercase(Locale.ROOT)
+                if (key == "variant" || key == "source_machine") {
+                    preservedParams.add(pair)
+                }
+            }
+        }
+        val querySuffix = if (preservedParams.isNotEmpty()) "?${preservedParams.joinToString("&")}" else ""
+        return "http://127.0.0.1:$currentLocalBridgePort$pathOnly$querySuffix"
+    }
+
+    /**
+     * Locates an intact cached file inside `persistentRoot` (`filesDir/attachment_cache/`) matching
+     * a canonical `/api/v1/files/<id>` path under the active account/domain `cacheScope` without
+     * needing the original filename up front (enables 0ms offline playback for WebView `<audio>`).
+     *
+     * Strictly refuses `/social-media/*`, `?variant=thumb`, traversal paths, and unscoped lookups.
+     */
+    fun findPersistentCachedFileByCanonicalPath(
+        persistentRoot: File,
+        rawCanonicalPath: String?,
+        cacheScope: String?,
+        expectedBytes: Long = 0L,
+    ): File? {
+        val cleanScope = cacheScope?.trim().orEmpty()
+        if (cleanScope.isEmpty()) return null
+        val canonical = canonicalizeCacheUrl(rawCanonicalPath) ?: return null
+        if (!canonical.startsWith("/api/v1/files/") || canonical.contains("?variant=thumb")) {
+            return null
+        }
+        if (!persistentRoot.isDirectory) return null
+        val canonicalRoot = try {
+            persistentRoot.canonicalFile
+        } catch (_: Exception) {
+            return null
+        }
+        val rootPrefix = canonicalRoot.path + File.separator
+        val buckets = persistentRoot.listFiles() ?: return null
+        for (bucketDir in buckets) {
+            if (!bucketDir.isDirectory || !bucketDir.name.startsWith("att_")) continue
+            val children = bucketDir.listFiles() ?: continue
+            for (child in children) {
+                if (!child.isFile || child.name.endsWith(".tmp") || child.name.startsWith(".")) continue
+                val len = child.length()
+                if (!isCachedFileSizeIntact(len, expectedBytes)) continue
+                val expectedBucket = computeScopedCacheBucketId(canonical, child.name, cleanScope)
+                if (expectedBucket != bucketDir.name) continue
+                val resolvedChild = try {
+                    child.canonicalFile
+                } catch (_: Exception) {
+                    continue
+                }
+                if (resolvedChild.path.startsWith(rootPrefix) && resolvedChild.isFile && resolvedChild.length() == len) {
+                    return resolvedChild
+                }
+            }
+        }
+        return null
+    }
+
+    /**
      * Deterministic cache bucket id derived from canonical URL + sanitized filename (backward compatible
      * for inline synthetic keys while normalizing bridge file URLs to host/port-independent paths).
      */

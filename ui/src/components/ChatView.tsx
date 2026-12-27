@@ -507,13 +507,14 @@ const KAOMOJI_LIST = [
 const RECORDER_WAVE_BARS = [40, 75, 100, 62, 88, 52, 70];
 const MAX_RECORD_DURATION_MS = 120_000;
 const CHAT_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
-const CHAT_AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|opus|aac)$/i;
+const CHAT_AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|opus|aac|flac)$/i;
 
 interface TrackedMessageFileItem {
   key: string;
   url: string;
   cleanUrl: string;
   name: string;
+  bytes: number;
 }
 
 function collectMessageFileItems(
@@ -545,12 +546,13 @@ function collectMessageFileItems(
       }
       if (seenKeys.has(key)) continue;
       const mime = (att.mime_type || "").toLowerCase();
-      const name = att.name || "附件";
+      const rawName = att.name || "";
       const isVoice =
         att.kind === "voice" ||
         (Boolean(voiceFileId) && att.file_id === voiceFileId) ||
         mime.includes("audio/") ||
-        CHAT_AUDIO_EXT_RE.test(name);
+        CHAT_AUDIO_EXT_RE.test(rawName);
+      const name = rawName || (isVoice ? "语音消息.webm" : "附件");
       const isImage =
         att.kind === "image" ||
         (!isVoice &&
@@ -573,6 +575,7 @@ function collectMessageFileItems(
         url: rawUrl,
         cleanUrl: stripAuthTokenFromUrl(rawUrl),
         name,
+        bytes: attBytes,
       });
     }
 
@@ -594,6 +597,7 @@ function collectMessageFileItems(
           url: rawUrl,
           cleanUrl: stripAuthTokenFromUrl(rawUrl),
           name: rawMeta?.voice?.name || "语音消息.webm",
+          bytes: 0,
         });
       }
     }
@@ -617,6 +621,7 @@ function collectMessageFileItems(
           url: rawUrl,
           cleanUrl: stripAuthTokenFromUrl(rawUrl),
           name: entry.name,
+          bytes: entryBytes,
         });
       }
     }
@@ -4437,7 +4442,7 @@ export function ChatView({
     const items = messageFileItemsRef.current;
     if (items.length === 0) return;
     const queried = queryAndroidCachedAttachments(
-      items.map((it) => ({ key: it.key, url: it.url, name: it.name }))
+      items.map((it) => ({ key: it.key, url: it.url, name: it.name, bytes: it.bytes }))
     );
     const entries = Object.entries(queried);
     if (entries.length === 0) return;

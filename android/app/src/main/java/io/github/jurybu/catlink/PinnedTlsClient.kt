@@ -620,6 +620,7 @@ class LocalHttpProxyBridge(
         RelayPushService.broadcastRealtimeEvent(ev.toRealtimeEventJson())
     },
     private val backgroundUploadManagerProvider: (() -> io.github.jurybu.catlink.files.NativeBackgroundUploadManager?) = { null },
+    private val persistentCachedFileResolver: ((canonicalPath: String) -> File?) = { null },
 ) {
     val localBridgeSecret: String = generateLocalBridgeSecret()
     private val running = AtomicBoolean(false)
@@ -868,6 +869,26 @@ class LocalHttpProxyBridge(
                     "Chunked transfer encoding is not supported; Content-Length is required",
                 )
                 return
+            }
+
+            // Serve already-downloaded persistent owner attachments straight from local disk (0ms,
+            // works offline & supports full HTTP Range scrubbing for inline <audio>/<video> players).
+            // Runs strictly AFTER caller token authentication and NEVER serves friend E2EE media or
+            // explicit `X-CatLink-Bypass-Cache: 1` redownload requests.
+            val earlyDownloadFileId = extractFileDownloadId(method, pathOnly)
+            val bypassLocalCache = headers["x-catlink-bypass-cache"]?.trim() == "1"
+            val isThumbQueryEarly = queryMap["variant"]?.trim().equals("thumb", ignoreCase = true)
+            if (earlyDownloadFileId != null && !bypassLocalCache && !isThumbQueryEarly) {
+                val cachedFile = try {
+                    persistentCachedFileResolver(pathOnly)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (cachedFile != null && cachedFile.isFile && cachedFile.length() > 0L) {
+                    if (serveLocalCachedFileResponse(sock, method, cachedFile, headers, output)) {
+                        return
+                    }
+                }
             }
 
             val endpoint = endpointProvider()
@@ -3124,6 +3145,140 @@ class LocalHttpProxyBridge(
         }
     }
 
+    private fun serveLocalCachedFileResponse(
+        socket: Socket,
+        method: String,
+        cachedFile: File,
+        headers: Map<String, String>,
+        output: OutputStream,
+    ): Boolean {
+        var headersSent = false
+        val clientWriteFailed = AtomicBoolean(false)
+        val trackedOutput = ClientWriteTrackingOutputStream(output, clientWriteFailed)
+        try {
+            val totalLength = cachedFile.length()
+            if (!cachedFile.isFile || totalLength <= 0L) {
+                return false
+            }
+            val contentType = io.github.jurybu.catlink.files.AttachmentFileHelpers.resolveMimeType(cachedFile.name)
+            val baseHeaders = mutableListOf(
+                "Content-Disposition" to buildContentDisposition(cachedFile.name, contentType),
+                "X-Content-Type-Options" to "nosniff",
+                "Accept-Ranges" to "bytes",
+                "X-CatLink-Cache" to "hit",
+            )
+            val rangeSpec = parseSingleByteRange(headers["range"], totalLength)
+            try {
+                socket.soTimeout = 0
+            } catch (_: Exception) {
+            }
+            when (rangeSpec) {
+                is ByteRangeSpec.Invalid -> {
+                    baseHeaders.add("Content-Range" to "bytes */$totalLength")
+                    headersSent = true
+                    writeResponseHeaders(
+                        output = trackedOutput,
+                        status = 416,
+                        reason = reasonPhrase(416),
+                        contentType = "text/plain; charset=utf-8",
+                        contentLength = 0L,
+                        extraHeaders = baseHeaders,
+                    )
+                    trackedOutput.flush()
+                    return true
+                }
+
+                is ByteRangeSpec.Satisfiable -> {
+                    val sliceLen = rangeSpec.end - rangeSpec.start + 1L
+                    baseHeaders.add("Content-Range" to "bytes ${rangeSpec.start}-${rangeSpec.end}/$totalLength")
+                    if (method == "HEAD") {
+                        headersSent = true
+                        writeResponseHeaders(
+                            output = trackedOutput,
+                            status = 206,
+                            reason = reasonPhrase(206),
+                            contentType = contentType,
+                            contentLength = sliceLen,
+                            extraHeaders = baseHeaders,
+                        )
+                        trackedOutput.flush()
+                        return true
+                    }
+                    RandomAccessFile(cachedFile, "r").use { raf ->
+                        raf.seek(rangeSpec.start)
+                        headersSent = true
+                        writeResponseHeaders(
+                            output = trackedOutput,
+                            status = 206,
+                            reason = reasonPhrase(206),
+                            contentType = contentType,
+                            contentLength = sliceLen,
+                            extraHeaders = baseHeaders,
+                        )
+                        copyBoundedFromRaf(raf, trackedOutput, sliceLen)
+                    }
+                    trackedOutput.flush()
+                    return true
+                }
+
+                is ByteRangeSpec.None -> {
+                    if (method == "HEAD") {
+                        headersSent = true
+                        writeResponseHeaders(
+                            output = trackedOutput,
+                            status = 200,
+                            reason = reasonPhrase(200),
+                            contentType = contentType,
+                            contentLength = totalLength,
+                            extraHeaders = baseHeaders,
+                        )
+                        trackedOutput.flush()
+                        return true
+                    }
+                    FileInputStream(cachedFile).use { fis ->
+                        headersSent = true
+                        writeResponseHeaders(
+                            output = trackedOutput,
+                            status = 200,
+                            reason = reasonPhrase(200),
+                            contentType = contentType,
+                            contentLength = totalLength,
+                            extraHeaders = baseHeaders,
+                        )
+                        copyStream(fis, trackedOutput)
+                    }
+                    trackedOutput.flush()
+                    return true
+                }
+            }
+        } catch (e: IOException) {
+            if (clientWriteFailed.get() && isExpectedClientDisconnect(e)) {
+                return true
+            }
+            if (!headersSent) {
+                return false
+            }
+            if (!isExpectedClientDisconnect(e)) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "Proxy",
+                    "Local cached file stream interrupted (${cachedFile.name}): ${e.javaClass.simpleName}: ${e.message ?: "io"}"
+                )
+            }
+            return true
+        } catch (e: Exception) {
+            if (!headersSent) {
+                return false
+            }
+            CatLinkDiagLogger.log(
+                "WARN",
+                "Proxy",
+                "Local cached file response error: ${e.javaClass.simpleName}: ${e.message ?: "err"}"
+            )
+            return true
+        }
+    }
+
     private fun handle5gFileDownload(
         socket: Socket,
         rpc5g: Proxy5gTransport,
@@ -3744,8 +3899,8 @@ class LocalHttpProxyBridge(
         sb.append("Access-Control-Allow-Origin: https://appassets.androidplatform.net\r\n")
         sb.append("Vary: Origin\r\n")
         sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n")
-        sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range, If-None-Match, X-CatLink-Target-Machine, X-CatLink-Local-Secret, X-Part-Sha256, X-CatLink-Client-Upload-Id, X-CatLink-Expected-Bytes\r\n")
-        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-CatLink-Variant, X-CatLink-Handled-Machine, X-CatLink-Handled-Peer\r\n")
+        sb.append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range, If-None-Match, X-CatLink-Target-Machine, X-CatLink-Local-Secret, X-Part-Sha256, X-CatLink-Client-Upload-Id, X-CatLink-Expected-Bytes, X-CatLink-Bypass-Cache\r\n")
+        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-CatLink-Variant, X-CatLink-Handled-Machine, X-CatLink-Handled-Peer, X-CatLink-Cache\r\n")
         sb.append("Cache-Control: no-store\r\n")
         sb.append("Connection: close\r\n")
         for ((k, v) in extraHeaders) {

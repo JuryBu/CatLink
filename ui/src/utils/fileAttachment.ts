@@ -521,6 +521,44 @@ const VALID_PROGRESS_PHASES = new Set<AttachmentProgressPhase>([
   "error",
 ]);
 
+export const INLINE_AUDIO_AUTO_PRELOAD_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Decides the HTML `<audio preload>` attribute for inline voice/audio bubbles.
+ * - Already cached on local disk: always `"metadata"` (served in 0ms offline from LocalHttpProxyBridge).
+ * - Uncached compact voice/audio (<= 4 MiB or unknown size): respects `autoDownloadMedia`.
+ * - Uncached large audio (> 4 MiB, e.g. 10 MB MP3 / 35 MB FLAC): always `"none"` so opening a chat
+ *   never floods 5G with parallel ranged bundle probes before the user taps play.
+ */
+export function resolveInlineAudioPreloadMode(params: {
+  autoDownloadMedia: boolean;
+  isCached: boolean;
+  bytes: number;
+}): "metadata" | "none" {
+  if (params.isCached) return "metadata";
+  if (!params.autoDownloadMedia) return "none";
+  if (Number.isFinite(params.bytes) && params.bytes > INLINE_AUDIO_AUTO_PRELOAD_MAX_BYTES) {
+    return "none";
+  }
+  return "metadata";
+}
+
+/**
+ * Returns true when an `<audio>` element must be reloaded via `audio.load()` before calling
+ * `audio.play()` — e.g. after a previous transient network/5G load error (`hasError`), or when
+ * Chromium left the element unloaded (`readyState === 0` / `NETWORK_NO_SOURCE === 3`).
+ */
+export function shouldReloadInlineAudioBeforePlay(params: {
+  hasError: boolean;
+  readyState: number;
+  networkState?: number;
+}): boolean {
+  if (params.hasError) return true;
+  if (params.readyState <= 0) return true;
+  if (params.networkState === 3) return true;
+  return false;
+}
+
 export function normalizeAttachmentProgress(raw: unknown): AttachmentProgressEvent | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;

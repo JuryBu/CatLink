@@ -65,6 +65,9 @@ object CatLinkAttachmentManager {
     var lastUiDarkTheme: Boolean? = null
 
     private val cacheClearGeneration = AtomicLong(0L)
+    private val proxyCacheIndex = ConcurrentHashMap<String, File>()
+    private val expectedBytesByCanonical = ConcurrentHashMap<String, Long>()
+    private val verifiedBytesByBucket = ConcurrentHashMap<String, Long>()
 
     private val downloadExecutor = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "catlink-att-dl").apply { isDaemon = true }
@@ -406,8 +409,11 @@ object CatLinkAttachmentManager {
             }
         }
 
-        // Fast path: already cached on disk when not forcing redownload
-        if (!forceRedownload && slot.targetFile.isFile && slot.targetFile.length() > 0L) {
+        // Fast path: already cached on disk and intact when not forcing redownload
+        if (!forceRedownload && isCachedFileIntactForSlot(slot, expectedBytes)) {
+            if (slot.isPersistent) {
+                rememberProxyCacheEntry(slot.cacheScope, cleanUrl, slot.targetFile, expectedBytes)
+            }
             val now = System.currentTimeMillis()
             slot.targetFile.setLastModified(now)
             slot.targetFile.parentFile?.setLastModified(now)
@@ -846,14 +852,115 @@ object CatLinkAttachmentManager {
     fun resolveCachedFile(context: Context, rawUrl: String, fileName: String): File =
         resolveCacheSlot(context, rawUrl, fileName).targetFile
 
-    fun isCached(context: Context, rawUrl: String, fileName: String): Boolean {
+    private fun recordExpectedBytesHint(cacheScope: String, rawUrl: String, expectedBytes: Long) {
+        if (cacheScope.isEmpty() || expectedBytes <= 0L) return
+        val canonical = AttachmentFileHelpers.canonicalizeCacheUrl(rawUrl) ?: return
+        if (!canonical.startsWith("/api/v1/files/") || canonical.contains("?variant=thumb")) return
+        expectedBytesByCanonical["$cacheScope|$canonical"] = expectedBytes
+    }
+
+    private fun rememberProxyCacheEntry(
+        cacheScope: String,
+        rawUrl: String,
+        file: File,
+        expectedBytes: Long = 0L,
+    ) {
+        if (cacheScope.isEmpty() || !file.isFile || file.length() <= 0L) return
+        val canonical = AttachmentFileHelpers.canonicalizeCacheUrl(rawUrl) ?: return
+        if (!canonical.startsWith("/api/v1/files/") || canonical.contains("?variant=thumb")) return
+        proxyCacheIndex["$cacheScope|$canonical"] = file
+        if (expectedBytes > 0L) {
+            expectedBytesByCanonical["$cacheScope|$canonical"] = expectedBytes
+        }
+    }
+
+    private fun isCachedFileIntactForSlot(slot: ResolvedCacheSlot, expectedBytes: Long): Boolean {
+        val f = slot.targetFile
+        if (!f.isFile) return false
+        val verified = verifiedBytesByBucket[slot.bucketId] ?: 0L
+        return AttachmentFileHelpers.isCachedFileSizeIntact(
+            actualBytes = f.length(),
+            expectedBytes = expectedBytes,
+            verifiedBytes = verified,
+        )
+    }
+
+    /**
+     * Resolves an intact persistent owner attachment file for [io.github.jurybu.catlink.LocalHttpProxyBridge]
+     * from a canonical `/api/v1/files/<id>` path so WebView inline `<audio>` / `<video>` / modal previews
+     * play in 0ms offline without hitting 5G/LAN when already cached on disk.
+     */
+    fun resolvePersistentCachedFileForProxy(context: Context, canonicalPath: String): File? {
+        val appCtx = context.applicationContext
+        val canonical = AttachmentFileHelpers.canonicalizeCacheUrl(canonicalPath) ?: return null
+        if (!canonical.startsWith("/api/v1/files/") || canonical.contains("?variant=thumb")) {
+            return null
+        }
+        val scope = resolveCacheScope(appCtx)
+        if (scope.isEmpty()) return null
+        val indexKey = "$scope|$canonical"
+        val expectedBytes = expectedBytesByCanonical[indexKey] ?: 0L
+        val rootDir = persistentCacheRootDir(appCtx)
+
+        val indexed = proxyCacheIndex[indexKey]
+        if (indexed != null) {
+            val bucketDir = indexed.parentFile
+            val bucketName = bucketDir?.name.orEmpty()
+            val verified = if (bucketName.isNotEmpty()) verifiedBytesByBucket[bucketName] ?: 0L else 0L
+            val canonicalRoot = try {
+                rootDir.canonicalFile
+            } catch (_: Exception) {
+                null
+            }
+            val canonicalIndexed = try {
+                indexed.canonicalFile
+            } catch (_: Exception) {
+                null
+            }
+            val insideRoot = canonicalRoot != null && canonicalIndexed != null &&
+                canonicalIndexed.path.startsWith(canonicalRoot.path + File.separator)
+            val bucketMatches = bucketName.isNotEmpty() &&
+                AttachmentFileHelpers.computeScopedCacheBucketId(canonical, indexed.name, scope) == bucketName
+            if (insideRoot &&
+                bucketMatches &&
+                indexed.isFile &&
+                AttachmentFileHelpers.isCachedFileSizeIntact(indexed.length(), expectedBytes, verified)
+            ) {
+                return indexed
+            }
+            proxyCacheIndex.remove(indexKey, indexed)
+        }
+
+        val found = AttachmentFileHelpers.findPersistentCachedFileByCanonicalPath(
+            persistentRoot = rootDir,
+            rawCanonicalPath = canonical,
+            cacheScope = scope,
+            expectedBytes = expectedBytes,
+        ) ?: return null
+        val foundBucket = found.parentFile?.name.orEmpty()
+        val foundVerified = if (foundBucket.isNotEmpty()) verifiedBytesByBucket[foundBucket] ?: 0L else 0L
+        if (!AttachmentFileHelpers.isCachedFileSizeIntact(found.length(), expectedBytes, foundVerified)) {
+            return null
+        }
+        proxyCacheIndex[indexKey] = found
+        return found
+    }
+
+    fun isCached(context: Context, rawUrl: String, fileName: String, expectedBytes: Long = 0L): Boolean {
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
         val socialBundleId = CatLinkNativeHelpers.extractSocialMediaBundleId(cleanUrl)
         if (socialBundleId != null && SocialManager.hasLocalMediaFile(context, socialBundleId)) {
             return true
         }
-        val f = resolveCachedFile(context, rawUrl, fileName)
-        return f.isFile && f.length() > 0L
+        val slot = resolveCacheSlot(context, rawUrl, fileName)
+        if (slot.isPersistent && expectedBytes > 0L) {
+            recordExpectedBytesHint(slot.cacheScope, cleanUrl, expectedBytes)
+        }
+        val intact = isCachedFileIntactForSlot(slot, expectedBytes)
+        if (intact && slot.isPersistent) {
+            rememberProxyCacheEntry(slot.cacheScope, cleanUrl, slot.targetFile, expectedBytes)
+        }
+        return intact
     }
 
     fun getPersistentCacheStatsJson(context: Context): String {
@@ -890,6 +997,9 @@ object CatLinkAttachmentManager {
 
     fun clearPersistentAttachmentCache(context: Context): Boolean {
         cacheClearGeneration.incrementAndGet()
+        proxyCacheIndex.clear()
+        expectedBytesByCanonical.clear()
+        verifiedBytesByBucket.clear()
         cancelActivePrefetch()
         prefetchQueuedBuckets.clear()
         val appCtx = context.applicationContext
@@ -1013,6 +1123,7 @@ object CatLinkAttachmentManager {
                     val bearerToken = store.loadConnectionConfig().authToken.trim()
                         .ifBlank { CatLinkNativeHelpers.extractQueryToken(rawUrl) }
                     val reqBuilder = Request.Builder().url(cleanUrl).get()
+                    reqBuilder.header("X-CatLink-Bypass-Cache", "1")
                     if (bearerToken.isNotEmpty()) {
                         reqBuilder.header("Authorization", "Bearer $bearerToken")
                     }
@@ -1077,7 +1188,9 @@ object CatLinkAttachmentManager {
                             outcomeStatus = "permanent_err"
                             return@use
                         }
-                        if (!reachedEof || abortedState || downloaded <= 0L || downloaded > MAX_PREFETCH_SINGLE_BYTES) {
+                        if (!reachedEof || abortedState || downloaded <= 0L || downloaded > MAX_PREFETCH_SINGLE_BYTES ||
+                            (declaredLen > 0L && downloaded != declaredLen)
+                        ) {
                             outcomeStatus = "offline"
                             return@use
                         }
@@ -1112,6 +1225,8 @@ object CatLinkAttachmentManager {
                             val now = System.currentTimeMillis()
                             slot.targetFile.setLastModified(now)
                             bucketDir.setLastModified(now)
+                            verifiedBytesByBucket[slot.bucketId] = downloaded
+                            rememberProxyCacheEntry(scope, cleanUrl, slot.targetFile, expectedBytes)
                             committed = true
                         }
                     } finally {
@@ -1152,8 +1267,9 @@ object CatLinkAttachmentManager {
                 val key = item.optString("key", "").trim()
                 val url = item.optString("url", "").trim()
                 val name = item.optString("name", "").trim()
+                val expectedBytes = item.optLong("bytes", 0L).coerceAtLeast(0L)
                 if (key.isNotEmpty() && url.isNotEmpty() && name.isNotEmpty()) {
-                    out.put(key, isCached(context, url, name))
+                    out.put(key, isCached(context, url, name, expectedBytes))
                 }
             }
         } catch (_: Exception) {
@@ -1215,7 +1331,10 @@ object CatLinkAttachmentManager {
                 if (cancelHandle?.isCancelled() == true) {
                     throw IOException("下载已取消")
                 }
-                if (!forceRedownload && targetFile.isFile && targetFile.length() > 0L) {
+                if (!forceRedownload && isCachedFileIntactForSlot(slot, expectedBytes)) {
+                    if (slot.isPersistent) {
+                        rememberProxyCacheEntry(slot.cacheScope, cleanUrl, targetFile, expectedBytes)
+                    }
                     val now = System.currentTimeMillis()
                     targetFile.setLastModified(now)
                     bucketDir.setLastModified(now)
@@ -1233,8 +1352,33 @@ object CatLinkAttachmentManager {
                     return targetFile
                 }
 
-                // Only verify active localBridgePort when actually hitting the network (cache miss / force redownload)
-                if (socialBundleId == null && !CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort)) {
+                // If a stale truncated remnant sits on disk, evict it before redownloading cleanly
+                if (targetFile.isFile && (forceRedownload || !isCachedFileIntactForSlot(slot, expectedBytes))) {
+                    verifiedBytesByBucket.remove(bucketId)
+                    if (slot.isPersistent) {
+                        AttachmentFileHelpers.canonicalizeCacheUrl(cleanUrl)?.let { canon ->
+                            proxyCacheIndex.remove("${slot.cacheScope}|$canon")
+                        }
+                    }
+                    if (!forceRedownload) {
+                        try {
+                            targetFile.delete()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+
+                // Resolve active local loopback URL cleanly even if rawUrl was built before cold-start
+                // port binding or across a RelayPushService restart (port change).
+                val currentPort = RelayPushService.localBridgePort
+                val liveRequestUrl = if (socialBundleId != null) {
+                    cleanUrl
+                } else if (CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, currentPort)) {
+                    cleanUrl
+                } else {
+                    AttachmentFileHelpers.rewriteLoopbackBridgeFileUrl(cleanUrl, currentPort)
+                }
+                if (socialBundleId == null && (liveRequestUrl == null || !CatLinkNativeHelpers.isLocalBridgeFileUrl(liveRequestUrl, currentPort))) {
                     throw IOException("来源电脑当前离线或本地网关未就绪，上线后点重试即可查看")
                 }
 
@@ -1342,7 +1486,8 @@ object CatLinkAttachmentManager {
                     )
                 )
 
-                val reqBuilder = Request.Builder().url(cleanUrl).get()
+                val reqBuilder = Request.Builder().url(liveRequestUrl!!).get()
+                reqBuilder.header("X-CatLink-Bypass-Cache", "1")
                 if (bearerToken.isNotEmpty()) {
                     reqBuilder.header("Authorization", "Bearer $bearerToken")
                 }
@@ -1392,7 +1537,8 @@ object CatLinkAttachmentManager {
                             throw IOException(AttachmentFileHelpers.formatDownloadHttpError(resp.code, snippet))
                         }
                         val body = resp.body ?: throw IOException("响应内容为空")
-                        val contentLen = body.contentLength().let { if (it > 0L) it else expectedBytes.coerceAtLeast(0L) }
+                        val declaredRespLen = body.contentLength()
+                        val contentLen = declaredRespLen.let { if (it > 0L) it else expectedBytes.coerceAtLeast(0L) }
                         if (contentLen > MAX_SINGLE_FILE_BYTES) {
                             throw IOException("文件大小超过安全下载上限 (${AttachmentFileHelpers.formatBytesReadable(MAX_SINGLE_FILE_BYTES)})")
                         }
@@ -1448,6 +1594,16 @@ object CatLinkAttachmentManager {
                         if (downloaded <= 0L) {
                             throw IOException("下载文件内容为空")
                         }
+                        if (declaredRespLen > 0L && downloaded != declaredRespLen) {
+                            throw IOException(
+                                "文件下载不完整（已收到 ${AttachmentFileHelpers.formatBytesReadable(downloaded)} / ${AttachmentFileHelpers.formatBytesReadable(declaredRespLen)}），请重试"
+                            )
+                        }
+                        if (declaredRespLen <= 0L && expectedBytes > 0L && downloaded < expectedBytes) {
+                            throw IOException(
+                                "文件下载不完整（已收到 ${AttachmentFileHelpers.formatBytesReadable(downloaded)} / ${AttachmentFileHelpers.formatBytesReadable(expectedBytes)}），请重试"
+                            )
+                        }
                         if (startGen != cacheClearGeneration.get()) {
                             throw IOException("缓存已重置，请重新打开")
                         }
@@ -1459,6 +1615,10 @@ object CatLinkAttachmentManager {
                         val now = System.currentTimeMillis()
                         targetFile.setLastModified(now)
                         bucketDir.setLastModified(now)
+                        verifiedBytesByBucket[bucketId] = downloaded
+                        if (slot.isPersistent) {
+                            rememberProxyCacheEntry(slot.cacheScope, cleanUrl, targetFile, expectedBytes)
+                        }
                         ok = true
                         onProgress?.invoke(
                             DownloadProgress(
@@ -1581,7 +1741,8 @@ object CatLinkAttachmentManager {
         val cleanUrl = CatLinkNativeHelpers.stripTokenQueryParam(rawUrl)
         val isLocal = CatLinkNativeHelpers.isSocialMediaAssetUrl(cleanUrl) ||
             CatLinkNativeHelpers.isLocalBridgeFileUrl(cleanUrl, RelayPushService.localBridgePort) ||
-            (AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(cleanUrl) && isCached(context, rawUrl, fileName))
+            (AttachmentFileHelpers.isSafeOfflineCacheLookupUrl(cleanUrl) &&
+                (RelayPushService.localBridgePort > 0 || isCached(context, rawUrl, fileName, expectedBytes)))
         if (!isLocal) {
             return JSONObject().put("ok", false).put("error", "不支持预览非本地加密网关或社交解密媒体文件")
         }
@@ -1720,7 +1881,12 @@ object CatLinkAttachmentManager {
                     chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     appCtx.startActivity(chooser)
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                CatLinkDiagLogger.log(
+                    "WARN",
+                    "Attachment",
+                    "openLocalFileWithExternalApp failed (mime=$resolvedMime): ${t.javaClass.simpleName}: ${t.message}"
+                )
                 showToast(appCtx, "手机上未找到可打开此格式的应用，可先保存到手机或转发", Toast.LENGTH_LONG)
             }
         }
@@ -2176,6 +2342,8 @@ object CatLinkAttachmentManager {
                 if (name == protectBucketId || name == "inline_widgets" || isBucketProtected(name)) continue
                 if (entry.deleteRecursively()) {
                     totalBytes -= size
+                    verifiedBytesByBucket.remove(name)
+                    proxyCacheIndex.entries.removeIf { it.value.parentFile?.name == name }
                 }
             }
         } catch (_: Exception) {

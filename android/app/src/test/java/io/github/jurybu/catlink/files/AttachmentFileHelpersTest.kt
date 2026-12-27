@@ -2,6 +2,8 @@ package io.github.jurybu.catlink.files
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -782,6 +784,88 @@ class AttachmentFileHelpersTest {
         assertEquals(1000, AttachmentFileHelpers.computeViewerProgressPermille(100, total, total, "ready"))
         val p80 = AttachmentFileHelpers.computeViewerProgressPermille(80, 33_449_574L, total, "downloading")
         assertTrue(p80 in 800..820)
+    }
+
+    @Test
+    fun v0923PersistentCacheIntegrityAndCanonicalLookup() {
+        // 1. Integrity check catches truncated remnants and honors verified server length
+        assertFalse(AttachmentFileHelpers.isCachedFileSizeIntact(0L, 100L))
+        assertFalse(AttachmentFileHelpers.isCachedFileSizeIntact(4_000_000L, 9_997_484L))
+        assertTrue(AttachmentFileHelpers.isCachedFileSizeIntact(9_997_484L, 9_997_484L))
+        assertTrue(AttachmentFileHelpers.isCachedFileSizeIntact(10_240L, 10_000L))
+        assertTrue(AttachmentFileHelpers.isCachedFileSizeIntact(9_800L, 10_000L, verifiedBytes = 9_800L))
+        assertFalse(AttachmentFileHelpers.isCachedFileSizeIntact(9_700L, 10_000L, verifiedBytes = 9_800L))
+
+        // 2. Loopback URL rewriter updates cold-start relative or stale-port URLs safely
+        assertEquals(
+            "http://127.0.0.1:52110/api/v1/files/f_demo_1234?source_machine=development",
+            AttachmentFileHelpers.rewriteLoopbackBridgeFileUrl(
+                "http://127.0.0.1:41443/api/v1/files/f_demo_1234?token=secret&source_machine=development",
+                52110,
+            ),
+        )
+        assertEquals(
+            "http://127.0.0.1:52110/api/v1/files/f_demo_1234",
+            AttachmentFileHelpers.rewriteLoopbackBridgeFileUrl("/api/v1/files/f_demo_1234?token=secret", 52110),
+        )
+        assertNull(AttachmentFileHelpers.rewriteLoopbackBridgeFileUrl("https://appassets.androidplatform.net/social-media/b_1234", 52110))
+        assertNull(AttachmentFileHelpers.rewriteLoopbackBridgeFileUrl("https://evil.example/api/v1/files/f_demo_1234", 52110))
+
+        // 3. Canonical lookup locates cached files by scoped SHA-256 bucket without needing filename up front
+        val tempRoot = Files.createTempDirectory("catlink_cache_lookup_test").toFile()
+        try {
+            val scopeA = "sc_owner_a1"
+            val scopeB = "sc_owner_b2"
+            val canonical = "/api/v1/files/f_my5f6moo_630dc0db9aeceaf8"
+            val safeName = AttachmentFileHelpers.sanitizeAttachmentFileName("光-星尘_v6.mp3")
+            val bucketA = AttachmentFileHelpers.computeScopedCacheBucketId(canonical, safeName, scopeA)
+            val dirA = File(tempRoot, bucketA).apply { mkdirs() }
+            val cachedMp3 = File(dirA, safeName).apply { writeBytes(ByteArray(2048) { (it and 0xFF).toByte() }) }
+
+            val hit = AttachmentFileHelpers.findPersistentCachedFileByCanonicalPath(
+                persistentRoot = tempRoot,
+                rawCanonicalPath = "$canonical?source_machine=development&token=tok",
+                cacheScope = scopeA,
+                expectedBytes = 2048L,
+            )
+            assertNotNull(hit)
+            assertEquals(cachedMp3.canonicalPath, hit!!.canonicalPath)
+
+            // Reject truncated cached file when expectedBytes exceeds file length
+            assertNull(
+                AttachmentFileHelpers.findPersistentCachedFileByCanonicalPath(
+                    persistentRoot = tempRoot,
+                    rawCanonicalPath = canonical,
+                    cacheScope = scopeA,
+                    expectedBytes = 9_997_484L,
+                )
+            )
+            // Strict account/domain isolation: scopeB must never see scopeA's files
+            assertNull(
+                AttachmentFileHelpers.findPersistentCachedFileByCanonicalPath(
+                    persistentRoot = tempRoot,
+                    rawCanonicalPath = canonical,
+                    cacheScope = scopeB,
+                )
+            )
+            // Must never serve original audio/file for ?variant=thumb or friend social media
+            assertNull(
+                AttachmentFileHelpers.findPersistentCachedFileByCanonicalPath(
+                    persistentRoot = tempRoot,
+                    rawCanonicalPath = "$canonical?variant=thumb",
+                    cacheScope = scopeA,
+                )
+            )
+            assertNull(
+                AttachmentFileHelpers.findPersistentCachedFileByCanonicalPath(
+                    persistentRoot = tempRoot,
+                    rawCanonicalPath = "/social-media/b_12345678",
+                    cacheScope = scopeA,
+                )
+            )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 
     private fun writeZip(target: File, entries: Map<String, String>) {

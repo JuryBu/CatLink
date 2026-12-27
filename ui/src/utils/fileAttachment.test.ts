@@ -10,6 +10,8 @@ import {
   inferMimeTypeFromName,
   isGeneratedVoiceRecordingName,
   normalizeAttachmentProgress,
+  resolveInlineAudioPreloadMode,
+  shouldReloadInlineAudioBeforePlay,
   stripAuthTokenFromUrl,
 } from "./fileAttachment.ts";
 
@@ -291,7 +293,8 @@ test("v0.5.16 voice/audio attachments expose full external share, reveal, save, 
   const bubbleTsx = fs.readFileSync(path.join(srcDir, "components", "MessageBubble.tsx"), "utf8");
   assert.match(bubbleTsx, /onOpenFileMenu=\{onOpenFileMenu\}/);
   assert.match(bubbleTsx, /更多语音操作：/);
-  assert.match(bubbleTsx, /preload=\{autoDownloadMedia \? "metadata" : "none"\}/);
+  assert.match(bubbleTsx, /preload=\{effectivePreload\}/);
+  assert.match(bubbleTsx, /resolveInlineAudioPreloadMode/);
 
   const modalTsx = fs.readFileSync(path.join(srcDir, "components", "FileAttachmentModal.tsx"), "utf8");
   assert.match(modalTsx, /preview\.status === "audio"/);
@@ -332,4 +335,40 @@ test("classifyFileAttachment maps video files accurately while preserving voice 
   const voiceWebm = classifyFileAttachment("voice-1797095600000.webm");
   assert.equal(voiceWebm.kind, "audio");
   assert.equal(voiceWebm.mime, "audio/webm");
+});
+
+test("v0.9.23 inline audio preload and error recovery helpers protect 5G and revive cached playback", () => {
+  // Cached audio always preloads metadata (0ms from local disk proxy even when autoDownloadMedia=false)
+  assert.equal(
+    resolveInlineAudioPreloadMode({ autoDownloadMedia: false, isCached: true, bytes: 35 * 1024 * 1024 }),
+    "metadata"
+  );
+  assert.equal(
+    resolveInlineAudioPreloadMode({ autoDownloadMedia: true, isCached: true, bytes: 9_997_484 }),
+    "metadata"
+  );
+  // Uncached compact voice clips (<= 4 MiB) respect autoDownloadMedia
+  assert.equal(
+    resolveInlineAudioPreloadMode({ autoDownloadMedia: true, isCached: false, bytes: 120_000 }),
+    "metadata"
+  );
+  assert.equal(
+    resolveInlineAudioPreloadMode({ autoDownloadMedia: false, isCached: false, bytes: 120_000 }),
+    "none"
+  );
+  // Uncached large audio (> 4 MiB, e.g. 9.53 MB MP3 / 35.6 MB FLAC) stays preload="none" to avoid 5G flood
+  assert.equal(
+    resolveInlineAudioPreloadMode({ autoDownloadMedia: true, isCached: false, bytes: 9_997_484 }),
+    "none"
+  );
+  assert.equal(
+    resolveInlineAudioPreloadMode({ autoDownloadMedia: true, isCached: false, bytes: 37_300_000 }),
+    "none"
+  );
+
+  // Playback recovery reloads element whenever prior load errored or element is unloaded
+  assert.equal(shouldReloadInlineAudioBeforePlay({ hasError: true, readyState: 2, networkState: 1 }), true);
+  assert.equal(shouldReloadInlineAudioBeforePlay({ hasError: false, readyState: 0, networkState: 0 }), true);
+  assert.equal(shouldReloadInlineAudioBeforePlay({ hasError: false, readyState: 1, networkState: 3 }), true);
+  assert.equal(shouldReloadInlineAudioBeforePlay({ hasError: false, readyState: 4, networkState: 1 }), false);
 });

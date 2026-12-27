@@ -1989,7 +1989,7 @@ export async function exportOfflineZipFile(
 }
 
 export function queryAndroidCachedAttachments(
-  items: Array<{ key: string; url: string; name: string }>
+  items: Array<{ key: string; url: string; name: string; bytes?: number }>
 ): Record<string, boolean> {
   if (
     detectPlatform() !== "android" ||
@@ -2007,6 +2007,10 @@ export function queryAndroidCachedAttachments(
         key: it.key,
         url: stripAuthTokenFromUrl(it.url),
         name: it.name,
+        bytes:
+          typeof it.bytes === "number" && Number.isFinite(it.bytes) && it.bytes > 0
+            ? Math.round(it.bytes)
+            : 0,
       }));
     if (payload.length === 0) return {};
     const raw = window.CatLinkAndroid.getAttachmentCacheStatusJson(JSON.stringify(payload));

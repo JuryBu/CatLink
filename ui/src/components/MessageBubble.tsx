@@ -66,6 +66,8 @@ import {
 import {
   classifyFileAttachment,
   isGeneratedVoiceRecordingName,
+  resolveInlineAudioPreloadMode,
+  shouldReloadInlineAudioBeforePlay,
   type FileAttachmentClassification,
   type FileAttachmentDescriptor,
 } from "../utils/fileAttachment";
@@ -4091,6 +4093,29 @@ function VoiceMessageBar({
     }
   };
 
+  const isDownloading = fileProgress?.phase === "downloading";
+  const isDownloadError = fileProgress?.phase === "error";
+  const isReady = Boolean(isCached || fileProgress?.phase === "ready" || fileProgress?.phase === "saved");
+  const effectivePreload = resolveInlineAudioPreloadMode({
+    autoDownloadMedia,
+    isCached: isReady,
+    bytes: file.bytes,
+  });
+
+  useEffect(() => {
+    setPlayError(null);
+    const audio = audioRef.current;
+    if (!audio || playing) return;
+    if (isReady && (audio.error !== null || !measuredMs || audio.readyState === 0)) {
+      try {
+        audio.preload = "metadata";
+        audio.load();
+      } catch {
+        // ignore metadata reload errors
+      }
+    }
+  }, [isReady, url]);
+
   const togglePlay = async () => {
     if (longPressTriggeredRef.current) {
       longPressTriggeredRef.current = false;
@@ -4107,7 +4132,7 @@ function VoiceMessageBar({
       setPlaying(false);
       return;
     }
-    try {
+    const startPlayback = async (forceReload: boolean) => {
       if (activePlayingAudio && activePlayingAudio !== audio) {
         try {
           activePlayingAudio.pause();
@@ -4115,21 +4140,49 @@ function VoiceMessageBar({
           // ignore pause errors on previous audio element
         }
       }
+      if (forceReload) {
+        audio.preload = "auto";
+        audio.load();
+      }
       activePlayingAudio = audio;
       await audio.play();
       setPlaying(true);
-    } catch {
+    };
+    const needsReloadFirst = shouldReloadInlineAudioBeforePlay({
+      hasError: Boolean(audio.error),
+      readyState: audio.readyState,
+      networkState: audio.networkState,
+    });
+    try {
+      await startPlayback(needsReloadFirst);
+    } catch (firstErr) {
+      const errName = firstErr instanceof Error ? firstErr.name : "";
+      if (errName === "AbortError") {
+        if (activePlayingAudio === audio) {
+          activePlayingAudio = null;
+        }
+        setPlaying(false);
+        return;
+      }
+      if (!needsReloadFirst) {
+        try {
+          await startPlayback(true);
+          return;
+        } catch {
+          // fall through to user-visible error message
+        }
+      }
       if (activePlayingAudio === audio) {
         activePlayingAudio = null;
       }
       setPlaying(false);
-      setPlayError("音频暂无法播放");
+      setPlayError(
+        isReady
+          ? "音频暂无法内联播放，可重试或点文件名使用内置播放器打开"
+          : "音频暂无法播放，请重试或点文件名下载打开"
+      );
     }
   };
-
-  const isDownloading = fileProgress?.phase === "downloading";
-  const isDownloadError = fileProgress?.phase === "error";
-  const isReady = Boolean(isCached || fileProgress?.phase === "ready" || fileProgress?.phase === "saved");
   const clampedPct = isDownloading
     ? Math.min(100, Math.max(2, Math.round(fileProgress?.percent ?? 0)))
     : 0;
@@ -4158,8 +4211,9 @@ function VoiceMessageBar({
       <audio
         ref={audioRef}
         src={url}
-        preload={autoDownloadMedia ? "metadata" : "none"}
+        preload={effectivePreload}
         onLoadedMetadata={(e) => {
+          setPlayError(null);
           const el = e.currentTarget;
           const dur = el.duration;
           if (Number.isFinite(dur) && dur > 0) {
@@ -4411,8 +4465,21 @@ function VoiceMessageBar({
       </div>
 
       {playError && (
-        <div className="catlink-scaled-preview px-1" style={{ color: "var(--danger)" }}>
-          {playError}
+        <div className="catlink-scaled-preview px-1 flex items-center gap-2 flex-wrap" style={{ color: "var(--danger)" }}>
+          <span>{playError}</span>
+          {onOpenFile && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(file);
+              }}
+              className="underline font-medium cursor-pointer bg-transparent border-0 p-0"
+              style={{ color: "var(--accent-strong)" }}
+            >
+              内置播放器打开
+            </button>
+          )}
         </div>
       )}
 

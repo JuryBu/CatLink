@@ -917,5 +917,119 @@ class LocalHttpProxyBridgeTest {
             shutdownOkHttpClient(okClient)
         }
     }
+
+    @Test
+    fun servesPersistentCachedFilesOfflineWithRangeAndAuthGuards() {
+        val fake5g = FakeProxy5gTransport(
+            initialConnected = false,
+            onDownloadFile = { fileId, _, _ ->
+                DownloadedFileResult(
+                    status = 200,
+                    contentType = "audio/mpeg",
+                    fileName = "$fileId.mp3",
+                    contentLength = 12L,
+                    inlineBytes = "UPSTREAM_5G!".toByteArray(Charsets.UTF_8),
+                )
+            },
+        )
+        val okClient = buildTestOkHttpClient()
+        val tempDir = File(System.getProperty("java.io.tmpdir") ?: ".", "catlink_proxy_cache_test_${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        val cachedAudio = File(tempDir, "demo_track.mp3").apply {
+            writeBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".toByteArray(Charsets.US_ASCII))
+        }
+        val bridge = LocalHttpProxyBridge(
+            endpointProvider = { null },
+            tokenProvider = { "cached-secret-token" },
+            clientProvider = { okClient },
+            rpcTransportProvider = { fake5g },
+            hasConfigured5gProvider = { false },
+            persistentCachedFileResolver = { canonicalPath ->
+                if (canonicalPath == "/api/v1/files/f_cached_audio_01") cachedAudio else null
+            },
+        )
+        val port = bridge.start()
+        try {
+            fun rawHttp(requestText: String): String = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                out.write(requestText.toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+
+            // 1. Unauthenticated caller must still get 401 BEFORE local cache lookup
+            val unauth = rawHttp(
+                "GET /api/v1/files/f_cached_audio_01 HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("unauthenticated request must return 401, got: $unauth", unauth.startsWith("HTTP/1.1 401"))
+
+            // 2. Full GET while completely offline (no LAN, no 5G) serves 200 from disk cache in 0ms
+            val fullResp = rawHttp(
+                "GET /api/v1/files/f_cached_audio_01?token=cached-secret-token&source_machine=development HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("expected 200 OK from local cache, got: $fullResp", fullResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue("expected X-CatLink-Cache: hit, got: $fullResp", fullResp.contains("X-CatLink-Cache: hit"))
+            assertTrue("expected audio/mpeg content-type, got: $fullResp", fullResp.contains("Content-Type: audio/mpeg"))
+            assertTrue("expected full cached body, got: $fullResp", fullResp.endsWith("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+
+            // 3. HTTP Range scrubbing (used by Chromium <audio>) serves exact 206 Partial Content slice
+            val rangeResp = rawHttp(
+                "GET /api/v1/files/f_cached_audio_01?token=cached-secret-token HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Range: bytes=10-15\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("expected 206 Partial Content, got: $rangeResp", rangeResp.startsWith("HTTP/1.1 206 Partial Content"))
+            assertTrue("expected Content-Range bytes 10-15/36, got: $rangeResp", rangeResp.contains("Content-Range: bytes 10-15/36"))
+            assertTrue("expected exact slice ABCDEF, got: $rangeResp", rangeResp.endsWith("ABCDEF"))
+
+            // 4. Out-of-bounds Range returns 416 Range Not Satisfiable
+            val badRange = rawHttp(
+                "GET /api/v1/files/f_cached_audio_01?token=cached-secret-token HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Range: bytes=500-600\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("expected 416 Range Not Satisfiable, got: $badRange", badRange.startsWith("HTTP/1.1 416"))
+
+            // 5. HEAD returns headers with zero body bytes
+            val headResp = rawHttp(
+                "HEAD /api/v1/files/f_cached_audio_01?token=cached-secret-token HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("expected 200 OK on HEAD, got: $headResp", headResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue("HEAD must end immediately after headers", headResp.endsWith("\r\n\r\n"))
+
+            // 6. ?variant=thumb must NEVER hit original file cache
+            val thumbResp = rawHttp(
+                "GET /api/v1/files/f_cached_audio_01?token=cached-secret-token&variant=thumb HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("thumb request must bypass original file cache (503 when offline), got: $thumbResp", thumbResp.startsWith("HTTP/1.1 503"))
+
+            // 7. X-CatLink-Bypass-Cache: 1 skips local disk cache and hits upstream 5G when connected
+            fake5g.connected.set(true)
+            val bypassResp = rawHttp(
+                "GET /api/v1/files/f_cached_audio_01?token=cached-secret-token HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "X-CatLink-Bypass-Cache: 1\r\n" +
+                    "Connection: close\r\n\r\n"
+            )
+            assertTrue("bypass header must hit 5G upstream, got: $bypassResp", bypassResp.endsWith("UPSTREAM_5G!"))
+            assertEquals("upstream 5G download should have been called exactly once", 1, fake5g.downloadCalls.get())
+        } finally {
+            bridge.stop()
+            shutdownOkHttpClient(okClient)
+            tempDir.deleteRecursively()
+        }
+    }
 }
 
