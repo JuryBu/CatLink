@@ -4502,10 +4502,21 @@ export function ChatView({
         setFileProgressByKey((prev) => {
           const next = { ...prev };
           for (const k of matchedKeys) {
+            const existing = prev[k];
+            const monotonicPercent =
+              ev.phase === "downloading" && existing?.phase === "downloading"
+                ? Math.max(existing.percent, ev.percent)
+                : ev.percent;
             next[k] = {
               phase: ev.phase,
-              percent: ev.percent,
-              message: ev.message,
+              percent: monotonicPercent,
+              message:
+                ev.phase === "downloading" &&
+                existing?.phase === "downloading" &&
+                ev.percent < existing.percent &&
+                existing.message
+                  ? existing.message
+                  : ev.message,
             };
           }
           return next;

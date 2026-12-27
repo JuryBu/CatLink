@@ -386,6 +386,7 @@ import {
   batchAdoptAndroidSharedInboxItems,
   clearAllEphemeralOutboxBlobs,
   generateClientUploadId,
+  mergeMonotonicUploadProgress,
   normalizeUploadProgressEvent,
   shouldUseBackgroundOutboxForShare,
 } from "./utils/chunkedUpload";
@@ -1046,10 +1047,16 @@ export function App() {
 
       if (itemId) {
         clearUploadProgressClearTimer(itemId);
-        setUploadProgressByItemId((prev) => ({ ...prev, [itemId]: enriched }));
+        setUploadProgressByItemId((prev) => ({
+          ...prev,
+          [itemId]: mergeMonotonicUploadProgress(prev[itemId], enriched),
+        }));
       }
       if (entityId) {
-        setUploadProgressByEntity((prev) => ({ ...prev, [entityId]: enriched }));
+        setUploadProgressByEntity((prev) => ({
+          ...prev,
+          [entityId]: mergeMonotonicUploadProgress(prev[entityId], enriched),
+        }));
       }
     },
     [clearUploadProgressClearTimer]

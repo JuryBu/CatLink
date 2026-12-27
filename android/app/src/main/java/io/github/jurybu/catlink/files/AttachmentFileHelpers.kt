@@ -1723,4 +1723,175 @@ object AttachmentFileHelpers {
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
         return decoder.decode(ByteBuffer.wrap(bytes)).toString()
     }
+
+    data class DownloadProgressFrame(
+        val percent: Int,
+        val permille: Int,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+        val message: String,
+    )
+
+    /**
+     * Unified single-source-of-truth progress bar formula shared by viewer ProgressBar and
+     * download progress tracker so visual bar fill, percentage text, and byte counter never disagree.
+     */
+    fun computeViewerProgressPermille(
+        percent: Int,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        phase: String,
+    ): Int {
+        if (phase == "ready" || phase == "saved") return 1000
+        val pctPermille = (percent.coerceIn(1, 99) * 10).coerceIn(10, 990)
+        if (totalBytes > 0L && downloadedBytes > 0L) {
+            val bytePermille = ((downloadedBytes.coerceAtMost(totalBytes) * 990L) / totalBytes)
+                .toInt()
+                .coerceIn(10, 990)
+            return maxOf(bytePermille, pctPermille).coerceIn(10, 995)
+        }
+        return pctPermille
+    }
+
+    /**
+     * Thread-safe monotonic progress tracker shared between the 5G chunked download thread
+     * (`NativeDownloadProgressBus`) and the local HTTP stream reader thread (`OkHttp`).
+     *
+     * Eliminates dual-emitter races where a lagging HTTP stream read (e.g. 24.01 MB at slice boundary)
+     * overwrote higher 5G slice progress (e.g. 31.9 MB) or paired mismatched percentages with stale
+     * byte counts, and prevents slice-retry resets from pulling the progress bar backwards.
+     */
+    class MonotonicDownloadProgressTracker(expectedBytesHint: Long) {
+        private val lock = Any()
+        private var knownTotalBytes: Long = expectedBytesHint.coerceAtLeast(0L)
+        private var highWaterBytes: Long = 0L
+        private var highWaterPct: Int = 1
+        private var highWaterPermille: Int = 10
+        private var lastEmitMs: Long = 0L
+
+        private fun resolveTotalLocked(reportedTotal: Long): Long {
+            if (reportedTotal > 0L && (knownTotalBytes <= 0L || reportedTotal != knownTotalBytes)) {
+                knownTotalBytes = reportedTotal
+            }
+            return knownTotalBytes
+        }
+
+        private fun computeLinearPermille(bytes: Long, total: Long): Int {
+            if (bytes <= 0L) return 10
+            return if (total > 0L) {
+                ((bytes.coerceAtMost(total) * 990L) / total).toInt().coerceIn(10, 990)
+            } else {
+                (20 + ((bytes / (256L * 1024L)) * 10L).toInt()).coerceIn(20, 950)
+            }
+        }
+
+        fun onNativeBusEvent(
+            gotBytes: Long,
+            totBytes: Long,
+            stage: String,
+            nowMs: Long = System.currentTimeMillis(),
+        ): DownloadProgressFrame? {
+            synchronized(lock) {
+                val effTotal = resolveTotalLocked(totBytes)
+                when (stage) {
+                    "preparing" -> {
+                        if (highWaterBytes > 0L || highWaterPct > 2) return null
+                        if (highWaterPct == 2 && nowMs - lastEmitMs < 160L) return null
+                        highWaterPct = maxOf(highWaterPct, 2)
+                        highWaterPermille = maxOf(highWaterPermille, 20)
+                        lastEmitMs = nowMs
+                        return DownloadProgressFrame(
+                            percent = highWaterPct,
+                            permille = highWaterPermille,
+                            downloadedBytes = highWaterBytes,
+                            totalBytes = effTotal,
+                            message = "正在从电脑打包加密...",
+                        )
+                    }
+                    "decrypting" -> {
+                        val nextPct = maxOf(highWaterPct, 95)
+                        val nextPermille = maxOf(highWaterPermille, 950)
+                        if (nextPct == highWaterPct && nowMs - lastEmitMs < 160L) return null
+                        highWaterPct = nextPct
+                        highWaterPermille = nextPermille
+                        lastEmitMs = nowMs
+                        return DownloadProgressFrame(
+                            percent = highWaterPct,
+                            permille = highWaterPermille,
+                            downloadedBytes = highWaterBytes,
+                            totalBytes = effTotal,
+                            message = "正在校验并解密文件...",
+                        )
+                    }
+                    else -> {
+                        val safeGot = gotBytes.coerceAtLeast(0L)
+                        val clampedGot = if (effTotal > 0L) safeGot.coerceAtMost(effTotal) else safeGot
+                        if (clampedGot <= highWaterBytes) {
+                            return null
+                        }
+                        val nextPermille = maxOf(highWaterPermille, computeLinearPermille(clampedGot, effTotal))
+                        val nextPct = maxOf(highWaterPct, (nextPermille / 10).coerceIn(1, 99))
+                        val pctAdvanced = nextPct > highWaterPct
+                        if (!pctAdvanced && nowMs - lastEmitMs < 180L) {
+                            return null
+                        }
+                        highWaterBytes = clampedGot
+                        highWaterPermille = nextPermille
+                        highWaterPct = nextPct
+                        lastEmitMs = nowMs
+                        val msg = if (effTotal > 0L) {
+                            "正在下载 ${formatBytesReadable(highWaterBytes)} / ${formatBytesReadable(effTotal)}"
+                        } else {
+                            "正在下载 ${formatBytesReadable(highWaterBytes)}"
+                        }
+                        return DownloadProgressFrame(
+                            percent = highWaterPct,
+                            permille = highWaterPermille,
+                            downloadedBytes = highWaterBytes,
+                            totalBytes = effTotal,
+                            message = msg,
+                        )
+                    }
+                }
+            }
+        }
+
+        fun onHttpStreamBytes(
+            downloaded: Long,
+            contentLen: Long,
+            nowMs: Long = System.currentTimeMillis(),
+        ): DownloadProgressFrame? {
+            synchronized(lock) {
+                val effTotal = resolveTotalLocked(contentLen)
+                val safeGot = downloaded.coerceAtLeast(0L)
+                val clamped = if (effTotal > 0L) safeGot.coerceAtMost(effTotal) else safeGot
+                // Never emit a lagging HTTP stream offset when the 5G chunked bus is already ahead.
+                if (clamped <= highWaterBytes) {
+                    return null
+                }
+                val nextPermille = maxOf(highWaterPermille, computeLinearPermille(clamped, effTotal))
+                val nextPct = maxOf(highWaterPct, (nextPermille / 10).coerceIn(1, 99))
+                val pctAdvanced = nextPct > highWaterPct
+                if (!pctAdvanced && nowMs - lastEmitMs < 160L && nextPct < 99) {
+                    return null
+                }
+                highWaterBytes = clamped
+                highWaterPermille = nextPermille
+                highWaterPct = nextPct
+                lastEmitMs = nowMs
+                val msg = if (effTotal > 0L) {
+                    "正在下载 ${formatBytesReadable(highWaterBytes)} / ${formatBytesReadable(effTotal)}"
+                } else {
+                    "正在下载 ${formatBytesReadable(highWaterBytes)}"
+                }
+                return DownloadProgressFrame(
+                    percent = highWaterPct,
+                    permille = highWaterPermille,
+                    downloadedBytes = highWaterBytes,
+                    totalBytes = effTotal,
+                    message = msg,
+                )
+            }
+        }
+    }
 }

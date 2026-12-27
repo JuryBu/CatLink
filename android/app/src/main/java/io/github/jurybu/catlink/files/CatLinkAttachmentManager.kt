@@ -1350,7 +1350,7 @@ object CatLinkAttachmentManager {
                     reqBuilder.header("X-CatLink-Expected-Bytes", expectedBytes.toString())
                 }
 
-                val highestEmittedPct = AtomicInteger(1)
+                val progressTracker = AttachmentFileHelpers.MonotonicDownloadProgressTracker(expectedBytes)
                 val downloadId = if (onProgress != null || cancelHandle != null) {
                     "dl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                 } else {
@@ -1359,59 +1359,25 @@ object CatLinkAttachmentManager {
                 if (downloadId != null) {
                     reqBuilder.header("X-CatLink-Download-Id", downloadId)
                     cancelHandle?.attachDownloadId(downloadId)
-                    val lastNativeEmitMs = AtomicLong(0L)
                     if (onProgress != null) {
                         NativeDownloadProgressBus.register(downloadId) { gotBytes, totBytes, stage ->
                             if (cancelHandle?.isCancelled() == true) return@register
-                            val now = System.currentTimeMillis()
-                            val effTotal = when {
-                                totBytes > 0L -> totBytes
-                                expectedBytes > 0L -> expectedBytes
-                                else -> 0L
-                            }
-                            val nextPct: Int
-                            val msg: String
-                            when (stage) {
-                                "preparing" -> {
-                                    nextPct = maxOf(highestEmittedPct.get(), 2)
-                                    msg = "正在从电脑打包加密..."
-                                }
-                                "decrypting" -> {
-                                    nextPct = maxOf(highestEmittedPct.get(), 95)
-                                    msg = "正在校验并解密文件..."
-                                }
-                                else -> {
-                                    val rawPct = if (effTotal > 0L) {
-                                        (2 + ((gotBytes.coerceAtMost(effTotal) * 92L) / effTotal).toInt()).coerceIn(2, 94)
-                                    } else {
-                                        (2 + (gotBytes / (256 * 1024)).toInt()).coerceIn(2, 90)
-                                    }
-                                    nextPct = maxOf(highestEmittedPct.get(), rawPct)
-                                    msg = if (effTotal > 0L) {
-                                        val dispGot = gotBytes.coerceAtMost(effTotal)
-                                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(dispGot)} / ${AttachmentFileHelpers.formatBytesReadable(effTotal)}"
-                                    } else {
-                                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(gotBytes)}"
-                                    }
-                                }
-                            }
-                            val prev = highestEmittedPct.get()
-                            val prevEmitMs = lastNativeEmitMs.get()
-                            if (nextPct > prev || (stage != "downloading" && now - prevEmitMs >= 160L) || (now - prevEmitMs >= 400L && gotBytes > 0L)) {
-                                if (nextPct > prev) highestEmittedPct.set(nextPct)
-                                lastNativeEmitMs.set(now)
-                                onProgress.invoke(
-                                    DownloadProgress(
-                                        url = cleanUrl,
-                                        fileName = safeName,
-                                        phase = "downloading",
-                                        percent = maxOf(prev, nextPct),
-                                        downloadedBytes = if (effTotal > 0L) gotBytes.coerceAtMost(effTotal) else gotBytes,
-                                        totalBytes = effTotal,
-                                        message = msg,
-                                    )
+                            val frame = progressTracker.onNativeBusEvent(
+                                gotBytes = gotBytes,
+                                totBytes = totBytes,
+                                stage = stage,
+                            ) ?: return@register
+                            onProgress.invoke(
+                                DownloadProgress(
+                                    url = cleanUrl,
+                                    fileName = safeName,
+                                    phase = "downloading",
+                                    percent = frame.percent,
+                                    downloadedBytes = frame.downloadedBytes,
+                                    totalBytes = frame.totalBytes,
+                                    message = frame.message,
                                 )
-                            }
+                            )
                         }
                     }
                 }
@@ -1439,8 +1405,6 @@ object CatLinkAttachmentManager {
                             throw IOException("手机剩余存储空间不足，无法下载该大文件（需至少保留 256 MiB 余量）")
                         }
                         var downloaded = 0L
-                        var lastEmitMs = 0L
-                        var lastEmitPct = highestEmittedPct.get()
 
                         FileOutputStream(tmpFile, false).use { fos ->
                             body.byteStream().use { input ->
@@ -1457,32 +1421,24 @@ object CatLinkAttachmentManager {
                                             throw IOException("文件大小超过安全下载上限 (${AttachmentFileHelpers.formatBytesReadable(MAX_SINGLE_FILE_BYTES)})")
                                         }
                                         fos.write(buf, 0, n)
-                                        val now = System.currentTimeMillis()
-                                        val rawPct = if (contentLen > 0L) {
-                                            ((downloaded * 99L) / contentLen).toInt().coerceIn(1, 99)
-                                        } else {
-                                            ((downloaded / (256 * 1024)).toInt().coerceIn(5, 95))
-                                        }
-                                        val pct = maxOf(highestEmittedPct.get(), rawPct)
-                                        if (pct != lastEmitPct && (now - lastEmitMs >= 160L || pct >= 99)) {
-                                            lastEmitMs = now
-                                            lastEmitPct = pct
-                                            highestEmittedPct.set(pct)
-                                            onProgress?.invoke(
-                                                DownloadProgress(
-                                                    url = cleanUrl,
-                                                    fileName = safeName,
-                                                    phase = "downloading",
-                                                    percent = pct,
-                                                    downloadedBytes = downloaded,
-                                                    totalBytes = contentLen,
-                                                    message = if (contentLen > 0L) {
-                                                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(downloaded)} / ${AttachmentFileHelpers.formatBytesReadable(contentLen)}"
-                                                    } else {
-                                                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(downloaded)}"
-                                                    },
-                                                )
+                                        if (onProgress != null) {
+                                            val frame = progressTracker.onHttpStreamBytes(
+                                                downloaded = downloaded,
+                                                contentLen = contentLen,
                                             )
+                                            if (frame != null) {
+                                                onProgress.invoke(
+                                                    DownloadProgress(
+                                                        url = cleanUrl,
+                                                        fileName = safeName,
+                                                        phase = "downloading",
+                                                        percent = frame.percent,
+                                                        downloadedBytes = frame.downloadedBytes,
+                                                        totalBytes = frame.totalBytes,
+                                                        message = frame.message,
+                                                    )
+                                                )
+                                            }
                                         }
                                     }
                                 }

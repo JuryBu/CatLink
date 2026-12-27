@@ -24,6 +24,7 @@ import {
   getEphemeralOutboxBlob,
   isLegacyUnsupportedChunkedError,
   isRetryableChunkError,
+  mergeMonotonicUploadProgress,
   normalizeUploadProgressEvent,
   parseAndroidSharedInboxIds,
   registerEphemeralOutboxBlob,
@@ -1227,4 +1228,62 @@ test("v0.9.18 small-file honest transport badge, ephemeral blob bulk clear, and 
   assert.match(pushSvcKt, /transferNotifLock/);
   assert.doesNotMatch(pushSvcKt, /WakeLock/);
   assert.doesNotMatch(attMgrKt, /WakeLock/);
+});
+
+test("v0.9.22: mergeMonotonicUploadProgress and native monotonic download guards prevent backward progress jumps", () => {
+  const mk = (overrides: Partial<UploadProgressSnapshot>): UploadProgressSnapshot => ({
+    clientUploadId: "up_demo_1",
+    fileName: "video.mp4",
+    uploadedBytes: 0,
+    totalBytes: 40_000_000,
+    confirmedParts: 0,
+    totalParts: 5,
+    speedBps: 1_000_000,
+    transport: "5g",
+    phase: "uploading",
+    ...overrides,
+  });
+
+  const s1 = mk({ uploadedBytes: 24_000_000, confirmedParts: 3, phase: "uploading" });
+  // Out-of-order / part-retry smaller tick for same clientUploadId must never pull progress backward
+  const regressed = mergeMonotonicUploadProgress(
+    s1,
+    mk({ uploadedBytes: 18_000_000, confirmedParts: 2, phase: "init", speedBps: 0 })
+  );
+  assert.equal(regressed.uploadedBytes, 24_000_000);
+  assert.equal(regressed.confirmedParts, 3);
+  assert.equal(regressed.phase, "uploading");
+  assert.equal(regressed.speedBps, 1_000_000);
+
+  // Forward tick and phase progression apply cleanly
+  const s2 = mergeMonotonicUploadProgress(
+    regressed,
+    mk({ uploadedBytes: 32_000_000, confirmedParts: 4, phase: "completing", speedBps: 2_000_000 })
+  );
+  assert.equal(s2.uploadedBytes, 32_000_000);
+  assert.equal(s2.confirmedParts, 4);
+  assert.equal(s2.phase, "completing");
+
+  // Different clientUploadId starts fresh without inheriting previous file's high-water mark
+  const nextFile = mergeMonotonicUploadProgress(
+    s2,
+    mk({ clientUploadId: "up_demo_2", uploadedBytes: 1024, confirmedParts: 0, phase: "uploading" })
+  );
+  assert.equal(nextFile.uploadedBytes, 1024);
+  assert.equal(nextFile.confirmedParts, 0);
+
+  // Verify Android native monotonic download tracker and viewer UI guards remain wired
+  const androidBase = path.resolve(
+    process.cwd(),
+    "android/app/src/main/java/io/github/jurybu/catlink/files"
+  );
+  const helpersKt = fs.readFileSync(path.resolve(androidBase, "AttachmentFileHelpers.kt"), "utf8");
+  const attMgrKt = fs.readFileSync(path.resolve(androidBase, "CatLinkAttachmentManager.kt"), "utf8");
+  const viewerKt = fs.readFileSync(path.resolve(androidBase, "AttachmentViewerActivity.kt"), "utf8");
+  const chunkKt = fs.readFileSync(path.resolve(androidBase, "ChunkedTransferEngine.kt"), "utf8");
+  assert.match(helpersKt, /class MonotonicDownloadProgressTracker/);
+  assert.match(helpersKt, /fun computeViewerProgressPermille/);
+  assert.match(attMgrKt, /MonotonicDownloadProgressTracker/);
+  assert.match(viewerKt, /uiHighWaterPermille/);
+  assert.match(chunkKt, /highWaterUploadedBytes/);
 });

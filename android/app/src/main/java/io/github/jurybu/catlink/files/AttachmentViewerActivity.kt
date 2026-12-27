@@ -1385,28 +1385,62 @@ class AttachmentViewerActivity : ComponentActivity() {
         val darkCopy = isDarkMode
 
         val observer = object : CatLinkAttachmentManager.DownloadObserver {
+            // UI-thread monotonic guards prevent out-of-order runOnUiThread deliveries from
+            // pulling the visual progress bar or percentage text backwards within a load generation.
+            private var uiHighWaterPermille = 0
+            private var uiHighWaterPct = 0
+            private var uiHighWaterBytes = 0L
+
             override fun onProgress(progress: CatLinkAttachmentManager.DownloadProgress) {
                 val act = weakSelf.get() ?: return
                 if (act.destroyed.get() || gen != act.loadGeneration.get()) return
                 act.runOnUiThread {
                     if (act.destroyed.get() || gen != act.loadGeneration.get()) return@runOnUiThread
-                    val permille = if (progress.totalBytes > 0L && progress.downloadedBytes > 0L) {
-                        ((progress.downloadedBytes * 1000L) / progress.totalBytes)
-                            .toInt()
-                            .coerceIn(10, 1000)
-                    } else {
-                        (progress.percent * 10).coerceIn(10, 1000)
+                    val isTerminalReady = progress.phase == "ready" || progress.phase == "saved"
+                    val effTotal = if (progress.totalBytes > 0L) progress.totalBytes else bytesCopy
+                    val incomingBytes = progress.downloadedBytes.coerceAtLeast(0L).let {
+                        if (effTotal > 0L) it.coerceAtMost(effTotal) else it
                     }
-                    act.loadingProgressBar.progress = permille
-                    val statusMsg = if (progress.phase == "downloading" && !progress.message.contains("%")) {
-                        "${progress.percent}% · ${progress.message}"
+                    if (!isTerminalReady && incomingBytes < uiHighWaterBytes && progress.percent <= uiHighWaterPct) {
+                        return@runOnUiThread
+                    }
+                    val effBytes = if (isTerminalReady) incomingBytes else maxOf(uiHighWaterBytes, incomingBytes)
+                    val effPct = if (isTerminalReady) {
+                        100
+                    } else {
+                        maxOf(uiHighWaterPct, progress.percent.coerceIn(1, 99))
+                    }
+                    val rawPermille = AttachmentFileHelpers.computeViewerProgressPermille(
+                        percent = effPct,
+                        downloadedBytes = effBytes,
+                        totalBytes = effTotal,
+                        phase = progress.phase,
+                    )
+                    val effPermille = if (isTerminalReady) 1000 else maxOf(uiHighWaterPermille, rawPermille)
+                    uiHighWaterBytes = effBytes
+                    uiHighWaterPct = effPct
+                    uiHighWaterPermille = effPermille
+
+                    act.loadingProgressBar.progress = effPermille
+                    val displayMessage = if (
+                        progress.phase == "downloading" &&
+                        effBytes > incomingBytes &&
+                        effTotal > 0L &&
+                        progress.message.startsWith("正在下载 ")
+                    ) {
+                        "正在下载 ${AttachmentFileHelpers.formatBytesReadable(effBytes)} / ${AttachmentFileHelpers.formatBytesReadable(effTotal)}"
                     } else {
                         progress.message
                     }
+                    val statusMsg = if (progress.phase == "downloading" && !displayMessage.contains("%")) {
+                        "${effPct}% · $displayMessage"
+                    } else {
+                        displayMessage
+                    }
                     act.loadingStatusText.text = statusMsg
                     act.subtitleView.text = act.buildSubtitle(
-                        if (progress.totalBytes > 0L) progress.totalBytes else bytesCopy,
-                        if (progress.phase == "downloading") "下载中 ${progress.percent}%" else "渲染中...",
+                        effTotal,
+                        if (progress.phase == "downloading") "下载中 ${effPct}%" else "渲染中...",
                     )
                 }
             }

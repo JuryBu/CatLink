@@ -590,6 +590,53 @@ export function normalizeUploadProgressEvent(raw: unknown): UploadProgressSnapsh
   };
 }
 
+const ACTIVE_UPLOAD_PHASE_ORDER: Record<UploadProgressPhase, number> = {
+  init: 0,
+  uploading: 1,
+  completing: 2,
+  done: 3,
+  error: 3,
+};
+
+/**
+ * Merges incoming active upload progress monotonically for the same `clientUploadId` so
+ * out-of-order native/WebView progress ticks or part-retry rollbacks never make the upload
+ * progress bar jump backwards.
+ */
+export function mergeMonotonicUploadProgress(
+  prev: UploadProgressSnapshot | undefined,
+  next: UploadProgressSnapshot
+): UploadProgressSnapshot {
+  if (!prev || prev.clientUploadId !== next.clientUploadId) {
+    return next;
+  }
+  if (next.phase === "done" || next.phase === "error") {
+    return next;
+  }
+  if (prev.phase === "done" || prev.phase === "error") {
+    return prev;
+  }
+  const totalBytes = next.totalBytes > 0 ? next.totalBytes : prev.totalBytes;
+  const totalParts = next.totalParts > 0 ? next.totalParts : prev.totalParts;
+  const rawBytes = Math.max(prev.uploadedBytes, next.uploadedBytes);
+  const uploadedBytes = totalBytes > 0 ? Math.min(totalBytes, rawBytes) : rawBytes;
+  const rawParts = Math.max(prev.confirmedParts, next.confirmedParts);
+  const confirmedParts = totalParts > 0 ? Math.min(totalParts, rawParts) : rawParts;
+  const phase =
+    ACTIVE_UPLOAD_PHASE_ORDER[next.phase] >= ACTIVE_UPLOAD_PHASE_ORDER[prev.phase]
+      ? next.phase
+      : prev.phase;
+  return {
+    ...next,
+    phase,
+    totalBytes,
+    uploadedBytes,
+    totalParts,
+    confirmedParts,
+    speedBps: next.speedBps > 0 ? next.speedBps : prev.speedBps,
+  };
+}
+
 const ephemeralOutboxBlobRegistry = new Map<string, Blob>();
 
 /**

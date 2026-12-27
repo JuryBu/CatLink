@@ -247,6 +247,9 @@ object ChunkedTransferEngine {
         val startedAtMs = System.currentTimeMillis()
         val lastProgressEmitMs = AtomicLong(0L)
         val resumeBaseBytes = AtomicLong(0L)
+        val progressEmitLock = Any()
+        var highWaterUploadedBytes = 0L
+        var highWaterConfirmedParts = 0
         val speedLock = Any()
         val speedSamples = ArrayDeque<Pair<Long, Long>>()
         var smoothedSpeedBps = 0L
@@ -283,11 +286,26 @@ object ChunkedTransferEngine {
         fun emitProgress(uploadedBytes: Long, confirmedParts: Int, phase: String, force: Boolean = false) {
             val cb = onProgress ?: return
             val now = System.currentTimeMillis()
-            if (!force && now - lastProgressEmitMs.get() < 120L) return
-            lastProgressEmitMs.set(now)
-            val clampedBytes = uploadedBytes.coerceIn(0L, totalBytes)
+            val monotonicBytes: Long
+            val monotonicParts: Int
+            synchronized(progressEmitLock) {
+                if (!force && now - lastProgressEmitMs.get() < 120L) return
+                lastProgressEmitMs.set(now)
+                val clampedBytes = uploadedBytes.coerceIn(0L, totalBytes)
+                val clampedParts = confirmedParts.coerceIn(0, totalParts)
+                // Keep displayed upload progress monotonic across concurrent workers & part retries
+                if (phase == "uploading" || phase == "completing" || phase == "done") {
+                    if (clampedBytes > highWaterUploadedBytes) highWaterUploadedBytes = clampedBytes
+                    if (clampedParts > highWaterConfirmedParts) highWaterConfirmedParts = clampedParts
+                    monotonicBytes = if (phase == "done") totalBytes else highWaterUploadedBytes
+                    monotonicParts = if (phase == "done") totalParts else highWaterConfirmedParts
+                } else {
+                    monotonicBytes = maxOf(highWaterUploadedBytes, clampedBytes)
+                    monotonicParts = maxOf(highWaterConfirmedParts, clampedParts)
+                }
+            }
             val speedBps = if (phase == "uploading" || phase == "done") {
-                computeRollingSpeedBps(now, clampedBytes)
+                computeRollingSpeedBps(now, monotonicBytes)
             } else {
                 0L
             }
@@ -296,9 +314,9 @@ object ChunkedTransferEngine {
                     ProgressEvent(
                         clientUploadId = effectiveClientUploadId,
                         fileName = fileName,
-                        uploadedBytes = clampedBytes,
+                        uploadedBytes = monotonicBytes,
                         totalBytes = totalBytes,
-                        confirmedParts = confirmedParts.coerceIn(0, totalParts),
+                        confirmedParts = monotonicParts,
                         totalParts = totalParts,
                         speedBps = speedBps,
                         transport = activeTransport.get(),

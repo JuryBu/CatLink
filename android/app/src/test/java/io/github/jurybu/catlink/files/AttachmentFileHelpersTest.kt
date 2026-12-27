@@ -723,6 +723,67 @@ class AttachmentFileHelpersTest {
         assertFalse(AttachmentFileHelpers.isEligibleAutoPrefetchAttachment("pack.zip", "application/zip", 200_000L))
     }
 
+    @Test
+    fun v0922MonotonicDownloadProgressTrackerEliminatesDualThreadRollbackAndBarMismatch() {
+        val total = 40_946_892L // ~39.05 MB real video size from user report
+        val tracker = AttachmentFileHelpers.MonotonicDownloadProgressTracker(total)
+
+        // 1. Preparing emits 2% before bytes arrive
+        val prep = tracker.onNativeBusEvent(0L, total, "preparing", nowMs = 1_000L)
+        assertNotNull(prep)
+        assertEquals(2, prep!!.percent)
+        assertEquals(20, prep.permille)
+
+        // 2. 5G chunked download thread advances into slice #3 (~31.90 MB)
+        val bus1 = tracker.onNativeBusEvent(33_449_574L, total, "downloading", nowMs = 2_000L)
+        assertNotNull(bus1)
+        assertEquals(33_449_574L, bus1!!.downloadedBytes)
+        // Visual permille and integer percentage strictly agree (~80.8% -> 808 permille / 80%)
+        assertEquals(bus1.permille / 10, bus1.percent)
+        assertTrue(bus1.percent in 79..82)
+
+        // 3. Lagging HTTP stream thread reads boundary of slice #2 (24.01 MB < 31.90 MB)
+        // Must be ignored completely — never emit mismatched "80% · 24.01 MB / 39.05 MB" or roll bar back to 61%
+        val laggingHttp = tracker.onHttpStreamBytes(25_176_309L, total, nowMs = 2_200L)
+        assertNull(laggingHttp)
+
+        // 4. Slice retry on 5G bus resets sliceGot downward (e.g. 24 MB) — must also be ignored
+        val retryDrop = tracker.onNativeBusEvent(25_165_824L, total, "downloading", nowMs = 2_600L)
+        assertNull(retryDrop)
+
+        // 5. Late preparing event after bytes arrived must be ignored
+        assertNull(tracker.onNativeBusEvent(0L, total, "preparing", nowMs = 2_800L))
+
+        // 6. Advancing past high-water mark resumes smoothly and monotonically
+        val bus2 = tracker.onNativeBusEvent(37_000_000L, total, "downloading", nowMs = 3_000L)
+        assertNotNull(bus2)
+        assertTrue(bus2!!.percent > bus1.percent)
+        assertTrue(bus2.permille > bus1.permille)
+        assertEquals(37_000_000L, bus2.downloadedBytes)
+
+        // 7. Decrypting pushes cleanly to >=95% without losing high-water bytes
+        val dec = tracker.onNativeBusEvent(0L, total, "decrypting", nowMs = 3_300L)
+        assertNotNull(dec)
+        assertEquals(95, dec!!.percent)
+        assertEquals(950, dec.permille)
+        assertEquals(37_000_000L, dec.downloadedBytes)
+
+        // 8. Pure LAN HTTP stream (no native bus events) advances smoothly on its own
+        val lanTracker = AttachmentFileHelpers.MonotonicDownloadProgressTracker(10_000_000L)
+        val lan1 = lanTracker.onHttpStreamBytes(3_000_000L, 10_000_000L, nowMs = 1_000L)
+        assertNotNull(lan1)
+        assertEquals(29, lan1!!.percent)
+        val lan2 = lanTracker.onHttpStreamBytes(7_000_000L, 10_000_000L, nowMs = 1_300L)
+        assertNotNull(lan2)
+        assertTrue(lan2!!.percent > lan1.percent)
+        assertNull(lanTracker.onHttpStreamBytes(6_500_000L, 10_000_000L, nowMs = 1_600L))
+
+        // 9. Viewer permille helper matches percentage & hits 1000 on ready
+        assertEquals(1000, AttachmentFileHelpers.computeViewerProgressPermille(100, total, total, "ready"))
+        val p80 = AttachmentFileHelpers.computeViewerProgressPermille(80, 33_449_574L, total, "downloading")
+        assertTrue(p80 in 800..820)
+    }
+
     private fun writeZip(target: File, entries: Map<String, String>) {
         ZipOutputStream(FileOutputStream(target)).use { zos ->
             for ((name, content) in entries) {
