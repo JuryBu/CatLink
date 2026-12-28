@@ -732,6 +732,13 @@ export interface ChunkedTransferSummary {
   concurrency?: number;
 }
 
+export interface OwnerOutboundLimitsSummary {
+  max_attachments?: number;
+  max_single_bytes?: number;
+  max_total_bytes?: number;
+  direct_origin_threshold_bytes?: number;
+}
+
 export interface BootstrapData {
   protocol_version?: string;
   bridge_name?: string;
@@ -744,6 +751,7 @@ export interface BootstrapData {
     prelogon_rescue_v1?: boolean;
     origin_rehydrate_v1?: boolean;
     selective_clear_uploads_v1?: boolean;
+    large_outbound_attachments_v1?: boolean;
     [extra: string]: boolean | undefined;
   };
   chunked_max_total_bytes?: number;
@@ -751,6 +759,7 @@ export interface BootstrapData {
   chunked_min_part_bytes?: number;
   chunked_max_part_bytes?: number;
   chunked_transfer?: ChunkedTransferSummary;
+  owner_outbound_limits?: OwnerOutboundLimitsSummary;
   feedback_endpoint?: string;
   docs_url?: string;
 }

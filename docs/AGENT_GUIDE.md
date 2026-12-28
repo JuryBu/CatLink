@@ -151,6 +151,9 @@ CatLink 客户端不与任何单一后端强耦合。任何本地桥接或自建
 | `remote_relay_tenant_tickets` | 逻辑阵列 | 启用按人授权的 5G 远控转发票据与跨好友弹窗批准远程协助 |
 | `origin_rehydrate_v1` | 附件存储 | 启用 AI 本地原件安全索引与按需回源重下（缓存被清或 LRU 淘汰后自动复验回源，精准区分 `409 ORIGIN_FILE_MODIFIED` / `404 ORIGIN_FILE_MISSING` / `403 ORIGIN_FILE_FORBIDDEN`） |
 | `selective_clear_uploads_v1` | 附件存储 | 启用 `POST /api/v1/storage/clear-cache` 的 `clear_uploads_mode: "older_images"` 分级清理（仅清理 24 小时前旧原图，保护音频、视频与文档） |
+| `large_outbound_attachments_v1` | 附件存储 | 启用 AI 外发单条最多 32 件、单件 4 GiB（总计 8 GiB）大礼包零拷盘索引直发与按需 5G 8 MiB 分片流式拉取 |
+
+> **可选 `owner_outbound_limits` 元数据（`/api/v1/bootstrap` 顶层字段，配套 `large_outbound_attachments_v1`）**：网关可声明 `{ max_attachments, max_single_bytes, max_total_bytes, direct_origin_threshold_bytes }`（均为正整数），告知客户端当前 AI 外发单条数量、单件/总字节限额与大件零拷盘直索引阈值。
 
 > **逻辑阵列本地门面与事件（当 `logical_array_v3 = true` 时生效）**：
 > - 成员与接入接口：`/api/v1/array/status`、`POST /api/v1/array/pass/inspect`、`POST /api/v1/array/join`、`POST /api/v1/array/leave`（自主退出仅清云端暂存，100% 保留本地永久历史）。

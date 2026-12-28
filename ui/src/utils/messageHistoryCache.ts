@@ -13,6 +13,7 @@ export type HistoryLoadStatus = "idle" | "loading" | "loaded" | "error";
 export const MESSAGE_HISTORY_CACHE_STORAGE_KEY = "catlink.msg_history_cache.v1";
 export const MAX_CACHED_HISTORY_ENTITIES = 24;
 export const MAX_CACHED_MESSAGES_PER_ENTITY = 25;
+export const MAX_CACHED_ATTACHMENTS_PER_MESSAGE = 32;
 export const MAX_CACHED_BODY_CHARS = 2400;
 export const MAX_CACHED_HISTORY_TOTAL_CHARS = 220 * 1024;
 
@@ -64,10 +65,10 @@ export function isCacheableHistoryEntityId(entityId: string | null | undefined):
 function compactAttachments(raw: unknown): Array<SafeAttachmentMeta & { source_machine?: string }> | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const out: Array<SafeAttachmentMeta & { source_machine?: string }> = [];
-  for (const item of raw.slice(0, 12)) {
+  for (const item of raw.slice(0, MAX_CACHED_ATTACHMENTS_PER_MESSAGE)) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
-    const fileId = typeof rec.file_id === "string" ? rec.file_id : "";
+    const fileId = typeof rec.file_id === "string" ? rec.file_id.slice(0, 128) : "";
     const name = typeof rec.name === "string" ? rec.name.slice(0, 180) : "附件";
     const kind =
       rec.kind === "image" || rec.kind === "voice" || rec.kind === "sticker" || rec.kind === "file"
@@ -363,6 +364,18 @@ export function saveCachedMessagesForEntity(
     scope: normScope,
     entries,
   };
+
+  // Prevent a single heavy 32-attachment conversation from evicting all other 23 conversations' caches
+  const maxSingleEntityChars = Math.floor(MAX_CACHED_HISTORY_TOTAL_CHARS * 0.55);
+  while (
+    entries[entityId] &&
+    entries[entityId].messages.length > 4 &&
+    JSON.stringify(entries[entityId]).length > maxSingleEntityChars
+  ) {
+    entries[entityId].messages = entries[entityId].messages.slice(
+      Math.ceil(entries[entityId].messages.length / 2)
+    );
+  }
 
   let serialized = JSON.stringify(blob);
   while (serialized.length > MAX_CACHED_HISTORY_TOTAL_CHARS) {

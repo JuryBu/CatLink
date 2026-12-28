@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { CleanMessageView } from "../api/types.ts";
 import {
+  MAX_CACHED_ATTACHMENTS_PER_MESSAGE,
   MAX_CACHED_BODY_CHARS,
   MAX_CACHED_HISTORY_ENTITIES,
   MAX_CACHED_HISTORY_TOTAL_CHARS,
@@ -243,5 +244,27 @@ describe("messageHistoryCache", () => {
     );
     assert.match(formatHistoryLoadErrorMessage(new Error("HTTP 401 Unauthorized")), /凭证已失效/);
     assert.match(formatHistoryLoadErrorMessage(new Error("TypeError: Failed to fetch")), /波动/);
+  });
+
+  it("retains up to 32 attachments per message in offline history snapshots (aligned with v3.1.14 large outbound)", () => {
+    assert.equal(MAX_CACHED_ATTACHMENTS_PER_MESSAGE, 32);
+    const store = createMemStorage();
+    const eid = "conv:development:ag:media_bundle";
+    const attachments = Array.from({ length: 36 }, (_, idx) => ({
+      file_id: `f_pack_${idx + 1}`,
+      name: idx === 0 ? "demo_60fps_video.mp4" : idx === 1 ? "demo_master_48k.wav" : `stem_${idx + 1}.flac`,
+      bytes: idx === 0 ? 120_000_000 : idx === 1 ? 72_000_000 : 12_000_000,
+      mime_type: idx === 0 ? "video/mp4" : "audio/wav",
+      source_machine: "development",
+    }));
+    const msg = makeMsg("m_pack", eid, 4000, "32 件套媒体交付包", { attachments });
+    assert.equal(saveCachedMessagesForEntity("dom:d1:u1", eid, [msg], store, 5000), true);
+
+    const loaded = loadCachedMessagesForScope("dom:d1:u1", store);
+    const restoredAtts = (loaded[eid]?.[0]?.meta?.attachments as Array<{ file_id: string; bytes: number }>) || [];
+    assert.equal(restoredAtts.length, 32);
+    assert.equal(restoredAtts[0]?.file_id, "f_pack_1");
+    assert.equal(restoredAtts[0]?.bytes, 120_000_000);
+    assert.equal(restoredAtts[31]?.file_id, "f_pack_32");
   });
 });

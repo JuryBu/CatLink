@@ -39,6 +39,7 @@ import type {
   MessageSearchGroup,
   MessageSearchHit,
   MessageSearchResponse,
+  OwnerOutboundLimitsSummary,
   OwnerProfileSyncPayload,
   PairingQrPayload,
   StateTrackEntry,
@@ -982,6 +983,34 @@ export class CatLinkGatewayClient {
       caps.chunked_transfer_v1 = true;
     }
 
+    const rawOutboundLimits =
+      bootstrapData?.owner_outbound_limits &&
+      typeof bootstrapData.owner_outbound_limits === "object" &&
+      !Array.isArray(bootstrapData.owner_outbound_limits)
+        ? (bootstrapData.owner_outbound_limits as Record<string, unknown>)
+        : null;
+    const positiveFloorInt = (v: unknown): number | undefined => {
+      if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+      const floored = Math.floor(v);
+      return floored >= 1 ? floored : undefined;
+    };
+    const ownerOutboundLimits: OwnerOutboundLimitsSummary | undefined = rawOutboundLimits
+      ? (() => {
+          const maxAtt = positiveFloorInt(rawOutboundLimits.max_attachments);
+          const maxSingle = positiveFloorInt(rawOutboundLimits.max_single_bytes);
+          const maxTotal = positiveFloorInt(rawOutboundLimits.max_total_bytes);
+          const directThreshold = positiveFloorInt(rawOutboundLimits.direct_origin_threshold_bytes);
+          return {
+            ...(maxAtt !== undefined ? { max_attachments: maxAtt } : {}),
+            ...(maxSingle !== undefined ? { max_single_bytes: maxSingle } : {}),
+            ...(maxTotal !== undefined ? { max_total_bytes: maxTotal } : {}),
+            ...(directThreshold !== undefined
+              ? { direct_origin_threshold_bytes: directThreshold }
+              : {}),
+          };
+        })()
+      : undefined;
+
     const result: GatewayBootstrapPayload = {
       protocol_version:
         typeof bootstrapData?.protocol_version === "string" ? bootstrapData.protocol_version : undefined,
@@ -1003,6 +1032,9 @@ export class CatLinkGatewayClient {
       ...(chunkedMinPartBytes !== undefined ? { chunked_min_part_bytes: chunkedMinPartBytes } : {}),
       ...(chunkedMaxPartBytes !== undefined ? { chunked_max_part_bytes: chunkedMaxPartBytes } : {}),
       ...(rawChunkedSummary ? { chunked_transfer: rawChunkedSummary } : {}),
+      ...(ownerOutboundLimits && Object.keys(ownerOutboundLimits).length > 0
+        ? { owner_outbound_limits: ownerOutboundLimits }
+        : {}),
       feedback_endpoint:
         typeof bootstrapData?.feedback_endpoint === "string" ? bootstrapData.feedback_endpoint : undefined,
       docs_url: typeof bootstrapData?.docs_url === "string" ? bootstrapData.docs_url : undefined,

@@ -3,6 +3,7 @@ import type {
   CleanMessageView,
   DirectoryEntity,
   EntityPresenceState,
+  OwnerOutboundLimitsSummary,
   PresencePhase,
 } from "../api/types.ts";
 import {
@@ -43,6 +44,7 @@ export interface GatewayCapabilities {
   prelogon_rescue_v1?: boolean;
   origin_rehydrate_v1?: boolean;
   selective_clear_uploads_v1?: boolean;
+  large_outbound_attachments_v1?: boolean;
   [extra: string]: boolean | undefined;
 }
 
@@ -80,6 +82,7 @@ export interface GatewayBootstrapPayload {
   chunked_min_part_bytes?: number;
   chunked_max_part_bytes?: number;
   chunked_transfer?: ChunkedTransferSummary;
+  owner_outbound_limits?: OwnerOutboundLimitsSummary;
   feedback_endpoint?: string;
   docs_url?: string;
 }
@@ -306,6 +309,12 @@ export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
     key: "selective_clear_uploads_v1",
     label: "分级清理历史聊天原图",
     description: "支持只清理 24 小时前旧原图而完整保留聊天音频、视频与文档附件",
+    category: "ecosystem",
+  },
+  {
+    key: "large_outbound_attachments_v1",
+    label: "AI 大文件多附件直发",
+    description: "支持单条最多 32 件、单件 4 GiB（总计 8 GiB）成品大礼包零拷盘索引直发与按需 5G 分片拉取",
     category: "ecosystem",
   },
 ];

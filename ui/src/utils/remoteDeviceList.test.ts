@@ -475,3 +475,66 @@ test("v0.9.19 lockscreen_rescue and prelogon_rescue_installed propagate cleanly 
     globalThis.fetch = origFetch;
   }
 });
+
+test("fetchBootstrapCapabilities sanitizes v3.1.14 owner_outbound_limits and preserves large_outbound_attachments_v1", async () => {
+  ensureExtensionlessTsHook();
+  const { CatLinkGatewayClient } = await import("../api/client.ts");
+  const origFetch = globalThis.fetch;
+  try {
+    let payloadToReturn: Record<string, unknown> = {
+      protocol_version: "1.0",
+      bridge_name: "CatLink-Bridge",
+      bridge_version: "3.1.14",
+      capabilities: {
+        large_outbound_attachments_v1: true,
+        origin_rehydrate_v1: true,
+      },
+      owner_outbound_limits: {
+        max_attachments: 32,
+        max_single_bytes: 4 * 1024 * 1024 * 1024,
+        max_total_bytes: 8 * 1024 * 1024 * 1024,
+        direct_origin_threshold_bytes: 64 * 1024 * 1024,
+      },
+    };
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true, data: payloadToReturn }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    const client = new CatLinkGatewayClient({
+      endpoints: [{ url: "http://127.0.0.1:19800", label: "local" }],
+      auth_token: "test_token_123456",
+      owner_peer_id: "P_owner",
+      muted_entities: [],
+      notifications_enabled: true,
+    });
+
+    const validBoot = await client.fetchBootstrapCapabilities(true);
+    assert.equal(validBoot.capabilities?.large_outbound_attachments_v1, true);
+    assert.deepEqual(validBoot.owner_outbound_limits, {
+      max_attachments: 32,
+      max_single_bytes: 4 * 1024 * 1024 * 1024,
+      max_total_bytes: 8 * 1024 * 1024 * 1024,
+      direct_origin_threshold_bytes: 64 * 1024 * 1024,
+    });
+
+    // Reject fractional (<1), zero, negative, non-finite, and malformed payloads
+    payloadToReturn = {
+      protocol_version: "1.0",
+      bridge_name: "CatLink-Bridge",
+      bridge_version: "3.1.14",
+      capabilities: { large_outbound_attachments_v1: true },
+      owner_outbound_limits: {
+        max_attachments: 0.5,
+        max_single_bytes: -100,
+        max_total_bytes: "8589934592",
+        direct_origin_threshold_bytes: 0,
+      },
+    };
+    const invalidBoot = await client.fetchBootstrapCapabilities(true);
+    assert.equal(invalidBoot.owner_outbound_limits, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -64,6 +64,13 @@ import {
   resolveSafeMessageSenderTitle,
 } from "../utils/entityHelpers";
 import {
+  DEFAULT_VISIBLE_FILE_LIST_COUNT,
+  DEFAULT_VISIBLE_IMAGE_GRID_COUNT,
+  DEFAULT_VISIBLE_VOICE_LIST_COUNT,
+  sliceAttachmentBatch,
+  summarizeHiddenAttachmentProgress,
+} from "../utils/attachmentBatchLayout";
+import {
   classifyFileAttachment,
   isGeneratedVoiceRecordingName,
   resolveInlineAudioPreloadMode,
@@ -677,6 +684,12 @@ export function MessageBubble({
   );
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const [imageMenu, setImageMenu] = useState<ImageContextMenuState | null>(null);
+  const [voicesExpanded, setVoicesExpanded] = useState<boolean>(false);
+  const [filesExpanded, setFilesExpanded] = useState<boolean>(false);
+  useEffect(() => {
+    setVoicesExpanded(false);
+    setFilesExpanded(false);
+  }, [message.msg_id]);
   const stickerLongPressTimerRef = useRef<number | null>(null);
   const stickerLongPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const stickerLongPressTriggeredRef = useRef<boolean>(false);
@@ -2396,6 +2409,7 @@ export function MessageBubble({
           {/* Adaptive Multi-Image Grid (1: natural aspect max-h-300px, 2: 2-col, 3+: compact 2/3-col grid) */}
           {images.length > 0 && (
             <AdaptiveImageGrid
+              key={message.msg_id}
               images={images}
               hasTopGap={hasEffectiveBody || Boolean(sticker) || agentBlocks.length > 0}
               autoDownloadMedia={autoDownloadMedia}
@@ -2409,72 +2423,234 @@ export function MessageBubble({
           )}
 
           {/* Voice Message Bars (QQ/WeChat style rounded bar with live waveform, audio playback & full file actions) */}
-          {voices.length > 0 && (
-            <div className={`${hasEffectiveBody || images.length > 0 || agentBlocks.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full min-w-0`}>
-              {voices.map((v) => {
-                const descriptor: FileAttachmentDescriptor = {
-                  key: v.key,
-                  fileId: v.fileId,
-                  name: v.name || "语音消息.webm",
-                  bytes: v.bytes,
-                  mime: v.mime || "audio/webm",
-                  url: v.rawUrl || v.url,
-                  rawUrl: v.rawUrl || v.url,
-                };
-                return (
-                  <VoiceMessageBar
-                    key={v.key}
-                    msgId={message.msg_id}
-                    senderTitle={quoteSenderTitle}
-                    file={descriptor}
-                    url={v.url}
-                    durationMs={v.durationMs}
-                    transcript={v.transcript}
-                    voiceToTextEnabled={voiceToTextEnabled}
-                    autoDownloadMedia={autoDownloadMedia}
-                    isOut={isOut}
-                    isCached={Boolean(cachedFileKeys?.[v.key])}
-                    progress={fileProgressByKey?.[v.key]}
-                    onOpenFile={onOpenFile}
-                    onOpenFileMenu={onOpenFileMenu}
-                  />
-                );
-              })}
-            </div>
-          )}
+          {voices.length > 0 && (() => {
+            const voiceSlice = sliceAttachmentBatch(
+              voices,
+              DEFAULT_VISIBLE_VOICE_LIST_COUNT,
+              voicesExpanded
+            );
+            const hiddenVoiceProgress = summarizeHiddenAttachmentProgress(
+              voices,
+              DEFAULT_VISIBLE_VOICE_LIST_COUNT,
+              voicesExpanded,
+              fileProgressByKey
+            );
+            return (
+              <div className={`${hasEffectiveBody || images.length > 0 || agentBlocks.length > 0 ? "mt-2" : ""} space-y-1.5 max-w-full min-w-0`}>
+                {voiceSlice.visible.map((v) => {
+                  const descriptor: FileAttachmentDescriptor = {
+                    key: v.key,
+                    fileId: v.fileId,
+                    name: v.name || "语音消息.webm",
+                    bytes: v.bytes,
+                    mime: v.mime || "audio/webm",
+                    url: v.rawUrl || v.url,
+                    rawUrl: v.rawUrl || v.url,
+                  };
+                  return (
+                    <VoiceMessageBar
+                      key={v.key}
+                      msgId={message.msg_id}
+                      senderTitle={quoteSenderTitle}
+                      file={descriptor}
+                      url={v.url}
+                      durationMs={v.durationMs}
+                      transcript={v.transcript}
+                      voiceToTextEnabled={voiceToTextEnabled}
+                      autoDownloadMedia={autoDownloadMedia}
+                      isOut={isOut}
+                      isCached={Boolean(cachedFileKeys?.[v.key])}
+                      progress={fileProgressByKey?.[v.key]}
+                      onOpenFile={onOpenFile}
+                      onOpenFileMenu={onOpenFileMenu}
+                    />
+                  );
+                })}
+                {voiceSlice.collapsible && (
+                  <button
+                    type="button"
+                    aria-expanded={voicesExpanded}
+                    onClick={() => setVoicesExpanded((v) => !v)}
+                    className="spring-btn w-full flex items-center justify-between gap-2 flex-wrap max-w-full px-3 py-1.5 rounded-xl text-[11.5px] font-medium cursor-pointer text-left leading-snug"
+                    style={{
+                      background: isOut
+                        ? "rgba(var(--surface-rgb), 0.34)"
+                        : "rgba(var(--surface-muted-rgb), 0.62)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--accent-strong)",
+                    }}
+                  >
+                    {voicesExpanded ? (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                          <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                          <span className="min-w-0 break-words">
+                            收起其余 {voiceSlice.totalCount - DEFAULT_VISIBLE_VOICE_LIST_COUNT} 条音频
+                          </span>
+                        </span>
+                        <span className="text-[10.5px] opacity-80 shrink-0">
+                          共 {voiceSlice.totalCount} 条
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                          <span className="min-w-0 break-words">
+                            展开其余 {voiceSlice.hiddenCount} 条音频
+                          </span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 flex-wrap text-[10.5px] opacity-85 min-w-0">
+                          <span>
+                            共 {voiceSlice.totalCount} 条
+                            {voiceSlice.totalBytes > 0 ? ` · ${formatBytes(voiceSlice.totalBytes)}` : ""}
+                          </span>
+                          {hiddenVoiceProgress.downloadingCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10px] font-medium"
+                              style={{
+                                background: "rgba(var(--accent-rgb), 0.16)",
+                                color: "var(--accent-strong)",
+                              }}
+                            >
+                              <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                              <span>含 {hiddenVoiceProgress.downloadingCount} 项下载中</span>
+                            </span>
+                          )}
+                          {hiddenVoiceProgress.errorCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10px] font-medium"
+                              style={{
+                                background: "rgba(220, 38, 38, 0.16)",
+                                color: "var(--danger)",
+                              }}
+                            >
+                              <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                              <span>含 {hiddenVoiceProgress.errorCount} 项失败</span>
+                            </span>
+                          )}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Rich File Attachment Cards (QQ-style layout blended with CatLink frosted glass) */}
-          {files.length > 0 && (
-            <div
-              className={`${
-                hasEffectiveBody || images.length > 0 || voices.length > 0 || agentBlocks.length > 0 ? "mt-2" : ""
-              } space-y-2 max-w-full min-w-0`}
-            >
-              {files.map((item) => {
-                const descriptor: FileAttachmentDescriptor = {
-                  key: item.key,
-                  fileId: item.fileId,
-                  name: item.name,
-                  bytes: item.bytes,
-                  mime: item.mime,
-                  url: item.rawUrl || item.url,
-                  rawUrl: item.rawUrl || item.url,
-                  isExternalUntrusted: isFriendMessage && !isOut,
-                };
-                return (
-                  <FileAttachmentCard
-                    key={item.key}
-                    file={descriptor}
-                    isOut={isOut}
-                    isCached={Boolean(cachedFileKeys?.[item.key])}
-                    progress={fileProgressByKey?.[item.key]}
-                    onOpenFile={onOpenFile}
-                    onOpenFileMenu={onOpenFileMenu}
-                  />
-                );
-              })}
-            </div>
-          )}
+          {files.length > 0 && (() => {
+            const fileSlice = sliceAttachmentBatch(
+              files,
+              DEFAULT_VISIBLE_FILE_LIST_COUNT,
+              filesExpanded
+            );
+            const hiddenFileProgress = summarizeHiddenAttachmentProgress(
+              files,
+              DEFAULT_VISIBLE_FILE_LIST_COUNT,
+              filesExpanded,
+              fileProgressByKey
+            );
+            return (
+              <div
+                className={`${
+                  hasEffectiveBody || images.length > 0 || voices.length > 0 || agentBlocks.length > 0 ? "mt-2" : ""
+                } space-y-2 max-w-full min-w-0`}
+              >
+                {fileSlice.visible.map((item) => {
+                  const descriptor: FileAttachmentDescriptor = {
+                    key: item.key,
+                    fileId: item.fileId,
+                    name: item.name,
+                    bytes: item.bytes,
+                    mime: item.mime,
+                    url: item.rawUrl || item.url,
+                    rawUrl: item.rawUrl || item.url,
+                    isExternalUntrusted: isFriendMessage && !isOut,
+                  };
+                  return (
+                    <FileAttachmentCard
+                      key={item.key}
+                      file={descriptor}
+                      isOut={isOut}
+                      isCached={Boolean(cachedFileKeys?.[item.key])}
+                      progress={fileProgressByKey?.[item.key]}
+                      onOpenFile={onOpenFile}
+                      onOpenFileMenu={onOpenFileMenu}
+                    />
+                  );
+                })}
+                {fileSlice.collapsible && (
+                  <button
+                    type="button"
+                    aria-expanded={filesExpanded}
+                    onClick={() => setFilesExpanded((v) => !v)}
+                    className="spring-btn w-full flex items-center justify-between gap-2 flex-wrap max-w-full px-3 py-1.5 rounded-xl text-[11.5px] font-medium cursor-pointer text-left leading-snug"
+                    style={{
+                      background: isOut
+                        ? "rgba(var(--surface-rgb), 0.72)"
+                        : "rgba(var(--surface-elevated-rgb), 0.84)",
+                      border: "1px solid var(--border-color)",
+                      color: "var(--accent-strong)",
+                    }}
+                  >
+                    {filesExpanded ? (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                          <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                          <span className="min-w-0 break-words">
+                            收起其余 {fileSlice.totalCount - DEFAULT_VISIBLE_FILE_LIST_COUNT} 个文件
+                          </span>
+                        </span>
+                        <span className="text-[10.5px] opacity-80 shrink-0">
+                          共 {fileSlice.totalCount} 个
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                          <span className="min-w-0 break-words">
+                            展开其余 {fileSlice.hiddenCount} 个文件
+                          </span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 flex-wrap text-[10.5px] opacity-85 min-w-0">
+                          <span>
+                            共 {fileSlice.totalCount} 个
+                            {fileSlice.totalBytes > 0 ? ` · ${formatBytes(fileSlice.totalBytes)}` : ""}
+                          </span>
+                          {hiddenFileProgress.downloadingCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10px] font-medium"
+                              style={{
+                                background: "rgba(var(--accent-rgb), 0.16)",
+                                color: "var(--accent-strong)",
+                              }}
+                            >
+                              <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                              <span>含 {hiddenFileProgress.downloadingCount} 项下载中</span>
+                            </span>
+                          )}
+                          {hiddenFileProgress.errorCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10px] font-medium"
+                              style={{
+                                background: "rgba(220, 38, 38, 0.16)",
+                                color: "var(--danger)",
+                              }}
+                            >
+                              <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+                              <span>含 {hiddenFileProgress.errorCount} 项失败</span>
+                            </span>
+                          )}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Footer meta: mid-turn interrupt badge + reply action + timestamp + delivery tick */}
           <div
@@ -3197,6 +3373,17 @@ function AdaptiveImageGrid({
   const [loadFailedMap, setLoadFailedMap] = useState<Record<string, boolean>>({});
   const [offlineHintMap, setOfflineHintMap] = useState<Record<string, string>>({});
   const [retryEpoch, setRetryEpoch] = useState(0);
+  const [gridExpanded, setGridExpanded] = useState(false);
+  const imageSlice = useMemo(
+    () => sliceAttachmentBatch(images, DEFAULT_VISIBLE_IMAGE_GRID_COUNT, gridExpanded),
+    [images, gridExpanded]
+  );
+  useEffect(() => {
+    if (!imageSlice.collapsible && gridExpanded) {
+      setGridExpanded(false);
+    }
+  }, [imageSlice.collapsible, gridExpanded]);
+  const visibleImages = imageSlice.visible;
   const mountedRef = useRef<boolean>(true);
   const requestedKeysRef = useRef<Set<string>>(new Set());
   const thumbRetryCountRef = useRef<Record<string, number>>({});
@@ -3280,7 +3467,7 @@ function AdaptiveImageGrid({
   }, [clearLongPress]);
 
   useEffect(() => {
-    for (const img of images) {
+    for (const img of visibleImages) {
       const bubbleUrl = (img.url || img.rawUrl || "").trim();
       if (!bubbleUrl) continue;
       if (!autoDownloadMedia && !manualLoadedMap[img.key]) continue;
@@ -3322,7 +3509,7 @@ function AdaptiveImageGrid({
           }
         });
     }
-  }, [autoDownloadMedia, images, loadCachedImageUrl, manualLoadedMap, retryEpoch]);
+  }, [autoDownloadMedia, loadCachedImageUrl, manualLoadedMap, retryEpoch, visibleImages]);
 
   const handleRequestLoad = (img: UnifiedAttachment) => {
     setManualLoadedMap((prev) => (prev[img.key] ? prev : { ...prev, [img.key]: true }));
@@ -3702,10 +3889,39 @@ function AdaptiveImageGrid({
         : "w-[246px] sm:w-[306px]";
 
   return (
-    <div className={`${hasTopGap ? "mt-2" : ""} grid ${colClass} gap-1.5 ${widthClass} max-w-full`}>
-      {images.map((item, idx) => {
-        const rawUrl = (item.rawUrl || item.url || "").trim();
+    <div className={`${hasTopGap ? "mt-2" : ""} space-y-1.5 max-w-full min-w-0`}>
+      <div className={`grid ${colClass} gap-1.5 ${widthClass} max-w-full`}>
+        {visibleImages.map((item, idx) => {
+          const isOverflowTile =
+            !gridExpanded && imageSlice.hiddenCount > 0 && idx === visibleImages.length - 1;
+          const overflowTitle = `展开其余 ${imageSlice.hiddenCount} 张图片（共 ${images.length} 张）`;
+          const overflowOverlay = isOverflowTile ? (
+            <span className="absolute inset-0 z-10 flex items-center justify-center bg-black/55 backdrop-blur-[2px] text-white font-semibold text-[16px] tracking-tight">
+              +{imageSlice.hiddenCount}
+            </span>
+          ) : null;
+          const rawUrl = (item.rawUrl || item.url || "").trim();
         if (!rawUrl) {
+          if (isOverflowTile) {
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setGridExpanded(true)}
+                title={overflowTitle}
+                className="spring-btn relative aspect-square rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.42)",
+                  border: "1px dashed var(--border-color)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <ImageIcon className="w-4 h-4 shrink-0 opacity-65" />
+                <span className="text-[10px] leading-tight opacity-75">图片离线</span>
+                {overflowOverlay}
+              </button>
+            );
+          }
           return (
             <div
               key={item.key}
@@ -3729,8 +3945,8 @@ function AdaptiveImageGrid({
             <button
               key={item.key}
               type="button"
-              onClick={() => handleRequestLoad(item)}
-              title={`点击加载图片 (${idx + 1}/${images.length})：${item.name}`}
+              onClick={() => (isOverflowTile ? setGridExpanded(true) : handleRequestLoad(item))}
+              title={isOverflowTile ? overflowTitle : `点击加载图片 (${idx + 1}/${images.length})：${item.name}`}
               className="spring-btn relative aspect-square rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center"
               style={{
                 background: "rgba(var(--surface-rgb), 0.45)",
@@ -3740,6 +3956,7 @@ function AdaptiveImageGrid({
             >
               <ImageIcon className="w-4 h-4 shrink-0" style={{ color: "var(--accent-strong)" }} />
               <span className="text-[10px] leading-tight font-medium">点击加载图片</span>
+              {overflowOverlay}
             </button>
           );
         }
@@ -3759,8 +3976,8 @@ function AdaptiveImageGrid({
             <button
               key={item.key}
               type="button"
-              onClick={() => handleRetryFailedImg(item)}
-              title={`${gridOfflineReason}（${item.name}），点击重试`}
+              onClick={() => (isOverflowTile ? setGridExpanded(true) : handleRetryFailedImg(item))}
+              title={isOverflowTile ? overflowTitle : `${gridOfflineReason}（${item.name}），点击重试`}
               className="spring-btn relative aspect-square w-full min-w-0 rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center box-border"
               style={{
                 background: "rgba(var(--surface-rgb), 0.56)",
@@ -3786,6 +4003,7 @@ function AdaptiveImageGrid({
               >
                 {item.name}
               </span>
+              {overflowOverlay}
             </button>
           );
         }
@@ -3795,8 +4013,8 @@ function AdaptiveImageGrid({
             <button
               key={item.key}
               type="button"
-              onClick={() => handleRetryFailedImg(item)}
-              title={`图片加载失败，点击重试：${item.name}`}
+              onClick={() => (isOverflowTile ? setGridExpanded(true) : handleRetryFailedImg(item))}
+              title={isOverflowTile ? overflowTitle : `图片加载失败，点击重试：${item.name}`}
               className="spring-btn relative aspect-square w-full min-w-0 rounded-xl overflow-hidden cursor-pointer flex flex-col items-center justify-center gap-1 p-1.5 text-center box-border"
               style={{
                 background: "rgba(var(--surface-rgb), 0.42)",
@@ -3807,12 +4025,31 @@ function AdaptiveImageGrid({
               <ImageIcon className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
               <span className="text-[10px] leading-tight">点此重试</span>
               <span className="text-[9px] opacity-65 max-w-full truncate px-0.5">{item.name}</span>
+              {overflowOverlay}
             </button>
           );
         }
 
         const src = resolveImgSrc(item);
         if (!src) {
+          if (isOverflowTile) {
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setGridExpanded(true)}
+                title={overflowTitle}
+                className="spring-btn relative aspect-square rounded-xl overflow-hidden cursor-pointer flex items-center justify-center"
+                style={{
+                  background: "rgba(var(--surface-rgb), 0.42)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <Loader2 className="w-4 h-4 animate-spin opacity-65" />
+                {overflowOverlay}
+              </button>
+            );
+          }
           return (
             <div
               key={item.key}
@@ -3835,12 +4072,17 @@ function AdaptiveImageGrid({
                 longPressTriggeredRef.current = false;
                 return;
               }
+              if (isOverflowTile) {
+                setGridExpanded(true);
+                return;
+              }
               handleOpen(idx);
             }}
             onContextMenu={(e) => {
               e.preventDefault();
               e.stopPropagation();
               if (
+                isOverflowTile ||
                 longPressTriggeredRef.current ||
                 (typeof window !== "undefined" && Boolean(window.CatLinkAndroid))
               ) {
@@ -3848,11 +4090,18 @@ function AdaptiveImageGrid({
               }
               openMenuForImage(item, idx, src, "desktop", e.clientX, e.clientY);
             }}
-            onTouchStart={(e) => handleImageTouchStart(e, item, idx, src)}
+            onTouchStart={(e) => {
+              if (isOverflowTile) return;
+              handleImageTouchStart(e, item, idx, src);
+            }}
             onTouchMove={handleImageTouchMove}
             onTouchEnd={clearLongPress}
             onTouchCancel={clearLongPress}
-            title={`查看大图 (${idx + 1}/${images.length})：${item.name}（右键或长按可加入表情包）`}
+            title={
+              isOverflowTile
+                ? overflowTitle
+                : `查看大图 (${idx + 1}/${images.length})：${item.name}（右键或长按可加入表情包）`
+            }
             className="relative aspect-square rounded-xl overflow-hidden cursor-pointer bg-black/10 group/img select-none"
           >
             <img
@@ -3864,9 +4113,41 @@ function AdaptiveImageGrid({
               onError={() => handleImgError(item)}
               className="w-full h-full object-cover transition-transform duration-200 group-hover/img:scale-[1.04] select-none"
             />
+            {overflowOverlay}
           </button>
         );
       })}
+      </div>
+      {imageSlice.collapsible && (
+        <button
+          type="button"
+          aria-expanded={gridExpanded}
+          onClick={() => setGridExpanded((v) => !v)}
+          className="spring-btn inline-flex items-center gap-1 max-w-full px-2.5 py-1 rounded-xl text-[11px] font-medium cursor-pointer text-left leading-snug break-words"
+          style={{
+            background: "rgba(var(--surface-rgb), 0.56)",
+            border: "1px solid var(--border-subtle)",
+            color: "var(--accent-strong)",
+          }}
+        >
+          {gridExpanded ? (
+            <>
+              <ChevronUp className="w-3 h-3 shrink-0" />
+              <span className="min-w-0 break-words">
+                收起其余 {imageSlice.totalCount - DEFAULT_VISIBLE_IMAGE_GRID_COUNT} 张图片
+              </span>
+            </>
+          ) : (
+            <>
+              <ChevronDown className="w-3 h-3 shrink-0" />
+              <span className="min-w-0 break-words">
+                展开全部 {imageSlice.totalCount} 张图片
+                {imageSlice.totalBytes > 0 ? ` · ${formatBytes(imageSlice.totalBytes)}` : ""}
+              </span>
+            </>
+          )}
+        </button>
+      )}
     </div>
   );
 }
