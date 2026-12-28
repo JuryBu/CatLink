@@ -1,8 +1,15 @@
-import { HardDrive, ShieldCheck, Trash2 } from "lucide-react";
+import { AlertTriangle, HardDrive, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { registerCatLinkBackHandler } from "../../api/platform";
-import type { BackendStorageStats } from "../../api/types";
-import { estimateLocalStorageFootprintBytes } from "../../utils/storageBudget";
+import type {
+  BackendStorageStats,
+  ClearBackendCacheResult,
+  ClearUploadsMode,
+} from "../../api/types";
+import {
+  DEFAULT_OLDER_IMAGES_MIN_AGE_MS,
+  estimateLocalStorageFootprintBytes,
+} from "../../utils/storageBudget";
 import { formatBytes } from "../../utils/themeSchedule";
 
 const DEFAULT_TEMP_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
@@ -36,13 +43,23 @@ function formatBudgetMiB(bytes: number): string {
 export interface SettingsStorageSectionProps {
   imageCacheBytes: number;
   backendStorage: BackendStorageStats | null;
+  connected?: boolean;
+  capabilitiesLoaded?: boolean;
+  supportsSelectiveClearUploads?: boolean;
+  supportsOriginRehydrate?: boolean;
   outboxBytes?: number;
   outboxItemCount?: number;
   localOfflineCache?: LocalOfflineCacheSummary | null;
   onClearMemoryCache: (options?: {
     clearUploads?: boolean;
+    clearUploadsMode?: ClearUploadsMode;
+    minAgeMs?: number;
     clearOfflineMedia?: boolean;
-  }) => Promise<{ backendCleared?: boolean; backendError?: string } | void>;
+  }) => Promise<{
+    backendCleared?: boolean;
+    backendError?: string;
+    clearResult?: ClearBackendCacheResult;
+  } | void>;
   onClearAllLocalMessages: () => void;
   onNotifyTip: (msg: string) => void;
 }
@@ -50,6 +67,10 @@ export interface SettingsStorageSectionProps {
 export function SettingsStorageSection({
   imageCacheBytes,
   backendStorage,
+  connected = false,
+  capabilitiesLoaded = true,
+  supportsSelectiveClearUploads = false,
+  supportsOriginRehydrate = false,
   outboxBytes,
   outboxItemCount,
   localOfflineCache,
@@ -59,15 +80,20 @@ export function SettingsStorageSection({
 }: SettingsStorageSectionProps) {
   const [clearingCache, setClearingCache] = useState(false);
   const [clearingOfflineMedia, setClearingOfflineMedia] = useState(false);
-  const [clearingUploads, setClearingUploads] = useState(false);
-  const [confirmClearUploads, setConfirmClearUploads] = useState(false);
+  const [clearingOlderImages, setClearingOlderImages] = useState(false);
+  const [clearingAllUploads, setClearingAllUploads] = useState(false);
+  const [confirmClearOlderImages, setConfirmClearOlderImages] = useState(false);
+  const [confirmClearAllUploads, setConfirmClearAllUploads] = useState(false);
   const [confirmClearMessages, setConfirmClearMessages] = useState(false);
 
-  const confirmClearUploadsRef = useRef(confirmClearUploads);
-  confirmClearUploadsRef.current = confirmClearUploads;
+  const confirmClearOlderImagesRef = useRef(confirmClearOlderImages);
+  confirmClearOlderImagesRef.current = confirmClearOlderImages;
+  const confirmClearAllUploadsRef = useRef(confirmClearAllUploads);
+  confirmClearAllUploadsRef.current = confirmClearAllUploads;
   const confirmClearMessagesRef = useRef(confirmClearMessages);
   confirmClearMessagesRef.current = confirmClearMessages;
-  const hasConfirmOpen = confirmClearUploads || confirmClearMessages;
+  const hasConfirmOpen =
+    confirmClearOlderImages || confirmClearAllUploads || confirmClearMessages;
 
   useEffect(() => {
     if (!hasConfirmOpen) return;
@@ -76,8 +102,12 @@ export function SettingsStorageSection({
         setConfirmClearMessages(false);
         return true;
       }
-      if (confirmClearUploadsRef.current) {
-        setConfirmClearUploads(false);
+      if (confirmClearAllUploadsRef.current) {
+        setConfirmClearAllUploads(false);
+        return true;
+      }
+      if (confirmClearOlderImagesRef.current) {
+        setConfirmClearOlderImages(false);
         return true;
       }
       return false;
@@ -87,13 +117,19 @@ export function SettingsStorageSection({
   const handleClearCache = async () => {
     setClearingCache(true);
     try {
-      const res = await onClearMemoryCache({ clearUploads: false, clearOfflineMedia: false });
+      const res = await onClearMemoryCache({
+        clearUploads: false,
+        clearUploadsMode: "none",
+        clearOfflineMedia: false,
+      });
       if (res && res.backendCleared === false) {
         onNotifyTip(
           `已释放本机内存图片缓存，但电脑网关临时缓存暂未清理：${res.backendError || "网关当前离线或不可达"}`
         );
       } else {
-        onNotifyTip("已释放内存图片 LRU 与网关临时预览缓存（本机离线原图/材料、缩略图永久层与文件传输助手已保留）");
+        onNotifyTip(
+          "已释放内存图片 LRU 与网关临时预览缓存（本机离线原图/材料、缩略图永久层与文件传输助手已保留）"
+        );
       }
     } finally {
       setClearingCache(false);
@@ -110,18 +146,94 @@ export function SettingsStorageSection({
     }
   };
 
-  const handleClearOlderUploads = async () => {
-    setClearingUploads(true);
+  const handleClearOlderImages = async () => {
+    setClearingOlderImages(true);
     try {
-      const res = await onClearMemoryCache({ clearUploads: true, clearOfflineMedia: false });
-      setConfirmClearUploads(false);
+      const res = await onClearMemoryCache({
+        clearUploadsMode: "older_images",
+        minAgeMs: DEFAULT_OLDER_IMAGES_MIN_AGE_MS,
+        clearOfflineMedia: false,
+      });
+      setConfirmClearOlderImages(false);
       if (res && res.backendCleared === false) {
-        onNotifyTip(`清理电脑端较早原图失败：${res.backendError || "电脑网关当前离线或不可达，请稍后重试"}`);
+        onNotifyTip(
+          `清理 24 小时前聊天原图失败：${res.backendError || "电脑网关当前离线或暂不支持该模式"}`
+        );
+        return;
+      }
+      const cr = res?.clearResult;
+      const clearedItems =
+        typeof cr?.cleared_upload_items === "number" ? cr.cleared_upload_items : undefined;
+      const clearedBytes =
+        typeof cr?.cleared_upload_bytes === "number"
+          ? cr.cleared_upload_bytes
+          : cr?.cleared_bytes;
+      const keptItems =
+        typeof cr?.kept_upload_items === "number" ? cr.kept_upload_items : undefined;
+      if (clearedItems !== undefined) {
+        if (clearedItems === 0) {
+          onNotifyTip(
+            `当前没有超过 24 小时的可清理聊天原图（已完整保留 ${keptItems ?? 0} 项聊天音频/视频/文档与近期图片）`
+          );
+        } else {
+          onNotifyTip(
+            `已清理 ${clearedItems} 张 24 小时前聊天原图（释放 ${formatBytes(
+              Math.max(0, clearedBytes ?? 0)
+            )}），其余 ${keptItems ?? 0} 项附件、高清缩略图与文件传输助手完整保留`
+          );
+        }
+      } else if (cr?.clear_uploads_mode === "older_images") {
+        onNotifyTip(
+          "已清理 24 小时前聊天原图释放空间（音频、视频、文档、高清缩略图与文件传输助手完整保留）"
+        );
       } else {
-        onNotifyTip("已清理较早的聊天原图缓存释放空间（气泡高清缩略图与文件传输助手完全保留，永不裂图）");
+        onNotifyTip(
+          "当前响应的电脑网关暂未执行分级旧原图清理（已自动跳过以防误删音频/文档），请确认全部在线电脑网关均已升级至 v3.1.13+"
+        );
       }
     } finally {
-      setClearingUploads(false);
+      setClearingOlderImages(false);
+    }
+  };
+
+  const handleClearAllUploads = async () => {
+    setClearingAllUploads(true);
+    try {
+      const res = await onClearMemoryCache({
+        clearUploads: true,
+        clearUploadsMode: "all_uploads",
+        clearOfflineMedia: false,
+      });
+      setConfirmClearAllUploads(false);
+      if (res && res.backendCleared === false) {
+        onNotifyTip(
+          `清空电脑聊天附件缓存失败：${res.backendError || "电脑网关当前离线或不可达，请稍后重试"}`
+        );
+        return;
+      }
+      const cr = res?.clearResult;
+      const clearedItems =
+        typeof cr?.cleared_upload_items === "number" ? cr.cleared_upload_items : undefined;
+      const clearedBytes =
+        typeof cr?.cleared_upload_bytes === "number"
+          ? cr.cleared_upload_bytes
+          : cr?.cleared_bytes;
+      const hasOriginRehydrate =
+        supportsOriginRehydrate || backendStorage?.origin_refs !== undefined;
+      const keepNote = hasOriginRehydrate
+        ? "文件传输助手、缩略图与 AI 本地原件索引已完整保留"
+        : "文件传输助手与气泡高清缩略图已完整保留";
+      if (clearedItems !== undefined) {
+        onNotifyTip(
+          `已清空电脑端 ${clearedItems} 项聊天附件缓存（释放 ${formatBytes(
+            Math.max(0, clearedBytes ?? 0)
+          )}）；${keepNote}`
+        );
+      } else {
+        onNotifyTip(`已清空电脑端聊天附件缓存（${keepNote}）`);
+      }
+    } finally {
+      setClearingAllUploads(false);
     }
   };
 
@@ -141,6 +253,14 @@ export function SettingsStorageSection({
       (backendStorage?.uploads_cache?.budget_bytes ?? 0) > 0
         ? backendStorage!.uploads_cache!.budget_bytes
         : DEFAULT_UPLOADS_BUDGET_BYTES;
+    const uploadTrackedItems = backendStorage?.uploads_cache?.tracked_items;
+    const uploadImagesItems = backendStorage?.uploads_cache?.images_items;
+    const uploadImagesBytes = backendStorage?.uploads_cache?.images_bytes;
+    const olderImages24hItems = backendStorage?.uploads_cache?.older_images_24h_items;
+    const olderImages24hBytes = backendStorage?.uploads_cache?.older_images_24h_bytes;
+    const originRefsTracked = backendStorage?.origin_refs?.tracked_items;
+    const originRefsMax = backendStorage?.origin_refs?.max_items;
+
     const bundleBytes = Math.max(0, backendStorage?.bundle_preview_cache?.bytes ?? 0);
     const tempCacheBudgetBytes =
       (backendStorage?.bundle_preview_cache?.budget_bytes ?? 0) > 0
@@ -187,6 +307,33 @@ export function SettingsStorageSection({
       quotaBadge?: string;
     };
 
+    const uploadDetailParts: string[] = [
+      `已用 ${formatBytes(uploadBytes)} / ${formatBudgetMiB(uploadBudgetBytes)}${
+        uploadTrackedItems !== undefined ? `（共 ${uploadTrackedItems} 项）` : ""
+      }`,
+    ];
+    if (uploadImagesItems !== undefined) {
+      uploadDetailParts.push(
+        `其中原图 ${uploadImagesItems} 张${
+          uploadImagesBytes !== undefined ? `（${formatBytes(uploadImagesBytes)}）` : ""
+        }`
+      );
+    }
+    if (olderImages24hItems !== undefined) {
+      uploadDetailParts.push(
+        olderImages24hItems > 0
+          ? `24h 前可清旧原图 ${olderImages24hItems} 张（${formatBytes(
+              Math.max(0, olderImages24hBytes ?? 0)
+            )}）`
+          : "暂无 24h 前可清旧原图"
+      );
+    }
+    uploadDetailParts.push(
+      supportsOriginRehydrate || originRefsTracked !== undefined
+        ? "AI 发出的电脑本地文件已建安全索引，缓存清理后只要原件未删改仍可自动重下"
+        : "超限时仅淘汰最早缓存，气泡缩略图永久保留"
+    );
+
     const segments: StorageSegment[] = [
       ...(showOutboxSegment
         ? [
@@ -230,16 +377,22 @@ export function SettingsStorageSection({
         protectedBadge: "清缓存自动保护",
         detail: `已用 ${formatBytes(transferBytes)} / ${formatBudgetMiB(transferBudgetBytes)}${
           transferFiles !== undefined ? `（${transferFiles} 项）` : ""
-        } · 清理临时缓存或聊天原图时自动保护，绝不误删`,
+        } · 清理临时缓存或聊天附件时自动保护，绝不误删`,
       },
       {
         id: "uploads_cache",
-        label: "聊天原图与附件 LRU 环库",
+        label: "电脑端聊天原图与附件环库",
         bytes: uploadBytes,
         color: "#8b5cf6",
         budgetBytes: uploadBudgetBytes,
+        protectedBadge:
+          originRefsTracked !== undefined
+            ? `AI 原件可回源 · ${originRefsTracked} 项`
+            : supportsOriginRehydrate
+              ? "AI 原件支持自动回源"
+              : undefined,
         quotaBadge: `封顶 ${formatBudgetMiB(uploadBudgetBytes)} · 自动轮换`,
-        detail: `已用 ${formatBytes(uploadBytes)} / ${formatBudgetMiB(uploadBudgetBytes)} · 超限时仅淘汰最早原图，气泡缩略图永久保留`,
+        detail: uploadDetailParts.join(" · "),
       },
       {
         id: "temp_preview",
@@ -283,9 +436,22 @@ export function SettingsStorageSection({
       transferBytes,
       transferBudgetBytes,
       localOfflineBudgetBytes,
+      olderImages24hItems,
+      olderImages24hBytes,
+      originRefsTracked,
+      originRefsMax,
       segments,
     };
-  }, [imageCacheBytes, backendStorage, outboxBytes, outboxItemCount, localOfflineCache]);
+  }, [
+    imageCacheBytes,
+    backendStorage,
+    outboxBytes,
+    outboxItemCount,
+    localOfflineCache,
+    supportsOriginRehydrate,
+  ]);
+
+  const canSelectivelyClearOlderImages = connected && supportsSelectiveClearUploads;
 
   return (
     <section className="glass-panel rounded-[24px] p-4 sm:p-5 space-y-5">
@@ -296,7 +462,7 @@ export function SettingsStorageSection({
             <span>存储空间分布与零垃圾管理</span>
           </h2>
           <p className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
-            三层控顶隔离（缩略图永久层 + 512 MiB 原图 LRU + 90 天消息环库），长久清晰不裂图、不堆磁盘垃圾
+            三层控顶隔离（缩略图永久层 + 512 MiB 附件环库 + 90 天消息环库），长久清晰不裂图、不堆磁盘垃圾
           </p>
         </div>
         <span
@@ -353,7 +519,7 @@ export function SettingsStorageSection({
                     <span className="text-[12.5px] font-semibold break-words">{seg.label}</span>
                     {seg.protectedBadge && (
                       <span
-                        className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold shrink-0"
+                        className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-semibold"
                         style={
                           isOutboxSeg
                             ? {
@@ -366,13 +532,13 @@ export function SettingsStorageSection({
                               }
                         }
                       >
-                        <ShieldCheck className="w-2.5 h-2.5" />
+                        <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
                         <span>{seg.protectedBadge}</span>
                       </span>
                     )}
                     {seg.quotaBadge && (
                       <span
-                        className="inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-medium shrink-0"
+                        className="inline-flex items-center px-1.5 py-[1px] rounded-full text-[10px] font-medium"
                         style={{
                           background: "rgba(139, 92, 246, 0.14)",
                           color: "var(--text-secondary)",
@@ -382,8 +548,8 @@ export function SettingsStorageSection({
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
-                    <span className="text-[12px] sm:text-[12.5px] font-bold">
+                  <div className="flex items-center gap-1.5 flex-wrap max-w-full tabular-nums">
+                    <span className="text-[12px] sm:text-[12.5px] font-bold break-words">
                       {seg.budgetBytes
                         ? `${formatBytes(seg.bytes)} / ${formatBudgetMiB(seg.budgetBytes)}`
                         : formatBytes(seg.bytes)}
@@ -422,8 +588,20 @@ export function SettingsStorageSection({
         <span className="min-w-0 break-words">
           <strong style={{ color: "var(--text-primary)" }}>三层清晰保护边界：</strong>
           聊天缩略图永久层（{formatBudgetMiB(storageSummary.chatThumbsBudgetBytes)}）与文件传输助手独立空间（
-          {formatBudgetMiB(storageSummary.transferBudgetBytes)}）在清理缓存或聊天原图时均自动保护；原图超出{" "}
-          {formatBudgetMiB(storageSummary.uploadBudgetBytes)} 上限自动按最早顺序淘汰，聊天气泡照常清晰显示永不裂图。
+          {formatBudgetMiB(storageSummary.transferBudgetBytes)}）在清理任何缓存时均自动保护；
+          {supportsOriginRehydrate || storageSummary.originRefsTracked !== undefined ? (
+            <>
+              AI 从电脑发出的本地音频、文档与原图已建立安全原件索引
+              {storageSummary.originRefsTracked !== undefined
+                ? `（已守护 ${storageSummary.originRefsTracked} 项）`
+                : ""}
+              ，即使缓存超额淘汰或被手动清理，只要电脑原文件未删除改动，点重新下载就会自动回源复活。
+            </>
+          ) : (
+            <>
+              缓存超出 {formatBudgetMiB(storageSummary.uploadBudgetBytes)} 上限自动按最早顺序淘汰，聊天气泡缩略图照常清晰显示永不裂图。
+            </>
+          )}
         </span>
       </div>
 
@@ -480,6 +658,7 @@ export function SettingsStorageSection({
           </button>
         </div>
 
+        {/* Selective older images cleanup (strictly protects audio, video, docs & recent 24h images) */}
         <div
           className="p-3.5 rounded-2xl flex flex-col justify-between gap-3 min-w-0"
           style={{
@@ -487,37 +666,59 @@ export function SettingsStorageSection({
             border: "1px solid var(--border-subtle)",
           }}
         >
-          <div className="min-w-0">
-            <div className="text-[13px] font-semibold">释放较早聊天原图</div>
-            <p className="text-[11.5px] mt-1 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-              清理历史大图原件释放磁盘空间，气泡高清缩略图与文件传输助手完整保留，绝不裂图。
+          <div className="min-w-0 space-y-1">
+            <div className="text-[13px] font-semibold">清理 24 小时前聊天原图</div>
+            <p className="text-[11.5px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+              只清理超过 24 小时的历史聊天原图，绝不删音频、视频、PDF/文档、24 小时内图片、高清缩略图与文件传输助手。
             </p>
+            {storageSummary.olderImages24hItems !== undefined && (
+              <div className="text-[11px] font-medium tabular-nums" style={{ color: "var(--accent-strong)" }}>
+                {storageSummary.olderImages24hItems > 0
+                  ? `预计可释放：${storageSummary.olderImages24hItems} 张旧原图（约 ${formatBytes(
+                      Math.max(0, storageSummary.olderImages24hBytes ?? 0)
+                    )}）`
+                  : "当前暂无超过 24 小时的可清理旧原图"}
+              </div>
+            )}
+            {!canSelectivelyClearOlderImages && (
+              <div
+                className="text-[11px] leading-snug break-words"
+                style={{ color: connected && !capabilitiesLoaded ? "var(--text-secondary)" : "var(--warn)" }}
+              >
+                {!connected
+                  ? "需连接电脑网关后才能执行该项清理。"
+                  : !capabilitiesLoaded
+                    ? "正在检测电脑网关能力，请稍候…"
+                    : "当前电脑网关低于 v3.1.13，暂不支持按类仅清旧原图；为防误删音频和文档已自动禁用，请先更新电脑网关。"}
+              </div>
+            )}
           </div>
-          {!confirmClearUploads ? (
+          {!confirmClearOlderImages ? (
             <button
               type="button"
-              onClick={() => setConfirmClearUploads(true)}
-              className="glass-chrome spring-btn self-start px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+              disabled={!canSelectivelyClearOlderImages || clearingOlderImages}
+              onClick={() => setConfirmClearOlderImages(true)}
+              className="glass-chrome spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               style={{ color: "var(--warn)" }}
             >
               <Trash2 className="w-3.5 h-3.5 shrink-0" />
-              <span>清理聊天原图</span>
+              <span>仅清理旧聊天原图</span>
             </button>
           ) : (
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
-                disabled={clearingUploads}
-                onClick={() => void handleClearOlderUploads()}
-                className="spring-btn px-3.5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer text-white disabled:opacity-60"
+                disabled={clearingOlderImages || !canSelectivelyClearOlderImages}
+                onClick={() => void handleClearOlderImages()}
+                className="spring-btn max-w-full px-3.5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer text-white disabled:opacity-60"
                 style={{ background: "var(--warn)" }}
               >
-                {clearingUploads ? "清理中…" : "确认清理原图"}
+                {clearingOlderImages ? "清理中…" : "确认仅清旧原图"}
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmClearUploads(false)}
-                className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
+                onClick={() => setConfirmClearOlderImages(false)}
+                className="glass-chrome spring-btn max-w-full px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
               >
                 取消
               </button>
@@ -566,6 +767,59 @@ export function SettingsStorageSection({
                 type="button"
                 onClick={() => setConfirmClearMessages(false)}
                 className="glass-chrome spring-btn px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
+              >
+                取消
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Full PC chat attachment cache wipe (clearly separated high-impact action) */}
+        <div
+          className="sm:col-span-2 p-3.5 rounded-2xl flex flex-col justify-between gap-3 min-w-0"
+          style={{
+            background: "rgba(239, 68, 68, 0.06)",
+            border: "1px solid rgba(239, 68, 68, 0.24)",
+          }}
+        >
+          <div className="min-w-0 space-y-1">
+            <div className="text-[13px] font-semibold flex items-center gap-1.5" style={{ color: "var(--danger)" }}>
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>清空电脑端全部聊天附件缓存</span>
+            </div>
+            <p className="text-[11.5px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+              会一次性清空电脑网关中所有已缓存的聊天原图、音频、视频和文档（文件传输助手与气泡缩略图不受影响）。
+              {supportsOriginRehydrate || storageSummary.originRefsTracked !== undefined
+                ? "AI 从电脑发出的本地文件如原件仍在硬盘未改，后续仍可自动回源重下；但仅存于缓存的手机上传历史附件清空后无法再重新下载。"
+                : "清空后已缓存的历史原图、音频与文档将无法再从电脑网关重新下载。"}
+            </p>
+          </div>
+          {!confirmClearAllUploads ? (
+            <button
+              type="button"
+              disabled={!connected || clearingAllUploads}
+              onClick={() => setConfirmClearAllUploads(true)}
+              className="glass-chrome spring-btn self-start max-w-full px-4 py-2 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              style={{ color: "var(--danger)" }}
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>清空全部聊天附件缓存</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                disabled={clearingAllUploads || !connected}
+                onClick={() => void handleClearAllUploads()}
+                className="spring-btn max-w-full px-3.5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer text-white disabled:opacity-60"
+                style={{ background: "var(--danger)" }}
+              >
+                {clearingAllUploads ? "清空中…" : "确认清空全部聊天附件"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClearAllUploads(false)}
+                className="glass-chrome spring-btn max-w-full px-3 py-1.5 rounded-full text-[12px] cursor-pointer"
               >
                 取消
               </button>

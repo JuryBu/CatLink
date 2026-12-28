@@ -10,6 +10,7 @@ import {
 } from "../utils/storageBudget";
 import {
   ORIGINAL_EVICTED_SENTINEL,
+  ORIGIN_UNAVAILABLE_SENTINEL_PREFIX,
   SOURCE_OFFLINE_SENTINEL_PREFIX,
 } from "./ImageLightboxModal";
 
@@ -212,7 +213,8 @@ export function StickerSaveModal(props: StickerSaveModalProps): JSX.Element {
             if (
               origUrl &&
               origUrl !== ORIGINAL_EVICTED_SENTINEL &&
-              !origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX)
+              !origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX) &&
+              !origUrl.startsWith(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX)
             ) {
               blob = await fetchUrlAsImageBlob(origUrl);
             }

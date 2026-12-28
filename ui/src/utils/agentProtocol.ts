@@ -41,6 +41,8 @@ export interface GatewayCapabilities {
   remote_relay_tenant_tickets?: boolean;
   chunked_transfer_v1?: boolean;
   prelogon_rescue_v1?: boolean;
+  origin_rehydrate_v1?: boolean;
+  selective_clear_uploads_v1?: boolean;
   [extra: string]: boolean | undefined;
 }
 
@@ -292,6 +294,18 @@ export const CAPABILITY_CATALOG: CapabilityDisplayDescriptor[] = [
     key: "remote_relay_tenant_tickets",
     label: "多租户远控单次票据",
     description: "由本域云节点按次代签带流量熔断的短期远控票据，零共享主机密钥",
+    category: "ecosystem",
+  },
+  {
+    key: "origin_rehydrate_v1",
+    label: "AI 本地原件按需回源",
+    description: "缓存被清或 LRU 淘汰后自动从电脑原路径安全复验回源重下（防改防删零泄路径）",
+    category: "ecosystem",
+  },
+  {
+    key: "selective_clear_uploads_v1",
+    label: "分级清理历史聊天原图",
+    description: "支持只清理 24 小时前旧原图而完整保留聊天音频、视频与文档附件",
     category: "ecosystem",
   },
 ];

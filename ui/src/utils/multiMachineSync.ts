@@ -126,59 +126,134 @@ export function extractDeletedTransferFileIds(payload: unknown): string[] {
   return Array.from(out);
 }
 
+export type OriginDownloadErrorCode =
+  | "ORIGIN_FILE_MODIFIED"
+  | "ORIGIN_FILE_MISSING"
+  | "ORIGIN_FILE_FORBIDDEN";
+
 /**
- * Translates gateway file-fetch HTTP failures (including v1.7 503 SOURCE_MACHINE_OFFLINE)
- * into concise, actionable user-facing Chinese messages.
+ * Extracts normalized uppercase gateway `error_code` / `data.error_code` / `error` from a JSON error payload.
+ * Explicit `error_code` (top-level or nested under `data`) always takes precedence over generic `error`.
+ */
+export function extractFileFetchErrorCode(rawBodyText?: string | null): string {
+  if (!rawBodyText) return "";
+  const trimmed = rawBodyText.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error_code?: unknown;
+        error?: unknown;
+        data?: { error_code?: unknown };
+      };
+      if (typeof parsed.error_code === "string" && parsed.error_code.trim()) {
+        return parsed.error_code.trim().toUpperCase();
+      }
+      if (typeof parsed.data?.error_code === "string" && parsed.data.error_code.trim()) {
+        return parsed.data.error_code.trim().toUpperCase();
+      }
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error.trim().toUpperCase();
+      }
+    } catch {
+      // ignore non-JSON bodies
+    }
+  }
+  return "";
+}
+
+export function isAuthoritativeOriginErrorCode(code: string): code is OriginDownloadErrorCode {
+  return (
+    code === "ORIGIN_FILE_MODIFIED" ||
+    code === "ORIGIN_FILE_MISSING" ||
+    code === "ORIGIN_FILE_FORBIDDEN"
+  );
+}
+
+/**
+ * Translates gateway file-fetch HTTP failures (including v1.7 503 SOURCE_MACHINE_OFFLINE
+ * and v3.1.13 origin-rehydration codes) into concise, actionable user-facing Chinese messages.
  */
 export function parseFileFetchErrorHint(status: number, rawBodyText?: string | null): string {
-  let code = "";
+  const code = extractFileFetchErrorCode(rawBodyText);
   let sourceMachine = "";
   let serverMsg = "";
 
   if (rawBodyText && rawBodyText.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(rawBodyText) as {
-        error_code?: unknown;
-        error?: unknown;
         error_message?: unknown;
         message?: unknown;
         source_machine?: unknown;
-        data?: { source_machine?: unknown; error_code?: unknown };
+        data?: { source_machine?: unknown };
       };
-      if (typeof parsed.error_code === "string") code = parsed.error_code.trim();
-      else if (typeof parsed.error === "string") code = parsed.error.trim();
-      else if (typeof parsed.data?.error_code === "string") code = parsed.data.error_code.trim();
 
-      if (typeof parsed.source_machine === "string") sourceMachine = parsed.source_machine.trim();
-      else if (typeof parsed.data?.source_machine === "string") {
+      if (typeof parsed.source_machine === "string" && parsed.source_machine.trim()) {
+        sourceMachine = parsed.source_machine.trim();
+      } else if (typeof parsed.data?.source_machine === "string" && parsed.data.source_machine.trim()) {
         sourceMachine = parsed.data.source_machine.trim();
       }
 
-      if (typeof parsed.error_message === "string") serverMsg = parsed.error_message.trim();
-      else if (typeof parsed.message === "string") serverMsg = parsed.message.trim();
+      if (typeof parsed.error_message === "string" && parsed.error_message.trim()) {
+        serverMsg = parsed.error_message.trim();
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        serverMsg = parsed.message.trim();
+      }
     } catch {
       // ignore non-JSON bodies
     }
   }
 
+  const label = sourceMachine ? formatTransferSourceLabel({ source_machine: sourceMachine }) : "";
+
   if (
     code === "SOURCE_MACHINE_OFFLINE" ||
     (status === 503 && rawBodyText?.includes("SOURCE_MACHINE_OFFLINE"))
   ) {
-    const label = sourceMachine ? formatTransferSourceLabel({ source_machine: sourceMachine }) : "";
     return label
       ? `来源设备（${label}）当前离线，上线后可自动拉取`
       : "来源设备当前离线，上线后可自动拉取";
   }
 
-  if (status === 410) {
+  // Bridge v3.1.13 origin rehydration errors (MUST be checked before generic 401/403/404/409 handling)
+  if (
+    code === "ORIGIN_FILE_MODIFIED" ||
+    (status === 409 && rawBodyText?.includes("ORIGIN_FILE_MODIFIED"))
+  ) {
+    return label
+      ? `${label} 上的原文件已被修改，为保障安全已拒绝重新拉取`
+      : "电脑上的原文件已被修改，为保障安全已拒绝重新拉取";
+  }
+  if (
+    code === "ORIGIN_FILE_MISSING" ||
+    (status === 404 && rawBodyText?.includes("ORIGIN_FILE_MISSING"))
+  ) {
+    return label
+      ? `${label} 上的原始文件已被删除或移动，无法重新下载`
+      : "电脑上的原始文件已被删除或移动，无法重新下载";
+  }
+  if (
+    code === "ORIGIN_FILE_FORBIDDEN" ||
+    (status === 403 && rawBodyText?.includes("ORIGIN_FILE_FORBIDDEN"))
+  ) {
+    return label
+      ? `${label} 上的原文件受安全策略保护，无法重新拉取`
+      : "电脑上的原文件受安全策略保护，无法重新拉取";
+  }
+
+  if (status === 410 || code === "ORIGINAL_EVICTED") {
     return "该文件已超过缓存保留周期或已被清理";
   }
   if (status === 401) {
     return "访问认证已过期，请刷新会话后重试";
   }
+  if (status === 403) {
+    return "访问权限不足或连接凭证已变化，请刷新连接后重试";
+  }
   if (status === 404) {
     return "文件不存在或已被其他设备清理";
+  }
+  if (status === 409) {
+    return serverMsg || "文件状态冲突，请稍后重试";
   }
   if (status === 503) {
     return serverMsg || "来源设备暂不可达，请稍后重试";

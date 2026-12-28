@@ -532,3 +532,79 @@ export function estimateLocalStorageFootprintBytes(): number {
   }
   return total;
 }
+
+export const DEFAULT_OLDER_IMAGES_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+export const MAX_CLEAR_UPLOADS_MIN_AGE_MS = 365 * 24 * 60 * 60 * 1000;
+
+export type SelectiveClearUploadsMode = "none" | "older_images" | "all_uploads";
+
+export type ClearBackendCacheRequestPlan =
+  | {
+      allowed: true;
+      mode: SelectiveClearUploadsMode;
+      body: Record<string, unknown>;
+    }
+  | {
+      allowed: false;
+      mode: SelectiveClearUploadsMode;
+      reason: string;
+    };
+
+/**
+ * Builds the `POST /api/v1/storage/clear-cache` request body with a strict fail-closed guard:
+ * - `"older_images"` requires Bridge `capabilities.selective_clear_uploads_v1 === true` (v3.1.13+)
+ *   and NEVER falls back to legacy `{ clear_uploads: true }`, which would wipe audio/video/docs.
+ * - `"all_uploads"` sends both `clear_uploads_mode: "all_uploads"` and `clear_uploads: true`
+ *   for transparent backward compatibility across new and legacy bridges.
+ */
+export function buildClearBackendCacheRequest(options: {
+  clearUploads?: boolean;
+  clearUploadsMode?: SelectiveClearUploadsMode;
+  minAgeMs?: number;
+  supportsSelectiveClearUploads?: boolean;
+}): ClearBackendCacheRequestPlan {
+  const mode: SelectiveClearUploadsMode =
+    options.clearUploadsMode ?? (options.clearUploads ? "all_uploads" : "none");
+
+  if (mode === "older_images") {
+    if (!options.supportsSelectiveClearUploads) {
+      return {
+        allowed: false,
+        mode,
+        reason:
+          "当前电脑网关暂不支持按类型仅清理旧原图（为防止误删音频、视频和文档，已自动拦截），请先将电脑网关更新至 v3.1.13 或以上版本",
+      };
+    }
+    const rawAge = options.minAgeMs;
+    const minAgeMs =
+      typeof rawAge === "number" && Number.isFinite(rawAge)
+        ? Math.min(MAX_CLEAR_UPLOADS_MIN_AGE_MS, Math.max(0, Math.floor(rawAge)))
+        : DEFAULT_OLDER_IMAGES_MIN_AGE_MS;
+    // Deliberately omit legacy `clear_uploads: true` so no intermediary/older bridge can misinterpret it as wipe-all
+    return {
+      allowed: true,
+      mode,
+      body: {
+        clear_uploads_mode: "older_images",
+        min_age_ms: minAgeMs,
+      },
+    };
+  }
+
+  if (mode === "all_uploads") {
+    return {
+      allowed: true,
+      mode,
+      body: {
+        clear_uploads: true,
+        clear_uploads_mode: "all_uploads",
+      },
+    };
+  }
+
+  return {
+    allowed: true,
+    mode: "none",
+    body: {},
+  };
+}

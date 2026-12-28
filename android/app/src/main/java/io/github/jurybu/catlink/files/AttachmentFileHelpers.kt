@@ -349,6 +349,8 @@ object AttachmentFileHelpers {
     private val CANONICAL_BUNDLE_ENTRY_PATH_RE = Regex("^/api/v1/bundles/[A-Za-z0-9_.-]{4,128}/entries/[^/?#\\\\]+$")
     private val CANONICAL_SOCIAL_MEDIA_PATH_RE = Regex("^/social-media/[A-Za-z0-9_.-]{4,96}$")
     private val JSON_SOURCE_MACHINE_RE = Regex("\"source_machine\"\\s*:\\s*\"([A-Za-z0-9_.:-]{1,64})\"")
+    private val JSON_ERROR_CODE_FIELD_RE = Regex("\"error_code\"\\s*:\\s*\"([A-Za-z0-9_.-]{3,64})\"")
+    private val JSON_ERROR_FIELD_RE = Regex("\"error\"\\s*:\\s*\"([A-Za-z0-9_.-]{3,64})\"")
     private val PREFETCH_ALLOWED_EXTS: Set<String> = setOf(
         "md", "markdown", "txt", "log", "pdf", "html", "htm", "xhtml", "svg",
         "docx", "xlsx", "pptx", "doc", "xls", "ppt", "rtf", "odt", "ods", "odp",
@@ -595,6 +597,53 @@ object AttachmentFileHelpers {
         }
     }
 
+    fun extractJsonErrorCode(bodySnippet: String?): String {
+        val snippet = bodySnippet.orEmpty()
+        if (snippet.isBlank()) return ""
+        val primary = JSON_ERROR_CODE_FIELD_RE.find(snippet)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (primary.isNotEmpty()) return primary
+        return JSON_ERROR_FIELD_RE.find(snippet)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    /**
+     * True when the bridge reported an authoritative origin-rehydration result from `file_origin_refs`
+     * (409 ORIGIN_FILE_MODIFIED, 404 ORIGIN_FILE_MISSING, 403 ORIGIN_FILE_FORBIDDEN).
+     */
+    fun isAuthoritativeOriginDownloadError(httpCode: Int, bodySnippet: String?): Boolean {
+        val code = extractJsonErrorCode(bodySnippet).uppercase(Locale.ROOT)
+        if (code == "ORIGIN_FILE_MODIFIED" || code == "ORIGIN_FILE_MISSING" || code == "ORIGIN_FILE_FORBIDDEN") {
+            return true
+        }
+        val snippet = bodySnippet.orEmpty()
+        return (httpCode == 409 && snippet.contains("ORIGIN_FILE_MODIFIED", ignoreCase = true)) ||
+            (httpCode == 404 && snippet.contains("ORIGIN_FILE_MISSING", ignoreCase = true)) ||
+            (httpCode == 403 && snippet.contains("ORIGIN_FILE_FORBIDDEN", ignoreCase = true))
+    }
+
+    /**
+     * True when an origin-rehydration failure is strictly terminal and must NOT probe fallback peers.
+     * (404 ORIGIN_FILE_MISSING still allows probing fallback peers in case another machine kept a cached copy,
+     * provided generic fallback misses never overwrite the authoritative ORIGIN_FILE_MISSING error.)
+     */
+    fun isTerminalOriginDownloadError(httpCode: Int, bodySnippet: String?): Boolean {
+        val code = extractJsonErrorCode(bodySnippet).uppercase(Locale.ROOT)
+        if (code == "ORIGIN_FILE_MODIFIED" || code == "ORIGIN_FILE_FORBIDDEN") {
+            return true
+        }
+        val snippet = bodySnippet.orEmpty()
+        return (httpCode == 409 && snippet.contains("ORIGIN_FILE_MODIFIED", ignoreCase = true)) ||
+            (httpCode == 403 && snippet.contains("ORIGIN_FILE_FORBIDDEN", ignoreCase = true))
+    }
+
+    /**
+     * True when silent background prefetch should mark an attachment as permanently non-retryable
+     * instead of repeatedly hitting the gateway.
+     */
+    fun isPermanentAttachmentPrefetchError(httpCode: Int, bodySnippet: String? = null): Boolean {
+        if (httpCode == 404 || httpCode == 410 || httpCode == 409) return true
+        return isAuthoritativeOriginDownloadError(httpCode, bodySnippet)
+    }
+
     /**
      * Converts raw HTTP status codes and bridge JSON error bodies into clear, human-readable offline
      * or expiry guidance instead of exposing raw "HTTP 503" failures.
@@ -603,6 +652,7 @@ object AttachmentFileHelpers {
         val snippet = bodySnippet.orEmpty()
         val sourceMachine = JSON_SOURCE_MACHINE_RE.find(snippet)?.groupValues?.getOrNull(1).orEmpty()
         val machineLabel = formatMachineDisplayLabel(sourceMachine)
+        val errCode = extractJsonErrorCode(snippet).uppercase(Locale.ROOT)
 
         if (httpCode == 503) {
             return if (machineLabel.isNotEmpty()) {
@@ -617,18 +667,42 @@ object AttachmentFileHelpers {
                 "电脑当前离线或暂未连上，上线后点重试即可查看"
             }
         }
-        if (httpCode == 504 || snippet.contains("PEER_RPC_TIMEOUT", ignoreCase = true)) {
+        if (httpCode == 504 || errCode == "PEER_RPC_TIMEOUT" || snippet.contains("PEER_RPC_TIMEOUT", ignoreCase = true)) {
             return if (machineLabel.isNotEmpty()) {
                 "从 $machineLabel 拉取文件超时，请稍后点重试"
             } else {
                 "拉取文件超时，请稍后点重试"
             }
         }
-        if (httpCode == 410 || snippet.contains("ORIGINAL_EVICTED", ignoreCase = true)) {
+        if (errCode == "ORIGIN_FILE_MODIFIED" || (httpCode == 409 && snippet.contains("ORIGIN_FILE_MODIFIED", ignoreCase = true))) {
+            return if (machineLabel.isNotEmpty()) {
+                "$machineLabel 上的原文件已被修改，为保障安全已拒绝重新拉取"
+            } else {
+                "电脑上的原文件已被修改，为保障安全已拒绝重新拉取"
+            }
+        }
+        if (errCode == "ORIGIN_FILE_MISSING" || (httpCode == 404 && snippet.contains("ORIGIN_FILE_MISSING", ignoreCase = true))) {
+            return if (machineLabel.isNotEmpty()) {
+                "$machineLabel 上的原始文件已被删除或移动，无法重新下载"
+            } else {
+                "电脑上的原始文件已被删除或移动，无法重新下载"
+            }
+        }
+        if (errCode == "ORIGIN_FILE_FORBIDDEN" || (httpCode == 403 && snippet.contains("ORIGIN_FILE_FORBIDDEN", ignoreCase = true))) {
+            return if (machineLabel.isNotEmpty()) {
+                "$machineLabel 上的原文件受安全策略保护，无法重新拉取"
+            } else {
+                "电脑上的原文件受安全策略保护，无法重新拉取"
+            }
+        }
+        if (httpCode == 410 || errCode == "ORIGINAL_EVICTED" || snippet.contains("ORIGINAL_EVICTED", ignoreCase = true)) {
             return "该文件的电脑端原件已自动滚动清理"
         }
         if (httpCode == 404) {
             return "文件已不存在或已被清理"
+        }
+        if (httpCode == 409) {
+            return "文件状态发生冲突，请稍后重试"
         }
         if (httpCode == 401 || httpCode == 403) {
             return "设备连接凭证已变化，请返回检查连接后重试"

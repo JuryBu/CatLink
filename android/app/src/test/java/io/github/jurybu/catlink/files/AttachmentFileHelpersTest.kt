@@ -951,6 +951,83 @@ class AttachmentFileHelpersTest {
         assertNotEquals(kPrep, kFlow)
     }
 
+    @Test
+    fun v0927OriginRehydrationDownloadErrorsAndPrecedence() {
+        val modifiedJson = """{"ok":false,"error_code":"ORIGIN_FILE_MODIFIED","source_machine":"development"}"""
+        val missingJson = """{"ok":false,"error_code":"ORIGIN_FILE_MISSING","source_machine":"training"}"""
+        val forbiddenJson = """{"ok":false,"error_code":"ORIGIN_FILE_FORBIDDEN","source_machine":"development"}"""
+        val generic403Json = """{"ok":false,"error_code":"FORBIDDEN"}"""
+        val generic404Json = """{"ok":false,"error_code":"FILE_NOT_FOUND"}"""
+
+        assertEquals("ORIGIN_FILE_MODIFIED", AttachmentFileHelpers.extractJsonErrorCode(modifiedJson))
+        assertEquals("ORIGIN_FILE_MISSING", AttachmentFileHelpers.extractJsonErrorCode(missingJson))
+        assertEquals("ORIGIN_FILE_FORBIDDEN", AttachmentFileHelpers.extractJsonErrorCode(forbiddenJson))
+
+        assertTrue(AttachmentFileHelpers.isAuthoritativeOriginDownloadError(409, modifiedJson))
+        assertTrue(AttachmentFileHelpers.isAuthoritativeOriginDownloadError(404, missingJson))
+        assertTrue(AttachmentFileHelpers.isAuthoritativeOriginDownloadError(403, forbiddenJson))
+        assertFalse(AttachmentFileHelpers.isAuthoritativeOriginDownloadError(403, generic403Json))
+        assertFalse(AttachmentFileHelpers.isAuthoritativeOriginDownloadError(404, generic404Json))
+
+        assertTrue(AttachmentFileHelpers.isTerminalOriginDownloadError(409, modifiedJson))
+        assertTrue(AttachmentFileHelpers.isTerminalOriginDownloadError(403, forbiddenJson))
+        assertFalse(AttachmentFileHelpers.isTerminalOriginDownloadError(404, missingJson))
+        assertFalse(AttachmentFileHelpers.isTerminalOriginDownloadError(403, generic403Json))
+
+        assertTrue(AttachmentFileHelpers.isPermanentAttachmentPrefetchError(409, modifiedJson))
+        assertTrue(AttachmentFileHelpers.isPermanentAttachmentPrefetchError(403, forbiddenJson))
+        assertTrue(AttachmentFileHelpers.isPermanentAttachmentPrefetchError(404, missingJson))
+        assertTrue(AttachmentFileHelpers.isPermanentAttachmentPrefetchError(410, ""))
+        assertFalse(AttachmentFileHelpers.isPermanentAttachmentPrefetchError(403, generic403Json))
+        assertFalse(AttachmentFileHelpers.isPermanentAttachmentPrefetchError(503, ""))
+
+        // 409 ORIGIN_FILE_MODIFIED
+        assertEquals(
+            "开发机 上的原文件已被修改，为保障安全已拒绝重新拉取",
+            AttachmentFileHelpers.formatDownloadHttpError(409, modifiedJson),
+        )
+        assertEquals(
+            "电脑上的原文件已被修改，为保障安全已拒绝重新拉取",
+            AttachmentFileHelpers.formatDownloadHttpError(409, """{"error_code":"ORIGIN_FILE_MODIFIED"}"""),
+        )
+        // 404 ORIGIN_FILE_MISSING
+        assertEquals(
+            "训练机 上的原始文件已被删除或移动，无法重新下载",
+            AttachmentFileHelpers.formatDownloadHttpError(404, missingJson),
+        )
+        // 403 ORIGIN_FILE_FORBIDDEN must win over generic 401/403 token-changed copy
+        assertEquals(
+            "开发机 上的原文件受安全策略保护，无法重新拉取",
+            AttachmentFileHelpers.formatDownloadHttpError(403, forbiddenJson),
+        )
+        // Explicit `error_code` must win even when a preceding ASCII `"error"` field appears earlier in JSON
+        val mixedAsciiErrorJson = """{"ok":false,"error":"forbidden","error_code":"ORIGIN_FILE_FORBIDDEN","source_machine":"development"}"""
+        val mixedCjkErrorJson = """{"ok":false,"error":"原文件已被改动","error_code":"ORIGIN_FILE_MODIFIED"}"""
+        assertEquals("ORIGIN_FILE_FORBIDDEN", AttachmentFileHelpers.extractJsonErrorCode(mixedAsciiErrorJson))
+        assertEquals(
+            "开发机 上的原文件受安全策略保护，无法重新拉取",
+            AttachmentFileHelpers.formatDownloadHttpError(403, mixedAsciiErrorJson),
+        )
+        assertEquals("ORIGIN_FILE_MODIFIED", AttachmentFileHelpers.extractJsonErrorCode(mixedCjkErrorJson))
+        assertEquals(
+            "电脑上的原文件已被修改，为保障安全已拒绝重新拉取",
+            AttachmentFileHelpers.formatDownloadHttpError(409, mixedCjkErrorJson),
+        )
+        assertEquals(
+            "设备连接凭证已变化，请返回检查连接后重试",
+            AttachmentFileHelpers.formatDownloadHttpError(403, generic403Json),
+        )
+        // Legacy errors remain intact
+        assertEquals(
+            "该文件的电脑端原件已自动滚动清理",
+            AttachmentFileHelpers.formatDownloadHttpError(410, """{"error_code":"ORIGINAL_EVICTED"}"""),
+        )
+        assertEquals(
+            "文件已不存在或已被清理",
+            AttachmentFileHelpers.formatDownloadHttpError(404, generic404Json),
+        )
+    }
+
     private fun writeZip(target: File, entries: Map<String, String>) {
         ZipOutputStream(FileOutputStream(target)).use { zos ->
             for ((name, content) in entries) {

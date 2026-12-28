@@ -81,6 +81,8 @@ import {
   type BoardPostItem,
   type BundleRef,
   type CleanMessageView,
+  type ClearBackendCacheResult,
+  type ClearUploadsMode,
   type ConnectionProfile,
   type ContextReference,
   type CustomSticker,
@@ -142,6 +144,7 @@ import { DevicesPage } from "./components/DevicesPage";
 const LazyRemoteTerminalView = lazy(() => import("./components/RemoteTerminalView"));
 import {
   ORIGINAL_EVICTED_SENTINEL,
+  ORIGIN_UNAVAILABLE_SENTINEL_PREFIX,
   SOURCE_OFFLINE_SENTINEL_PREFIX,
 } from "./components/ImageLightboxModal";
 import { NavRail, type MainNavTab } from "./components/NavRail";
@@ -328,6 +331,7 @@ import { resolveBoardPostAuthor } from "./utils/boardHelpers";
 import {
   BoundedObjectUrlCache,
   MAX_CUSTOM_STICKERS,
+  buildClearBackendCacheRequest,
   createBubbleThumbnailBlob,
   createPersistentThumbBlob,
   sanitizeRasterImageDataUrl,
@@ -394,6 +398,8 @@ import {
 } from "./utils/chunkedUpload";
 import {
   extractDeletedTransferFileIds,
+  extractFileFetchErrorCode,
+  isAuthoritativeOriginErrorCode,
   isDeviceRemoteReady,
   parseFileFetchErrorHint,
 } from "./utils/multiMachineSync";
@@ -2453,21 +2459,60 @@ export function App() {
   const clearAllCaches = useCallback(
     async (options?: {
       clearUploads?: boolean;
+      clearUploadsMode?: ClearUploadsMode;
+      minAgeMs?: number;
       clearOfflineMedia?: boolean;
-    }): Promise<{ backendCleared?: boolean; backendError?: string }> => {
+    }): Promise<{
+      backendCleared?: boolean;
+      backendError?: string;
+      clearResult?: ClearBackendCacheResult;
+    }> => {
       const clearOffline = Boolean(options?.clearOfflineMedia);
-      await invalidateLocalMediaCaches(false, clearOffline);
-      if (!clearOffline && clientRef.current?.hasCredentials()) {
-        const cleared = await clientRef.current.clearBackendCache({
-          clearUploads: Boolean(options?.clearUploads),
+      const requestedUploadsMode: ClearUploadsMode =
+        options?.clearUploadsMode ?? (options?.clearUploads ? "all_uploads" : "none");
+      if (!clearOffline) {
+        const supportsSelective =
+          gatewayBootstrapRef.current?.capabilities?.selective_clear_uploads_v1 === true;
+        const plan = buildClearBackendCacheRequest({
+          clearUploads: options?.clearUploads,
+          clearUploadsMode: requestedUploadsMode,
+          minAgeMs: options?.minAgeMs,
+          supportsSelectiveClearUploads: supportsSelective,
         });
-        if (!cleared) {
-          return { backendCleared: false, backendError: "电脑网关当前离线或响应超时" };
+        if (!plan.allowed) {
+          return { backendCleared: false, backendError: plan.reason };
+        }
+        if (!clientRef.current?.hasCredentials()) {
+          if (plan.mode !== "none") {
+            return { backendCleared: false, backendError: "当前尚未连接电脑网关" };
+          }
+          await invalidateLocalMediaCaches(false, false);
+          return { backendCleared: true };
+        }
+        // For temporary-only cleanup, always release local memory LRU immediately;
+        // for PC upload cache cleanup, wait until backend succeeds so a failed/offline call never wipes local LRU prematurely.
+        if (plan.mode === "none") {
+          await invalidateLocalMediaCaches(false, false);
+        }
+        const cleared = await clientRef.current.clearBackendCache({
+          clearUploadsMode: plan.mode,
+          minAgeMs: options?.minAgeMs,
+          requestBodyOverride: plan.body,
+        });
+        if (!cleared.ok) {
+          return {
+            backendCleared: false,
+            backendError: cleared.error || "电脑网关当前离线或响应超时",
+          };
+        }
+        if (plan.mode !== "none") {
+          await invalidateLocalMediaCaches(false, false);
         }
         const nextStats = await clientRef.current.fetchStorageStats();
         if (nextStats) setBackendStorage(nextStats);
-        return { backendCleared: true };
+        return { backendCleared: true, clearResult: cleared.data };
       }
+      await invalidateLocalMediaCaches(false, true);
       return { backendCleared: true };
     },
     [invalidateLocalMediaCaches]
@@ -2944,6 +2989,15 @@ export function App() {
               const errText = await resp.text();
               if (/ORIGINAL_EVICTED/i.test(errText)) {
                 return ORIGINAL_EVICTED_SENTINEL;
+              }
+              const errCode = extractFileFetchErrorCode(errText);
+              if (
+                isAuthoritativeOriginErrorCode(errCode) ||
+                (resp.status === 409 && /ORIGIN_FILE_MODIFIED/i.test(errText)) ||
+                (resp.status === 404 && /ORIGIN_FILE_MISSING/i.test(errText)) ||
+                (resp.status === 403 && /ORIGIN_FILE_FORBIDDEN/i.test(errText))
+              ) {
+                return `${ORIGIN_UNAVAILABLE_SENTINEL_PREFIX}${parseFileFetchErrorHint(resp.status, errText)}`;
               }
               if (
                 resp.status === 503 &&
@@ -8415,18 +8469,37 @@ export function App() {
     });
   }, [handleCancelRemoteLaunch, triggerBackgroundRemoteRelease]);
 
-  // Refresh live backend storage stats when opening Settings or Appearance so transfer/cache quotas are always up-to-date
+  // Refresh live backend storage stats & force-refresh capabilities when opening Settings/Storage
+  // so hot-upgraded bridges (e.g. v3.1.13 selective cleanup / origin rehydration) unlock immediately.
   useEffect(() => {
     if (activeTab !== "settings" && activeTab !== "appearance") return;
     const client = clientRef.current;
     if (!client || !client.hasCredentials()) return;
+    let alive = true;
     void client
       .fetchStorageStats()
       .then((st) => {
-        if (st) setBackendStorage(st);
+        if (alive && st) setBackendStorage(st);
       })
       .catch(() => null);
-  }, [activeTab]);
+    if (activeTab === "settings") {
+      void client
+        .fetchBootstrapCapabilities(true)
+        .then((bootRes) => {
+          if (!alive || !bootRes || clientRef.current !== client) return;
+          if (typeof bootRes.capabilities?.profile_avatars_v1 === "boolean") {
+            profileAvatarsV1SupportedRef.current = bootRes.capabilities.profile_avatars_v1;
+          }
+          client.setBootstrapCapabilities(bootRes);
+          setGatewayBootstrap(bootRes);
+          setGatewayCapabilities(bootRes.capabilities || {});
+        })
+        .catch(() => null);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, settingsSection, connected]);
 
   const handleSelectMainTab = useCallback(
     (nextTab: MainNavTab) => {
@@ -13916,6 +13989,7 @@ export function App() {
               onResumeAndroidInstall={handleResumeAndroidInstall}
               onDismissUpdateProgress={() => setUpdateProgress(null)}
               feedbackEnv={feedbackEnv}
+              capabilitiesLoaded={gatewayBootstrap !== null}
               onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
               onRefreshCapabilities={handleRefreshCapabilities}
               socialClient={social.socialClient}

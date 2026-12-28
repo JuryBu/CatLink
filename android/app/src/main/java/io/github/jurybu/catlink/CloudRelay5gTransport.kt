@@ -1814,6 +1814,7 @@ class CloudRelay5gTransport(
                 val candidates = rawCandidates.filter { seenPeerIds.add(it.peerId) }
                 val allowTimeoutFallback = pinnedMachineId.isNullOrBlank()
                 var selectedResp: RpcHttpResponse? = null
+                var authoritativeOriginErrResp: RpcHttpResponse? = null
                 var lastTimeoutError: Throwable? = null
                 var timedOutPeers = 0
                 for (idx in candidates.indices) {
@@ -1856,6 +1857,13 @@ class CloudRelay5gTransport(
                                 continue
                             }
                         }
+                        // If an earlier source machine already returned an authoritative origin error
+                        // (e.g. 404 ORIGIN_FILE_MISSING), any non-cancellation fallback peer failure must not mask it.
+                        val cancelledNow = isCancelled?.invoke() == true || Thread.currentThread().isInterrupted
+                        if (authoritativeOriginErrResp != null && !cancelledNow) {
+                            selectedResp = authoritativeOriginErrResp
+                            break
+                        }
                         if (timedOut) {
                             handleRpcTimeout(
                                 connGen = reqConnGen,
@@ -1871,7 +1879,42 @@ class CloudRelay5gTransport(
                     if (timedOutPeers == 0) {
                         healthTracker.onBusinessSuccess(reqConnGen, reqNodeKey)
                     }
-                    selectedResp = resp
+                    val isAuthoritativeOriginErr =
+                        io.github.jurybu.catlink.files.AttachmentFileHelpers.isAuthoritativeOriginDownloadError(
+                            resp.status,
+                            resp.bodyJson,
+                        )
+                    val isTerminalOriginErr =
+                        io.github.jurybu.catlink.files.AttachmentFileHelpers.isTerminalOriginDownloadError(
+                            resp.status,
+                            resp.bodyJson,
+                        )
+                    if (isTerminalOriginErr) {
+                        // 409 ORIGIN_FILE_MODIFIED / 403 ORIGIN_FILE_FORBIDDEN are authoritative & terminal
+                        selectedResp = resp
+                        break
+                    }
+                    val isValid2xxSuccess = resp.status in 200..299 && try {
+                        JSONObject(resp.bodyJson).optBoolean("ok", true)
+                    } catch (_: Exception) {
+                        true
+                    }
+                    val isRangeRedirect413 = resp.status == 413 &&
+                        io.github.jurybu.catlink.files.AttachmentFileHelpers.extractJsonErrorCode(resp.bodyJson)
+                            .equals("FILE_TOO_LARGE_USE_RANGE", ignoreCase = true)
+                    if (resp.status == 404 && isAuthoritativeOriginErr) {
+                        // Keep the authoritative ORIGIN_FILE_MISSING from the source machine while still allowing
+                        // fallback peers to succeed if they happen to hold a cached copy.
+                        if (authoritativeOriginErrResp == null) {
+                            authoritativeOriginErrResp = resp
+                        }
+                        selectedResp = authoritativeOriginErrResp
+                    } else if (authoritativeOriginErrResp != null && !isValid2xxSuccess && !isRangeRedirect413) {
+                        // Never overwrite an authoritative origin error with a fallback peer's generic 404/503/413/200-ok:false
+                        selectedResp = authoritativeOriginErrResp
+                    } else {
+                        selectedResp = resp
+                    }
                     val isRetryableMiss = resp.status == 404 ||
                         (resp.status == 503 && isSourceMachineOfflineResponse(resp.bodyJson))
                     if (!isRetryableMiss) {

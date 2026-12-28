@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   extractDeletedTransferFileIds,
+  extractFileFetchErrorCode,
   formatTransferSourceLabel,
+  isAuthoritativeOriginErrorCode,
   isDeviceRemoteExplicitlyDisabled,
   isDeviceRemoteReady,
   normalizeTransferItem,
@@ -135,5 +137,65 @@ test("multi-machine remote devices preserve remote_ready=false and sort ready ho
   assert.equal(
     parseFileFetchErrorHint(503, JSON.stringify({ error_code: "SOURCE_MACHINE_OFFLINE", source_machine: "Android" })),
     "来源设备（手机）当前离线，上线后可自动拉取"
+  );
+});
+
+test("parseFileFetchErrorHint distinguishes v3.1.13 origin rehydration errors before generic HTTP status codes", () => {
+  const modifiedBody = JSON.stringify({
+    ok: false,
+    error_code: "ORIGIN_FILE_MODIFIED",
+    source_machine: "development",
+  });
+  const missingBody = JSON.stringify({
+    ok: false,
+    error_code: "ORIGIN_FILE_MISSING",
+    source_machine: "training",
+  });
+  const forbiddenBody = JSON.stringify({
+    ok: false,
+    error_code: "ORIGIN_FILE_FORBIDDEN",
+    source_machine: "development",
+  });
+
+  assert.equal(extractFileFetchErrorCode(modifiedBody), "ORIGIN_FILE_MODIFIED");
+  assert.equal(extractFileFetchErrorCode(missingBody), "ORIGIN_FILE_MISSING");
+  assert.equal(extractFileFetchErrorCode(forbiddenBody), "ORIGIN_FILE_FORBIDDEN");
+  assert.equal(isAuthoritativeOriginErrorCode("ORIGIN_FILE_MODIFIED"), true);
+  assert.equal(isAuthoritativeOriginErrorCode("ORIGIN_FILE_MISSING"), true);
+  assert.equal(isAuthoritativeOriginErrorCode("ORIGIN_FILE_FORBIDDEN"), true);
+  assert.equal(isAuthoritativeOriginErrorCode("FILE_NOT_FOUND"), false);
+
+  assert.equal(
+    parseFileFetchErrorHint(409, modifiedBody),
+    "开发机 上的原文件已被修改，为保障安全已拒绝重新拉取"
+  );
+  assert.equal(
+    parseFileFetchErrorHint(404, missingBody),
+    "训练机 上的原始文件已被删除或移动，无法重新下载"
+  );
+  // 403 ORIGIN_FILE_FORBIDDEN must NOT be misclassified as generic auth/token 403
+  assert.equal(
+    parseFileFetchErrorHint(403, forbiddenBody),
+    "开发机 上的原文件受安全策略保护，无法重新拉取"
+  );
+  assert.equal(
+    parseFileFetchErrorHint(403, JSON.stringify({ ok: false, error_code: "FORBIDDEN" })),
+    "访问权限不足或连接凭证已变化，请刷新连接后重试"
+  );
+  // Empty error_code must fall through to data.error_code / error consistently
+  assert.equal(
+    extractFileFetchErrorCode(JSON.stringify({ error_code: "  ", error: "conflict", data: { error_code: "ORIGIN_FILE_MODIFIED" } })),
+    "ORIGIN_FILE_MODIFIED"
+  );
+  assert.equal(
+    parseFileFetchErrorHint(
+      409,
+      JSON.stringify({ error_code: "", error: "conflict", data: { error_code: "ORIGIN_FILE_MODIFIED" } })
+    ),
+    "电脑上的原文件已被修改，为保障安全已拒绝重新拉取"
+  );
+  assert.equal(
+    parseFileFetchErrorHint(401, ""),
+    "访问认证已过期，请刷新会话后重试"
   );
 });

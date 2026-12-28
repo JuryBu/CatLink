@@ -4414,7 +4414,11 @@ function VoiceMessageBar({
                       <span>{clampedPct}%</span>
                     </span>
                   ) : isDownloadError ? (
-                    <span className="inline-flex items-center gap-0.5" style={{ color: "var(--danger)" }}>
+                    <span
+                      className="inline-flex items-center gap-0.5"
+                      style={{ color: "var(--danger)" }}
+                      title={fileProgress?.message || "下载失败"}
+                    >
                       <AlertCircle className="w-2.5 h-2.5 shrink-0" />
                       <span>失败</span>
                     </span>
@@ -4464,20 +4468,29 @@ function VoiceMessageBar({
         )}
       </div>
 
-      {playError && (
-        <div className="catlink-scaled-preview px-1 flex items-center gap-2 flex-wrap" style={{ color: "var(--danger)" }}>
-          <span>{playError}</span>
+      {((isDownloadError && fileProgress?.message) || playError) && (
+        <div
+          className="catlink-scaled-preview px-1 flex items-center gap-2 flex-wrap min-w-0 break-words"
+          style={{
+            color: "var(--danger)",
+            maxWidth: `min(100%, ${barWidthPx}px)`,
+          }}
+        >
+          <span className="min-w-0 break-words">
+            {isDownloadError && fileProgress?.message ? fileProgress.message : playError}
+          </span>
           {onOpenFile && (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                setPlayError(null);
                 onOpenFile(file);
               }}
-              className="underline font-medium cursor-pointer bg-transparent border-0 p-0"
+              className="underline font-medium cursor-pointer bg-transparent border-0 p-0 shrink-0"
               style={{ color: "var(--accent-strong)" }}
             >
-              内置播放器打开
+              {isDownloadError && fileProgress?.message ? "点此重试" : "内置播放器打开"}
             </button>
           )}
         </div>
@@ -4749,6 +4762,7 @@ function FileAttachmentCard({
                 <span
                   className="inline-flex items-center gap-0.5 font-medium shrink-0"
                   style={{ color: "var(--danger)" }}
+                  title={progress?.message || "加载失败"}
                 >
                   <AlertCircle className="w-2.5 h-2.5 shrink-0" />
                   <span>加载失败</span>
@@ -4795,6 +4809,20 @@ function FileAttachmentCard({
           </button>
         )}
       </div>
+
+      {/* Concise failure reason banner when download/rehydration fails */}
+      {isError && progress?.message && (
+        <div
+          className="px-3 py-1.5 text-[10.5px] leading-snug break-words border-t"
+          style={{
+            borderColor: "var(--border-subtle)",
+            background: "rgba(239, 68, 68, 0.08)",
+            color: "var(--danger)",
+          }}
+        >
+          {progress.message}
+        </div>
+      )}
 
       {/* Live bottom progress bar while downloading */}
       {isDownloading && (

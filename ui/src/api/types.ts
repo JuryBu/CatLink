@@ -254,6 +254,18 @@ export interface CustomSticker {
   created_at_ms: number;
 }
 
+export type ClearUploadsMode = "none" | "older_images" | "all_uploads";
+
+export interface ClearBackendCacheResult {
+  cleared_bytes: number;
+  cleared_uploads?: boolean;
+  clear_uploads_mode?: ClearUploadsMode;
+  cleared_upload_items?: number;
+  cleared_upload_bytes?: number;
+  kept_upload_items?: number;
+  min_age_ms?: number;
+}
+
 export interface BackendStorageStats {
   ring_store?: {
     envelopes: number;
@@ -266,6 +278,14 @@ export interface BackendStorageStats {
     files?: number;
     budget_bytes: number;
     tracked_items: number;
+    images_items?: number;
+    images_bytes?: number;
+    older_images_24h_items?: number;
+    older_images_24h_bytes?: number;
+  };
+  origin_refs?: {
+    tracked_items: number;
+    max_items: number;
   };
   bundle_preview_cache?: {
     bytes: number;
@@ -722,6 +742,8 @@ export interface BootstrapData {
   capabilities?: {
     chunked_transfer_v1?: boolean;
     prelogon_rescue_v1?: boolean;
+    origin_rehydrate_v1?: boolean;
+    selective_clear_uploads_v1?: boolean;
     [extra: string]: boolean | undefined;
   };
   chunked_max_total_bytes?: number;

@@ -64,6 +64,8 @@ import {
 } from "../api/platform";
 import type {
   BackendStorageStats,
+  ClearBackendCacheResult,
+  ClearUploadsMode,
   ConnectionProfile,
   NotificationSoundPreset,
   NotifyMode,
@@ -165,8 +167,14 @@ export interface SettingsPageProps {
   onTriggerProfileSync: () => Promise<{ ok: boolean; message?: string } | void>;
   onClearMemoryCache: (options?: {
     clearUploads?: boolean;
+    clearUploadsMode?: ClearUploadsMode;
+    minAgeMs?: number;
     clearOfflineMedia?: boolean;
-  }) => Promise<{ backendCleared?: boolean; backendError?: string } | void>;
+  }) => Promise<{
+    backendCleared?: boolean;
+    backendError?: string;
+    clearResult?: ClearBackendCacheResult;
+  } | void>;
   onClearAllLocalMessages: () => void;
   onFetchPairingQr: () => Promise<PairingQrPayload | null>;
   onCheckForUpdates: (mirrorPrefixOverride?: string) => Promise<void>;
@@ -174,6 +182,7 @@ export interface SettingsPageProps {
   onResumeAndroidInstall: () => void;
   onDismissUpdateProgress: () => void;
   feedbackEnv?: FeedbackEnvironmentSummary;
+  capabilitiesLoaded?: boolean;
   onOpenFeedbackModal?: () => void;
   onRefreshCapabilities?: () => Promise<void> | void;
   socialClient?: CatLinkSocialClient;
@@ -417,6 +426,7 @@ export function SettingsPage({
   onResumeAndroidInstall,
   onDismissUpdateProgress,
   feedbackEnv,
+  capabilitiesLoaded = true,
   onOpenFeedbackModal,
   onRefreshCapabilities,
   socialClient,
@@ -3105,6 +3115,10 @@ export function SettingsPage({
               <SettingsStorageSection
                 imageCacheBytes={imageCacheBytes}
                 backendStorage={backendStorage}
+                connected={connected}
+                capabilitiesLoaded={capabilitiesLoaded}
+                supportsSelectiveClearUploads={Boolean(feedbackEnv?.capabilities?.selective_clear_uploads_v1)}
+                supportsOriginRehydrate={Boolean(feedbackEnv?.capabilities?.origin_rehydrate_v1)}
                 outboxBytes={outboxBytes}
                 outboxItemCount={outboxItemCount}
                 localOfflineCache={localOfflineCache}

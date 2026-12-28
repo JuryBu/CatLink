@@ -1204,7 +1204,16 @@ object CatLinkAttachmentManager {
 
                     call.execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            outcomeStatus = if (resp.code == 404 || resp.code == 410) "permanent_err" else "offline"
+                            val errSnippet = if (resp.code == 403 || resp.code == 404 || resp.code == 409 || resp.code == 410) {
+                                readBoundedErrorBodySnippet(resp)
+                            } else {
+                                ""
+                            }
+                            outcomeStatus = if (AttachmentFileHelpers.isPermanentAttachmentPrefetchError(resp.code, errSnippet)) {
+                                "permanent_err"
+                            } else {
+                                "offline"
+                            }
                             return@use
                         }
                         val body = resp.body ?: run {

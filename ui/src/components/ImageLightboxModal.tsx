@@ -40,6 +40,7 @@ export interface ImageLightboxModalProps {
 
 export const ORIGINAL_EVICTED_SENTINEL = "__CATLINK_ORIGINAL_EVICTED__";
 export const SOURCE_OFFLINE_SENTINEL_PREFIX = "__CATLINK_SOURCE_OFFLINE__:";
+export const ORIGIN_UNAVAILABLE_SENTINEL_PREFIX = "__CATLINK_ORIGIN_UNAVAILABLE__:";
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 4.0;
@@ -88,6 +89,7 @@ export function ImageLightboxModal({
   const [failedOriginalRaws, setFailedOriginalRaws] = useState<Record<string, boolean>>({});
   const [evictedOriginalRaws, setEvictedOriginalRaws] = useState<Record<string, boolean>>({});
   const [offlineOriginalHints, setOfflineOriginalHints] = useState<Record<string, string>>({});
+  const [originUnavailableHints, setOriginUnavailableHints] = useState<Record<string, string>>({});
   const [loadingOriginalRaw, setLoadingOriginalRaw] = useState<string | null>(null);
   const [imgBrokenIdx, setImgBrokenIdx] = useState<number | null>(null);
 
@@ -288,10 +290,12 @@ export function ImageLightboxModal({
   );
   const isOriginalEvicted = Boolean(currentRawUrl && evictedOriginalRaws[currentRawUrl]);
   const offlineOriginalHint = currentRawUrl ? offlineOriginalHints[currentRawUrl] || "" : "";
+  const originUnavailableHint = currentRawUrl ? originUnavailableHints[currentRawUrl] || "" : "";
   const isShowingOriginal = Boolean(
     current &&
       !isOriginalEvicted &&
       !offlineOriginalHint &&
+      !originUnavailableHint &&
       (resolvedOriginalUrl ||
         !currentRawUrl ||
         currentRawUrl === current.url ||
@@ -321,6 +325,15 @@ export function ImageLightboxModal({
         if (origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX)) {
           const hint = origUrl.slice(SOURCE_OFFLINE_SENTINEL_PREFIX.length) || "来源设备当前离线，上线后可自动拉取";
           setOfflineOriginalHints((prev) => ({ ...prev, [currentRawUrl]: hint }));
+          setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
+          setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+          return;
+        }
+        if (origUrl.startsWith(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX)) {
+          const hint =
+            origUrl.slice(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX.length).trim() ||
+            "电脑原图已不可用，当前展示高清缩略图";
+          setOriginUnavailableHints((prev) => ({ ...prev, [currentRawUrl]: hint }));
           setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
           setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
           return;
@@ -411,13 +424,14 @@ export function ImageLightboxModal({
     if (!current || downloading) return;
     const filename = current.name || `image-${safeIdx + 1}.png`;
     const isOfflineOriginal = Boolean(offlineOriginalHint);
-    // When original rolled off 512 MiB LRU pool (410), download the crisp persistent thumbnail instead of failing on 410
-    const preferThumbHref = isOriginalEvicted ? current.url : "";
+    const isOriginUnavailable = Boolean(originUnavailableHint);
+    // When original rolled off 512 MiB LRU pool (410) or origin file is unavailable, download the crisp persistent thumbnail
+    const preferThumbHref = isOriginalEvicted || isOriginUnavailable ? current.url : "";
     const originalHref = preferThumbHref || current.rawUrl || current.url;
     const candidateBlobUrl =
       resolvedOriginalUrl && !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
         ? resolvedOriginalUrl
-        : (isOriginalEvicted || isOfflineOriginal) &&
+        : (isOriginalEvicted || isOfflineOriginal || isOriginUnavailable) &&
             current.url.startsWith("blob:") &&
             !brokenBlobUrlsRef.current.has(current.url)
           ? current.url
@@ -477,7 +491,7 @@ export function ImageLightboxModal({
           setDownloading(false);
         }
       }
-      if ((isOriginalEvicted || isOfflineOriginal) && current.rawUrl) {
+      if ((isOriginalEvicted || isOfflineOriginal || isOriginUnavailable) && current.rawUrl) {
         const thumbHref = current.rawUrl.includes("variant=thumb")
           ? current.rawUrl
           : `${current.rawUrl}${current.rawUrl.includes("?") ? "&" : "?"}variant=thumb`;
@@ -533,7 +547,15 @@ export function ImageLightboxModal({
               });
             }
           }
-        } else if ((rawResp.status === 410 || rawResp.status === 503) && current.url && current.url !== originalHref) {
+        } else if (
+          (rawResp.status === 410 ||
+            rawResp.status === 503 ||
+            rawResp.status === 409 ||
+            rawResp.status === 404 ||
+            rawResp.status === 403) &&
+          current.url &&
+          current.url !== originalHref
+        ) {
           if (rawResp.status === 503) sourceOfflineBlocked = true;
           const thumbResp = await fetch(current.url);
           if (thumbResp.ok) {
@@ -561,13 +583,13 @@ export function ImageLightboxModal({
       setDownloading(false);
     }
 
-    if (sourceOfflineBlocked || isOfflineOriginal) {
+    if (sourceOfflineBlocked || isOfflineOriginal || isOriginUnavailable) {
       if (current.url && current.url !== originalHref) {
         triggerDirectDownload(current.url, filename);
       }
       return;
     }
-    triggerDirectDownload(isOriginalEvicted ? current.url : originalHref, filename);
+    triggerDirectDownload(isOriginalEvicted || isOriginUnavailable ? current.url : originalHref, filename);
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -808,8 +830,14 @@ export function ImageLightboxModal({
             type="button"
             disabled={downloading}
             onClick={() => void handleDownload()}
-            title={offlineOriginalHint ? "来源设备离线，尝试拉取或保存高清缩略图" : "下载保存原图"}
-            aria-label={offlineOriginalHint ? "保存缩略图" : "下载原图"}
+            title={
+              originUnavailableHint
+                ? "电脑原图已不可用，点击保存高清缩略图"
+                : offlineOriginalHint
+                  ? "来源设备离线，尝试拉取或保存高清缩略图"
+                  : "下载保存原图"
+            }
+            aria-label={originUnavailableHint || offlineOriginalHint ? "保存缩略图" : "下载原图"}
             className="spring-btn flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] hover:bg-white/20 cursor-pointer disabled:opacity-50 shrink-0"
           >
             <Download className="w-4 h-4" />
@@ -977,7 +1005,7 @@ export function ImageLightboxModal({
         style={{ paddingBottom: "calc(14px + var(--safe-bottom))" }}
       >
         <div
-          className="pointer-events-auto max-w-[90vw] px-3.5 py-1.5 rounded-full bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] flex items-center gap-2.5 min-w-0"
+          className="pointer-events-auto max-w-[92vw] px-3.5 py-1.5 rounded-2xl bg-white/12 border border-white/15 backdrop-blur-md text-white text-[12px] flex items-center justify-center gap-x-2.5 gap-y-1 flex-wrap min-w-0"
           onClick={(e) => e.stopPropagation()}
         >
           <span className="font-mono font-semibold shrink-0 px-2 py-0.5 rounded-full bg-white/15 text-[11px]">
@@ -991,19 +1019,26 @@ export function ImageLightboxModal({
           ) : isOriginalEvicted ? (
             <span
               title="该历史原图已按电脑原图池配额自动滚动回收，已保留常驻高清缩略图"
-              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-300/35 text-amber-200 text-[10.5px] font-medium"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-300/35 text-amber-200 text-[10.5px] font-medium"
             >
               <span>高清缩略图（原图已回收）</span>
+            </span>
+          ) : originUnavailableHint ? (
+            <span
+              title={`${originUnavailableHint}（当前展示高清缩略图）`}
+              className="inline-flex items-center px-2.5 py-0.5 rounded-xl bg-amber-400/20 border border-amber-300/35 text-amber-100 text-[10.5px] font-medium leading-snug whitespace-normal break-words text-left max-w-full"
+            >
+              {originUnavailableHint}（当前为高清缩略图）
             </span>
           ) : offlineOriginalHint ? (
             <button
               type="button"
               onClick={handleRetryOfflineOriginal}
               title={`${offlineOriginalHint}（点击重试拉取原图）`}
-              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/35 text-amber-200 text-[10.5px] font-medium max-w-[60vw] truncate cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/35 text-amber-200 text-[10.5px] font-medium leading-snug whitespace-normal break-words max-w-full cursor-pointer text-left"
             >
               <RotateCcw className="w-2.5 h-2.5 shrink-0" />
-              <span className="truncate">{offlineOriginalHint}</span>
+              <span>{offlineOriginalHint}</span>
             </button>
           ) : isShowingOriginal ? (
             <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400/20 border border-emerald-300/35 text-emerald-200 text-[10.5px] font-medium">

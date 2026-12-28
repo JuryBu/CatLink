@@ -1480,7 +1480,14 @@ async function fetchAndTriggerBlobDownload(
     const resp = await fetch(rawUrl);
     if (!resp.ok) {
       const errBody = await resp.text().catch(() => "");
-      if (resp.status === 503 || resp.status === 410 || resp.status === 404 || resp.status === 401) {
+      if (
+        resp.status === 503 ||
+        resp.status === 410 ||
+        resp.status === 409 ||
+        resp.status === 404 ||
+        resp.status === 403 ||
+        resp.status === 401
+      ) {
         return { ok: false, fatalError: parseFileFetchErrorHint(resp.status, errBody) };
       }
       return { ok: false };
@@ -1644,7 +1651,12 @@ export async function openAttachmentWithExternalApp(params: {
       const msg = err instanceof Error ? err.message : String(err || "打开文件失败");
       if (/not found|unknown command/i.test(msg)) {
         const downloaded = await fetchAndTriggerBlobDownload(rawUrl, fileName);
-        if (!downloaded) triggerAnchorDownload(rawUrl, fileName);
+        if (!downloaded.ok) {
+          if (downloaded.fatalError) {
+            return { ok: false, error: downloaded.fatalError };
+          }
+          triggerAnchorDownload(rawUrl, fileName);
+        }
         return {
           ok: true,
           message: "当前桌面壳尚未启用系统直开，已触发文件下载",

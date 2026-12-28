@@ -1223,6 +1223,112 @@ fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
     }
 }
 
+fn format_machine_display_label_for_error(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    match clean.to_ascii_lowercase().as_str() {
+        "development" | "dev" => "开发机".to_string(),
+        "training" | "train" => "训练机".to_string(),
+        "android" | "phone" | "mobile" => "手机".to_string(),
+        _ => clean.chars().take(32).collect(),
+    }
+}
+
+fn format_gateway_download_http_error(http_code: u16, raw_body: &str) -> String {
+    let mut code = String::new();
+    let mut source_machine = String::new();
+    let trimmed = raw_body.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(s) = val.get("error_code").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                code = s.to_ascii_uppercase();
+            } else if let Some(s) = val
+                .get("data")
+                .and_then(|d| d.get("error_code"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                code = s.to_ascii_uppercase();
+            } else if let Some(s) = val.get("error").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                code = s.to_ascii_uppercase();
+            }
+
+            if let Some(m) = val.get("source_machine").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                source_machine = m.to_string();
+            } else if let Some(m) = val
+                .get("data")
+                .and_then(|d| d.get("source_machine"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                source_machine = m.to_string();
+            }
+        }
+    }
+
+    let label = format_machine_display_label_for_error(&source_machine);
+    let upper_body = raw_body.to_ascii_uppercase();
+
+    if code == "SOURCE_MACHINE_OFFLINE"
+        || code == "TARGET_MACHINE_OFFLINE"
+        || code == "NO_ONLINE_BRIDGE"
+        || (http_code == 503 && upper_body.contains("SOURCE_MACHINE_OFFLINE"))
+    {
+        return if label.is_empty() {
+            "来源电脑当前离线，上线后可重试下载".to_string()
+        } else {
+            format!("来源电脑（{label}）当前离线，上线后可重试下载")
+        };
+    }
+
+    // Bridge v3.1.13 origin rehydration errors (strictly ahead of generic 401/403/404/409; never echo local paths)
+    if code == "ORIGIN_FILE_MODIFIED" || (http_code == 409 && upper_body.contains("ORIGIN_FILE_MODIFIED")) {
+        return if label.is_empty() {
+            "电脑上的原文件已被修改，为保障安全已拒绝重新拉取".to_string()
+        } else {
+            format!("{label} 上的原文件已被修改，为保障安全已拒绝重新拉取")
+        };
+    }
+    if code == "ORIGIN_FILE_MISSING" || (http_code == 404 && upper_body.contains("ORIGIN_FILE_MISSING")) {
+        return if label.is_empty() {
+            "电脑上的原始文件已被删除或移动，无法重新下载".to_string()
+        } else {
+            format!("{label} 上的原始文件已被删除或移动，无法重新下载")
+        };
+    }
+    if code == "ORIGIN_FILE_FORBIDDEN" || (http_code == 403 && upper_body.contains("ORIGIN_FILE_FORBIDDEN")) {
+        return if label.is_empty() {
+            "电脑上的原文件受安全策略保护，无法重新拉取".to_string()
+        } else {
+            format!("{label} 上的原文件受安全策略保护，无法重新拉取")
+        };
+    }
+
+    if http_code == 410 || code == "ORIGINAL_EVICTED" || upper_body.contains("ORIGINAL_EVICTED") {
+        return "该文件的电脑端原件已自动滚动清理".to_string();
+    }
+    if http_code == 404 {
+        return "文件已不存在或已被清理".to_string();
+    }
+    if http_code == 409 {
+        return "文件状态冲突，请稍后重试".to_string();
+    }
+    if http_code == 401 || http_code == 403 {
+        return "访问权限不足或连接凭证已变化，请检查连接后重试".to_string();
+    }
+    if http_code == 503 {
+        return "电脑网关当前离线或暂不可达，请稍后重试".to_string();
+    }
+    if http_code == 504 {
+        return "拉取文件超时，请稍后重试".to_string();
+    }
+    format!("附件下载失败 (HTTP {http_code})")
+}
+
 fn download_attachment_via_curl(
     url: &str,
     auth_token: Option<&str>,
@@ -1255,7 +1361,6 @@ fn download_attachment_via_curl(
         let max_filesize_str = MAX_ATTACHMENT_DOWNLOAD_BYTES.to_string();
         let mut cmd = std::process::Command::new("curl.exe");
         cmd.args([
-            "--fail",
             "--silent",
             "--show-error",
             "--connect-timeout",
@@ -1270,6 +1375,8 @@ fn download_attachment_via_curl(
             "=http,https",
             "--noproxy",
             "127.0.0.1,localhost,::1",
+            "-w",
+            "%{http_code}",
         ]);
 
         // Pass Bearer auth strictly via stdin --config - (never visible in Win32 process command line),
@@ -1299,7 +1406,7 @@ fn download_attachment_via_curl(
             .arg(&tmp_path)
             .arg("--")
             .arg(url)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -1329,6 +1436,24 @@ fn download_attachment_via_curl(
             } else {
                 format!("附件下载失败：{err_msg}")
             });
+        }
+
+        let http_code: u16 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        if http_code != 0 && !(200..=299).contains(&http_code) {
+            let mut snippet_buf = vec![0u8; 4096];
+            let snippet = fs::File::open(&tmp_path)
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let n = f.read(&mut snippet_buf)?;
+                    snippet_buf.truncate(n);
+                    Ok(String::from_utf8_lossy(&snippet_buf).into_owned())
+                })
+                .unwrap_or_default();
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format_gateway_download_http_error(http_code, &snippet));
         }
 
         let bytes = match fs::metadata(&tmp_path) {
@@ -3140,5 +3265,38 @@ mod tests {
         assert_eq!(read_user_config_with_backup(&primary).unwrap(), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_download_http_error_distinguishes_v3113_origin_codes_before_generic_status() {
+        let modified = r#"{"ok":false,"error":"conflict","error_code":"ORIGIN_FILE_MODIFIED","source_machine":"development"}"#;
+        let missing = r#"{"ok":false,"error_code":"ORIGIN_FILE_MISSING","source_machine":"training"}"#;
+        let forbidden = r#"{"ok":false,"error":"forbidden","error_code":"ORIGIN_FILE_FORBIDDEN","source_machine":"development"}"#;
+        let generic_403 = r#"{"ok":false,"error_code":"FORBIDDEN"}"#;
+
+        assert_eq!(
+            format_gateway_download_http_error(409, modified),
+            "开发机 上的原文件已被修改，为保障安全已拒绝重新拉取"
+        );
+        assert_eq!(
+            format_gateway_download_http_error(404, missing),
+            "训练机 上的原始文件已被删除或移动，无法重新下载"
+        );
+        assert_eq!(
+            format_gateway_download_http_error(403, forbidden),
+            "开发机 上的原文件受安全策略保护，无法重新拉取"
+        );
+        assert_eq!(
+            format_gateway_download_http_error(403, generic_403),
+            "访问权限不足或连接凭证已变化，请检查连接后重试"
+        );
+        assert_eq!(
+            format_gateway_download_http_error(410, r#"{"error_code":"ORIGINAL_EVICTED"}"#),
+            "该文件的电脑端原件已自动滚动清理"
+        );
+        assert_eq!(
+            format_gateway_download_http_error(404, r#"{"error_code":"FILE_NOT_FOUND"}"#),
+            "文件已不存在或已被清理"
+        );
     }
 }

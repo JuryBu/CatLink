@@ -4542,7 +4542,7 @@ export function ChatView({
         }
 
         if (ev.phase === "ready" || ev.phase === "saved" || ev.phase === "error") {
-          const clearDelay = ev.phase === "error" ? 3500 : 1200;
+          const clearDelay = ev.phase === "error" ? 15000 : 1200;
           for (const k of matchedKeys) {
             const oldTimer = fileProgressTimersRef.current.get(k);
             if (oldTimer !== undefined) {

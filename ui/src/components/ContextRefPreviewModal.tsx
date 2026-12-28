@@ -26,6 +26,7 @@ import { formatMessageBubbleTime, formatSyncDateTime } from "../utils/dateFormat
 import { formatBytes } from "../utils/themeSchedule";
 import {
   ORIGINAL_EVICTED_SENTINEL,
+  ORIGIN_UNAVAILABLE_SENTINEL_PREFIX,
   SOURCE_OFFLINE_SENTINEL_PREFIX,
 } from "./ImageLightboxModal";
 
@@ -335,6 +336,13 @@ export function ContextRefPreviewModal({
             const hint =
               resolved.slice(SOURCE_OFFLINE_SENTINEL_PREFIX.length).trim() ||
               "来源设备离线，上线后可查看";
+            setErrorByUrl((prev) => (prev[trimmed] === hint ? prev : { ...prev, [trimmed]: hint }));
+            return;
+          }
+          if (resolved && resolved.startsWith(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX)) {
+            const hint =
+              resolved.slice(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX.length).trim() ||
+              "电脑原图已不可用";
             setErrorByUrl((prev) => (prev[trimmed] === hint ? prev : { ...prev, [trimmed]: hint }));
             return;
           }

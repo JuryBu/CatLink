@@ -28,6 +28,8 @@ import type {
   BundleRef,
   ChunkedTransferSummary,
   CleanMessageView,
+  ClearBackendCacheResult,
+  ClearUploadsMode,
   ConnectionProfile,
   ContextReference,
   ConversationSearchHit,
@@ -2570,14 +2572,57 @@ export class CatLinkGatewayClient {
 
   async clearBackendCache(options?: {
     clearUploads?: boolean;
-  }): Promise<{ cleared_bytes: number } | null> {
+    clearUploadsMode?: ClearUploadsMode;
+    minAgeMs?: number;
+    requestBodyOverride?: Record<string, unknown>;
+  }): Promise<
+    | { ok: true; data: ClearBackendCacheResult }
+    | { ok: false; error: string; errorCode?: string; status?: number }
+  > {
     try {
-      return await this.requestJson<{ cleared_bytes: number }>("/api/v1/storage/clear-cache", {
+      let body: Record<string, unknown>;
+      if (options?.requestBodyOverride) {
+        body = options.requestBodyOverride;
+      } else if (options?.clearUploadsMode === "older_images") {
+        // Never send legacy `clear_uploads: true` when selectively clearing older images
+        body = {
+          clear_uploads_mode: "older_images",
+          ...(typeof options.minAgeMs === "number" && Number.isFinite(options.minAgeMs)
+            ? { min_age_ms: Math.max(0, Math.floor(options.minAgeMs)) }
+            : {}),
+        };
+      } else if (options?.clearUploadsMode === "all_uploads" || options?.clearUploads) {
+        body = { clear_uploads: true, clear_uploads_mode: "all_uploads" };
+      } else {
+        body = {};
+      }
+      const data = await this.requestJson<ClearBackendCacheResult>("/api/v1/storage/clear-cache", {
         method: "POST",
-        body: options?.clearUploads ? { clear_uploads: true } : {},
+        body,
       });
-    } catch {
-      return null;
+      return { ok: true, data };
+    } catch (err) {
+      if (err instanceof GatewayHttpError) {
+        const code = err.code?.trim().toUpperCase();
+        if (code === "LOCKSCREEN_RESCUE_UNSUPPORTED") {
+          return {
+            ok: false,
+            errorCode: code,
+            status: err.status,
+            error: "电脑当前处于开机锁屏救援态，解锁桌面后再试",
+          };
+        }
+        return {
+          ok: false,
+          errorCode: code,
+          status: err.status,
+          error: err.message || `清理失败 (HTTP ${err.status})`,
+        };
+      }
+      return {
+        ok: false,
+        error: err instanceof Error && err.message ? err.message : "电脑网关当前离线或响应超时",
+      };
     }
   }
 
