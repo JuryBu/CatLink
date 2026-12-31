@@ -1,4 +1,5 @@
 import type { CleanMessageView } from "../api/types.ts";
+import { isSocialPendingMessageId } from "./socialPendingQueue.ts";
 
 export interface ParsedAnnotationCard {
   id: string;
@@ -719,6 +720,10 @@ export function deduplicateHybridMessages(messages: CleanMessageView[]): CleanMe
 
   const scoreMessageQuality = (m: CleanMessageView, hasRawEnvelope: boolean): number => {
     let score = 0;
+    if (isSocialPendingMessageId(m.msg_id)) {
+      // Optimistic in-memory social pending placeholders must always yield to confirmed messages
+      return -100;
+    }
     if (!hasRawEnvelope) score += 10;
     if (m.source === "communication_core" || m.meta?.source_kind === "communication_core") score += 4;
     if (Array.isArray(m.states) && m.states.length > 0) score += 3;
@@ -741,12 +746,16 @@ export function deduplicateHybridMessages(messages: CleanMessageView[]): CleanMe
         ? msg.meta.comm_core_message_id.trim()
         : parsedEnv?.envelope.messageId || "";
 
+    const resolvedDedupeKey =
+      (typeof msg.dedupe_key === "string" && msg.dedupe_key.trim()) ||
+      (typeof msg.meta?.dedupe_key === "string" && msg.meta.dedupe_key.trim()) ||
+      "";
     const key = explicitCanonical
       ? `canon:${explicitCanonical}`
       : commCoreMsgId
         ? `comm:${commCoreMsgId}`
-        : msg.dedupe_key && msg.dedupe_key.trim()
-          ? `dedupe:${msg.dedupe_key.trim()}`
+        : resolvedDedupeKey
+          ? `dedupe:${resolvedDedupeKey}`
           : `id:${msg.msg_id}`;
 
     const existing = byCanonical.get(key);

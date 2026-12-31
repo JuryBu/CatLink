@@ -37,6 +37,7 @@ export interface FileActionSheetProps {
   isCached?: boolean;
   inPreviewModal?: boolean;
   busyAction?: string | null;
+  busyActions?: ReadonlySet<string>;
   onClose: () => void;
   onOpenInApp: (file: FileAttachmentDescriptor) => void;
   onForwardInApp?: (file: FileAttachmentDescriptor) => void;
@@ -80,6 +81,7 @@ export function FileActionSheet({
   isCached = false,
   inPreviewModal = false,
   busyAction = null,
+  busyActions,
   onClose,
   onOpenInApp,
   onForwardInApp,
@@ -335,8 +337,8 @@ export function FileActionSheet({
         {/* Action icon grid (3 columns cleanly fits 360px phones without truncation or squeeze) */}
         <div className="px-3.5 pt-3.5 pb-2 grid grid-cols-3 gap-2">
           {actions.map((act) => {
-            const isBusy = busyAction === act.id;
-            const disabled = Boolean(busyAction);
+            const isBusy = Boolean(busyActions?.has(act.id) || busyAction === act.id);
+            const disabled = isBusy;
             return (
               <button
                 key={act.id}

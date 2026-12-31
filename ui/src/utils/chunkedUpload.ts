@@ -675,11 +675,14 @@ export interface ShareBackgroundOutboxFileLike {
 
 /**
  * Determines whether a system share or in-app forward should immediately enqueue into the
- * non-blocking background Outbox (instant modal dismissal + in-chat upload progress bubble)
+ * non-blocking background Outbox (instant modal dismissal + in-chat progress bubble)
  * instead of blocking inside ShareTargetModal.
  *
- * Keeps external friend E2EE chats, pure text shares, and pure reusable `file_id` fast-forwards
- * on their direct paths.
+ * All non-friend targets (conversations, boards, transfer, inbox — including pure text,
+ * reusable `file_id` forwards, cross-domain forwards, and multi-select batches) route through
+ * the non-blocking Outbox so the modal dismisses immediately without waiting on network or
+ * cloud re-bundling. External friend E2EE chats (`targetIsFriend === true`) stay strictly out
+ * of the bridge Outbox and use the dedicated in-memory social pending queue instead.
  */
 export function shouldUseBackgroundOutboxForShare(params: {
   targetIsFriend: boolean;
@@ -688,24 +691,7 @@ export function shouldUseBackgroundOutboxForShare(params: {
   individualPayloads?: Array<{ files?: ShareBackgroundOutboxFileLike[] }>;
 }): boolean {
   if (params.targetIsFriend) return false;
-  const allFiles =
-    Array.isArray(params.individualPayloads) && params.individualPayloads.length > 0
-      ? params.individualPayloads.flatMap((p) => (Array.isArray(p.files) ? p.files : []))
-      : Array.isArray(params.files)
-        ? params.files
-        : [];
-  if (allFiles.length === 0) return false;
-  const targetIsTransfer = params.targetEntityId === "owner:transfer";
-  return allFiles.some((f) => {
-    const hasReusableFileId = Boolean(
-      typeof f.file_id === "string" &&
-        f.file_id.trim().length > 0 &&
-        f.source_scope !== "social" &&
-        f.source_scope !== "transfer" &&
-        !targetIsTransfer
-    );
-    return !hasReusableFileId;
-  });
+  return true;
 }
 
 export function formatUploadSpeed(speedBps: number): string {

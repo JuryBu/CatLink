@@ -196,18 +196,18 @@ export function CreateBoardModal({
     }
   }, [machineFilter, filterMachineOptions]);
 
-  // Esc dismissal + Android back stack interception
+  // Esc dismissal + Android back stack interception (always dismissible; in-flight creation finishes cleanly)
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(65)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (!busyRef.current) onCloseRef.current();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     const unregisterBack = registerCatLinkBackHandler(() => {
-      if (!busyRef.current) onCloseRef.current();
+      onCloseRef.current();
       return true;
     }, 65);
     return () => {
@@ -589,7 +589,7 @@ export function CreateBoardModal({
       aria-modal="true"
       aria-label={isCreate ? "创建协作交流板" : "邀请成员加入交流板"}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !isBusy) {
+        if (e.target === e.currentTarget) {
           onClose();
         }
       }}
@@ -655,11 +655,10 @@ export function CreateBoardModal({
 
           <button
             type="button"
-            disabled={isBusy}
             onClick={onClose}
             aria-label="关闭弹窗"
             title="关闭 (Esc)"
-            className="spring-btn w-8 h-8 rounded-full flex items-center justify-center opacity-70 hover:opacity-100 cursor-pointer shrink-0 disabled:opacity-40"
+            className="spring-btn w-8 h-8 rounded-full flex items-center justify-center opacity-70 hover:opacity-100 cursor-pointer shrink-0"
             style={{ background: "rgba(var(--surface-muted-rgb), 0.72)" }}
           >
             <X className="w-4 h-4" />

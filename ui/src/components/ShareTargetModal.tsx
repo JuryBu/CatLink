@@ -258,7 +258,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     })
   );
   const [busyMode, setBusyMode] = useState<"send" | "fill" | null>(null);
-  const [sharingFileId, setSharingFileId] = useState<string | null>(null);
+  const [sharingFileIds, setSharingFileIds] = useState<Set<string>>(() => new Set());
   const [infoTip, setInfoTip] = useState<string | null>(null);
   const [progressLabel, setProgressLabel] = useState("");
   const [uploadProgress, setUploadProgress] = useState<UploadProgressSnapshot | null>(null);
@@ -307,7 +307,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
     setBrokenThumbIds({});
     setErrorMsg(null);
     setInfoTip(null);
-    setSharingFileId(null);
+    setSharingFileIds(new Set());
     setProgressLabel("");
     setUploadProgress(null);
     setBusyMode(null);
@@ -325,6 +325,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
 
   useEffect(() => {
     return () => {
+      activeBatchIdRef.current = "";
       clearDispatchDismissTimer();
       activeRunSeqRef.current += 1;
       if (abortControllerRef.current && sendStageRef.current !== "dispatch") {
@@ -996,7 +997,7 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                       !file.url.startsWith("/shared-inbox/") &&
                       !file.url.startsWith("https://appassets.androidplatform.net/shared-inbox/")
                   );
-                  const isSharingThis = sharingFileId === file.id;
+                  const isSharingThis = sharingFileIds.has(file.id);
                   return (
                     <div
                       key={file.id}
@@ -1039,31 +1040,60 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
                       {canShareExternal && onShareFileExternal && (
                         <button
                           type="button"
-                          disabled={Boolean(busyMode) || Boolean(sharingFileId)}
-                          onClick={async () => {
+                          disabled={Boolean(busyMode) || isSharingThis}
+                          onClick={() => {
                             const batchId = payload.batch_id;
-                            setSharingFileId(file.id);
+                            setSharingFileIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(file.id);
+                              return next;
+                            });
                             setErrorMsg(null);
-                            setInfoTip(null);
-                            try {
-                              const res = await onShareFileExternal(file);
-                              if (activeBatchIdRef.current !== batchId) return;
-                              if (res.ok) {
-                                setInfoTip(
-                                  res.message ||
-                                    (isDesktop ? `已保存并定位：${file.name}` : `正在调起外部应用转发：${file.name}`)
-                                );
-                              } else {
-                                setErrorMsg(res.error || "外部转发失败，请重试");
-                              }
-                            } catch (err) {
-                              if (activeBatchIdRef.current !== batchId) return;
-                              setErrorMsg(err instanceof Error ? err.message : "外部转发失败，请重试");
-                            } finally {
-                              if (activeBatchIdRef.current === batchId) {
-                                setSharingFileId(null);
-                              }
-                            }
+                            setInfoTip(
+                              isDesktop
+                                ? `正在后台准备并定位：${file.name}（可随时关闭此窗口）`
+                                : `正在后台准备外部分享：${file.name}（可随时关闭此窗口）`
+                            );
+                            void onShareFileExternal(file)
+                              .then((res) => {
+                                if (activeBatchIdRef.current !== batchId) {
+                                  if (res.ok) {
+                                    onToastRef.current?.(
+                                      res.message ||
+                                        (isDesktop ? `已保存并定位：${file.name}` : `正在调起外部应用转发：${file.name}`)
+                                    );
+                                  } else {
+                                    onToastRef.current?.(res.error || `外部转发「${file.name}」失败`);
+                                  }
+                                  return;
+                                }
+                                if (res.ok) {
+                                  setInfoTip(
+                                    res.message ||
+                                      (isDesktop ? `已保存并定位：${file.name}` : `正在调起外部应用转发：${file.name}`)
+                                  );
+                                } else {
+                                  setErrorMsg(res.error || "外部转发失败，请重试");
+                                }
+                              })
+                              .catch((err) => {
+                                const msg = err instanceof Error ? err.message : "外部转发失败，请重试";
+                                if (activeBatchIdRef.current !== batchId) {
+                                  onToastRef.current?.(msg);
+                                  return;
+                                }
+                                setErrorMsg(msg);
+                              })
+                              .finally(() => {
+                                if (activeBatchIdRef.current === batchId) {
+                                  setSharingFileIds((prev) => {
+                                    if (!prev.has(file.id)) return prev;
+                                    const next = new Set(prev);
+                                    next.delete(file.id);
+                                    return next;
+                                  });
+                                }
+                              });
                           }}
                           className="spring-btn h-7 px-2 rounded-lg flex items-center gap-1 shrink-0 text-[11px] font-medium disabled:opacity-40 cursor-pointer"
                           style={{

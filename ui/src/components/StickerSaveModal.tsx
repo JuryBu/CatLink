@@ -23,6 +23,8 @@ export type StickerSaveModalProps =
       existingStickers?: CustomSticker[];
       loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
       onSaveNew: (sticker: CustomSticker) => void;
+      onSaveBackgroundStarted?: () => void;
+      onSaveBackgroundError?: (errorMessage: string) => void;
       onClose: () => void;
     }
   | {
@@ -87,7 +89,7 @@ async function fetchUrlAsImageBlob(url: string): Promise<Blob | null> {
   }
 }
 
-async function captureRenderedImgToBlob(img: HTMLImageElement | null): Promise<Blob | null> {
+function snapshotRenderedImgToCanvas(img: HTMLImageElement | null): HTMLCanvasElement | null {
   if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
     return null;
   }
@@ -98,12 +100,25 @@ async function captureRenderedImgToBlob(img: HTMLImageElement | null): Promise<B
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
     ctx.drawImage(img, 0, 0);
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+async function canvasToPngBlob(canvas: HTMLCanvasElement | null): Promise<Blob | null> {
+  if (!canvas) return null;
+  try {
     return await new Promise<Blob | null>((resolve) => {
       canvas.toBlob((blob) => resolve(blob), "image/png");
     });
   } catch {
     return null;
   }
+}
+
+async function captureRenderedImgToBlob(img: HTMLImageElement | null): Promise<Blob | null> {
+  return canvasToPngBlob(snapshotRenderedImgToCanvas(img));
 }
 
 export function StickerSaveModal(props: StickerSaveModalProps): JSX.Element {
@@ -158,18 +173,18 @@ export function StickerSaveModal(props: StickerSaveModalProps): JSX.Element {
       if (e.key !== "Escape" || e.defaultPrevented || hasCatLinkBackHandlerAbove(70)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (!saving) onCloseRef.current();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     const unregisterBack = registerCatLinkBackHandler(() => {
-      if (!saving) onCloseRef.current();
+      onCloseRef.current();
       return true;
     }, 70);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       unregisterBack();
     };
-  }, [saving]);
+  }, []);
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -195,80 +210,107 @@ export function StickerSaveModal(props: StickerSaveModalProps): JSX.Element {
       return;
     }
 
-    setSaving(true);
-    setErrorText(null);
-    try {
-      let blob: Blob | null = null;
-      const safeDataUrl = sanitizeRasterImageDataUrl(props.sourceUrl);
-      if (safeDataUrl) {
-        blob = dataUrlToBlob(safeDataUrl);
-      } else {
-        // 1. Try already-cached/display URL first (fast local blob: or authorized URL)
-        blob = await fetchUrlAsImageBlob(props.sourceUrl);
+    const sourceUrlSnapshot = props.sourceUrl;
+    const rawUrlSnapshot = props.rawUrl;
+    const existingSnapshot = Array.isArray(props.existingStickers) ? [...props.existingStickers] : [];
+    const loadOriginalSnapshot = props.loadOriginalImageUrl;
+    const onSaveNewSnapshot = props.onSaveNew;
+    const onBgStarted = props.onSaveBackgroundStarted;
+    const onBgError = props.onSaveBackgroundError;
+    const previewImgSnapshot = previewImgRef.current;
+    // Synchronously snapshot decoded pixels onto an offscreen canvas BEFORE unmounting modal so
+    // background step-4 fallback never loses the image bitmap after DOM detachment / lightbox close.
+    const preCapturedCanvas = snapshotRenderedImgToCanvas(previewImgSnapshot);
 
-        // 2. If needed, resolve via loadOriginalImageUrl
-        if (!blob && props.rawUrl && props.loadOriginalImageUrl) {
-          try {
-            const origUrl = await props.loadOriginalImageUrl(props.rawUrl);
-            if (
-              origUrl &&
-              origUrl !== ORIGINAL_EVICTED_SENTINEL &&
-              !origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX) &&
-              !origUrl.startsWith(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX)
-            ) {
-              blob = await fetchUrlAsImageBlob(origUrl);
+    const runSaveTask = async (backgroundMode: boolean) => {
+      try {
+        let blob: Blob | null = null;
+        const safeDataUrl = sanitizeRasterImageDataUrl(sourceUrlSnapshot);
+        if (safeDataUrl) {
+          blob = dataUrlToBlob(safeDataUrl);
+        } else {
+          // 1. Try already-cached/display URL first (fast local blob: or authorized URL)
+          blob = await fetchUrlAsImageBlob(sourceUrlSnapshot);
+
+          // 2. If needed, resolve via loadOriginalImageUrl
+          if (!blob && rawUrlSnapshot && loadOriginalSnapshot) {
+            try {
+              const origUrl = await loadOriginalSnapshot(rawUrlSnapshot);
+              if (
+                origUrl &&
+                origUrl !== ORIGINAL_EVICTED_SENTINEL &&
+                !origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX) &&
+                !origUrl.startsWith(ORIGIN_UNAVAILABLE_SENTINEL_PREFIX)
+              ) {
+                blob = await fetchUrlAsImageBlob(origUrl);
+              }
+            } catch {
+              // fallback below
             }
-          } catch {
-            // fallback below
+          }
+
+          // 3. Fallback directly to rawUrl if different
+          if (!blob && rawUrlSnapshot && rawUrlSnapshot !== sourceUrlSnapshot) {
+            blob = await fetchUrlAsImageBlob(rawUrlSnapshot);
+          }
+
+          // 4. Final fallback: export already-decoded preview canvas snapshot (captured before unmount)
+          if (!blob) {
+            blob =
+              (await canvasToPngBlob(preCapturedCanvas)) ??
+              (await captureRenderedImgToBlob(previewImgSnapshot));
           }
         }
 
-        // 3. Fallback directly to rawUrl if different
-        if (!blob && props.rawUrl && props.rawUrl !== props.sourceUrl) {
-          blob = await fetchUrlAsImageBlob(props.rawUrl);
+        if (!blob || blob.size <= 0) {
+          throw new Error("无法读取该图片内容，请确认图片已加载完成或网络正常");
         }
 
-        // 4. Final fallback: export already-decoded preview <img> via canvas
-        if (!blob) {
-          blob = await captureRenderedImgToBlob(previewImgRef.current);
+        const file = new File([blob], `${cleanLabel}.png`, {
+          type: blob.type || "image/png",
+        });
+        const compressed = await compressStickerFileToDataUrl(file, 180, 0.82);
+        const safeCompressedUrl = sanitizeRasterImageDataUrl(compressed.dataUrl);
+        if (!safeCompressedUrl) {
+          throw new Error("图片压缩结果格式不受支持，请换一张图片重试");
+        }
+
+        if (existingSnapshot.some((s) => s.data_url === safeCompressedUrl)) {
+          throw new Error("这张图片已经在我的表情包里啦，可直接修改标记名");
+        }
+
+        onSaveNewSnapshot({
+          id: `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          label: cleanLabel,
+          data_url: safeCompressedUrl,
+          approx_bytes: compressed.approxBytes,
+          created_at_ms: Date.now(),
+        });
+      } catch (err) {
+        const errMsg =
+          err instanceof Error && err.message
+            ? err.message
+            : "加入表情包失败，请稍后重试";
+        if (backgroundMode) {
+          onBgError?.(errMsg);
+        } else {
+          setErrorText(errMsg);
+          setSaving(false);
         }
       }
+    };
 
-      if (!blob || blob.size <= 0) {
-        throw new Error("无法读取该图片内容，请确认图片已加载完成或网络正常");
-      }
-
-      const file = new File([blob], `${cleanLabel}.png`, {
-        type: blob.type || "image/png",
-      });
-      const compressed = await compressStickerFileToDataUrl(file, 180, 0.82);
-      const safeCompressedUrl = sanitizeRasterImageDataUrl(compressed.dataUrl);
-      if (!safeCompressedUrl) {
-        throw new Error("图片压缩结果格式不受支持，请换一张图片重试");
-      }
-
-      if (
-        Array.isArray(props.existingStickers) &&
-        props.existingStickers.some((s) => s.data_url === safeCompressedUrl)
-      ) {
-        throw new Error("这张图片已经在我的表情包里啦，可直接修改标记名");
-      }
-
-      props.onSaveNew({
-        id: `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        label: cleanLabel,
-        data_url: safeCompressedUrl,
-        approx_bytes: compressed.approxBytes,
-        created_at_ms: Date.now(),
-      });
-    } catch (err) {
-      setErrorText(
-        err instanceof Error && err.message
-          ? err.message
-          : "加入表情包失败，请稍后重试"
-      );
-      setSaving(false);
+    if (onBgStarted) {
+      // Non-blocking: capture any rendered <img> fallback sync-safe via snapshot before dismissing modal
+      setSaving(true);
+      onBgStarted();
+      void runSaveTask(true);
+      return;
     }
+
+    setSaving(true);
+    setErrorText(null);
+    await runSaveTask(false);
   };
 
   const labelCharCount = Array.from(label).length;
@@ -281,7 +323,7 @@ export function StickerSaveModal(props: StickerSaveModalProps): JSX.Element {
       aria-modal="true"
       aria-label={isAddMode ? "加入我的表情包" : "修改表情包标记"}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !saving) {
+        if (e.target === e.currentTarget) {
           props.onClose();
         }
       }}

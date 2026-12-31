@@ -24,6 +24,7 @@ import {
 import type { OutboxAttachmentRef, OutboxItem } from "../utils/outboxStore";
 import { extractReplyPreviewMeta } from "../utils/messageMerge";
 import { extractQuoteExcerptsFromMeta, stripMatchingQuotePrefixFromBody } from "../utils/quoteExcerpt";
+import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatBytes } from "../utils/themeSchedule";
 
 export interface OutboxBubbleListProps {
@@ -321,15 +322,31 @@ export function OutboxBubbleList({
             : "rgba(var(--surface-rgb), 0.72)";
 
         const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+        const hasPendingLocalUpload = attachments.some(
+          (att) =>
+            !att.uploadedFileId &&
+            (att.storageKind === "idb_blob" ||
+              att.storageKind === "memory_blob" ||
+              att.storageKind === "android_vault")
+        );
+        const hasPendingRemoteForward = attachments.some(
+          (att) => !att.uploadedFileId && att.storageKind === "remote_forward"
+        );
+        const hasReusedRemoteAttachments =
+          attachments.length > 0 && !hasPendingLocalUpload && !hasPendingRemoteForward;
         const hasUploadActivity = Boolean(
-          isSending && (itemUploadProgress || item.nativeBackgroundManaged || attachments.length > 0)
+          isSending && (itemUploadProgress || item.nativeBackgroundManaged || hasPendingLocalUpload)
         );
         const statusText = isSending
           ? hasUploadActivity
             ? isAndroidPlatform
               ? "后台上传中，切走或放后台不中断"
               : "上传中，可切走看其他消息"
-            : "正在发送..."
+            : hasPendingRemoteForward
+              ? "后台转发文件中，可切走看其他消息"
+              : hasReusedRemoteAttachments
+                ? "正在转发，可随时切走..."
+                : "正在发送..."
           : isFailed
             ? item.lastError || "发送失败"
             : isUncertain
@@ -343,6 +360,18 @@ export function OutboxBubbleList({
         const fileAttachments = attachments.filter(
           (att) => att.role !== "voice" && !isImageAttachment(att)
         );
+        const stickerMetaRaw =
+          item.meta?.sticker && typeof item.meta.sticker === "object"
+            ? (item.meta.sticker as { label?: unknown; data_url?: unknown })
+            : null;
+        const stickerDataUrl =
+          stickerMetaRaw && typeof stickerMetaRaw.data_url === "string"
+            ? sanitizeRasterImageDataUrl(stickerMetaRaw.data_url)
+            : null;
+        const stickerLabel =
+          stickerMetaRaw && typeof stickerMetaRaw.label === "string"
+            ? stickerMetaRaw.label.trim()
+            : "";
         const rawBodyText = (item.body || "").trim();
         const replyPreview = extractReplyPreviewMeta(item.meta);
         const quoteExcerpts = extractQuoteExcerptsFromMeta(item.meta);
@@ -548,8 +577,19 @@ export function OutboxBubbleList({
                   </div>
                 )}
 
+                {/* Sticker preview */}
+                {stickerDataUrl && (
+                  <div className={bodyText && bodyText !== `[表情包: ${stickerLabel}]` ? "mb-1.5" : ""}>
+                    <img
+                      src={stickerDataUrl}
+                      alt={stickerLabel || "表情包"}
+                      className="max-w-[136px] max-h-[136px] rounded-xl object-contain block"
+                    />
+                  </div>
+                )}
+
                 {/* Message body text */}
-                {bodyText && (
+                {bodyText && (!stickerDataUrl || bodyText !== `[表情包: ${stickerLabel}]`) && (
                   <div className="catlink-scaled-msg whitespace-pre-wrap break-words [overflow-wrap:anywhere] selectable-text">
                     {bodyText}
                   </div>
@@ -739,7 +779,7 @@ export function OutboxBubbleList({
 
                 {/* High-contrast timestamp footer kept inside bubble for crisp readability on light wallpapers */}
                 <div className="mt-1 flex justify-end text-[10px] opacity-75 tabular-nums">
-                  {formatMessageBubbleTime(item.createdAtMs)} · 本地暂存
+                  {formatMessageBubbleTime(item.createdAtMs)} · {isSending ? "后台发送中" : "本地暂存"}
                 </div>
               </div>
             </div>

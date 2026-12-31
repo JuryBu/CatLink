@@ -7,6 +7,16 @@ const MAX_MSG_NOTES = 120;
 const MAX_MSG_NOTE_CHARS = 400;
 const MAX_COLLAPSED_BANNERS = 60;
 
+function isSocialDraftEntityId(entityId: string): boolean {
+  const lower = entityId.trim().toLowerCase();
+  return (
+    lower.startsWith("dm:") ||
+    lower.startsWith("room:") ||
+    lower.startsWith("u_") ||
+    lower.startsWith("u:")
+  );
+}
+
 export function sanitizeDraftMap(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const entries = Object.entries(raw as Record<string, unknown>);
@@ -15,6 +25,8 @@ export function sanitizeDraftMap(raw: unknown): Record<string, string> {
   for (const [k, v] of entries) {
     if (count >= MAX_DRAFT_ENTRIES) break;
     if (typeof k !== "string" || !k.trim() || typeof v !== "string") continue;
+    // Security invariant: never persist E2EE friend/room plaintext drafts to localStorage
+    if (isSocialDraftEntityId(k)) continue;
     if (!v.trim()) continue;
     out[k] = v.length > MAX_DRAFT_CHARS ? v.slice(0, MAX_DRAFT_CHARS) : v;
     count += 1;

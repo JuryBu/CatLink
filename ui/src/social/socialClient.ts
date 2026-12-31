@@ -434,6 +434,15 @@ export class CatLinkSocialClient {
     return this.stagedAttachments.has(fileId);
   }
 
+  discardStagedAttachment(fileId: string): boolean {
+    if (!fileId) return false;
+    return this.stagedAttachments.delete(fileId);
+  }
+
+  clearStagedAttachments(): void {
+    this.stagedAttachments.clear();
+  }
+
   private resolveHttpBase(): { baseUrl: string; authToken: string } | null {
     const platform = detectSocialPlatform();
     if (platform === "android") {

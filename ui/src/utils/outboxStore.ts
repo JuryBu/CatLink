@@ -5,7 +5,149 @@ export type OutboxAttachmentStorageKind =
   | "idb_blob"
   | "memory_blob"
   | "android_vault"
-  | "remote_uploaded";
+  | "remote_uploaded"
+  | "remote_forward";
+
+export interface OutboxRemoteForwardSource {
+  url: string;
+  sourceUrl?: string;
+  fileId?: string;
+  sourceScope?: "uploads" | "transfer" | "social";
+  isImage?: boolean;
+}
+
+const SAFE_REMOTE_FORWARD_RELATIVE_PREFIXES = [
+  "/api/v1/files/",
+  "/api/v1/bundles/",
+  "/api/v1/social/media/",
+  "/social-media/",
+  "/shared-inbox/",
+];
+
+const SAFE_REMOTE_FORWARD_ANDROID_APPASSETS_PREFIXES = [
+  "https://appassets.androidplatform.net/shared-inbox/",
+  "https://appassets.androidplatform.net/social-media/",
+  "http://catlink-social-media.localhost/",
+];
+
+const SAFE_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+function hasPathTraversalOrBackslash(raw: string): boolean {
+  if (!raw) return false;
+  if (raw.includes("\\") || raw.includes("..")) return true;
+  if (/%(?:2e|2f|5c)/i.test(raw)) return true;
+  let current = raw;
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) break;
+      if (decoded.includes("\\") || decoded.includes("..") || /%(?:2e|2f|5c)/i.test(decoded)) {
+        return true;
+      }
+      current = decoded;
+    } catch {
+      // Malformed percent encoding in a path is rejected fail-closed
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strict SSRF & path-traversal guard for background remote-forward URLs stored in Outbox or
+ * in-memory social queues. Allows only relative CatLink gateway/social paths, Android appassets /
+ * local-bridge safe paths, browser-local `blob:`, or safe raster `data:image/*;base64,`.
+ * Rejects arbitrary external HTTP(S) hosts, userinfo, backslashes, SVG data URLs, and encoded `..`.
+ */
+export function isSafeRemoteForwardUrl(rawUrl?: string | null): boolean {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096) return false;
+  if (/[\r\n\0]/.test(trimmed)) return false;
+
+  if (trimmed.startsWith("data:")) {
+    return SAFE_RASTER_DATA_IMAGE_RE.test(trimmed);
+  }
+  if (trimmed.startsWith("blob:")) {
+    if (trimmed.includes("\\") || /\s/.test(trimmed)) return false;
+    return trimmed.length > "blob:".length;
+  }
+
+  if (trimmed.startsWith("//")) return false;
+  const pathOnly = trimmed.split(/[?#]/, 1)[0];
+  if (hasPathTraversalOrBackslash(pathOnly)) return false;
+
+  if (SAFE_REMOTE_FORWARD_RELATIVE_PREFIXES.some((prefix) => pathOnly.startsWith(prefix))) {
+    return true;
+  }
+  if (
+    SAFE_REMOTE_FORWARD_ANDROID_APPASSETS_PREFIXES.some((prefix) => pathOnly.startsWith(prefix))
+  ) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return false;
+      if (hasPathTraversalOrBackslash(parsed.pathname)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    const isLocalBridgeHost =
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (host === "127.0.0.1" || host === "localhost");
+    if (
+      isLocalBridgeHost &&
+      !hasPathTraversalOrBackslash(parsed.pathname) &&
+      SAFE_REMOTE_FORWARD_RELATIVE_PREFIXES.some((prefix) => parsed.pathname.startsWith(prefix))
+    ) {
+      return true;
+    }
+  } catch {
+    // non-absolute URL already failed prefix whitelist above
+  }
+  return false;
+}
+
+/**
+ * Individually sanitizes every URL field of an `OutboxRemoteForwardSource` so an unsafe `sourceUrl`
+ * can never piggyback on a valid `url` (or vice versa).
+ */
+export function sanitizeRemoteForwardSource(
+  raw?: OutboxRemoteForwardSource | null
+): OutboxRemoteForwardSource | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const cleanUrl = typeof raw.url === "string" && isSafeRemoteForwardUrl(raw.url) ? raw.url.trim() : "";
+  const cleanSourceUrl =
+    typeof raw.sourceUrl === "string" && isSafeRemoteForwardUrl(raw.sourceUrl)
+      ? raw.sourceUrl.trim()
+      : "";
+  const effectiveUrl = cleanUrl || cleanSourceUrl;
+  if (!effectiveUrl) return undefined;
+  const cleanFileId =
+    typeof raw.fileId === "string" &&
+    raw.fileId.trim().length > 0 &&
+    !/[\\/\s]|\.\./.test(raw.fileId.trim())
+      ? raw.fileId.trim()
+      : undefined;
+  const sourceScope =
+    raw.sourceScope === "uploads" ||
+    raw.sourceScope === "transfer" ||
+    raw.sourceScope === "social"
+      ? raw.sourceScope
+      : undefined;
+  return {
+    url: effectiveUrl,
+    ...(cleanSourceUrl ? { sourceUrl: cleanSourceUrl } : {}),
+    ...(cleanFileId ? { fileId: cleanFileId } : {}),
+    ...(sourceScope ? { sourceScope } : {}),
+    ...(raw.isImage ? { isImage: true } : {}),
+  };
+}
 
 export interface OutboxVoiceMeta {
   duration_ms: number;
@@ -34,6 +176,7 @@ export interface OutboxAttachmentRef {
   uploadedFileId?: string;
   uploadedByMachine?: string;
   uploadedMeta?: OutboxUploadedAttachmentMeta;
+  remoteSource?: OutboxRemoteForwardSource;
 }
 
 export type OutboxTargetKind = "transfer" | "inbox" | "conversation" | "board";
@@ -171,6 +314,7 @@ function cloneItem(item: OutboxItem): OutboxItem {
           ...att,
           ...(att.voiceMeta ? { voiceMeta: { ...att.voiceMeta } } : {}),
           ...(att.uploadedMeta ? { uploadedMeta: { ...att.uploadedMeta } } : {}),
+          ...(att.remoteSource ? { remoteSource: { ...att.remoteSource } } : {}),
         }))
       : [],
   };

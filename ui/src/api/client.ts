@@ -997,7 +997,9 @@ export class CatLinkGatewayClient {
     const ownerOutboundLimits: OwnerOutboundLimitsSummary | undefined = rawOutboundLimits
       ? (() => {
           const maxAtt = positiveFloorInt(rawOutboundLimits.max_attachments);
-          const maxSingle = positiveFloorInt(rawOutboundLimits.max_single_bytes);
+          const maxSingle = positiveFloorInt(
+            rawOutboundLimits.max_single_bytes ?? rawOutboundLimits.max_file_bytes
+          );
           const maxTotal = positiveFloorInt(rawOutboundLimits.max_total_bytes);
           const directThreshold = positiveFloorInt(rawOutboundLimits.direct_origin_threshold_bytes);
           return {

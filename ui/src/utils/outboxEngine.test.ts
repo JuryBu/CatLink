@@ -1930,3 +1930,198 @@ test("v0.9.18 R1 fixes: Stage 2 native failure -> uncertain, permanent 404/507 h
   assert.equal(await hAlready.store.getItem("bg_already_1"), null);
   assert.equal(hAlready.delivered.length, 1);
 });
+
+test("v0.9.29 remote_forward background fetch+upload, cross-machine UPLOADED_FILE_NOT_FOUND auto-recovery, and nonBlocking retryItem", async () => {
+  // 1. Direct remote_forward attachment (e.g. transfer -> conversation or bundle_ref forward)
+  const fetchedUrls: string[] = [];
+  const uploadedNames: string[] = [];
+  const sentFileIds: string[][] = [];
+  const hFwd = createHarness({
+    adapterOverrides: {
+      async fetchRemoteForwardBlob({ attachment }) {
+        fetchedUrls.push(attachment.remoteSource?.url || "");
+        return new Blob(["forwarded-46mb-content"], { type: attachment.mimeType });
+      },
+      async uploadBlob(params) {
+        uploadedNames.push(params.name);
+        return {
+          file_id: `f_reup_${uploadedNames.length}`,
+          name: params.name,
+          mime_type: params.mimeType,
+          bytes: params.blob.size,
+          handled_by_machine: params.targetMachine || "development",
+        };
+      },
+      async sendMessage(params) {
+        sentFileIds.push(params.fileIds || []);
+        return {
+          message: makeCleanMessage({ dedupe_key: params.dedupeKey }),
+          handledByMachine: params.targetMachine || "development",
+        };
+      },
+    },
+  });
+
+  await hFwd.engine.enqueueItem(
+    makeBaseItem({
+      id: "fwd_remote_1",
+      dedupeKey: "dk_fwd_remote_1",
+      targetEntityId: "conv:development:antigravity:target_1",
+      targetKind: "conversation",
+      targetMachineId: "development",
+      body: "后台转发测试",
+      attachments: [
+        {
+          id: "att_fwd_1",
+          role: "attachment",
+          name: "video_clip.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 22,
+          storageKind: "remote_forward",
+          remoteSource: {
+            url: "/api/v1/files/f_transfer_src_1",
+            fileId: "f_transfer_src_1",
+            sourceScope: "transfer",
+          },
+        },
+      ],
+    })
+  );
+  await hFwd.engine.flushAll();
+  assert.deepEqual(fetchedUrls, ["/api/v1/files/f_transfer_src_1"]);
+  assert.deepEqual(uploadedNames, ["video_clip.mp4"]);
+  assert.deepEqual(sentFileIds, [["f_reup_1"]]);
+  assert.equal(hFwd.delivered.length, 1);
+  assert.equal(await hFwd.store.getItem("fwd_remote_1"), null);
+
+  // 2. Reused file_id with remoteSource fallback: cross-machine 400 UPLOADED_FILE_NOT_FOUND automatically
+  //    demotes to remote_forward, fetches blob in background, re-uploads to target machine, and delivers.
+  let crossSendAttempts = 0;
+  let crossFetchCount = 0;
+  const hCross = createHarness({
+    adapterOverrides: {
+      async fetchRemoteForwardBlob({ attachment }) {
+        crossFetchCount += 1;
+        assert.equal(attachment.remoteSource?.url, "/api/v1/files/f_dev_only");
+        return new Blob(["cross-machine-bytes"], { type: "application/pdf" });
+      },
+      async uploadBlob(params) {
+        return {
+          file_id: "f_training_rebuilt",
+          name: params.name,
+          mime_type: params.mimeType,
+          bytes: params.blob.size,
+          handled_by_machine: "training",
+        };
+      },
+      async sendMessage(params) {
+        crossSendAttempts += 1;
+        if (crossSendAttempts === 1) {
+          assert.deepEqual(params.fileIds, ["f_dev_only"]);
+          throw new MockGatewayHttpError("missing on target machine", 400, "UPLOADED_FILE_NOT_FOUND");
+        }
+        assert.deepEqual(params.fileIds, ["f_training_rebuilt"]);
+        return {
+          message: makeCleanMessage({ dedupe_key: params.dedupeKey }),
+          handledByMachine: "training",
+        };
+      },
+    },
+  });
+
+  await hCross.engine.enqueueItem(
+    makeBaseItem({
+      id: "fwd_cross_1",
+      dedupeKey: "dk_fwd_cross_1",
+      targetEntityId: "conv:training:antigravity:c2",
+      targetKind: "conversation",
+      targetMachineId: "training",
+      body: "跨机复用降级重传",
+      attachments: [
+        {
+          id: "att_cross_1",
+          role: "attachment",
+          name: "paper.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 19,
+          storageKind: "remote_uploaded",
+          uploadedFileId: "f_dev_only",
+          remoteSource: {
+            url: "/api/v1/files/f_dev_only",
+            fileId: "f_dev_only",
+            sourceScope: "uploads",
+          },
+        },
+      ],
+    })
+  );
+  await hCross.engine.flushAll();
+  assert.equal(crossSendAttempts, 2);
+  assert.equal(crossFetchCount, 1);
+  assert.equal(hCross.delivered.length, 1);
+  assert.equal(await hCross.store.getItem("fwd_cross_1"), null);
+
+  // 3. Unsafe SSRF remote_forward URL fails cleanly as permanent 403
+  const hUnsafe = createHarness({
+    adapterOverrides: {
+      async fetchRemoteForwardBlob() {
+        throw new Error("should never fetch unsafe url");
+      },
+    },
+  });
+  await hUnsafe.engine.enqueueItem(
+    makeBaseItem({
+      id: "fwd_unsafe_1",
+      dedupeKey: "dk_fwd_unsafe_1",
+      attachments: [
+        {
+          id: "att_unsafe",
+          role: "attachment",
+          name: "bad.bin",
+          mimeType: "application/octet-stream",
+          sizeBytes: 10,
+          storageKind: "remote_forward",
+          remoteSource: { url: "https://evil.example.com/steal.bin" },
+        },
+      ],
+    })
+  );
+  await hUnsafe.engine.flushAll();
+  const unsafeAfter = await hUnsafe.store.getItem("fwd_unsafe_1");
+  assert.ok(unsafeAfter);
+  assert.equal(unsafeAfter.status, "failed");
+
+  // 4. nonBlocking retryItem resolves immediately while send completes asynchronously
+  let releaseSend: (() => void) | null = null;
+  const hNonBlock = createHarness({
+    adapterOverrides: {
+      async sendMessage(params) {
+        await new Promise<void>((resolve) => {
+          releaseSend = resolve;
+        });
+        return {
+          message: makeCleanMessage({ dedupe_key: params.dedupeKey }),
+          handledByMachine: "development",
+        };
+      },
+    },
+  });
+  await hNonBlock.engine.enqueueItem(
+    makeBaseItem({
+      id: "nb_retry_1",
+      dedupeKey: "dk_nb_retry_1",
+      status: "failed",
+      lastError: "旧错误",
+    })
+  );
+  // Returns without waiting for releaseSend
+  await hNonBlock.engine.retryItem("nb_retry_1", { nonBlocking: true });
+  assert.equal(hNonBlock.delivered.length, 0);
+  // Wait a tick for async flushEntity to reach sendMessage
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(releaseSend, "background flush should have started sendMessage");
+  releaseSend!();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hNonBlock.delivered.length, 1);
+  assert.equal(await hNonBlock.store.getItem("nb_retry_1"), null);
+});

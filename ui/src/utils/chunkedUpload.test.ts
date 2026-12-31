@@ -1007,24 +1007,24 @@ test("v0.9.18: shouldUseBackgroundOutboxForShare, ephemeralOutboxBlobRegistry, a
     }),
     false
   );
-  // Pure text share stays direct
+  // Pure text share and reusable file_id forwards now ALSO route through non-blocking Outbox (v0.9.29)
   assert.equal(
     shouldUseBackgroundOutboxForShare({
       targetIsFriend: false,
       files: [],
     }),
-    false
+    true
   );
-  // Pure reusable file_id fast-forward to normal conversation stays direct
+  // Pure reusable file_id forward to normal conversation routes through non-blocking Outbox (never locks modal)
   assert.equal(
     shouldUseBackgroundOutboxForShare({
       targetIsFriend: false,
       targetEntityId: "conv:dev:agent:c1",
       files: [{ file_id: "f_fast_1", url: "/api/v1/files/f_fast_1", source_scope: "uploads" }],
     }),
-    false
+    true
   );
-  // Individual batch payloads
+  // Individual batch payloads (both pure text/reusable and mixed) route through non-blocking Outbox
   assert.equal(
     shouldUseBackgroundOutboxForShare({
       targetIsFriend: false,
@@ -1034,7 +1034,7 @@ test("v0.9.18: shouldUseBackgroundOutboxForShare, ephemeralOutboxBlobRegistry, a
         { files: [{ file_id: "f_fast_2", source_scope: "uploads" }] },
       ],
     }),
-    false
+    true
   );
   assert.equal(
     shouldUseBackgroundOutboxForShare({

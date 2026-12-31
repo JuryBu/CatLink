@@ -54,6 +54,9 @@ import {
   type ResolvedBoardActor,
 } from "../utils/boardHelpers";
 import {
+  isSocialPendingMessageId,
+} from "../utils/socialPendingQueue";
+import {
   TRANSFER_ENTITY_ID,
   formatHostName,
   formatMachineName,
@@ -149,6 +152,7 @@ export interface MessageBubbleProps {
   onReply: (msg: CleanMessageView) => void;
   onForwardMessage?: (msg: CleanMessageView) => void;
   onRetryMessage?: (msg: CleanMessageView) => void;
+  onCancelPendingMessage?: (msg: CleanMessageView) => void;
   retryingMessage?: boolean;
   multiSelectMode?: boolean;
   multiSelected?: boolean;
@@ -518,6 +522,7 @@ export function MessageBubble({
   onReply,
   onForwardMessage,
   onRetryMessage,
+  onCancelPendingMessage,
   retryingMessage = false,
   multiSelectMode = false,
   multiSelected = false,
@@ -582,18 +587,29 @@ export function MessageBubble({
     [hasDirectReply, hasSubsequentReply, isBoard, message]
   );
 
+  const isPendingSocialOptimistic = isSocialPendingMessageId(message.msg_id);
   const canShowRetryAction = useMemo(
     () =>
       Boolean(
         onRetryMessage &&
           !multiSelectMode &&
-          canRetryFailedMessage(message, {
-            isOut,
-            isFriendChat: isFriendMessage,
-            stageSummary,
-          })
+          ((isPendingSocialOptimistic && socialReceipt === "failed") ||
+            canRetryFailedMessage(message, {
+              isOut,
+              isFriendChat: isFriendMessage,
+              stageSummary,
+            }))
       ),
-    [isFriendMessage, isOut, message, multiSelectMode, onRetryMessage, stageSummary]
+    [
+      isFriendMessage,
+      isOut,
+      isPendingSocialOptimistic,
+      message,
+      multiSelectMode,
+      onRetryMessage,
+      socialReceipt,
+      stageSummary,
+    ]
   );
 
   const failedStep: DeliveryStage | null =
@@ -836,20 +852,23 @@ export function MessageBubble({
 
       const matchesVoiceMeta = Boolean(voiceMeta?.file_id && voiceMeta.file_id === att.file_id);
       const rawAttObj = att as unknown as { url?: string; preview_url?: string };
-      const directSocialUrl =
-        typeof rawAttObj.url === "string" &&
-        (rawAttObj.url.startsWith("https://appassets.androidplatform.net/social-media/") ||
-          rawAttObj.url.startsWith("http://catlink-social-media.localhost/") ||
-          rawAttObj.url.startsWith("/social-media/") ||
-          rawAttObj.url.includes("/api/v1/social/media/"))
-          ? rawAttObj.url
-          : typeof rawAttObj.preview_url === "string" &&
-              (rawAttObj.preview_url.startsWith("https://appassets.androidplatform.net/social-media/") ||
-                rawAttObj.preview_url.startsWith("http://catlink-social-media.localhost/") ||
-                rawAttObj.preview_url.startsWith("/social-media/") ||
-                rawAttObj.preview_url.includes("/api/v1/social/media/"))
-            ? rawAttObj.preview_url
-            : "";
+      const isAllowedDirectUrl = (candidate?: string): boolean => {
+        if (typeof candidate !== "string" || !candidate) return false;
+        if (
+          candidate.startsWith("https://appassets.androidplatform.net/social-media/") ||
+          candidate.startsWith("http://catlink-social-media.localhost/") ||
+          candidate.startsWith("/social-media/") ||
+          candidate.includes("/api/v1/social/media/")
+        ) {
+          return true;
+        }
+        return isPendingSocialOptimistic && candidate.startsWith("blob:");
+      };
+      const directSocialUrl = isAllowedDirectUrl(rawAttObj.url)
+        ? rawAttObj.url!
+        : isAllowedDirectUrl(rawAttObj.preview_url)
+          ? rawAttObj.preview_url!
+          : "";
       const attSourceMachine =
         (typeof (att as unknown as { source_machine?: unknown }).source_machine === "string" &&
           String((att as unknown as { source_machine?: string }).source_machine).trim()) ||
@@ -2766,8 +2785,15 @@ export function MessageBubble({
                   )}
                 </span>
               ) : isFriendMessage ? (
-                <span className="inline-flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 flex-wrap justify-end">
                   <SocialReceiptIndicator receipt={socialReceipt} />
+                  {socialReceipt === "sending" &&
+                    typeof message.meta?.social_pending_note === "string" &&
+                    message.meta.social_pending_note.trim() && (
+                      <span className="text-[0.86em] opacity-75">
+                        {message.meta.social_pending_note.trim()}
+                      </span>
+                    )}
                   {canShowRetryAction && onRetryMessage && (
                     <button
                       type="button"
@@ -2789,6 +2815,21 @@ export function MessageBubble({
                         <RotateCcw className="w-2.5 h-2.5 shrink-0" />
                       )}
                       <span>{retryingMessage ? "重发中" : "重试"}</span>
+                    </button>
+                  )}
+                  {isSocialPendingMessageId(message.msg_id) && onCancelPendingMessage && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelPendingMessage(message)}
+                      className="spring-btn inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[0.86em] font-semibold border cursor-pointer whitespace-nowrap shrink-0"
+                      style={{
+                        background: "rgba(var(--surface-rgb), 0.72)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                      title="取消发送"
+                    >
+                      <span>取消</span>
                     </button>
                   )}
                 </span>

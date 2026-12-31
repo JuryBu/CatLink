@@ -385,6 +385,17 @@ import {
   resolveThemeBySchedule,
 } from "./utils/themeSchedule";
 import {
+  isSafeRemoteForwardUrl,
+  sanitizeRemoteForwardSource,
+  type OutboxRemoteForwardSource,
+} from "./utils/outboxStore";
+import {
+  createSocialPendingQueue,
+  isSocialPendingMessageId,
+  type SocialPendingAttachmentInput,
+  type SocialPendingQueue,
+} from "./utils/socialPendingQueue";
+import {
   CHUNKED_UPLOAD_THRESHOLD_BYTES,
   FRIEND_MAX_UPLOAD_BYTES,
   LEGACY_SINGLE_UPLOAD_MAX_BYTES,
@@ -657,7 +668,7 @@ export function App() {
   const [pendingUploadsByEntity, setPendingUploadsByEntity] = useState<
     Record<string, PendingUpload[]>
   >({});
-  const [uploadingCountByEntity, setUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [uploadingCountByEntity] = useState<Record<string, number>>({});
   const [uploadProgressByEntity, setUploadProgressByEntity] = useState<
     Record<string, UploadProgressSnapshot>
   >({});
@@ -776,6 +787,8 @@ export function App() {
     mode: "create" | "invite";
     boardEntityId?: string;
   } | null>(null);
+  const boardModalOpenRef = useRef(false);
+  boardModalOpenRef.current = Boolean(boardModalState?.open);
   const [boardModalBusy, setBoardModalBusy] = useState(false);
   const [boardModalError, setBoardModalError] = useState<string | null>(null);
   const [boardMembersCacheByEntity, setBoardMembersCacheByEntity] = useState<
@@ -948,6 +961,38 @@ export function App() {
       signal?: AbortSignal;
     }) => Promise<void>) | null
   >(null);
+  const fetchShareItemAsBrowserFileRef = useRef<
+    ((
+      item: IncomingShareFileItem,
+      signal?: AbortSignal,
+      options?: {
+        maxBytes?: number;
+        limitErrorMessage?: string;
+      }
+    ) => Promise<File>) | null
+  >(null);
+  const handleUploadFileRef = useRef<
+    ((
+      file: Blob | File,
+      explicitName?: string,
+      options?: {
+        scope?: "uploads" | "transfer";
+        targetEntityId?: string;
+        targetMachine?: string;
+        signal?: AbortSignal;
+        onProgress?: (progress: UploadProgressSnapshot) => void;
+        clientUploadId?: string;
+      }
+    ) => Promise<{
+      file_id: string;
+      name?: string;
+      mime_type?: string;
+      bytes?: number;
+      handled_by_machine?: string;
+    }>) | null
+  >(null);
+  const socialClientRef = useRef<ReturnType<typeof useSocialController>["socialClient"] | null>(null);
+  const socialPendingQueueRef = useRef<SocialPendingQueue | null>(null);
 
   const clearUploadProgressClearTimer = useCallback((itemId: string) => {
     const existing = uploadProgressClearTimersRef.current.get(itemId);
@@ -963,6 +1008,7 @@ export function App() {
     }
     uploadProgressClearTimersRef.current.clear();
     clearAllEphemeralOutboxBlobs();
+    socialPendingQueueRef.current?.clearAll();
     setUploadProgressByItemId({});
     setUploadProgressByEntity({});
   }, []);
@@ -3493,6 +3539,19 @@ export function App() {
                 } else {
                   const normalizedSocialMsg = normalizeIncomingCleanMessage(msg);
                   const socialEid = normalizedSocialMsg.target_entity;
+                  const socialPushDedupeKey =
+                    (typeof normalizedSocialMsg.dedupe_key === "string" &&
+                      normalizedSocialMsg.dedupe_key.trim()) ||
+                    (typeof normalizedSocialMsg.meta?.dedupe_key === "string" &&
+                      normalizedSocialMsg.meta.dedupe_key.trim()) ||
+                    "";
+                  if (socialPushDedupeKey) {
+                    socialPendingQueueRef.current?.reconcileDeliveredByDedupeKey(
+                      socialEid,
+                      socialPushDedupeKey,
+                      normalizedSocialMsg
+                    );
+                  }
                   const alreadyObserved = Boolean(
                     seenMsgIdsByEntityRef.current[socialEid]?.has(normalizedSocialMsg.msg_id)
                   );
@@ -5119,6 +5178,30 @@ export function App() {
     machineNames: machineDisplayNames,
     getThumbCacheScope,
     createThumbnailBlob: (blob) => createPersistentThumbBlob(blob),
+    fetchRemoteForwardBlob: async ({ attachment, signal }) => {
+      const fetcher = fetchShareItemAsBrowserFileRef.current;
+      if (!fetcher) {
+        throw new Error("转发拉取模块尚未就绪");
+      }
+      const src = attachment.remoteSource;
+      if (!src) {
+        throw new Error(`待转发附件「${attachment.name}」缺少来源信息`);
+      }
+      const syntheticItem: IncomingShareFileItem = {
+        id: attachment.id,
+        name: attachment.name,
+        mime_type: attachment.mimeType || "application/octet-stream",
+        size_bytes: attachment.sizeBytes,
+        url: src.url,
+        ...(src.sourceUrl ? { source_url: src.sourceUrl } : {}),
+        ...(src.fileId ? { file_id: src.fileId } : {}),
+        ...(src.sourceScope ? { source_scope: src.sourceScope } : {}),
+        is_image:
+          Boolean(src.isImage) ||
+          /^image\//i.test(attachment.mimeType || ""),
+      };
+      return fetcher(syntheticItem, signal);
+    },
     onItemDelivered: handleOutboxItemDelivered,
     onUploadProgress: (progress, item) => {
       applyUploadProgressSnapshot(progress, {
@@ -5129,6 +5212,179 @@ export function App() {
     onToast: showSocialToast,
   });
   outboxRef.current = outbox;
+  socialClientRef.current = social.socialClient;
+
+  if (!socialPendingQueueRef.current) {
+    socialPendingQueueRef.current = createSocialPendingQueue({
+      fetchRemoteBlob: async (source, att, signal) => {
+        const fetcher = fetchShareItemAsBrowserFileRef.current;
+        if (!fetcher) {
+          throw new Error("附件拉取模块尚未就绪");
+        }
+        const syntheticItem: IncomingShareFileItem = {
+          id: att.id,
+          name: att.name,
+          mime_type: att.mimeType || "application/octet-stream",
+          size_bytes: att.sizeBytes,
+          url: source.url,
+          ...(source.sourceUrl ? { source_url: source.sourceUrl } : {}),
+          ...(source.fileId ? { file_id: source.fileId } : {}),
+          ...(source.sourceScope ? { source_scope: source.sourceScope } : {}),
+          is_image: Boolean(source.isImage) || /^image\//i.test(att.mimeType || ""),
+        };
+        return fetcher(syntheticItem, signal, {
+          maxBytes: FRIEND_MAX_UPLOAD_BYTES,
+          limitErrorMessage: `好友端到端加密单文件上限 32 MiB，「${att.name}」超出限额，请改发至文件传输助手`,
+        });
+      },
+      uploadSocialAttachment: async (file, name, entityId, signal) => {
+        const uploader = handleUploadFileRef.current;
+        if (!uploader) {
+          throw new Error("好友附件加密上传模块尚未就绪");
+        }
+        return uploader(file, name, {
+          targetEntityId: entityId,
+          signal,
+        });
+      },
+      sendFriendMessage: async (params) => {
+        const sc = socialClientRef.current;
+        if (!sc) {
+          throw new Error("好友加密通道尚未就绪");
+        }
+        return sc.sendFriendMessage(params);
+      },
+      onUpsertOptimisticMessage: (entityId, rawMsg) => {
+        if (!appMountedRef.current) return;
+        const normalized = normalizeIncomingCleanMessage(rawMsg);
+        const curSnap = messagesByEntityRef.current[entityId] || [];
+        const snapRes = upsertCleanMessageInList(curSnap, normalized);
+        if (snapRes.changed) {
+          messagesByEntityRef.current = {
+            ...messagesByEntityRef.current,
+            [entityId]: snapRes.list,
+          };
+        }
+        setMessagesByEntity((prev) => {
+          const list = prev[entityId] || [];
+          const upRes = upsertCleanMessageInList(list, normalized);
+          if (!upRes.changed) return prev;
+          return { ...prev, [entityId]: upRes.list };
+        });
+        setEntities((prev) =>
+          prev.map((e) =>
+            e.entity_id === entityId
+              ? {
+                  ...e,
+                  last_preview: deriveLastMessagePreview(normalized, normalized.body) || "[附件]",
+                  last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, normalized.created_at_ms),
+                  last_activity_ms: Math.max(e.last_activity_ms ?? 0, normalized.created_at_ms),
+                }
+              : e
+          )
+        );
+      },
+      onReplaceOptimisticMessage: (entityId, tempMsgId, rawFinalMsg) => {
+        if (!appMountedRef.current) return;
+        const finalMsg = normalizeIncomingCleanMessage(rawFinalMsg);
+        markMsgIdsObserved(entityId, [finalMsg.msg_id]);
+        const curSnap = (messagesByEntityRef.current[entityId] || []).filter(
+          (m) => m.msg_id !== tempMsgId
+        );
+        const snapRes = upsertCleanMessageInList(curSnap, finalMsg);
+        messagesByEntityRef.current = {
+          ...messagesByEntityRef.current,
+          [entityId]: snapRes.list,
+        };
+        setMessagesByEntity((prev) => {
+          const filtered = (prev[entityId] || []).filter((m) => m.msg_id !== tempMsgId);
+          const upRes = upsertCleanMessageInList(filtered, finalMsg);
+          return { ...prev, [entityId]: upRes.list };
+        });
+        setEntities((prev) =>
+          prev.map((e) =>
+            e.entity_id === entityId
+              ? {
+                  ...e,
+                  last_preview: deriveLastMessagePreview(finalMsg, finalMsg.body) || "[附件]",
+                  last_message_at_ms: Math.max(e.last_message_at_ms ?? 0, finalMsg.created_at_ms),
+                  last_activity_ms: Math.max(e.last_activity_ms ?? 0, finalMsg.created_at_ms),
+                }
+              : e
+          )
+        );
+      },
+      onRemoveOptimisticMessage: (entityId, tempMsgId) => {
+        if (!appMountedRef.current) return;
+        const curSnap = messagesByEntityRef.current[entityId] || [];
+        if (curSnap.some((m) => m.msg_id === tempMsgId)) {
+          messagesByEntityRef.current = {
+            ...messagesByEntityRef.current,
+            [entityId]: curSnap.filter((m) => m.msg_id !== tempMsgId),
+          };
+        }
+        setMessagesByEntity((prev) => {
+          const list = prev[entityId] || [];
+          if (!list.some((m) => m.msg_id === tempMsgId)) return prev;
+          return { ...prev, [entityId]: list.filter((m) => m.msg_id !== tempMsgId) };
+        });
+      },
+      onDiscardStagedAttachment: (fileId) => {
+        socialClientRef.current?.discardStagedAttachment(fileId);
+      },
+      onClearStagedAttachments: () => {
+        socialClientRef.current?.clearStagedAttachments();
+      },
+      onJobError: (_entityId, errorMessage) => {
+        if (!appMountedRef.current) return;
+        showSocialToastRef.current(`发送失败：${errorMessage}`);
+      },
+    });
+  }
+
+  // Strictly purge in-memory social E2EE pending jobs, staged Base64, optimistic bubbles & composer blobs on account switch or unmount
+  useEffect(() => {
+    const queue = socialPendingQueueRef.current;
+    return () => {
+      queue?.clearAll();
+      if (appMountedRef.current) {
+        setMessagesByEntity((prev) => {
+          let changed = false;
+          const next: Record<string, CleanMessageView[]> = {};
+          for (const [eid, list] of Object.entries(prev)) {
+            const filtered = list.filter((m) => !isSocialPendingMessageId(m.msg_id));
+            if (filtered.length !== list.length) changed = true;
+            next[eid] = filtered;
+          }
+          if (changed) {
+            messagesByEntityRef.current = next;
+          }
+          return changed ? next : prev;
+        });
+        setPendingUploadsByEntity((prev) => {
+          let changed = false;
+          const next: Record<string, PendingUpload[]> = {};
+          for (const [eid, list] of Object.entries(prev)) {
+            if (isFriendEntityId(eid) || isRoomEntityId(eid)) {
+              changed = true;
+              for (const u of list) {
+                if (u.previewUrl && u.previewUrl.startsWith("blob:")) {
+                  try {
+                    URL.revokeObjectURL(u.previewUrl);
+                  } catch {
+                    // ignore revoke errors
+                  }
+                }
+              }
+              continue;
+            }
+            next[eid] = list;
+          }
+          return changed ? next : prev;
+        });
+      }
+    };
+  }, [social.selfUid]);
 
   const effectiveEntities = useMemo(
     () =>
@@ -5468,6 +5724,15 @@ export function App() {
             body: msg.body,
           });
           return;
+        }
+        if (isFriendEntityId(eid) || isRoomEntityId(eid)) {
+          const wsSocialDedupe =
+            (typeof msg.dedupe_key === "string" && msg.dedupe_key.trim()) ||
+            (typeof msg.meta?.dedupe_key === "string" && msg.meta.dedupe_key.trim()) ||
+            "";
+          if (wsSocialDedupe) {
+            socialPendingQueueRef.current?.reconcileDeliveredByDedupeKey(eid, wsSocialDedupe, msg);
+          }
         }
         const alreadyObserved = Boolean(seenMsgIdsByEntityRef.current[eid]?.has(msg.msg_id));
         markMsgIdsObserved(eid, [msg.msg_id]);
@@ -8997,6 +9262,7 @@ export function App() {
           ...(localBlob ? { blob: localBlob } : {}),
           ...(u.localVaultId ? { vaultId: u.localVaultId } : {}),
           ...(u.file_id ? { uploadedFileId: u.file_id } : {}),
+          ...(u.remoteForwardSource ? { remoteSource: u.remoteForwardSource } : {}),
           ...(u.uploadedByMachine ? { uploadedByMachine: u.uploadedByMachine } : {}),
           ...(u.file_id
             ? {
@@ -9334,7 +9600,7 @@ export function App() {
                 : e
             )
           );
-          await loadMessagesForEntity(entityId);
+          void loadMessagesForEntity(entityId);
           void client.fetchBoardMembers(boardMatch[1], boardMatch[2]).then((fetched) => {
             if (fetched.length > 0) {
               setBoardMembersCacheByEntity((prev) => ({ ...prev, [entityId]: fetched }));
@@ -9547,28 +9813,156 @@ export function App() {
     ]
   );
 
+  const enqueueNonFriendBurstItemsToOutbox = useCallback(
+    async (
+      eid: string,
+      batchItems: QueuedBurstItem[],
+      options?: {
+        targetEntityObj?: DirectoryEntity | null;
+        availability?: ReturnType<typeof evaluateTargetAvailability>;
+      }
+    ): Promise<boolean> => {
+      if (!outboxRef.current || batchItems.length === 0) return false;
+      if (isFriendEntityId(eid) || isRoomEntityId(eid)) return false;
+      const targetEntityObj =
+        options?.targetEntityObj !== undefined
+          ? options.targetEntityObj
+          : effectiveEntities.find((e) => e.entity_id === eid) || null;
+      const availability =
+        options?.availability ??
+        evaluateTargetAvailability({
+          entityId: eid,
+          entity: targetEntityObj,
+          connected: transportConnectedRef.current,
+          socialConnected: social.socialConnected,
+          isAndroidNativeSocial: detectPlatform() === "android",
+          presence: machinePresenceRef.current,
+          machineNames: machineDisplayNames,
+        });
+      const { mergedMeta: mergedMetaOffline, mergedBody: mergedBodyOffline } =
+        mergeOutgoingBatchMetaAndBody(eid, batchItems);
+      const allPendingUploads = batchItems.flatMap((i) => i.pending_uploads || []);
+      const coveredUploadIds = new Set(
+        allPendingUploads.map((u) => u.file_id).filter(Boolean)
+      );
+      const voiceMetaForFallback =
+        mergedMetaOffline.voice && typeof mergedMetaOffline.voice === "object"
+          ? (mergedMetaOffline.voice as { duration_ms?: number; mime_type?: string; name?: string })
+          : null;
+      const extraRemoteAttachments: EnqueueOutboxAttachmentInput[] = [];
+      for (const item of batchItems) {
+        for (const fid of item.file_ids || []) {
+          if (fid && !coveredUploadIds.has(fid)) {
+            coveredUploadIds.add(fid);
+            const isSoloVoiceFallback =
+              Boolean(voiceMetaForFallback) &&
+              allPendingUploads.length === 0 &&
+              extraRemoteAttachments.length === 0 &&
+              (item.file_ids?.length ?? 0) === 1;
+            extraRemoteAttachments.push({
+              role: isSoloVoiceFallback ? "voice" : "attachment",
+              name:
+                (isSoloVoiceFallback && voiceMetaForFallback?.name) || "attachment.bin",
+              mimeType:
+                (isSoloVoiceFallback && voiceMetaForFallback?.mime_type) ||
+                "application/octet-stream",
+              sizeBytes: 0,
+              uploadedFileId: fid,
+              ...(isSoloVoiceFallback && voiceMetaForFallback
+                ? {
+                    voiceMeta: {
+                      duration_ms: Number(voiceMetaForFallback.duration_ms || 1000),
+                      mime_type: voiceMetaForFallback.mime_type || "audio/mp4",
+                      name: voiceMetaForFallback.name || "voice.m4a",
+                    },
+                  }
+                : {}),
+            });
+          }
+        }
+      }
+      const combinedAttachments = [
+        ...buildOutboxAttachmentsFromPendingUploads(allPendingUploads, mergedMetaOffline),
+        ...extraRemoteAttachments,
+      ];
+      const activePresenceNow = presenceRef.current[eid];
+      if (
+        activePresenceNow &&
+        (activePresenceNow.phase === "thinking" || activePresenceNow.phase === "typing")
+      ) {
+        mergedMetaOffline.interrupted_mid_turn = true;
+      }
+      await outboxRef.current.enqueueMessage({
+        targetEntityId: eid,
+        targetKind: resolveOutboxTargetKind(eid),
+        targetTitleSnapshot: targetEntityObj
+          ? getFriendlyDisplayTitle(targetEntityObj, personalizationRef.current)
+          : undefined,
+        scope: eid === TRANSFER_ENTITY_ID ? "transfer" : "uploads",
+        body: mergedBodyOffline,
+        inReplyTo: batchItems.find((i) => i.in_reply_to)?.in_reply_to ?? null,
+        mentions: Array.from(new Set(batchItems.flatMap((i) => i.mentions || []))),
+        contextRefs: stripContextRefPreviewItems(
+          batchItems.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
+        ) as ContextReference[] | undefined,
+        deliveryMode: [...batchItems].reverse().find((i) => i.delivery_mode)?.delivery_mode,
+        bundleRef: batchItems.find((i) => i.bundle_ref)?.bundle_ref ?? null,
+        meta: Object.keys(mergedMetaOffline).length > 0 ? mergedMetaOffline : undefined,
+        attachments: combinedAttachments,
+        ...(!availability.canSendOnline && availability.kind === "network_offline"
+          ? {
+              statusReason:
+                eid === TRANSFER_ENTITY_ID ? "等待网络恢复自动同步" : "等待网络恢复自动发送",
+            }
+          : {}),
+      });
+      return true;
+    },
+    [
+      buildOutboxAttachmentsFromPendingUploads,
+      effectiveEntities,
+      machineDisplayNames,
+      mergeOutgoingBatchMetaAndBody,
+      resolveOutboxTargetKind,
+      social.socialConnected,
+    ]
+  );
+
+  const drainBurstQueueItems = useCallback((eid: string): QueuedBurstItem[] => {
+    const curQ = burstQueuesRef.current.get(eid);
+    if (!curQ || curQ.items.length === 0) return [];
+    if (curQ.timer !== null) window.clearTimeout(curQ.timer);
+    const items = [...curQ.items];
+    burstQueuesRef.current.delete(eid);
+    setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
+    setQueuedBurstDeadlineByEntity((prev) => {
+      if (!(eid in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[eid];
+      return copy;
+    });
+    setQueuedBurstPreviewByEntity((prev) => {
+      if (!(eid in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[eid];
+      return copy;
+    });
+    return items;
+  }, []);
+
   const handleFlushBurstQueue = useCallback(
     (eid: string) => {
-      const curQ = burstQueuesRef.current.get(eid);
-      if (!curQ || curQ.items.length === 0) return;
-      if (curQ.timer !== null) window.clearTimeout(curQ.timer);
-      burstQueuesRef.current.delete(eid);
-      setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
-      setQueuedBurstDeadlineByEntity((prev) => {
-        if (!(eid in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[eid];
-        return copy;
-      });
-      setQueuedBurstPreviewByEntity((prev) => {
-        if (!(eid in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[eid];
-        return copy;
-      });
-      void dispatchSendBatch(eid, curQ.items, true);
+      const drained = drainBurstQueueItems(eid);
+      if (drained.length === 0) return;
+      if (!isFriendEntityId(eid) && !isRoomEntityId(eid) && outboxRef.current) {
+        void enqueueNonFriendBurstItemsToOutbox(eid, drained).catch(() => {
+          restoreBurstItemsToDraft(eid, drained);
+        });
+        return;
+      }
+      void dispatchSendBatch(eid, drained, true);
     },
-    [dispatchSendBatch]
+    [dispatchSendBatch, drainBurstQueueItems, enqueueNonFriendBurstItemsToOutbox, restoreBurstItemsToDraft]
   );
 
   const handleCancelBurstQueue = useCallback(
@@ -9630,69 +10024,132 @@ export function App() {
       });
       const hasUnuploadedLocalAttachment = Boolean(
         payload.pending_uploads?.some(
-          (u) => !u.file_id && (u.deferredLocalFile || u.localFile || u.localVaultId)
+          (u) =>
+            !u.file_id &&
+            (u.deferredLocalFile || u.localFile || u.localVaultId || u.remoteForwardSource)
         )
       );
+
+      // External friend E2EE chats: route through pure in-memory non-blocking social queue (zero disk plaintext)
+      if (isFriend && socialPendingQueueRef.current) {
+        const stickerMeta = payload.meta?.sticker as
+          | { id: string; label: string; data_url: string }
+          | undefined;
+        const voiceMeta = payload.meta?.voice as
+          | { duration_ms?: number; mime_type?: string; name?: string }
+          | undefined;
+        const pendingUploads = payload.pending_uploads || [];
+        const socialAttachments: SocialPendingAttachmentInput[] = [];
+        const coveredFileIds = new Set<string>();
+        for (const u of pendingUploads) {
+          if (u.file_id) coveredFileIds.add(u.file_id);
+          const localBlob = u.deferredLocalFile ?? u.localFile;
+          socialAttachments.push({
+            id: u.id,
+            name: u.name,
+            mimeType: u.mime_type || localBlob?.type || "application/octet-stream",
+            sizeBytes: u.bytes || localBlob?.size || 0,
+            role: voiceMeta && pendingUploads.length === 1 ? "voice" : "attachment",
+            ...(localBlob ? { localFile: localBlob } : {}),
+            ...(u.remoteForwardSource ? { remoteSource: u.remoteForwardSource } : {}),
+            ...(u.file_id ? { uploadedFileId: u.file_id } : {}),
+            // Never reuse composer's blob: previewUrl because ChatView revokes it on consume;
+            // let SocialPendingQueue mint and own its own ObjectURL from localFile.
+            ...(u.previewUrl && !u.previewUrl.startsWith("blob:")
+              ? { previewUrl: u.previewUrl }
+              : {}),
+          });
+        }
+        for (const fid of payload.file_ids || []) {
+          if (fid && !coveredFileIds.has(fid)) {
+            socialAttachments.push({
+              id: `fid_${fid}`,
+              name: "attachment",
+              mimeType: "application/octet-stream",
+              sizeBytes: 0,
+              uploadedFileId: fid,
+            });
+          }
+        }
+        socialPendingQueueRef.current.enqueue({
+          entityId: eid,
+          body: payload.body,
+          inReplyTo: payload.in_reply_to ?? null,
+          sticker: stickerMeta ?? null,
+          voice: voiceMeta ?? null,
+          attachments: socialAttachments,
+          selfUid: social.selfUid,
+          senderDisplayTitle: personalizationRef.current.owner_display_name || "我",
+          platformName: detectPlatform(),
+        });
+        return "queued_social" as const;
+      }
+
+      const mergeMs = personalizationRef.current.burst_merge_ms;
+      const hasStandaloneReplyOrQuote = Boolean(
+        payload.in_reply_to ||
+          payload.meta?.reply_preview ||
+          (Array.isArray(payload.meta?.quote_excerpts) &&
+            (payload.meta.quote_excerpts as unknown[]).length > 0)
+      );
+      const hasStandaloneStickerOrVoice = Boolean(
+        payload.meta?.sticker || payload.meta?.voice
+      );
+      const hasImmediateMedia =
+        Boolean(options?.immediate) ||
+        hasStandaloneReplyOrQuote ||
+        hasStandaloneStickerOrVoice ||
+        Boolean(payload.delivery_mode) ||
+        payload.file_ids.length > 0 ||
+        Boolean(payload.pending_uploads && payload.pending_uploads.length > 0) ||
+        Boolean(payload.context_refs && payload.context_refs.length > 0) ||
+        Boolean(payload.mentions && payload.mentions.length > 0) ||
+        eid === TRANSFER_ENTITY_ID ||
+        eid.startsWith("board:");
+
       const shouldDirectOutbox =
         !isFriend &&
         allowOutbox &&
         Boolean(outboxRef.current) &&
-        (!clientRef.current || !availability.canSendOnline || hasUnuploadedLocalAttachment);
+        (!clientRef.current ||
+          !availability.canSendOnline ||
+          hasUnuploadedLocalAttachment ||
+          Boolean(options?.skipBurstFlush) ||
+          mergeMs <= 0 ||
+          hasImmediateMedia);
 
       if (shouldDirectOutbox && outboxRef.current) {
         // Only drain/merge in-memory burst queue when not explicitly skipping burst flush
         // (e.g. retrying an older failed message must never absorb an unrelated newly-typed burst).
-        const queuedPrefix: QueuedBurstItem[] = [];
-        if (!options?.skipBurstFlush) {
-          const existingQueue = burstQueuesRef.current.get(eid);
-          if (existingQueue && existingQueue.items.length > 0) {
-            if (existingQueue.timer !== null) window.clearTimeout(existingQueue.timer);
-            queuedPrefix.push(...existingQueue.items);
-            burstQueuesRef.current.delete(eid);
-            setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
-            setQueuedBurstDeadlineByEntity((prev) => {
-              if (!(eid in prev)) return prev;
-              const copy = { ...prev };
-              delete copy[eid];
-              return copy;
+        const queuedPrefix = !options?.skipBurstFlush ? drainBurstQueueItems(eid) : [];
+        const queueHasReplyOrQuote = queuedPrefix.some(
+          (q) =>
+            Boolean(q.in_reply_to) ||
+            Boolean(q.meta?.reply_preview) ||
+            Boolean(q.meta?.sticker) ||
+            Boolean(q.meta?.voice) ||
+            (Array.isArray(q.meta?.quote_excerpts) &&
+              (q.meta.quote_excerpts as unknown[]).length > 0)
+        );
+        try {
+          if (
+            queuedPrefix.length > 0 &&
+            (hasStandaloneReplyOrQuote || hasStandaloneStickerOrVoice || queueHasReplyOrQuote)
+          ) {
+            await enqueueNonFriendBurstItemsToOutbox(eid, queuedPrefix, {
+              targetEntityObj,
+              availability,
             });
-            setQueuedBurstPreviewByEntity((prev) => {
-              if (!(eid in prev)) return prev;
-              const copy = { ...prev };
-              delete copy[eid];
-              return copy;
+            await enqueueNonFriendBurstItemsToOutbox(eid, [payload], {
+              targetEntityObj,
+              availability,
+            });
+          } else {
+            await enqueueNonFriendBurstItemsToOutbox(eid, [...queuedPrefix, payload], {
+              targetEntityObj,
+              availability,
             });
           }
-        }
-        const batchItems = [...queuedPrefix, payload];
-        const { mergedMeta: mergedMetaOffline, mergedBody: mergedBodyOffline } =
-          mergeOutgoingBatchMetaAndBody(eid, batchItems);
-        const allPendingUploads = batchItems.flatMap((i) => i.pending_uploads || []);
-        try {
-          await outboxRef.current.enqueueMessage({
-            targetEntityId: eid,
-            targetKind: resolveOutboxTargetKind(eid),
-            targetTitleSnapshot: targetEntityObj
-              ? getFriendlyDisplayTitle(targetEntityObj, personalizationRef.current)
-              : undefined,
-            scope: eid === TRANSFER_ENTITY_ID ? "transfer" : "uploads",
-            body: mergedBodyOffline,
-            inReplyTo: batchItems.find((i) => i.in_reply_to)?.in_reply_to ?? null,
-            mentions: Array.from(new Set(batchItems.flatMap((i) => i.mentions || []))),
-            contextRefs: stripContextRefPreviewItems(
-              batchItems.flatMap((i) => i.context_refs || []) as unknown as Array<Record<string, unknown>>
-            ) as ContextReference[] | undefined,
-            deliveryMode: [...batchItems].reverse().find((i) => i.delivery_mode)?.delivery_mode,
-            bundleRef: batchItems.find((i) => i.bundle_ref)?.bundle_ref ?? null,
-            meta: Object.keys(mergedMetaOffline).length > 0 ? mergedMetaOffline : undefined,
-            attachments: buildOutboxAttachmentsFromPendingUploads(allPendingUploads, mergedMetaOffline),
-            ...(availability.kind === "network_offline"
-              ? {
-                  statusReason:
-                    eid === TRANSFER_ENTITY_ID ? "等待网络恢复自动同步" : "等待网络恢复自动发送",
-                }
-              : {}),
-          });
         } catch (enqueueErr) {
           if (queuedPrefix.length > 0) {
             restoreBurstItemsToDraft(eid, queuedPrefix);
@@ -9713,25 +10170,6 @@ export function App() {
           options?.signal
         );
       }
-      const mergeMs = personalizationRef.current.burst_merge_ms;
-      const hasStandaloneReplyOrQuote = Boolean(
-        payload.in_reply_to ||
-          payload.meta?.reply_preview ||
-          (Array.isArray(payload.meta?.quote_excerpts) &&
-            (payload.meta.quote_excerpts as unknown[]).length > 0)
-      );
-      const hasImmediateMedia =
-        Boolean(options?.immediate) ||
-        hasStandaloneReplyOrQuote ||
-        Boolean(payload.delivery_mode) ||
-        payload.file_ids.length > 0 ||
-        Boolean(payload.pending_uploads && payload.pending_uploads.length > 0) ||
-        Boolean(payload.context_refs && payload.context_refs.length > 0) ||
-        Boolean(payload.mentions && payload.mentions.length > 0) ||
-        Boolean(payload.meta?.sticker) ||
-        Boolean(payload.meta?.voice) ||
-        eid === TRANSFER_ENTITY_ID ||
-        eid.startsWith("board:");
 
       if (mergeMs <= 0 || hasImmediateMedia) {
         const existingQueue = burstQueuesRef.current.get(eid);
@@ -9792,35 +10230,27 @@ export function App() {
       setQueuedBurstDeadlineByEntity((prev) => ({ ...prev, [eid]: deadlineMs }));
       setQueuedBurstPreviewByEntity((prev) => ({ ...prev, [eid]: batchPreview }));
       q.timer = window.setTimeout(() => {
-        const curQ = burstQueuesRef.current.get(eid);
-        burstQueuesRef.current.delete(eid);
-        setQueuedBurstCountByEntity((prev) => ({ ...prev, [eid]: 0 }));
-        setQueuedBurstDeadlineByEntity((prev) => {
-          if (!(eid in prev)) return prev;
-          const copy = { ...prev };
-          delete copy[eid];
-          return copy;
-        });
-        setQueuedBurstPreviewByEntity((prev) => {
-          if (!(eid in prev)) return prev;
-          const copy = { ...prev };
-          delete copy[eid];
-          return copy;
-        });
-        if (curQ && curQ.items.length > 0) {
-          void dispatchSendBatch(eid, curQ.items, true, false, true);
+        const drainedItems = drainBurstQueueItems(eid);
+        if (drainedItems.length > 0) {
+          if (!isFriendEntityId(eid) && !isRoomEntityId(eid) && outboxRef.current) {
+            void enqueueNonFriendBurstItemsToOutbox(eid, drainedItems).catch(() => {
+              restoreBurstItemsToDraft(eid, drainedItems);
+            });
+          } else {
+            void dispatchSendBatch(eid, drainedItems, true, false, true);
+          }
         }
       }, mergeMs);
       burstQueuesRef.current.set(eid, q);
     },
     [
-      buildOutboxAttachmentsFromPendingUploads,
       dispatchSendBatch,
+      drainBurstQueueItems,
       effectiveEntities,
+      enqueueNonFriendBurstItemsToOutbox,
       machineDisplayNames,
-      mergeOutgoingBatchMetaAndBody,
-      resolveOutboxTargetKind,
       restoreBurstItemsToDraft,
+      social.selfUid,
       social.socialConnected,
     ]
   );
@@ -10988,8 +11418,12 @@ export function App() {
           title: payload.title,
           members: safeMembers,
         });
+        const wasClosed = !boardModalOpenRef.current;
         setBoardModalState(null);
         await refreshDirectoryAndStatus(client, true);
+        if (wasClosed) {
+          showSocialToast(`交流板「${payload.title}」已创建`);
+        }
         if (res.entity_id) {
           chatReturnOriginRef.current = null;
           setInAssistantView(false);
@@ -11002,12 +11436,16 @@ export function App() {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err || "创建交流板失败");
-        setBoardModalError(msg);
+        if (boardModalOpenRef.current) {
+          setBoardModalError(msg);
+        } else {
+          showSocialToast(`创建交流板失败：${msg}`);
+        }
       } finally {
         setBoardModalBusy(false);
       }
     },
-    [handleFetchBoardMembers, loadMessagesForEntity, refreshDirectoryAndStatus]
+    [handleFetchBoardMembers, loadMessagesForEntity, refreshDirectoryAndStatus, showSocialToast]
   );
 
   const handleInviteBoardMembers = useCallback(
@@ -11028,17 +11466,25 @@ export function App() {
       try {
         const safeMembers = members.filter((id) => !isFriendEntityId(id) && !isRoomEntityId(id));
         await client.inviteBoardMembers(match[1], match[2], safeMembers);
+        const wasClosed = !boardModalOpenRef.current;
         setBoardModalState(null);
         await handleFetchBoardMembers(match[1], match[2], true);
         await refreshDirectoryAndStatus(client, true);
+        if (wasClosed) {
+          showSocialToast(`已成功邀请 ${safeMembers.length} 位成员加入交流板`);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err || "邀请成员失败");
-        setBoardModalError(msg);
+        if (boardModalOpenRef.current) {
+          setBoardModalError(msg);
+        } else {
+          showSocialToast(`邀请成员失败：${msg}`);
+        }
       } finally {
         setBoardModalBusy(false);
       }
     },
-    [boardModalState?.boardEntityId, handleFetchBoardMembers, refreshDirectoryAndStatus]
+    [boardModalState?.boardEntityId, handleFetchBoardMembers, refreshDirectoryAndStatus, showSocialToast]
   );
 
   const handleSubscribeBoard = useCallback(
@@ -11255,13 +11701,14 @@ export function App() {
     },
     [social.socialClient]
   );
+  handleUploadFileRef.current = handleUploadFile;
 
   // Lifted composer attachment upload & ObjectURL lifecycle (survives tab switches / ChatView unmount)
   const handleQueueUploadFiles = useCallback(
     async (
       targetEntityId: string,
       files: File[],
-      options?: { scope?: "uploads" | "transfer" }
+      _options?: { scope?: "uploads" | "transfer" }
     ): Promise<void> => {
       if (!targetEntityId || files.length === 0) return;
       const isFriend = isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId);
@@ -11296,17 +11743,38 @@ export function App() {
         };
       };
 
-      if (!isFriend && (!clientRef.current?.hasCredentials() || !availability.canSendOnline)) {
-        const localItems = files.map((file) =>
-          makeLocalDraftUpload(file, {
-            deferredLarge: file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES,
-          })
-        );
+      if (isFriend) {
+        const oversized = files.find((f) => f.size > FRIEND_MAX_UPLOAD_BYTES);
+        if (oversized) {
+          throw new Error(
+            `好友端到端加密单文件上限 32 MiB，文件「${oversized.name || "附件"}」（${formatBytes(oversized.size)}）超出限额，请改发至文件传输助手或压缩后再试`
+          );
+        }
+        // Friend E2EE attachments stay strictly in memory until send, then encrypt+upload via SocialPendingQueue
+        const friendDraftItems = files.map((file) => makeLocalDraftUpload(file));
         setPendingUploadsByEntity((prev) => ({
           ...prev,
-          [targetEntityId]: [...(prev[targetEntityId] || []), ...localItems],
+          [targetEntityId]: [...(prev[targetEntityId] || []), ...friendDraftItems],
         }));
         setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
+        return;
+      }
+
+      // Non-friend files (both small & large): attach immediately as local chips without blocking
+      // composer buttons or waiting on upload; sending enqueues directly into background Outbox.
+      const largeDeferredFiles = files.filter((f) => f.size > CHUNKED_UPLOAD_THRESHOLD_BYTES);
+      const localItems = files.map((file) =>
+        makeLocalDraftUpload(file, {
+          deferredLarge: largeDeferredFiles.includes(file),
+        })
+      );
+      setPendingUploadsByEntity((prev) => ({
+        ...prev,
+        [targetEntityId]: [...(prev[targetEntityId] || []), ...localItems],
+      }));
+      setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
+
+      if (!clientRef.current?.hasCredentials() || !availability.canSendOnline) {
         const targetMachineLabel = availability.targetMachine
           ? formatMachineDisplayName(availability.targetMachine, machineDisplayNames)
           : null;
@@ -11322,239 +11790,9 @@ export function App() {
             machineLabel: targetMachineLabel,
           })
         );
-        return;
-      }
-
-      // Non-friend large files (>16 MiB): attach immediately as deferred local chips without
-      // blocking the composer or locking the send/+ buttons; sending enqueues into background Outbox.
-      const largeDeferredFiles = !isFriend
-        ? files.filter((f) => f.size > CHUNKED_UPLOAD_THRESHOLD_BYTES)
-        : [];
-      const immediateFiles = !isFriend
-        ? files.filter((f) => f.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES)
-        : files;
-      if (largeDeferredFiles.length > 0) {
-        const deferredItems = largeDeferredFiles.map((file) =>
-          makeLocalDraftUpload(file, { deferredLarge: true })
-        );
-        setPendingUploadsByEntity((prev) => ({
-          ...prev,
-          [targetEntityId]: [...(prev[targetEntityId] || []), ...deferredItems],
-        }));
-        setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
-      }
-      if (immediateFiles.length === 0) {
-        return;
-      }
-
-      setUploadingCountByEntity((prev) => ({
-        ...prev,
-        [targetEntityId]: (prev[targetEntityId] || 0) + 1,
-      }));
-      const existingPinnedMachine = (pendingUploadsByEntityRef.current[targetEntityId] || [])
-        .map((u) => u.uploadedByMachine?.trim() || "")
-        .find(Boolean);
-      let batchTargetMachine: string | undefined =
-        extractEntityMachineId(targetEntityId, targetEntityObj) || existingPinnedMachine || undefined;
-      let fallbackToLocalMode = false;
-      const activeClientUploadBindings: Array<{
-        clientUploadId: string;
-        binding: {
-          entityId?: string;
-          fileIndex?: number;
-          fileCount?: number;
-          onShareProgress?: (snap: UploadProgressSnapshot) => void;
-        };
-      }> = [];
-      try {
-        for (let idx = 0; idx < immediateFiles.length; idx += 1) {
-          const file = immediateFiles[idx];
-          if (fallbackToLocalMode) {
-            const localItem = makeLocalDraftUpload(file);
-            setPendingUploadsByEntity((prev) => ({
-              ...prev,
-              [targetEntityId]: [...(prev[targetEntityId] || []), localItem],
-            }));
-            continue;
-          }
-          const clientUploadId = generateClientUploadId("chat");
-          const progressBinding = {
-            entityId: targetEntityId,
-            fileIndex: idx + 1,
-            fileCount: immediateFiles.length,
-          };
-          activeClientUploadBindings.push({ clientUploadId, binding: progressBinding });
-          uploadProgressTargetRef.current.set(clientUploadId, progressBinding);
-          const onFileProgress = (snap: UploadProgressSnapshot) => {
-            if (!appMountedRef.current) return;
-            const enriched: UploadProgressSnapshot = {
-              ...snap,
-              fileIndex: idx + 1,
-              fileCount: immediateFiles.length,
-            };
-            setUploadProgressByEntity((prev) => {
-              if (enriched.phase === "done" || enriched.phase === "error") {
-                if (prev[targetEntityId]?.clientUploadId !== enriched.clientUploadId) return prev;
-                const copy = { ...prev };
-                delete copy[targetEntityId];
-                return copy;
-              }
-              return { ...prev, [targetEntityId]: enriched };
-            });
-          };
-          let uploadRes: Awaited<ReturnType<typeof handleUploadFile>> | null = null;
-          let lastUploadErr: unknown = null;
-          try {
-            for (let uploadTry = 0; uploadTry < 2; uploadTry += 1) {
-              try {
-                uploadRes = await handleUploadFile(file, file.name, {
-                  ...options,
-                  targetEntityId,
-                  targetMachine: batchTargetMachine,
-                  clientUploadId,
-                  onProgress: onFileProgress,
-                });
-                lastUploadErr = null;
-                break;
-              } catch (attemptErr) {
-                lastUploadErr = attemptErr;
-                const attemptKind = classifyOutboxError(attemptErr).kind;
-                if (
-                  uploadTry === 0 &&
-                  !isFriend &&
-                  !isAbortError(attemptErr) &&
-                  attemptKind === "transient_network_or_5xx" &&
-                  appMountedRef.current
-                ) {
-                  appendDiagLog("INFO", "UPLOAD", `retrying file upload once after transient handover error: ${file.name}`);
-                  await new Promise((r) => window.setTimeout(r, 900));
-                  if (!appMountedRef.current) return;
-                  continue;
-                }
-                break;
-              }
-            }
-          } finally {
-            if (uploadProgressTargetRef.current.get(clientUploadId) === progressBinding) {
-              uploadProgressTargetRef.current.delete(clientUploadId);
-            }
-            if (appMountedRef.current) {
-              setUploadProgressByEntity((prev) => {
-                if (prev[targetEntityId]?.clientUploadId !== clientUploadId) return prev;
-                const copy = { ...prev };
-                delete copy[targetEntityId];
-                return copy;
-              });
-            }
-          }
-          try {
-            if (lastUploadErr !== null || !uploadRes) {
-              throw lastUploadErr ?? new Error("附件上传失败");
-            }
-            const res = uploadRes;
-            if (!appMountedRef.current) return;
-            const handledBy =
-              ("handled_by_machine" in res && typeof res.handled_by_machine === "string"
-                ? res.handled_by_machine
-                : undefined) || batchTargetMachine;
-            if (!batchTargetMachine && handledBy) {
-              batchTargetMachine = handledBy;
-            }
-            const isPreviewableImage =
-              (file.type.toLowerCase().startsWith("image/") &&
-                !file.type.toLowerCase().includes("svg")) ||
-              /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(res.name || file.name || "");
-            const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
-            const item: PendingUpload = {
-              id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-              name: res.name || file.name,
-              bytes: res.bytes || file.size,
-              file_id: res.file_id,
-              mime_type: res.mime_type || file.type,
-              previewUrl,
-              localFile: file,
-              uploadedByMachine: handledBy,
-            };
-            setPendingUploadsByEntity((prev) => ({
-              ...prev,
-              [targetEntityId]: [...(prev[targetEntityId] || []), item],
-            }));
-          } catch (uploadErr) {
-            const classified = classifyOutboxError(uploadErr);
-            const canDeferLocal =
-              !isFriend &&
-              !isAbortError(uploadErr) &&
-              (classified.kind === "target_machine_offline" ||
-                classified.kind === "no_online_bridge" ||
-                classified.kind === "transient_network_or_5xx");
-            if (canDeferLocal && appMountedRef.current) {
-              fallbackToLocalMode = true;
-              const localItem = makeLocalDraftUpload(file);
-              setPendingUploadsByEntity((prev) => ({
-                ...prev,
-                [targetEntityId]: [...(prev[targetEntityId] || []), localItem],
-              }));
-              setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: null }));
-              const targetMachineLabel = batchTargetMachine
-                ? formatMachineDisplayName(batchTargetMachine, machineDisplayNames)
-                : null;
-              const deferReason =
-                classified.kind === "transient_network_or_5xx"
-                  ? "transient_network"
-                  : classified.kind === "target_machine_offline"
-                    ? "target_machine_offline"
-                    : "all_machines_offline";
-              showSocialToast(
-                formatDeferredAttachmentToast({
-                  reason: deferReason,
-                  machineLabel: targetMachineLabel,
-                })
-              );
-              continue;
-            }
-            throw uploadErr;
-          }
-        }
-      } catch (err) {
-        if (appMountedRef.current) {
-          const msg = err instanceof Error ? err.message : "附件上传失败";
-          setSendErrorByEntity((prev) => ({ ...prev, [targetEntityId]: msg }));
-        }
-        throw err;
-      } finally {
-        for (const entry of activeClientUploadBindings) {
-          if (uploadProgressTargetRef.current.get(entry.clientUploadId) === entry.binding) {
-            uploadProgressTargetRef.current.delete(entry.clientUploadId);
-          }
-        }
-        if (appMountedRef.current) {
-          setUploadProgressByEntity((prev) => {
-            const current = prev[targetEntityId];
-            if (
-              !current ||
-              !activeClientUploadBindings.some(
-                (entry) => entry.clientUploadId === current.clientUploadId
-              )
-            ) {
-              return prev;
-            }
-            const copy = { ...prev };
-            delete copy[targetEntityId];
-            return copy;
-          });
-          setUploadingCountByEntity((prev) => {
-            const next = Math.max(0, (prev[targetEntityId] || 1) - 1);
-            if (next === 0) {
-              const copy = { ...prev };
-              delete copy[targetEntityId];
-              return copy;
-            }
-            return { ...prev, [targetEntityId]: next };
-          });
-        }
       }
     },
-    [effectiveEntities, handleUploadFile, machineDisplayNames, showSocialToast, social.socialConnected]
+    [effectiveEntities, machineDisplayNames, showSocialToast, social.socialConnected]
   );
 
   const handleEnqueueOfflineVoice = useCallback(
@@ -11563,6 +11801,7 @@ export function App() {
       isTransfer: boolean;
       replyTargetSnapshot: CleanMessageView | null;
       replyMsgId: string | null;
+      boardReplyPrefix?: string;
       blob: Blob;
       fileName: string;
       mimeType: string;
@@ -11575,6 +11814,15 @@ export function App() {
         throw new Error("本地待发箱尚未就绪");
       }
       const ent = effectiveEntities.find((e) => e.entity_id === params.targetEntityId) || null;
+      const voiceAvailability = evaluateTargetAvailability({
+        entityId: params.targetEntityId,
+        entity: ent,
+        connected: transportConnectedRef.current,
+        socialConnected: social.socialConnected,
+        isAndroidNativeSocial: detectPlatform() === "android",
+        presence: machinePresenceRef.current,
+        machineNames: machineDisplayNames,
+      });
       const meta: Record<string, unknown> = {
         voice: {
           duration_ms: params.durationMs,
@@ -11605,12 +11853,20 @@ export function App() {
           meta.reply_preview = preview;
         }
       }
+      // Drain any pending 2s burst text for this entity first so recorded voice never jumps ahead of earlier text
+      const priorBurst = drainBurstQueueItems(params.targetEntityId);
+      if (priorBurst.length > 0) {
+        await enqueueNonFriendBurstItemsToOutbox(params.targetEntityId, priorBurst, {
+          targetEntityObj: ent,
+          availability: voiceAvailability,
+        });
+      }
       await outboxRef.current.enqueueMessage({
         targetEntityId: params.targetEntityId,
         targetKind: resolveOutboxTargetKind(params.targetEntityId),
         targetTitleSnapshot: ent ? getFriendlyDisplayTitle(ent, personalizationRef.current) : undefined,
         scope: params.isTransfer ? "transfer" : "uploads",
-        body: "",
+        body: params.boardReplyPrefix ? `${params.boardReplyPrefix}\n\n[语音消息]` : "",
         inReplyTo: params.replyMsgId,
         meta,
         attachments: [
@@ -11628,9 +11884,24 @@ export function App() {
           },
         ],
       });
-      showSocialToast("语音已暂存待发，电脑上线后自动发送");
+      if (!voiceAvailability.canSendOnline) {
+        showSocialToast(
+          voiceAvailability.kind === "network_offline"
+            ? "语音已暂存待发，网络恢复后自动发送"
+            : "语音已暂存待发，电脑上线后自动发送"
+        );
+      }
     },
-    [effectiveEntities, resolveOutboxTargetKind, showSocialToast]
+    [
+      drainBurstQueueItems,
+      effectiveEntities,
+      enqueueNonFriendBurstItemsToOutbox,
+      machineDisplayNames,
+      resolveOutboxTargetKind,
+      showSocialToast,
+      social.selfUid,
+      social.socialConnected,
+    ]
   );
 
   const shareUploadedCacheRef = useRef<
@@ -11818,13 +12089,13 @@ export function App() {
         throw new Error("网关尚未连接，无法读取待转发文件");
       }
       let fetchUrl: string | null = null;
-      if (item.source_url && item.source_url.startsWith("/api/v1/")) {
+      if (item.source_url && isSafeRemoteForwardUrl(item.source_url) && item.source_url.startsWith("/api/v1/")) {
         fetchUrl = client.buildAuthenticatedPathUrl(item.source_url);
       }
-      if (!fetchUrl && item.file_id) {
+      if (!fetchUrl && item.file_id && !/[\\/\s]|\.\./.test(item.file_id)) {
         fetchUrl = client.buildFileUrl(item.file_id, "original");
       }
-      if (!fetchUrl && item.url.startsWith("/api/v1/")) {
+      if (!fetchUrl && isSafeRemoteForwardUrl(item.url) && item.url.startsWith("/api/v1/")) {
         fetchUrl = client.buildAuthenticatedPathUrl(item.url);
       }
       if (!fetchUrl) {
@@ -11843,6 +12114,44 @@ export function App() {
     },
     [social.socialClient]
   );
+  fetchShareItemAsBrowserFileRef.current = fetchShareItemAsBrowserFile;
+
+  const isLocalShareItemUrl = (rawUrl?: string | null): boolean => {
+    if (typeof rawUrl !== "string") return false;
+    return (
+      rawUrl.startsWith("/shared-inbox/") ||
+      rawUrl.startsWith("https://appassets.androidplatform.net/shared-inbox/") ||
+      rawUrl.startsWith("blob:") ||
+      rawUrl.startsWith("data:")
+    );
+  };
+
+  const buildRemoteForwardSourceFromShareItem = (
+    item: IncomingShareFileItem
+  ): OutboxRemoteForwardSource | undefined => {
+    const rawUrl = (item.url || "").trim();
+    const rawSourceUrl = (item.source_url || "").trim();
+    const cleanFileId = (item.file_id || "").trim();
+    const sourceScope =
+      item.source_scope === "uploads" ||
+      item.source_scope === "transfer" ||
+      item.source_scope === "social"
+        ? item.source_scope
+        : undefined;
+    const fallbackUrl =
+      cleanFileId && !/[\\/\s]|\.\./.test(cleanFileId)
+        ? sourceScope === "social"
+          ? `/social-media/${encodeURIComponent(cleanFileId)}`
+          : `/api/v1/files/${encodeURIComponent(cleanFileId)}`
+        : "";
+    return sanitizeRemoteForwardSource({
+      url: rawUrl || fallbackUrl,
+      ...(rawSourceUrl ? { sourceUrl: rawSourceUrl } : {}),
+      ...(cleanFileId ? { fileId: cleanFileId } : {}),
+      ...(sourceScope ? { sourceScope } : {}),
+      ...(item.is_image ? { isImage: true } : {}),
+    });
+  };
 
   const handleCloseIncomingShare = useCallback(
     (batchId: string) => {
@@ -12158,6 +12467,97 @@ export function App() {
         });
         return;
       }
+      if (targetIsFriend && socialPendingQueueRef.current) {
+        const enqueueFriendShareUnit = async (unit: {
+          bodyText: string;
+          unitFiles: IncomingShareFileItem[];
+          voiceMeta?: IncomingSharePayload["voice_meta"];
+        }) => {
+          const isVoiceForward = Boolean(unit.voiceMeta && unit.unitFiles.length === 1);
+          const attachments: SocialPendingAttachmentInput[] = [];
+          for (const item of unit.unitFiles) {
+            if (signal?.aborted) {
+              const abortErr = new Error("操作已取消");
+              abortErr.name = "AbortError";
+              throw abortErr;
+            }
+            if (item.size_bytes > FRIEND_MAX_UPLOAD_BYTES) {
+              throw new Error(
+                `好友端到端加密单文件上限 32 MiB，「${item.name}」（${formatBytes(item.size_bytes)}）超出限额，请改发至文件传输助手`
+              );
+            }
+            const isLocalOnly = isLocalShareItemUrl(item.url);
+            if (isLocalOnly) {
+              // Local shared-inbox / blob: / data: files must be read into memory before
+              // consumeAndroidPendingShare deletes the temporary shared-inbox directory.
+              const browserFile = await fetchShareItemAsBrowserFile(item, signal, {
+                maxBytes: FRIEND_MAX_UPLOAD_BYTES,
+                limitErrorMessage: `好友端到端加密单文件上限 32 MiB，「${item.name}」超出限额，请改发至文件传输助手`,
+              });
+              attachments.push({
+                id: `sf_${item.id}`,
+                name: browserFile.name || item.name,
+                mimeType: browserFile.type || item.mime_type || "application/octet-stream",
+                sizeBytes: browserFile.size || item.size_bytes,
+                role: isVoiceForward ? "voice" : "attachment",
+                localFile: browserFile,
+              });
+            } else {
+              const remoteSource = buildRemoteForwardSourceFromShareItem(item);
+              if (!remoteSource) {
+                throw new Error(`无法解析待转发文件「${item.name}」的来源地址`);
+              }
+              attachments.push({
+                id: `sf_${item.id}`,
+                name: item.name,
+                mimeType: item.mime_type || "application/octet-stream",
+                sizeBytes: item.size_bytes,
+                role: isVoiceForward ? "voice" : "attachment",
+                remoteSource,
+              });
+            }
+          }
+          socialPendingQueueRef.current!.enqueue({
+            entityId: targetEntityId,
+            body: unit.bodyText,
+            inReplyTo: null,
+            voice: isVoiceForward && unit.voiceMeta ? { ...unit.voiceMeta } : null,
+            attachments,
+            selfUid: social.selfUid,
+            senderDisplayTitle: personalizationRef.current.owner_display_name || "我",
+            platformName: detectPlatform(),
+          });
+        };
+
+        if (Array.isArray(individualPayloads) && individualPayloads.length > 0) {
+          for (const sub of individualPayloads) {
+            await enqueueFriendShareUnit({
+              bodyText: sub.text.trim(),
+              unitFiles: sub.files,
+              voiceMeta: sub.voice_meta,
+            });
+            onUnitSettled?.(sub.batch_id);
+          }
+        } else {
+          const activePayload = pendingIncomingShareRef.current;
+          await enqueueFriendShareUnit({
+            bodyText: text,
+            unitFiles: files,
+            voiceMeta: activePayload?.batch_id === batchId ? activePayload.voice_meta : undefined,
+          });
+        }
+
+        const stillActiveBatch = pendingIncomingShareRef.current?.batch_id === batchId;
+        consumeAndroidPendingShare(batchId);
+        clearShareUploadedCacheForBatch(batchId);
+        setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
+        showSocialToast("已开始后台加密发送，可随时切走");
+        if (stillActiveBatch) {
+          navigateToShareTarget(targetEntityId);
+        }
+        return;
+      }
+
       if (!targetIsFriend && !clientRef.current) throw new Error("网关尚未连接，请稍后重试");
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
@@ -12539,6 +12939,7 @@ export function App() {
                     item.source_scope !== "transfer" &&
                     item.source_scope !== "social"
                 );
+                const remoteSource = buildRemoteForwardSourceFromShareItem(item);
                 if (canReuseFileId && item.file_id) {
                   attachments.push({
                     role: isVoiceForward ? "voice" : "attachment",
@@ -12546,11 +12947,34 @@ export function App() {
                     mimeType: item.mime_type || "application/octet-stream",
                     sizeBytes: item.size_bytes,
                     uploadedFileId: item.file_id,
+                    ...(remoteSource ? { remoteSource } : {}),
                     uploadedMeta: {
                       name: item.name,
                       mime_type: item.mime_type,
                       bytes: item.size_bytes,
                     },
+                    ...(isVoiceForward && unit.voiceMeta
+                      ? {
+                          voiceMeta: {
+                            duration_ms: unit.voiceMeta.duration_ms ?? 0,
+                            mime_type:
+                              unit.voiceMeta.mime_type || item.mime_type || "audio/mp4",
+                            name: item.name,
+                          },
+                        }
+                      : {}),
+                  });
+                  continue;
+                }
+                if (!isLocalShareItemUrl(item.url) && remoteSource) {
+                  // Cross-domain / bundle_ref / social->non-friend remote forward: never download inside
+                  // the modal; enqueue immediately as remote_forward and let OutboxEngine fetch+upload in background.
+                  attachments.push({
+                    role: isVoiceForward ? "voice" : "attachment",
+                    name: item.name,
+                    mimeType: item.mime_type || "application/octet-stream",
+                    sizeBytes: item.size_bytes,
+                    remoteSource,
                     ...(isVoiceForward && unit.voiceMeta
                       ? {
                           voiceMeta: {
@@ -12647,9 +13071,19 @@ export function App() {
       consumeAndroidPendingShare(batchId);
       clearShareUploadedCacheForBatch(batchId);
       setPendingIncomingShare((prev) => (prev?.batch_id === batchId ? null : prev));
+      const hasAnyFiles =
+        files.length > 0 ||
+        Boolean(
+          Array.isArray(individualPayloads) &&
+            individualPayloads.some((p) => Array.isArray(p.files) && p.files.length > 0)
+        );
       showSocialToast(
         backgroundUpload
-          ? "已开始后台上传，可放心切走看消息或放后台"
+          ? isForward
+            ? "已开始后台转发，可放心切走看其他消息"
+            : hasAnyFiles
+              ? "已开始后台上传，可放心切走看消息或放后台"
+              : "已加入后台发送队列"
           : Array.isArray(individualPayloads) && individualPayloads.length > 1
             ? `已将 ${individualPayloads.length} 条消息暂存待发，电脑上线后自动按序发送`
             : "已暂存待发，电脑上线后自动发送"
@@ -12679,7 +13113,7 @@ export function App() {
       onUploadProgress?: (progress: UploadProgressSnapshot | null) => void;
       signal?: AbortSignal;
     }) => {
-      const { batchId, targetEntityId, text, files, onProgress, onUploadProgress, signal } = params;
+      const { batchId, targetEntityId, text, files, onProgress, onUploadProgress: _onUploadProgress, signal } = params;
       const targetIsFriend = isFriendEntityId(targetEntityId) || isRoomEntityId(targetEntityId);
       const scope: "uploads" | "transfer" =
         targetEntityId === TRANSFER_ENTITY_ID ? "transfer" : "uploads";
@@ -12703,6 +13137,7 @@ export function App() {
         previewUrl?: string;
         localFile?: File;
         localVaultId?: string;
+        remoteForwardSource?: OutboxRemoteForwardSource;
         uploadedByMachine?: string;
       }> = [];
 
@@ -12713,11 +13148,6 @@ export function App() {
           throw abortErr;
         }
         const client = clientRef.current;
-        if (!targetIsFriend && !preferOfflineDraft && !client) {
-          throw new Error("网关尚未连接，无法上传附件");
-        }
-        let batchTargetMachine: string | undefined =
-          extractEntityMachineId(targetEntityId, targetEntityObj) || undefined;
 
         let adoptedBySharedKey = new Map<
           string,
@@ -12733,14 +13163,19 @@ export function App() {
         let adoptedVaultIds: string[] = [];
         const createdBlobPreviewUrls: string[] = [];
 
-        if (preferOfflineDraft && detectPlatform() === "android" && supportsAndroidNativeOutboxVault()) {
-          onProgress?.("正在暂存本地附件...");
-          const adopted = batchAdoptAndroidSharedInboxItems(files, {
-            adoptBatch: adoptAndroidShareToOutboxVault,
-            deleteVaultFile: deleteAndroidOutboxVaultFile,
-          });
-          adoptedBySharedKey = adopted.adoptedBySharedKey;
-          adoptedVaultIds = adopted.adoptedVaultIds;
+        // On Android, adopt /shared-inbox/ files into NativeOutboxFileVault immediately for non-friend
+        // targets (online AND offline) so "填入输入框" is 0ms non-blocking with zero network wait.
+        if (!targetIsFriend && detectPlatform() === "android" && supportsAndroidNativeOutboxVault()) {
+          const hasSharedInbox = files.some((f) => Boolean(parseAndroidSharedInboxIds(f.url)));
+          if (hasSharedInbox) {
+            onProgress?.("正在暂存本地附件...");
+            const adopted = batchAdoptAndroidSharedInboxItems(files, {
+              adoptBatch: adoptAndroidShareToOutboxVault,
+              deleteVaultFile: deleteAndroidOutboxVaultFile,
+            });
+            adoptedBySharedKey = adopted.adoptedBySharedKey;
+            adoptedVaultIds = adopted.adoptedVaultIds;
+          }
         }
 
         try {
@@ -12751,8 +13186,9 @@ export function App() {
               throw abortErr;
             }
             const item = files[idx];
-            if (preferOfflineDraft) {
-              onProgress?.(`正在暂存本地附件 (${idx + 1}/${files.length})...`);
+            const remoteSource = buildRemoteForwardSourceFromShareItem(item);
+
+            if (!targetIsFriend) {
               const sharedIds =
                 detectPlatform() === "android" && supportsAndroidNativeOutboxVault()
                   ? parseAndroidSharedInboxIds(item.url)
@@ -12773,77 +13209,86 @@ export function App() {
                   continue;
                 }
               }
-              const browserFile = await fetchShareItemAsBrowserFile(item, signal);
-              const isPreviewableImage =
-                (browserFile.type.toLowerCase().startsWith("image/") &&
-                  !browserFile.type.toLowerCase().includes("svg")) ||
-                /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(browserFile.name || item.name || "");
-              const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
-              if (previewUrl) createdBlobPreviewUrls.push(previewUrl);
-              uploadedItems.push({
-                file_id: "",
-                name: browserFile.name || item.name,
-                bytes: browserFile.size || item.size_bytes,
-                mime_type: browserFile.type || item.mime_type,
-                previewUrl,
-                localFile: browserFile,
-              });
-              continue;
-            }
-            const cacheKey = `${batchId}:${targetEntityId}:${scope}:${item.id}`;
-            const cached = shareUploadedCacheRef.current.get(cacheKey);
-            if (cached) {
-              uploadedItems.push(cached);
-              continue;
-            }
-            const canReuseFileId = Boolean(
-              !targetIsFriend &&
+
+              const canReuseFileId = Boolean(
                 item.source_scope !== "social" &&
-                item.file_id &&
-                scope !== "transfer" &&
-                item.source_scope !== "transfer" &&
-                client
-            );
-            if (canReuseFileId && item.file_id && client) {
-              const previewUrl = item.is_image ? client.buildFileUrl(item.file_id, "thumb") : undefined;
-              const entry = {
-                file_id: item.file_id,
-                name: item.name,
-                bytes: item.size_bytes,
-                mime_type: item.mime_type,
-                previewUrl,
-              };
-              shareUploadedCacheRef.current.set(cacheKey, entry);
-              uploadedItems.push(entry);
-              continue;
+                  item.file_id &&
+                  scope !== "transfer" &&
+                  item.source_scope !== "transfer" &&
+                  !preferOfflineDraft
+              );
+              if (canReuseFileId && item.file_id) {
+                const previewUrl =
+                  item.is_image && client ? client.buildFileUrl(item.file_id, "thumb") : undefined;
+                uploadedItems.push({
+                  file_id: item.file_id,
+                  name: item.name,
+                  bytes: item.size_bytes,
+                  mime_type: item.mime_type,
+                  previewUrl,
+                  ...(remoteSource ? { remoteForwardSource: remoteSource } : {}),
+                });
+                continue;
+              }
+
+              if (!isLocalShareItemUrl(item.url) && remoteSource) {
+                const previewUrl =
+                  item.is_image && item.file_id && item.source_scope !== "social" && client
+                    ? client.buildFileUrl(item.file_id, "thumb")
+                    : undefined;
+                uploadedItems.push({
+                  file_id: "",
+                  name: item.name,
+                  bytes: item.size_bytes,
+                  mime_type: item.mime_type,
+                  previewUrl,
+                  remoteForwardSource: remoteSource,
+                });
+                continue;
+              }
+            } else {
+              if (item.size_bytes > FRIEND_MAX_UPLOAD_BYTES) {
+                throw new Error(
+                  `好友端到端加密单文件上限 32 MiB，「${item.name}」（${formatBytes(item.size_bytes)}）超出限额，请改发至文件传输助手`
+                );
+              }
+              if (!isLocalShareItemUrl(item.url) && remoteSource) {
+                uploadedItems.push({
+                  file_id: "",
+                  name: item.name,
+                  bytes: item.size_bytes,
+                  mime_type: item.mime_type,
+                  remoteForwardSource: remoteSource,
+                });
+                continue;
+              }
             }
-            const uploadedItem = await uploadIncomingShareItem({
+
+            // Local blob: / data: / fallback shared-inbox file -> fast local read into memory chip (0 network wait)
+            const browserFile = await fetchShareItemAsBrowserFile(
               item,
-              scope,
-              targetEntityId,
-              targetIsFriend,
-              targetMachine: batchTargetMachine,
-              fileIndex: idx + 1,
-              fileCount: files.length,
-              createImagePreview: true,
               signal,
-              onProgress,
-              onUploadProgress,
+              targetIsFriend
+                ? {
+                    maxBytes: FRIEND_MAX_UPLOAD_BYTES,
+                    limitErrorMessage: `好友端到端加密单文件上限 32 MiB，「${item.name}」超出限额，请改发至文件传输助手`,
+                  }
+                : undefined
+            );
+            const isPreviewableImage =
+              (browserFile.type.toLowerCase().startsWith("image/") &&
+                !browserFile.type.toLowerCase().includes("svg")) ||
+              /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(browserFile.name || item.name || "");
+            const previewUrl = isPreviewableImage ? URL.createObjectURL(browserFile) : undefined;
+            if (previewUrl) createdBlobPreviewUrls.push(previewUrl);
+            uploadedItems.push({
+              file_id: "",
+              name: browserFile.name || item.name,
+              bytes: browserFile.size || item.size_bytes,
+              mime_type: browserFile.type || item.mime_type,
+              previewUrl,
+              localFile: browserFile,
             });
-            if (!batchTargetMachine && uploadedItem.handledBy) {
-              batchTargetMachine = uploadedItem.handledBy;
-            }
-            const entry = {
-              file_id: uploadedItem.file_id,
-              name: uploadedItem.name,
-              bytes: uploadedItem.bytes,
-              mime_type: uploadedItem.mime_type,
-              previewUrl: uploadedItem.previewUrl,
-              localFile: uploadedItem.localFile,
-              uploadedByMachine: uploadedItem.handledBy,
-            };
-            shareUploadedCacheRef.current.set(cacheKey, entry);
-            uploadedItems.push(entry);
           }
         } catch (fillErr) {
           for (const vid of adoptedVaultIds) {
@@ -12860,7 +13305,7 @@ export function App() {
         }
       }
 
-      // Commit pending uploads + draft atomically only after all files succeeded
+      // Commit pending uploads + draft atomically without blocking on network upload
       if (uploadedItems.length > 0) {
         setPendingUploadsByEntity((prev) => {
           const existing = prev[targetEntityId] || [];
@@ -12886,7 +13331,11 @@ export function App() {
               mime_type: entry.mime_type,
               previewUrl: entry.previewUrl,
               localFile: entry.localFile,
+              ...(entry.localFile && !targetIsFriend && entry.localFile.size > CHUNKED_UPLOAD_THRESHOLD_BYTES
+                ? { deferredLocalFile: entry.localFile }
+                : {}),
               ...(entry.localVaultId ? { localVaultId: entry.localVaultId } : {}),
+              ...(entry.remoteForwardSource ? { remoteForwardSource: entry.remoteForwardSource } : {}),
               uploadedByMachine: entry.uploadedByMachine,
             });
           }
@@ -13542,6 +13991,12 @@ export function App() {
                   }}
                   onDismissOutboxByDedupeKey={outbox.dismissStaleByDedupeKey}
                   getOutboxBlobForPreview={outbox.getBlobForPreview}
+                  onRetryPendingSocialMessage={(msgId) =>
+                    Boolean(socialPendingQueueRef.current?.retry(msgId))
+                  }
+                  onCancelPendingSocialMessage={(msgId) => {
+                    socialPendingQueueRef.current?.cancel(msgId);
+                  }}
                   onEnqueueOfflineVoice={handleEnqueueOfflineVoice}
                   capabilities={selectedEntityEffectiveCaps}
                   runState={selectedEntityId ? runStateByEntity[selectedEntityId] || null : null}
@@ -13968,6 +14423,7 @@ export function App() {
               }
               onClearMemoryCache={clearAllCaches}
               onClearAllLocalMessages={() => {
+                socialPendingQueueRef.current?.clearAll();
                 setMessagesByEntity({});
                 messagesByEntityRef.current = {};
                 clearCachedMessagesHistory();
@@ -14049,10 +14505,8 @@ export function App() {
         busy={boardModalBusy}
         error={boardModalError}
         onClose={() => {
-          if (!boardModalBusy) {
-            setBoardModalState(null);
-            setBoardModalError(null);
-          }
+          setBoardModalState(null);
+          setBoardModalError(null);
         }}
         onSubmitCreate={handleCreateBoard}
         onSubmitInvite={handleInviteBoardMembers}

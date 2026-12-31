@@ -17,6 +17,7 @@ import {
 } from "./messagePreview.ts";
 import {
   generateOutboxDedupeKey,
+  sanitizeRemoteForwardSource,
   type OutboxAttachmentRef,
   type OutboxItem,
   type OutboxStore,
@@ -131,6 +132,13 @@ export interface OutboxTransportAdapter {
     onProgress?: (progress: UploadProgressSnapshot) => void;
     signal?: AbortSignal;
   }): Promise<OutboxUploadedFileResult>;
+  fetchRemoteForwardBlob?(params: {
+    attachment: OutboxAttachmentRef;
+    item: OutboxItem;
+    fileIndex: number;
+    fileCount: number;
+    signal?: AbortSignal;
+  }): Promise<Blob>;
   uploadAndroidVault?(params: {
     vaultId: string;
     name: string;
@@ -423,8 +431,8 @@ function isImageMime(mimeType?: string): boolean {
 }
 
 function isAllMentionToken(token: string): boolean {
-  const clean = token.trim().toLowerCase();
-  return clean === "all" || clean === "@all";
+  const clean = token.trim().replace(/^@+/, "").toLowerCase();
+  return clean === "all" || clean === "全体成员" || clean === "全体" || clean === "所有人";
 }
 
 function hasAllMention(mentions?: string[]): boolean {
@@ -527,20 +535,26 @@ function isMemoryBlobAttachment(att: OutboxAttachmentRef): boolean {
 
 function resetAttachmentsUploadedState(attachments: OutboxAttachmentRef[]): OutboxAttachmentRef[] {
   return attachments.map((att) => {
-    // Only clear uploadedFileId when a local durable copy (vaultId or blobKey) exists to re-upload;
-    // remote-only attachments from retried messages MUST preserve their uploadedFileId across offline waits.
+    // Only clear uploadedFileId when a local durable copy (vaultId or blobKey) or a safe remote
+    // forward source exists to re-upload; remote-only attachments from retried messages MUST
+    // preserve their uploadedFileId across offline waits.
     const hasLocalCopy = Boolean(att.vaultId || att.blobKey);
-    if (!hasLocalCopy) {
+    const safeRemoteSource = sanitizeRemoteForwardSource(att.remoteSource);
+    const hasRemoteForwardSource = Boolean(safeRemoteSource);
+    if (!hasLocalCopy && !hasRemoteForwardSource) {
       return att;
     }
     const restoredStorage: OutboxAttachmentRef["storageKind"] = att.vaultId
       ? "android_vault"
-      : isMemoryBlobAttachment(att)
-        ? "memory_blob"
-        : "idb_blob";
+      : att.blobKey
+        ? isMemoryBlobAttachment(att)
+          ? "memory_blob"
+          : "idb_blob"
+        : "remote_forward";
     const next: OutboxAttachmentRef = {
       ...att,
       storageKind: restoredStorage,
+      ...(safeRemoteSource ? { remoteSource: safeRemoteSource } : {}),
     };
     delete next.uploadedFileId;
     delete next.uploadedByMachine;
@@ -1123,7 +1137,7 @@ export class OutboxEngine {
    */
   async retryItem(
     id: string,
-    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }
+    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string; nonBlocking?: boolean }
   ): Promise<void> {
     const existing = await this.store.getItem(id);
     if (!existing) return;
@@ -1155,6 +1169,10 @@ export class OutboxEngine {
       await this.notifyItemsChanged();
     }
 
+    if (options?.nonBlocking) {
+      void this.flushEntity(existing.targetEntityId);
+      return;
+    }
     await this.flushEntity(existing.targetEntityId);
   }
 
@@ -1542,6 +1560,99 @@ export class OutboxEngine {
         ) {
           const thumbBlob = await this.adapter
             .generateThumbnail(blob, att.mimeType || blob.type)
+            .catch(() => null);
+          if (thumbBlob && thumbBlob.size > 0) {
+            await this.adapter.uploadThumbnail({
+              fileId: uploaded.file_id,
+              blob: thumbBlob,
+              mimeType: thumbBlob.type || "image/webp",
+              targetMachine: thumbTargetMachine,
+              signal,
+            });
+          }
+        }
+        return uploaded;
+      }
+
+      if (att.storageKind === "remote_forward" && att.remoteSource) {
+        const safeRemoteSource = sanitizeRemoteForwardSource(att.remoteSource);
+        if (!safeRemoteSource) {
+          const unsafeErr = new Error(`待转发附件「${att.name}」来源地址无效，已安全拒绝`) as Error & {
+            status?: number;
+            code?: string;
+          };
+          unsafeErr.status = 403;
+          unsafeErr.code = "UNSAFE_REMOTE_FORWARD_URL";
+          throw unsafeErr;
+        }
+        if (!this.adapter.fetchRemoteForwardBlob) {
+          const missingFetcher = new Error(
+            `当前环境暂不支持后台拉取待转发附件「${att.name}」`
+          ) as Error & { status?: number };
+          missingFetcher.status = 422;
+          throw missingFetcher;
+        }
+        const deterministicUploadId = buildDeterministicOutboxClientUploadId(
+          `fwd_${item.id}_${att.id}`
+        );
+        this.emitUploadProgress(
+          {
+            clientUploadId: deterministicUploadId,
+            outboxItemId: item.id,
+            entityId: item.targetEntityId,
+            fileName: att.name,
+            fileIndex,
+            fileCount,
+            uploadedBytes: 0,
+            totalBytes: Math.max(0, att.sizeBytes),
+            confirmedParts: 0,
+            totalParts: 1,
+            speedBps: 0,
+            phase: "init",
+          },
+          item
+        );
+        const fetchedBlob = await this.adapter.fetchRemoteForwardBlob({
+          attachment: { ...att, remoteSource: safeRemoteSource },
+          item,
+          fileIndex,
+          fileCount,
+          signal,
+        });
+        const uploaded = await this.adapter.uploadBlob({
+          blob: fetchedBlob,
+          name: att.name,
+          mimeType: att.mimeType || fetchedBlob.type || "application/octet-stream",
+          scope,
+          targetMachine,
+          clientUploadId: deterministicUploadId,
+          outboxItemId: item.id,
+          entityId: item.targetEntityId,
+          fileIndex,
+          fileCount,
+          onProgress: (snap) => {
+            this.emitUploadProgress(
+              {
+                ...snap,
+                outboxItemId: item.id,
+                entityId: item.targetEntityId,
+                fileIndex,
+                fileCount,
+              },
+              item
+            );
+          },
+          signal,
+        });
+        const thumbTargetMachine = targetMachine || uploaded.handled_by_machine;
+        if (
+          att.role !== "voice" &&
+          isImageMime(att.mimeType || fetchedBlob.type) &&
+          this.adapter.generateThumbnail &&
+          this.adapter.uploadThumbnail
+        ) {
+          const thumbBlob = await this.adapter
+            .generateThumbnail(fetchedBlob, att.mimeType || fetchedBlob.type)
             .catch(() => null);
           if (thumbBlob && thumbBlob.size > 0) {
             await this.adapter.uploadThumbnail({
@@ -2063,7 +2174,13 @@ export class OutboxEngine {
 
         if (classified.kind === "uploaded_file_not_found") {
           const hasUnrecoverableRemoteOnly = current.attachments.some(
-            (att) => !att.vaultId && !att.blobKey
+            (att) =>
+              !att.vaultId &&
+              !att.blobKey &&
+              !(
+                this.adapter.fetchRemoteForwardBlob &&
+                Boolean(sanitizeRemoteForwardSource(att.remoteSource))
+              )
           );
           if (hasUnrecoverableRemoteOnly) {
             await this.markItemFailed(

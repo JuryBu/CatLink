@@ -42,8 +42,10 @@ import {
 import {
   generateOutboxDedupeKey,
   outboxStore,
+  sanitizeRemoteForwardSource,
   type OutboxAttachmentRef,
   type OutboxItem,
+  type OutboxRemoteForwardSource,
   type OutboxTargetKind,
 } from "../utils/outboxStore";
 import {
@@ -65,6 +67,13 @@ export interface UseOutboxControllerParams {
   machineNames?: Record<string, string>;
   getThumbCacheScope?: () => string | null;
   createThumbnailBlob?: (blob: Blob, mimeType: string) => Promise<Blob | null>;
+  fetchRemoteForwardBlob?: (params: {
+    attachment: OutboxAttachmentRef;
+    item: OutboxItem;
+    fileIndex: number;
+    fileCount: number;
+    signal?: AbortSignal;
+  }) => Promise<Blob>;
   onItemDelivered: (ev: OutboxDeliveredEvent) => void;
   onUploadProgress?: (progress: UploadProgressSnapshot | null, item: OutboxItem) => void;
   onToast?: (msg: string) => void;
@@ -87,6 +96,7 @@ export interface EnqueueOutboxAttachmentInput {
     preview_url?: string;
     sha256?: string;
   };
+  remoteSource?: OutboxRemoteForwardSource;
 }
 
 export interface EnqueueOutboxMessageParams {
@@ -121,7 +131,7 @@ export interface OutboxController {
   flushEntity: (entityId: string) => Promise<void>;
   retryItem: (
     id: string,
-    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }
+    options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string; nonBlocking?: boolean }
   ) => Promise<void>;
   retryMatchingDedupeKey: (
     entityId: string,
@@ -184,6 +194,7 @@ export function useOutboxController({
   machineNames,
   getThumbCacheScope,
   createThumbnailBlob,
+  fetchRemoteForwardBlob,
   onItemDelivered,
   onUploadProgress,
   onToast,
@@ -212,6 +223,8 @@ export function useOutboxController({
   getThumbCacheScopeRef.current = getThumbCacheScope;
   const createThumbnailBlobRef = useRef(createThumbnailBlob);
   createThumbnailBlobRef.current = createThumbnailBlob;
+  const fetchRemoteForwardBlobRef = useRef(fetchRemoteForwardBlob);
+  fetchRemoteForwardBlobRef.current = fetchRemoteForwardBlob;
   const onItemDeliveredRef = useRef(onItemDelivered);
   onItemDeliveredRef.current = onItemDelivered;
   const onUploadProgressRef = useRef(onUploadProgress);
@@ -305,6 +318,14 @@ export function useOutboxController({
           sha256: uploaded.sha256,
           handled_by_machine: uploaded.handled_by_machine,
         };
+      },
+
+      async fetchRemoteForwardBlob(params) {
+        const fetcher = fetchRemoteForwardBlobRef.current;
+        if (!fetcher) {
+          throw new Error("当前环境不支持后台拉取待转发附件");
+        }
+        return fetcher(params);
       },
 
       async uploadAndroidVault({ vaultId, scope, targetMachine, includeThumb, signal }) {
@@ -605,14 +626,20 @@ export function useOutboxController({
   }, []);
 
   const retryItem = useCallback(
-    async (id: string, options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string }) => {
+    async (
+      id: string,
+      options?: { forceRotateDedupe?: boolean; retryOfMsgId?: string; nonBlocking?: boolean }
+    ) => {
       if (!id) return;
       if (bootReadyPromiseRef.current) {
         await bootReadyPromiseRef.current;
       }
       const engine = engineRef.current;
       if (!engine) return;
-      await engine.retryItem(id, options);
+      await engine.retryItem(id, {
+        ...options,
+        nonBlocking: options?.nonBlocking ?? true,
+      });
     },
     []
   );
@@ -654,6 +681,7 @@ export function useOutboxController({
       const cleanRetryOf = typeof retryOfMsgId === "string" ? retryOfMsgId.trim() : "";
       await engine.retryItem(match.id, {
         forceRotateDedupe: true,
+        nonBlocking: true,
         ...(cleanRetryOf ? { retryOfMsgId: cleanRetryOf } : {}),
       });
       return true;
@@ -722,9 +750,43 @@ export function useOutboxController({
       const createdMemoryBlobKeys: string[] = [];
       const createdVaultIds: string[] = [];
       const canUseAndroidVault = supportsAndroidNativeOutboxVault();
+      const preEnqueueAvailability = evaluateTargetAvailability({
+        entityId: params.targetEntityId,
+        entity: matchedEntity,
+        connected: connectedRef.current,
+        socialConnected: socialConnectedRef.current,
+        presence: machinePresenceRef.current,
+        machineNames: machineNamesRef.current,
+      });
+      // On Android, decide NativeOutboxFileVault at the MESSAGE level (not per-attachment):
+      // if offline, or if the message already has a vaultId, or if any single attachment / combined
+      // local blob payload exceeds 4 MiB, stage ALL local blobs of this message into android_vault
+      // so NativeBackgroundUploadManager never gets disqualified by a mixed small-image + big-video batch.
+      // Small online-only batches (<=4 MiB total) stay in durable IndexedDB to avoid notification flicker.
+      const ANDROID_NATIVE_VAULT_INLINE_THRESHOLD_BYTES = 4 * 1024 * 1024;
+      const rawAttList = params.attachments || [];
+      let totalLocalBlobBytes = 0;
+      let hasExistingVaultOrLargeBlob = false;
+      for (const rawAtt of rawAttList) {
+        if (rawAtt.vaultId?.trim()) {
+          hasExistingVaultOrLargeBlob = true;
+        }
+        if (rawAtt.blob) {
+          const sz = Math.max(0, rawAtt.sizeBytes || rawAtt.blob.size || 0);
+          totalLocalBlobBytes += sz;
+          if (sz > ANDROID_NATIVE_VAULT_INLINE_THRESHOLD_BYTES) {
+            hasExistingVaultOrLargeBlob = true;
+          }
+        }
+      }
+      const preferAndroidVaultForMessageBlobs =
+        canUseAndroidVault &&
+        (!preEnqueueAvailability.canSendOnline ||
+          hasExistingVaultOrLargeBlob ||
+          totalLocalBlobBytes > ANDROID_NATIVE_VAULT_INLINE_THRESHOLD_BYTES);
 
       try {
-        for (const rawAtt of params.attachments || []) {
+        for (const rawAtt of rawAttList) {
           const attId = generateOutboxDedupeKey("att");
           const cleanMime =
             rawAtt.mimeType?.trim() ||
@@ -732,6 +794,7 @@ export function useOutboxController({
             "application/octet-stream";
           const cleanName = rawAtt.name?.trim() || "attachment.bin";
           const fallbackSize = Math.max(0, rawAtt.sizeBytes || rawAtt.blob?.size || 0);
+          const safeRemoteSource = sanitizeRemoteForwardSource(rawAtt.remoteSource);
 
           if (rawAtt.vaultId?.trim()) {
             const vid = rawAtt.vaultId.trim();
@@ -747,13 +810,14 @@ export function useOutboxController({
               ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
               ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
               ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+              ...(safeRemoteSource ? { remoteSource: safeRemoteSource } : {}),
             });
             continue;
           }
 
           if (rawAtt.blob) {
             let storedInVault = false;
-            if (canUseAndroidVault) {
+            if (preferAndroidVaultForMessageBlobs) {
               try {
                 const staged = await stageBlobToAndroidOutboxVault(
                   rawAtt.blob,
@@ -773,6 +837,7 @@ export function useOutboxController({
                   ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
                   ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
                   ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+                  ...(safeRemoteSource ? { remoteSource: safeRemoteSource } : {}),
                 });
                 storedInVault = true;
               } catch (vaultErr) {
@@ -801,6 +866,7 @@ export function useOutboxController({
                   ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
                   ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
                   ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+                  ...(safeRemoteSource ? { remoteSource: safeRemoteSource } : {}),
                 });
               } else {
                 const blobKey = `${itemId}_${attId}`;
@@ -818,9 +884,28 @@ export function useOutboxController({
                   ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
                   ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
                   ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+                  ...(safeRemoteSource ? { remoteSource: safeRemoteSource } : {}),
                 });
               }
             }
+            continue;
+          }
+
+          if (!rawAtt.uploadedFileId && rawAtt.remoteSource) {
+            if (!safeRemoteSource) {
+              throw new Error(`待转发附件「${cleanName}」地址不受信任，已安全拒绝`);
+            }
+            stagedAttachments.push({
+              id: attId,
+              role: rawAtt.role,
+              name: cleanName,
+              mimeType: cleanMime,
+              sizeBytes: fallbackSize,
+              storageKind: "remote_forward",
+              remoteSource: safeRemoteSource,
+              ...(rawAtt.voiceMeta ? { voiceMeta: { ...rawAtt.voiceMeta } } : {}),
+              ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+            });
             continue;
           }
 
@@ -835,6 +920,7 @@ export function useOutboxController({
             ...(rawAtt.uploadedFileId ? { uploadedFileId: rawAtt.uploadedFileId } : {}),
             ...(rawAtt.uploadedByMachine ? { uploadedByMachine: rawAtt.uploadedByMachine } : {}),
             ...(rawAtt.uploadedMeta ? { uploadedMeta: { ...rawAtt.uploadedMeta } } : {}),
+            ...(safeRemoteSource ? { remoteSource: safeRemoteSource } : {}),
           });
         }
       } catch (stageErr) {

@@ -212,6 +212,8 @@ import {
   readOfflineOriginalImage,
 } from "../utils/offlineMediaCache";
 import { readThumbFromDiskCache } from "../utils/thumbDiskCache";
+import type { OutboxRemoteForwardSource } from "../utils/outboxStore";
+import { isSocialPendingMessageId } from "../utils/socialPendingQueue";
 import { StickerSaveModal } from "./StickerSaveModal";
 
 export interface ChatViewProps {
@@ -357,7 +359,7 @@ export interface ChatViewProps {
       suppressEntityError?: boolean;
       allowOutbox?: boolean;
     }
-  ) => Promise<"sent" | "queued_outbox" | "failed_in_stream" | "skipped" | void>;
+  ) => Promise<"sent" | "queued_outbox" | "queued_social" | "failed_in_stream" | "skipped" | void>;
   connected?: boolean;
   socialConnected?: boolean;
   machinePresence?: MachinePresenceState;
@@ -376,11 +378,14 @@ export interface ChatViewProps {
   onCancelOutboxItem?: (id: string) => void;
   onDismissOutboxByDedupeKey?: (entityId: string, dedupeKey?: string | null) => void;
   getOutboxBlobForPreview?: (blobKey: string) => Promise<Blob | null>;
+  onRetryPendingSocialMessage?: (msgId: string) => boolean;
+  onCancelPendingSocialMessage?: (msgId: string) => void;
   onEnqueueOfflineVoice?: (params: {
     targetEntityId: string;
     isTransfer: boolean;
     replyTargetSnapshot: CleanMessageView | null;
     replyMsgId: string | null;
+    boardReplyPrefix?: string;
     blob: Blob;
     fileName: string;
     mimeType: string;
@@ -421,6 +426,7 @@ export interface PendingUpload {
   localFile?: Blob | File;
   deferredLocalFile?: File;
   localVaultId?: string;
+  remoteForwardSource?: OutboxRemoteForwardSource;
   uploadedByMachine?: string;
 }
 
@@ -940,6 +946,8 @@ export function ChatView({
   onCancelOutboxItem,
   onDismissOutboxByDedupeKey,
   getOutboxBlobForPreview,
+  onRetryPendingSocialMessage,
+  onCancelPendingSocialMessage,
   onEnqueueOfflineVoice,
   capabilities,
   runState = null,
@@ -971,10 +979,8 @@ export function ChatView({
   const [localDraftByEntity, setLocalDraftByEntity] = useState<Record<string, string>>({});
   const draftByEntity = controlledDraftByEntity ?? localDraftByEntity;
   const [localUploadsByEntity, setLocalUploadsByEntity] = useState<Record<string, PendingUpload[]>>({});
-  const [localUploadingCountByEntity, setLocalUploadingCountByEntity] = useState<Record<string, number>>({});
-  const [localUploadProgressByEntity, setLocalUploadProgressByEntity] = useState<
-    Record<string, UploadProgressSnapshot>
-  >({});
+  const [localUploadingCountByEntity] = useState<Record<string, number>>({});
+  const [localUploadProgressByEntity] = useState<Record<string, UploadProgressSnapshot>>({});
   const [localReplyTargetByEntity, setLocalReplyTargetByEntity] = useState<Record<string, CleanMessageView>>({});
   const [localMentionsByEntity, setLocalMentionsByEntity] = useState<Record<string, SelectedMention[]>>({});
   const [localContextRefsByEntity, setLocalContextRefsByEntity] = useState<Record<string, ContextReference[]>>({});
@@ -1060,7 +1066,7 @@ export function ChatView({
   const [fileProgressByKey, setFileProgressByKey] = useState<
     Record<string, { phase: string; percent: number; message?: string }>
   >({});
-  const [fileActionBusy, setFileActionBusy] = useState<string | null>(null);
+  const [busyFileActionKeys, setBusyFileActionKeys] = useState<Set<string>>(() => new Set());
   const [fileToast, setFileToast] = useState<{
     id: number;
     text: string;
@@ -2812,14 +2818,20 @@ export function ChatView({
     const fileList = Array.from(files);
 
     const oversized = fileList.filter((f) => f.size > effectiveMaxBytes);
-    const validFiles = fileList.filter((f) => f.size <= effectiveMaxBytes);
+    const sizeValidFiles = fileList.filter((f) => f.size <= effectiveMaxBytes);
+    const MAX_ATTACHMENTS_PER_MESSAGE = 32;
+    const existingUploadCount = (uploadsByEntityRef.current[targetEntityId] || []).length;
+    const remainingSlots = Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - existingUploadCount);
+    const overflowCount = Math.max(0, sizeValidFiles.length - remainingSlots);
+    const validFiles = overflowCount > 0 ? sizeValidFiles.slice(0, remainingSlots) : sizeValidFiles;
+
+    const tipParts: string[] = [];
     if (oversized.length > 0) {
       const previewNames = oversized
         .slice(0, 2)
         .map((f) => `${f.name} (${formatBytes(f.size)})`)
         .join("、");
-      setEntityErrorTip(
-        targetEntityId,
+      tipParts.push(
         isTargetFriend
           ? `好友端到端加密单文件上限 32 MiB，已跳过超大文件：${previewNames}${
               oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
@@ -2828,9 +2840,15 @@ export function ChatView({
               oversized.length > 2 ? ` 等 ${oversized.length} 个` : ""
             }`
       );
-    } else {
-      setEntityErrorTip(targetEntityId, null);
     }
+    if (overflowCount > 0) {
+      tipParts.push(
+        remainingSlots <= 0
+          ? `单条消息最多发送 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件，已达上限`
+          : `单条消息最多发送 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件，已自动保留前 ${remainingSlots} 个`
+      );
+    }
+    setEntityErrorTip(targetEntityId, tipParts.length > 0 ? tipParts.join("；") : null);
     if (validFiles.length === 0) return;
 
     if (onQueueUploadFiles) {
@@ -2847,102 +2865,26 @@ export function ChatView({
     const deferredLargeFiles = !isTargetFriend
       ? validFiles.filter((f) => f.size > CHUNKED_UPLOAD_THRESHOLD_BYTES)
       : [];
-    const immediateFiles = !isTargetFriend
-      ? validFiles.filter((f) => f.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES)
-      : validFiles;
-    if (deferredLargeFiles.length > 0) {
-      const deferredItems: PendingUpload[] = deferredLargeFiles.map((file) => {
-        const isPreviewableImage =
-          (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
-          CHAT_IMAGE_EXT_RE.test(file.name || "");
-        const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
-        return {
-          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          name: file.name || "attachment.bin",
-          bytes: file.size,
-          file_id: "",
-          mime_type: file.type || "application/octet-stream",
-          previewUrl,
-          localFile: file,
-          deferredLocalFile: file,
-        };
-      });
-      setLocalUploadsByEntity((prev) => ({
-        ...prev,
-        [targetEntityId]: [...(prev[targetEntityId] || []), ...deferredItems],
-      }));
-    }
-    if (immediateFiles.length === 0) return;
-
-    setLocalUploadingCountByEntity((prev) => ({
+    const localDraftItems: PendingUpload[] = validFiles.map((file) => {
+      const isPreviewableImage =
+        (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
+        CHAT_IMAGE_EXT_RE.test(file.name || "");
+      const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
+      return {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || "attachment.bin",
+        bytes: file.size,
+        file_id: "",
+        mime_type: file.type || "application/octet-stream",
+        previewUrl,
+        localFile: file,
+        ...(deferredLargeFiles.includes(file) ? { deferredLocalFile: file } : {}),
+      };
+    });
+    setLocalUploadsByEntity((prev) => ({
       ...prev,
-      [targetEntityId]: (prev[targetEntityId] || 0) + 1,
+      [targetEntityId]: [...(prev[targetEntityId] || []), ...localDraftItems],
     }));
-    try {
-      for (let idx = 0; idx < immediateFiles.length; idx += 1) {
-        const file = immediateFiles[idx];
-        const res = await onUploadFile(file, file.name, {
-          ...uploadOptions,
-          targetEntityId,
-          onProgress: (snap) => {
-            if (!mountedRef.current) return;
-            const enriched: UploadProgressSnapshot = {
-              ...snap,
-              fileIndex: idx + 1,
-              fileCount: immediateFiles.length,
-            };
-            setLocalUploadProgressByEntity((prev) => {
-              if (enriched.phase === "done" || enriched.phase === "error") {
-                if (!(targetEntityId in prev)) return prev;
-                const copy = { ...prev };
-                delete copy[targetEntityId];
-                return copy;
-              }
-              return { ...prev, [targetEntityId]: enriched };
-            });
-          },
-        });
-        if (!mountedRef.current) return;
-        const isPreviewableImage =
-          (file.type.toLowerCase().startsWith("image/") && !file.type.toLowerCase().includes("svg")) ||
-          CHAT_IMAGE_EXT_RE.test(res.name || file.name || "");
-        const previewUrl = isPreviewableImage ? URL.createObjectURL(file) : undefined;
-        const item: PendingUpload = {
-          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          name: res.name || file.name,
-          bytes: res.bytes || file.size,
-          file_id: res.file_id,
-          mime_type: res.mime_type || file.type,
-          previewUrl,
-        };
-        setLocalUploadsByEntity((prev) => ({
-          ...prev,
-          [targetEntityId]: [...(prev[targetEntityId] || []), item],
-        }));
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        setEntityErrorTip(targetEntityId, err instanceof Error ? err.message : "附件上传失败");
-      }
-    } finally {
-      if (mountedRef.current) {
-        setLocalUploadProgressByEntity((prev) => {
-          if (!(targetEntityId in prev)) return prev;
-          const copy = { ...prev };
-          delete copy[targetEntityId];
-          return copy;
-        });
-        setLocalUploadingCountByEntity((prev) => {
-          const next = Math.max(0, (prev[targetEntityId] || 1) - 1);
-          if (next === 0) {
-            const copy = { ...prev };
-            delete copy[targetEntityId];
-            return copy;
-          }
-          return { ...prev, [targetEntityId]: next };
-        });
-      }
-    }
   };
 
   const removePendingUpload = (targetEntityId: string, id: string) => {
@@ -3275,7 +3217,7 @@ export function ChatView({
   };
 
   const handleSendSticker = async (sticker: CustomSticker) => {
-    if (!entity || sending) return;
+    if (!entity) return;
     const targetEntityId = entity.entity_id;
     if (isFriendEntity(entity) && entity.blocked) {
       setEntityErrorTip(targetEntityId, "你已拉黑该好友，解除拉黑后可恢复聊天");
@@ -3382,39 +3324,134 @@ export function ChatView({
       mimeType,
       durationMs,
     } = params;
+    const isVoiceTargetBoard = targetEntityId.startsWith("board:");
+    const voiceReplyIsOwner = replyTargetSnapshot
+      ? isOwnerMessage(replyTargetSnapshot, ownerPeerId, selfUid)
+      : false;
+    const voiceReplySender = replyTargetSnapshot
+      ? voiceReplyIsOwner
+        ? ownerDisplayName
+        : isVoiceTargetBoard
+          ? resolveBoardPostAuthor(replyTargetSnapshot, activeBoardMembers, {
+              entities: allEntities,
+              personalization: personalization || {
+                entity_aliases: {},
+                resolved_titles: {},
+                entity_avatars: {},
+                owner_display_name: ownerDisplayName,
+                owner_avatar_data_url: ownerAvatarDataUrl,
+              },
+              ownerPeerId,
+            }).displayName ||
+            resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
+          : resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
+      : "";
+    const voiceReplyPreview =
+      !isSocialChat && !isVoiceTargetBoard && replyTargetSnapshot
+        ? buildClientReplyPreview(replyTargetSnapshot, {
+            isOwnerTarget: voiceReplyIsOwner,
+            senderLabel: voiceReplySender,
+          })
+        : null;
+    const voiceBoardReplyPrefix =
+      isVoiceTargetBoard && replyTargetSnapshot
+        ? (() => {
+            const safeBody =
+              typeof replyTargetSnapshot.body === "string"
+                ? replyTargetSnapshot.body.trim()
+                : "";
+            const snippet = (
+              safeBody ||
+              deriveLastMessagePreview(replyTargetSnapshot) ||
+              "[附件]"
+            )
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 140);
+            const floorTag =
+              typeof replyTargetSnapshot.floor_number === "number" &&
+              replyTargetSnapshot.floor_number > 0
+                ? ` #${replyTargetSnapshot.floor_number}`
+                : "";
+            return `> 回复 ${voiceReplySender}${floorTag}：${snippet}`;
+          })()
+        : "";
+
+    // Non-blocking fast path: non-friend voice always enters durable Outbox immediately (online & offline),
+    // and friend E2EE voice enters the in-memory social pending queue via onSendMessage without locking UI.
+    if (!isSocialChat && onEnqueueOfflineVoice) {
+      if (replyMsgId) {
+        setReplyTargetForEntity(targetEntityId, (prev) =>
+          prev && prev.msg_id === replyMsgId ? null : prev
+        );
+      }
+      void onEnqueueOfflineVoice({
+        targetEntityId,
+        isTransfer: isTransferAtRecord,
+        replyTargetSnapshot,
+        replyMsgId,
+        ...(voiceBoardReplyPrefix ? { boardReplyPrefix: voiceBoardReplyPrefix } : {}),
+        blob,
+        fileName,
+        mimeType,
+        durationMs,
+      }).catch((err) => {
+        if (mountedRef.current) {
+          setEntityErrorTip(
+            targetEntityId,
+            err instanceof Error ? err.message : "语音发送失败，请稍后重试"
+          );
+        }
+      });
+      return;
+    }
+
+    if (isSocialChat) {
+      if (replyMsgId) {
+        setReplyTargetForEntity(targetEntityId, (prev) =>
+          prev && prev.msg_id === replyMsgId ? null : prev
+        );
+      }
+      void onSendMessage({
+        target_entity_id: targetEntityId,
+        body: "[语音消息]",
+        in_reply_to: replyMsgId,
+        reply_target: replyTargetSnapshot,
+        file_ids: [],
+        pending_uploads: [
+          {
+            id: `voice_${Date.now()}`,
+            name: fileName,
+            bytes: blob.size,
+            file_id: "",
+            mime_type: mimeType,
+            localFile: blob,
+          },
+        ],
+        bundle_ref: null,
+        meta: {
+          voice: {
+            duration_ms: durationMs,
+            mime_type: mimeType,
+            name: fileName,
+          },
+        },
+      }).catch((err) => {
+        if (mountedRef.current) {
+          setEntityErrorTip(
+            targetEntityId,
+            err instanceof Error ? err.message : "语音发送失败，请稍后重试"
+          );
+        }
+      });
+      return;
+    }
+
     if (mountedRef.current) {
       setSendingVoiceByEntity((prev) => ({ ...prev, [targetEntityId]: true }));
     }
     void (async () => {
       try {
-        const effPresence = machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE;
-        const voiceAvail = evaluateTargetAvailability({
-          entityId: targetEntityId,
-          entity,
-          connected,
-          socialConnected,
-          isAndroidNativeSocial: detectPlatform() === "android",
-          presence: effPresence,
-          machineNames,
-        });
-        if (!isSocialChat && onEnqueueOfflineVoice && !voiceAvail.canSendOnline) {
-          await onEnqueueOfflineVoice({
-            targetEntityId,
-            isTransfer: isTransferAtRecord,
-            replyTargetSnapshot,
-            replyMsgId,
-            blob,
-            fileName,
-            mimeType,
-            durationMs,
-          });
-          if (replyMsgId) {
-            setReplyTargetForEntity(targetEntityId, (prev) =>
-              prev && prev.msg_id === replyMsgId ? null : prev
-            );
-          }
-          return;
-        }
         const uploaded = await onUploadFile(
           blob,
           fileName,
@@ -3422,58 +3459,6 @@ export function ChatView({
             ? { scope: "transfer", targetEntityId }
             : { targetEntityId }
         );
-        const isVoiceTargetBoard = targetEntityId.startsWith("board:");
-        const voiceReplyIsOwner = replyTargetSnapshot
-          ? isOwnerMessage(replyTargetSnapshot, ownerPeerId, selfUid)
-          : false;
-        const voiceReplySender = replyTargetSnapshot
-          ? voiceReplyIsOwner
-            ? ownerDisplayName
-            : isVoiceTargetBoard
-              ? resolveBoardPostAuthor(replyTargetSnapshot, activeBoardMembers, {
-                  entities: allEntities,
-                  personalization: personalization || {
-                    entity_aliases: {},
-                    resolved_titles: {},
-                    entity_avatars: {},
-                    owner_display_name: ownerDisplayName,
-                    owner_avatar_data_url: ownerAvatarDataUrl,
-                  },
-                  ownerPeerId,
-                }).displayName ||
-                resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
-              : resolveSafeMessageSenderTitle(replyTargetSnapshot, resolvedTitle, entity?.conversation_id)
-          : "";
-        const voiceReplyPreview =
-          !isSocialChat && !isVoiceTargetBoard && replyTargetSnapshot
-            ? buildClientReplyPreview(replyTargetSnapshot, {
-                isOwnerTarget: voiceReplyIsOwner,
-                senderLabel: voiceReplySender,
-              })
-            : null;
-        const voiceBoardReplyPrefix =
-          isVoiceTargetBoard && replyTargetSnapshot
-            ? (() => {
-                const safeBody =
-                  typeof replyTargetSnapshot.body === "string"
-                    ? replyTargetSnapshot.body.trim()
-                    : "";
-                const snippet = (
-                  safeBody ||
-                  deriveLastMessagePreview(replyTargetSnapshot) ||
-                  "[附件]"
-                )
-                  .replace(/\s+/g, " ")
-                  .trim()
-                  .slice(0, 140);
-                const floorTag =
-                  typeof replyTargetSnapshot.floor_number === "number" &&
-                  replyTargetSnapshot.floor_number > 0
-                    ? ` #${replyTargetSnapshot.floor_number}`
-                    : "";
-                return `> 回复 ${voiceReplySender}${floorTag}：${snippet}`;
-              })()
-            : "";
         await onSendMessage({
           target_entity_id: targetEntityId,
           body: voiceBoardReplyPrefix
@@ -3510,45 +3495,6 @@ export function ChatView({
           );
         }
       } catch (err) {
-        const errCode =
-          err && typeof err === "object" && "code" in err
-            ? String((err as { code?: unknown }).code || "")
-            : "";
-        const errStatus =
-          err && typeof err === "object" && "status" in err
-            ? Number((err as { status?: unknown }).status || 0)
-            : 0;
-        const errMsg = err instanceof Error ? err.message : "";
-        const isOfflineFallback =
-          !isSocialChat &&
-          Boolean(onEnqueueOfflineVoice) &&
-          (errStatus === 503 ||
-            errCode === "TARGET_MACHINE_OFFLINE" ||
-            errCode === "NO_ONLINE_BRIDGE" ||
-            errCode === "NOT_CONFIGURED" ||
-            /超时|离线|未连|Failed to fetch|NetworkError/i.test(errMsg));
-        if (isOfflineFallback && onEnqueueOfflineVoice) {
-          try {
-            await onEnqueueOfflineVoice({
-              targetEntityId,
-              isTransfer: isTransferAtRecord,
-              replyTargetSnapshot,
-              replyMsgId,
-              blob,
-              fileName,
-              mimeType,
-              durationMs,
-            });
-            if (replyMsgId) {
-              setReplyTargetForEntity(targetEntityId, (prev) =>
-                prev && prev.msg_id === replyMsgId ? null : prev
-              );
-            }
-            return;
-          } catch {
-            // fall through to show error
-          }
-        }
         if (mountedRef.current) {
           setEntityErrorTip(
             targetEntityId,
@@ -4076,6 +4022,13 @@ export function ChatView({
         return;
       }
 
+      if (isSocialPendingMessageId(target.msg_id) && onRetryPendingSocialMessage) {
+        if (onRetryPendingSocialMessage(target.msg_id)) {
+          showFileToast("正在重新发送该消息...", "info");
+          return;
+        }
+      }
+
       const oldDedupeKey = extractMessageDedupeKeyForRetry(target);
 
       retryingMsgIdsRef.current.add(target.msg_id);
@@ -4141,11 +4094,18 @@ export function ChatView({
             presence: machinePresence ?? INITIAL_MACHINE_PRESENCE_STATE,
             machineNames,
           });
-          if (liveAvailability.kind === "network_offline") {
+          if (liveAvailability.canSendOnline) {
+            showFileToast("正在后台重新发送...", "info");
+          } else if (liveAvailability.kind === "network_offline") {
             showFileToast("已加入待发队列，网络恢复后自动发送", "info");
           } else {
             showFileToast("已加入待发队列，电脑上线后自动发送", "info");
           }
+          return;
+        }
+        if (outcome === "queued_social") {
+          markRetriedMsgSuppressed(target.msg_id);
+          showFileToast("正在后台加密重发...", "info");
           return;
         }
         if (outcome === "sent" || outcome === undefined) {
@@ -4173,6 +4133,7 @@ export function ChatView({
       onDismissOutboxByDedupeKey,
       onRetryOutboxByDedupeKey,
       onRetryOutboxItem,
+      onRetryPendingSocialMessage,
       onSendMessage,
       outboxItems,
       scrollToBottom,
@@ -4672,16 +4633,31 @@ export function ChatView({
     [refreshAndroidFileCacheStatus, showFileToast]
   );
 
+  const markFileActionBusy = useCallback((fileKey: string, action: "external" | "save" | "share", active: boolean) => {
+    const token = `${fileKey}:${action}`;
+    setBusyFileActionKeys((prev) => {
+      const has = prev.has(token);
+      if (active === has) return prev;
+      const next = new Set(prev);
+      if (active) next.add(token);
+      else next.delete(token);
+      return next;
+    });
+  }, []);
+
   const handleOpenFileExternal = useCallback(
     async (file: FileAttachmentDescriptor) => {
-      setFileActionBusy("external");
+      setActiveFileMenu(null);
+      if (detectPlatform() !== "android") {
+        showFileToast(`正在后台准备打开：${file.name}`, "info");
+      }
+      markFileActionBusy(file.key, "external", true);
       try {
         const res = await openAttachmentWithExternalApp({
           url: file.rawUrl || file.url,
           fileName: file.name,
           mimeHint: file.mime,
         });
-        setActiveFileMenu(null);
         if (res.ok) {
           if (detectPlatform() === "tauri") {
             setCachedFileKeys((prev) => (prev[file.key] ? prev : { ...prev, [file.key]: true }));
@@ -4691,10 +4667,10 @@ export function ChatView({
           showFileToast(res.error || "外部应用打开失败", "error");
         }
       } finally {
-        if (mountedRef.current) setFileActionBusy(null);
+        if (mountedRef.current) markFileActionBusy(file.key, "external", false);
       }
     },
-    [showFileToast]
+    [markFileActionBusy, showFileToast]
   );
 
   const triggerOfflineBlobSaveFallback = useCallback(
@@ -4724,7 +4700,11 @@ export function ChatView({
 
   const handleSaveFileToDevice = useCallback(
     async (file: FileAttachmentDescriptor) => {
-      setFileActionBusy("save");
+      setActiveFileMenu(null);
+      if (detectPlatform() !== "android") {
+        showFileToast(`正在后台保存：${file.name}`, "info");
+      }
+      markFileActionBusy(file.key, "save", true);
       try {
         const res = await saveAttachmentToDevice({
           url: file.rawUrl || file.url,
@@ -4732,7 +4712,6 @@ export function ChatView({
           mimeHint: file.mime,
           revealInFolder: false,
         });
-        setActiveFileMenu(null);
         if (res.ok) {
           if (detectPlatform() !== "android") {
             setCachedFileKeys((prev) => (prev[file.key] ? prev : { ...prev, [file.key]: true }));
@@ -4746,22 +4725,25 @@ export function ChatView({
           showFileToast(res.error || "保存文件失败", "error");
         }
       } finally {
-        if (mountedRef.current) setFileActionBusy(null);
+        if (mountedRef.current) markFileActionBusy(file.key, "save", false);
       }
     },
-    [showFileToast, triggerOfflineBlobSaveFallback]
+    [markFileActionBusy, showFileToast, triggerOfflineBlobSaveFallback]
   );
 
   const handleShareOrRevealFile = useCallback(
     async (file: FileAttachmentDescriptor) => {
-      setFileActionBusy("share");
+      setActiveFileMenu(null);
+      if (detectPlatform() !== "android") {
+        showFileToast(`正在后台准备文件：${file.name}`, "info");
+      }
+      markFileActionBusy(file.key, "share", true);
       try {
         const res = await shareAttachmentToApps({
           url: file.rawUrl || file.url,
           fileName: file.name,
           mimeHint: file.mime,
         });
-        setActiveFileMenu(null);
         if (res.ok) {
           if (detectPlatform() === "tauri") {
             setCachedFileKeys((prev) => (prev[file.key] ? prev : { ...prev, [file.key]: true }));
@@ -4775,10 +4757,10 @@ export function ChatView({
           showFileToast(res.error || "分享操作失败", "error");
         }
       } finally {
-        if (mountedRef.current) setFileActionBusy(null);
+        if (mountedRef.current) markFileActionBusy(file.key, "share", false);
       }
     },
-    [showFileToast, triggerOfflineBlobSaveFallback]
+    [markFileActionBusy, showFileToast, triggerOfflineBlobSaveFallback]
   );
 
   const handleFileCachedOnDisk = useCallback((fileKey: string) => {
@@ -5916,6 +5898,11 @@ export function ChatView({
                 }}
                 onForwardMessage={onOpenInAppForward ? handleForwardMessageInApp : undefined}
                 onRetryMessage={(target) => void handleRetryFailedMessage(target)}
+                onCancelPendingMessage={
+                  onCancelPendingSocialMessage
+                    ? (target) => onCancelPendingSocialMessage(target.msg_id)
+                    : undefined
+                }
                 retryingMessage={retryingMsgIds.has(msg.msg_id)}
                 multiSelectMode={multiSelectMode}
                 multiSelected={multiSelectMode && selectedMsgIdSet.has(msg.msg_id)}
@@ -7162,9 +7149,11 @@ export function ChatView({
                         {formatBytes(u.bytes)}
                         {u.deferredLocalFile
                           ? " · 发送后后台上传"
-                          : u.previewUrl
-                            ? " · 点图预览"
-                            : ""}
+                          : u.remoteForwardSource && !u.file_id
+                            ? " · 发送后后台转发"
+                            : u.previewUrl
+                              ? " · 点图预览"
+                              : ""}
                       </span>
                     </button>
                     <button
@@ -7652,7 +7641,6 @@ export function ChatView({
                   uploading ||
                   sendingVoice ||
                   isSubmitting ||
-                  (sending && (burstMergeMs <= 0 || uploads.length > 0)) ||
                   (!draft.trim() &&
                     uploads.length === 0 &&
                     (isFriendChat || (activeContextRefs.length === 0 && activeMentions.length === 0)) &&
@@ -7706,7 +7694,15 @@ export function ChatView({
           file={previewFile}
           cacheScope={entity && (isFriendEntity(entity) || isRoomEntity(entity)) ? null : cacheScope}
           hasOverlayAbove={Boolean(activeFileMenu)}
-          busyAction={fileActionBusy}
+          busyAction={
+            busyFileActionKeys.has(`${previewFile.key}:external`)
+              ? "external"
+              : busyFileActionKeys.has(`${previewFile.key}:save`)
+                ? "save"
+                : busyFileActionKeys.has(`${previewFile.key}:share`)
+                  ? "share"
+                  : null
+          }
           onClose={handleClosePreviewFile}
           onCachedOnDisk={handleFileCachedOnDisk}
           onForwardInApp={onOpenInAppForward ? handleForwardFileInApp : undefined}
@@ -7724,7 +7720,13 @@ export function ChatView({
           file={activeFileMenu}
           isCached={Boolean(cachedFileKeys[activeFileMenu.key])}
           inPreviewModal={Boolean(previewFile)}
-          busyAction={fileActionBusy}
+          busyActions={
+            new Set(
+              (["external", "save", "share"] as const).filter((act) =>
+                busyFileActionKeys.has(`${activeFileMenu.key}:${act}`)
+              )
+            )
+          }
           onClose={handleCloseFileMenu}
           onOpenInApp={(file) => void handleOpenFileInApp(file)}
           onForwardInApp={onOpenInAppForward ? handleForwardFileInApp : undefined}
@@ -7858,6 +7860,13 @@ export function ChatView({
               onAddCustomSticker(sticker);
               setStickerSaveModalState(null);
               showFileToast("已加入我的表情包（正在同步云端）", "success");
+            }}
+            onSaveBackgroundStarted={() => {
+              setStickerSaveModalState(null);
+              showFileToast("正在后台压缩并加入我的表情包...", "info");
+            }}
+            onSaveBackgroundError={(msg) => {
+              showFileToast(msg || "加入表情包失败，请稍后重试", "error");
             }}
             onClose={() => setStickerSaveModalState(null)}
           />

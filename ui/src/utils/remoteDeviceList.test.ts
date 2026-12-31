@@ -519,6 +519,22 @@ test("fetchBootstrapCapabilities sanitizes v3.1.14 owner_outbound_limits and pre
       direct_origin_threshold_bytes: 64 * 1024 * 1024,
     });
 
+    // Bridge v3.1.14 alias compatibility: max_file_bytes maps to max_single_bytes
+    payloadToReturn = {
+      protocol_version: "1.0",
+      bridge_name: "CatLink-Bridge",
+      bridge_version: "3.1.14",
+      capabilities: { large_outbound_attachments_v1: true },
+      owner_outbound_limits: {
+        max_attachments: 32,
+        max_file_bytes: 4 * 1024 * 1024 * 1024,
+        max_total_bytes: 8 * 1024 * 1024 * 1024,
+        direct_origin_threshold_bytes: 64 * 1024 * 1024,
+      },
+    };
+    const aliasBoot = await client.fetchBootstrapCapabilities(true);
+    assert.equal(aliasBoot.owner_outbound_limits?.max_single_bytes, 4 * 1024 * 1024 * 1024);
+
     // Reject fractional (<1), zero, negative, non-finite, and malformed payloads
     payloadToReturn = {
       protocol_version: "1.0",
