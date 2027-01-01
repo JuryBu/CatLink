@@ -859,8 +859,13 @@ export function MentionContextPicker({
     const imageItems = filteredTransferItems.filter((it) => it.kind === "image" && Boolean(it.file_id));
     const list = (imageItems.length > 0 ? imageItems : [targetItem]).map((it) => {
       const fid = it.file_id!;
-      const thumbUrl = buildFileUrl ? buildFileUrl(fid, "thumb") : it.thumb_url || `/api/v1/files/${encodeURIComponent(fid)}?variant=thumb`;
-      const rawUrl = buildFileUrl ? buildFileUrl(fid, "original") : `/api/v1/files/${encodeURIComponent(fid)}`;
+      const srcMachine = it.source_machine || undefined;
+      const thumbUrl = buildFileUrl
+        ? buildFileUrl(fid, "thumb", srcMachine)
+        : it.thumb_url || `/api/v1/files/${encodeURIComponent(fid)}?variant=thumb`;
+      const rawUrl = buildFileUrl
+        ? buildFileUrl(fid, "original", srcMachine)
+        : `/api/v1/files/${encodeURIComponent(fid)}`;
       return { url: thumbUrl, rawUrl, name: it.name || "图片" };
     });
     const idx = Math.max(0, imageItems.findIndex((it) => it.item_id === targetItem.item_id));

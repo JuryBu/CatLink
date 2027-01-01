@@ -552,7 +552,7 @@ export function DeviceDetailPanel({
                 </button>
               ) : null}
             </div>
-            {isDesktopClient && busy && (desktopStatusText || desktopProgressPercent !== null) ? (
+            {isDesktopClient && (busy || desktopRemoteEvent?.phase === "launching") && (desktopStatusText || desktopProgressPercent !== null) ? (
               <div
                 className="w-full max-w-[300px] px-3 py-2 rounded-2xl backdrop-blur-md space-y-1.5"
                 style={{

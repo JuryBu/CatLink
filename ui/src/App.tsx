@@ -360,6 +360,10 @@ import {
   writeOfflineOriginalImage,
 } from "./utils/offlineMediaCache";
 import {
+  extractSourceMachineFromUrl,
+  stripThumbVariantFromUrl,
+} from "./utils/imageSharePolicy";
+import {
   AUTO_PREFETCH_FILE_MAX_BYTES,
   AUTO_PREFETCH_ORIGINAL_IMAGE_MAX_BYTES,
   buildOfflinePrefetchPlan,
@@ -932,6 +936,7 @@ export function App() {
   const desktopRemoteActiveSessionRef = useRef<{ deviceId: string; sessionId: string } | null>(null);
   desktopRemoteActiveSessionRef.current = desktopRemoteActiveSession;
   const exitedDesktopSessionIdsRef = useRef<Set<string>>(new Set());
+  const desktopErrorMessageBySessionRef = useRef<Map<string, string>>(new Map());
   const remoteWarmupUnsupportedRef = useRef(false);
   const manualStopSuppressWarmupUntilRef = useRef<Map<string, number>>(new Map());
   const remoteReleaseNoticeTimersRef = useRef<Map<string, number>>(new Map());
@@ -7747,8 +7752,40 @@ export function App() {
         Boolean(active?.sessionId) &&
         Boolean(ev.session_id) &&
         ev.session_id !== active?.sessionId;
+      const isAlreadyEndedSession =
+        typeof ev.session_id === "string" &&
+        ev.session_id.length > 0 &&
+        exitedDesktopSessionIdsRef.current.has(ev.session_id) &&
+        ev.phase !== "exited" &&
+        ev.phase !== "error";
+      if (isAlreadyEndedSession) {
+        return;
+      }
       if (!isStaleSessionEvent) {
         setDesktopRemoteEvent(ev);
+      }
+      if (
+        ev.phase === "tunnel_connecting" ||
+        ev.phase === "launching" ||
+        ev.phase === "connected" ||
+        ev.phase === "exited" ||
+        ev.phase === "error"
+      ) {
+        const level =
+          ev.phase === "error"
+            ? "ERROR"
+            : ev.phase === "exited" && typeof ev.exit_code === "number" && ev.exit_code !== 0
+              ? "WARN"
+              : "INFO";
+        const codePart =
+          typeof ev.exit_code === "number"
+            ? ` exit_code=${ev.exit_code} (0x${(ev.exit_code >>> 0).toString(16).toUpperCase().padStart(8, "0")})`
+            : "";
+        appendDiagLog(
+          level,
+          "DesktopRemote",
+          `phase=${ev.phase} device=${ev.device_id || "-"} transport=${ev.transport || "-"}${codePart}${ev.message ? ` msg=${ev.message}` : ""}`
+        );
       }
       if (ev.phase === "connected") {
         desktopRemoteRunningRef.current = true;
@@ -7785,6 +7822,17 @@ export function App() {
       } else if (ev.phase === "error") {
         if (ev.session_id) {
           exitedDesktopSessionIdsRef.current.add(ev.session_id);
+          if (exitedDesktopSessionIdsRef.current.size > 32) {
+            const first = exitedDesktopSessionIdsRef.current.values().next().value;
+            if (first) exitedDesktopSessionIdsRef.current.delete(first);
+          }
+          if (ev.message) {
+            desktopErrorMessageBySessionRef.current.set(ev.session_id, ev.message);
+            if (desktopErrorMessageBySessionRef.current.size > 32) {
+              const firstKey = desktopErrorMessageBySessionRef.current.keys().next().value;
+              if (firstKey) desktopErrorMessageBySessionRef.current.delete(firstKey);
+            }
+          }
         }
         if (!isStaleSessionEvent) {
           desktopRemoteRunningRef.current = false;
@@ -7793,6 +7841,13 @@ export function App() {
           setDesktopRemoteActiveSession(null);
           if (ev.message) {
             setRemoteError(ev.message);
+          }
+          if (ev.device_id) {
+            triggerBackgroundRemoteRelease(ev.device_id, {
+              ...(ev.session_id ? { sessionId: ev.session_id } : {}),
+              immediate: true,
+              source: "window_exit",
+            });
           }
         }
       }
@@ -8521,6 +8576,15 @@ export function App() {
               desktopRemoteActiveSessionRef.current = null;
               setDesktopRemoteRunning(false);
               setDesktopRemoteActiveSession(null);
+              const specificErr = desktopErrorMessageBySessionRef.current.get(prepared.session_id);
+              if (specificErr) {
+                setRemoteError(specificErr);
+              }
+              triggerBackgroundRemoteRelease(device.device_id, {
+                sessionId: prepared.session_id,
+                immediate: true,
+                source: "window_exit",
+              });
             }
             if (remoteWarmupSessionRef.current?.deviceId === device.device_id) {
               remoteWarmupSessionRef.current.launched = true;
@@ -8532,7 +8596,8 @@ export function App() {
             setDesktopRemoteRunning(false);
             setDesktopRemoteActiveSession(null);
             cleanupOrphanSession(preparedSessionId);
-            setRemoteError("启动电脑远控窗口失败，请检查网络连接后重试");
+            const specificErr = desktopErrorMessageBySessionRef.current.get(prepared.session_id);
+            setRemoteError(specificErr || "启动电脑远控窗口失败，请检查网络连接后重试");
           }
           await refreshRemoteDevicesNow(client, { silent: true });
           return;
@@ -8605,6 +8670,7 @@ export function App() {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err || "建立远控会话失败");
+        appendDiagLog("ERROR", "RemoteLaunch", `device=${device.device_id} err=${msg}`);
         setRemoteError(
           /404|NOT_FOUND/i.test(msg)
             ? "底座远控控制面正在上线中，待底座热切完成后即可一键进入高刷桌面"
@@ -11975,7 +12041,7 @@ export function App() {
     ): Promise<{ ok: boolean; message?: string; error?: string }> => {
       const client = clientRef.current;
       let resolvedUrl = "";
-      const rel = file.source_url || file.url;
+      const rel = stripThumbVariantFromUrl(file.source_url || file.url);
       if (
         rel.startsWith("https://appassets.androidplatform.net/social-media/") ||
         rel.startsWith("http://catlink-social-media.localhost/") ||
@@ -11985,7 +12051,11 @@ export function App() {
       } else if (file.source_scope === "social" && file.file_id) {
         resolvedUrl = social.socialClient.resolveSocialMediaUrl(file.file_id);
       } else if (file.file_id && client) {
-        resolvedUrl = client.buildFileUrl(file.file_id, "original");
+        const sourceMachine =
+          extractSourceMachineFromUrl(file.source_url || "") ||
+          extractSourceMachineFromUrl(file.url) ||
+          undefined;
+        resolvedUrl = client.buildFileUrl(file.file_id, "original", sourceMachine);
       } else {
         if (rel.startsWith("/api/v1/") && client) {
           resolvedUrl = client.buildAuthenticatedPathUrl(rel) || "";

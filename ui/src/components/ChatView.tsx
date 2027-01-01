@@ -212,6 +212,13 @@ import {
   readOfflineOriginalImage,
 } from "../utils/offlineMediaCache";
 import { readThumbFromDiskCache } from "../utils/thumbDiskCache";
+import {
+  canonicalImageUrlKey,
+  resolveImageOriginalActionPlan,
+  resolveImageSourceOfflineHint,
+  type ImageOriginalActionPlan,
+  type ImageShareActionSource,
+} from "../utils/imageSharePolicy";
 import type { OutboxRemoteForwardSource } from "../utils/outboxStore";
 import { isSocialPendingMessageId } from "../utils/socialPendingQueue";
 import { StickerSaveModal } from "./StickerSaveModal";
@@ -4218,12 +4225,66 @@ export function ChatView({
     return dataUrl && dataUrl.startsWith("data:image/") ? { dataUrl, mime } : null;
   }, []);
 
-  const resolveOfflineAndroidImageDataUrl = useCallback(
-    async (src: { url: string; rawUrl?: string }, fileName: string): Promise<{ dataUrl: string; mime: string } | null> => {
+  const bubbleSourceOfflineHintRef = useRef<string | null>(null);
+  const unavailableOriginHintsRef = useRef<Map<string, string>>(new Map());
+  const recordUnavailableOriginHint = useCallback((rawUrl: string, reason: string) => {
+    const key = canonicalImageUrlKey(rawUrl);
+    const cleanReason = reason.trim();
+    if (!key || !cleanReason) return;
+    const map = unavailableOriginHintsRef.current;
+    if (map.size >= 128 && !map.has(key)) {
+      const oldest = map.keys().next().value;
+      if (oldest) map.delete(oldest);
+    }
+    map.set(key, cleanReason);
+  }, []);
+
+  const resolveAndroidOriginalImageDataUrl = useCallback(
+    async (
+      src: ImageShareActionSource,
+      plan: ImageOriginalActionPlan,
+      fileName: string
+    ): Promise<{ dataUrl: string; mime: string } | null> => {
       const safeScope = resolveSafeEntityCacheScope();
-      const rawUrl = (src.rawUrl || "").trim();
       const displayUrl = (src.url || "").trim();
-      // 1. Prefer already-loaded in-memory blob URL (e.g. lightbox original or bubble image)
+      // 1. Only use displayUrl blob: when explicitly confirmed to be a full-res original (or sole local blob)
+      if (plan.canUseDisplayBlobAsOriginal && displayUrl.startsWith("blob:")) {
+        try {
+          const resp = await fetch(displayUrl);
+          if (resp.ok) {
+            const b = await resp.blob();
+            const converted = await blobToImageDataUrl(b, fileName);
+            if (converted) return converted;
+          }
+        } catch {
+          // ignore revoked blob URL
+        }
+      }
+      // 2. Check scoped persistent IndexedDB ORIGINAL image cache only (NEVER touch thumbDiskCache here)
+      if (plan.canCheckOfflineOriginalCache && safeScope && plan.originalUrl) {
+        try {
+          const origBlob = await readOfflineOriginalImage(plan.originalUrl, safeScope);
+          if (origBlob) {
+            const converted = await blobToImageDataUrl(origBlob, fileName);
+            if (converted) return converted;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    },
+    [blobToImageDataUrl, resolveSafeEntityCacheScope]
+  );
+
+  const resolveAndroidThumbFallbackDataUrl = useCallback(
+    async (
+      src: ImageShareActionSource,
+      plan: ImageOriginalActionPlan,
+      fileName: string
+    ): Promise<{ dataUrl: string; mime: string } | null> => {
+      if (!plan.allowThumbFallback) return null;
+      const displayUrl = (src.url || "").trim();
       if (displayUrl.startsWith("blob:")) {
         try {
           const resp = await fetch(displayUrl);
@@ -4236,19 +4297,15 @@ export function ChatView({
           // ignore revoked blob URL
         }
       }
-      // 2. Fallback to persistent offline original image cache, then persistent thumbnail cache
-      if (safeScope && rawUrl) {
+      const safeScope = resolveSafeEntityCacheScope();
+      if (safeScope && plan.originalUrl) {
+        const thumbLookupUrl = plan.originalUrl.includes("variant=thumb")
+          ? plan.originalUrl
+          : `${plan.originalUrl}${plan.originalUrl.includes("?") ? "&" : "?"}variant=thumb`;
         try {
-          const origBlob = await readOfflineOriginalImage(rawUrl, safeScope);
-          if (origBlob) {
-            const converted = await blobToImageDataUrl(origBlob, fileName);
-            if (converted) return converted;
-          }
-        } catch {
-          // ignore
-        }
-        try {
-          const thumbBlob = await readThumbFromDiskCache(rawUrl, safeScope);
+          const thumbBlob =
+            (await readThumbFromDiskCache(thumbLookupUrl, safeScope)) ||
+            (await readThumbFromDiskCache(plan.originalUrl, safeScope));
           if (thumbBlob) {
             const converted = await blobToImageDataUrl(thumbBlob, fileName);
             if (converted) return converted;
@@ -4263,16 +4320,18 @@ export function ChatView({
   );
 
   const handleShareImageExternal = useCallback(
-    async (src: { url: string; rawUrl?: string; name?: string }) => {
-      const targetUrl = (src.rawUrl || src.url || "").trim();
-      if (!targetUrl) {
+    async (src: ImageShareActionSource) => {
+      const platform = detectPlatform();
+      const isAndroid = platform === "android";
+      const baseName = (src.name || "image").trim() || "image";
+      const probeUrl = (src.rawUrl || src.url || "").trim();
+      if (!probeUrl) {
         showFileToast("未找到可分享的图片地址", "error");
         return;
       }
-      const baseName = (src.name || "image").trim() || "image";
       let inferredExt = "png";
       let inferredMime: string | undefined;
-      const mimeMatch = /^data:(image\/([a-z0-9+.-]+));/i.exec(targetUrl);
+      const mimeMatch = /^data:(image\/([a-z0-9+.-]+));/i.exec(probeUrl);
       if (mimeMatch) {
         inferredMime = mimeMatch[1].toLowerCase();
         const sub = mimeMatch[2].toLowerCase();
@@ -4282,18 +4341,85 @@ export function ChatView({
         ? baseName
         : `${baseName}.${inferredExt}`;
 
-      if (detectPlatform() === "android" && !targetUrl.startsWith("data:")) {
-        const offlineImg = await resolveOfflineAndroidImageDataUrl(src, fileName);
-        if (offlineImg) {
+      const knownUnavailableHint =
+        src.originalUnavailableHint ||
+        unavailableOriginHintsRef.current.get(canonicalImageUrlKey(probeUrl)) ||
+        undefined;
+      const effectiveSrc: ImageShareActionSource = knownUnavailableHint
+        ? { ...src, originalUnavailableHint: knownUnavailableHint }
+        : src;
+      const effectiveSourceOfflineHint = resolveImageSourceOfflineHint({
+        targetUrl: probeUrl,
+        fallbackEntityOfflineHint: bubbleSourceOfflineHintRef.current,
+        machinePresence,
+        machineNames,
+      });
+
+      const prePlan = resolveImageOriginalActionPlan({
+        src: effectiveSrc,
+        isAndroid,
+        isConnected: connected,
+        sourceOfflineHint: effectiveSourceOfflineHint,
+        hasNativeCachedOriginal: false,
+      });
+      const targetUrl = prePlan.originalUrl;
+      if (!targetUrl) {
+        showFileToast("未找到可分享的图片地址", "error");
+        return;
+      }
+
+      let hasNativeCachedOriginal = false;
+      if (isAndroid && !prePlan.useDirectUrlOnly && !targetUrl.startsWith("blob:")) {
+        const probeKey = "img_share_probe";
+        const status = queryAndroidCachedAttachments([
+          { key: probeKey, url: targetUrl, name: fileName },
+        ]);
+        hasNativeCachedOriginal = Boolean(status[probeKey]);
+      }
+
+      const plan = hasNativeCachedOriginal
+        ? resolveImageOriginalActionPlan({
+            src: effectiveSrc,
+            isAndroid,
+            isConnected: connected,
+            sourceOfflineHint: effectiveSourceOfflineHint,
+            hasNativeCachedOriginal: true,
+          })
+        : prePlan;
+
+      if (isAndroid && !plan.useDirectUrlOnly) {
+        const origImg = await resolveAndroidOriginalImageDataUrl(effectiveSrc, plan, fileName);
+        if (origImg) {
           const res = await shareAttachmentToApps({
-            url: offlineImg.dataUrl,
+            url: origImg.dataUrl,
             fileName,
-            mimeHint: offlineImg.mime,
+            mimeHint: origImg.mime,
           });
           if (res.ok) {
             if (res.message) showFileToast(res.message, "info");
             return;
           }
+        }
+        if (plan.allowThumbFallback) {
+          const thumbImg = await resolveAndroidThumbFallbackDataUrl(effectiveSrc, plan, fileName);
+          if (thumbImg) {
+            const res = await shareAttachmentToApps({
+              url: thumbImg.dataUrl,
+              fileName,
+              mimeHint: thumbImg.mime,
+            });
+            if (res.ok) {
+              showFileToast(plan.thumbFallbackNotice || res.message || "已改为分享高清缩略图", "info");
+              return;
+            }
+          }
+          showFileToast(
+            effectiveSrc.originalUnavailableHint
+              ? `${effectiveSrc.originalUnavailableHint}，且本机未缓存缩略图`
+              : "当前离线且本机未缓存原图或缩略图，请联网后重试",
+            "error"
+          );
+          return;
         }
       }
 
@@ -4304,22 +4430,31 @@ export function ChatView({
       });
       if (res.ok) {
         if (res.message) {
-          showFileToast(res.message, detectPlatform() === "android" ? "info" : "success");
+          showFileToast(res.message, isAndroid ? "info" : "success");
         }
       } else {
         showFileToast(res.error || "分享图片失败", "error");
       }
     },
-    [resolveOfflineAndroidImageDataUrl, showFileToast]
+    [
+      connected,
+      machineNames,
+      machinePresence,
+      resolveAndroidOriginalImageDataUrl,
+      resolveAndroidThumbFallbackDataUrl,
+      showFileToast,
+    ]
   );
 
   const handleSaveImageToDevice = useCallback(
-    async (source: { url: string; rawUrl?: string; name?: string }) => {
-      const targetUrl = (source.rawUrl || source.url || "").trim();
-      if (!targetUrl) return;
+    async (source: ImageShareActionSource) => {
+      const platform = detectPlatform();
+      const isAndroid = platform === "android";
+      const probeUrl = (source.rawUrl || source.url || "").trim();
+      if (!probeUrl) return;
       const baseName = (source.name || "image").trim() || "image";
       let inferredExt = "png";
-      const mimeMatch = /^data:image\/([a-z0-9+.-]+);/i.exec(targetUrl);
+      const mimeMatch = /^data:image\/([a-z0-9+.-]+);/i.exec(probeUrl);
       if (mimeMatch) {
         const sub = mimeMatch[1].toLowerCase();
         inferredExt = sub === "jpeg" ? "jpg" : sub;
@@ -4328,16 +4463,55 @@ export function ChatView({
         ? baseName
         : `${baseName}.${inferredExt}`;
 
+      const knownUnavailableHint =
+        source.originalUnavailableHint ||
+        unavailableOriginHintsRef.current.get(canonicalImageUrlKey(probeUrl)) ||
+        undefined;
+      const effectiveSource: ImageShareActionSource = knownUnavailableHint
+        ? { ...source, originalUnavailableHint: knownUnavailableHint }
+        : source;
+      const effectiveSourceOfflineHint = resolveImageSourceOfflineHint({
+        targetUrl: probeUrl,
+        fallbackEntityOfflineHint: bubbleSourceOfflineHintRef.current,
+        machinePresence,
+        machineNames,
+      });
+
+      const prePlan = resolveImageOriginalActionPlan({
+        src: effectiveSource,
+        isAndroid,
+        isConnected: connected,
+        sourceOfflineHint: effectiveSourceOfflineHint,
+        hasNativeCachedOriginal: false,
+      });
+      const targetUrl = prePlan.originalUrl;
+      if (!targetUrl) return;
+
       if (targetUrl.startsWith("data:") || targetUrl.startsWith("blob:")) {
-        if (detectPlatform() === "android") {
+        if (isAndroid) {
           if (targetUrl.startsWith("data:image/")) {
             const res = await saveAttachmentToDevice({ url: targetUrl, fileName, revealInFolder: false });
             if (res.ok) {
               showFileToast(res.message || `已保存图片：${fileName}`, "info");
               return;
             }
+            showFileToast("内联表情图可直接「加入我的表情包」随账号同步", "info");
+            return;
           }
-          showFileToast("内联表情图可直接「加入我的表情包」随账号同步", "info");
+          const localImg = await resolveAndroidOriginalImageDataUrl(effectiveSource, prePlan, fileName);
+          if (localImg) {
+            const res = await saveAttachmentToDevice({
+              url: localImg.dataUrl,
+              fileName,
+              mimeHint: localImg.mime,
+              revealInFolder: false,
+            });
+            if (res.ok) {
+              showFileToast(res.message || `已保存图片：${fileName}`, "info");
+              return;
+            }
+          }
+          showFileToast("本地临时图片尚未同步完成或超过 16 MB，请发送完成后再保存", "info");
           return;
         }
         try {
@@ -4354,19 +4528,60 @@ export function ChatView({
         return;
       }
 
-      if (detectPlatform() === "android") {
-        const offlineImg = await resolveOfflineAndroidImageDataUrl(source, fileName);
-        if (offlineImg) {
+      let hasNativeCachedOriginal = false;
+      if (isAndroid && !prePlan.useDirectUrlOnly) {
+        const probeKey = "img_save_probe";
+        const status = queryAndroidCachedAttachments([
+          { key: probeKey, url: targetUrl, name: fileName },
+        ]);
+        hasNativeCachedOriginal = Boolean(status[probeKey]);
+      }
+
+      const plan = hasNativeCachedOriginal
+        ? resolveImageOriginalActionPlan({
+            src: effectiveSource,
+            isAndroid,
+            isConnected: connected,
+            sourceOfflineHint: effectiveSourceOfflineHint,
+            hasNativeCachedOriginal: true,
+          })
+        : prePlan;
+
+      if (isAndroid && !plan.useDirectUrlOnly) {
+        const origImg = await resolveAndroidOriginalImageDataUrl(effectiveSource, plan, fileName);
+        if (origImg) {
           const res = await saveAttachmentToDevice({
-            url: offlineImg.dataUrl,
+            url: origImg.dataUrl,
             fileName,
-            mimeHint: offlineImg.mime,
+            mimeHint: origImg.mime,
             revealInFolder: false,
           });
           if (res.ok) {
             showFileToast(res.message || `已保存图片：${fileName}`, "info");
             return;
           }
+        }
+        if (plan.allowThumbFallback) {
+          const thumbImg = await resolveAndroidThumbFallbackDataUrl(effectiveSource, plan, fileName);
+          if (thumbImg) {
+            const res = await saveAttachmentToDevice({
+              url: thumbImg.dataUrl,
+              fileName,
+              mimeHint: thumbImg.mime,
+              revealInFolder: false,
+            });
+            if (res.ok) {
+              showFileToast(plan.thumbFallbackNotice || res.message || `已保存高清缩略图：${fileName}`, "info");
+              return;
+            }
+          }
+          showFileToast(
+            effectiveSource.originalUnavailableHint
+              ? `${effectiveSource.originalUnavailableHint}，且本机未缓存缩略图`
+              : "当前离线且本机未缓存原图或缩略图，请联网后重试",
+            "error"
+          );
+          return;
         }
       }
 
@@ -4378,13 +4593,20 @@ export function ChatView({
       if (res.ok) {
         showFileToast(
           res.message || `已保存图片：${fileName}`,
-          detectPlatform() === "android" ? "info" : "success"
+          isAndroid ? "info" : "success"
         );
       } else {
         showFileToast(res.error || "保存图片失败", "error");
       }
     },
-    [resolveOfflineAndroidImageDataUrl, showFileToast]
+    [
+      connected,
+      machineNames,
+      machinePresence,
+      resolveAndroidOriginalImageDataUrl,
+      resolveAndroidThumbFallbackDataUrl,
+      showFileToast,
+    ]
   );
 
   const messageFileItems = useMemo(
@@ -4968,6 +5190,7 @@ export function ChatView({
     }
     return null;
   })();
+  bubbleSourceOfflineHintRef.current = bubbleSourceOfflineHint;
 
   const resolveMultiSelectSenderName = (msg: CleanMessageView): string => {
     if (isOwnerMessage(msg, ownerPeerId, selfUid)) {
@@ -7809,6 +8032,8 @@ export function ChatView({
           loadOriginalImageUrl={loadOriginalImageUrl}
           onForwardImage={onOpenInAppForward ? handleForwardImageInApp : undefined}
           onShareImageExternal={(item) => void handleShareImageExternal(item)}
+          onSaveImageToDevice={(item) => handleSaveImageToDevice(item)}
+          onOriginalUnavailable={recordUnavailableOriginHint}
           onSaveAsSticker={(item) =>
             setStickerSaveModalState({
               mode: "add",

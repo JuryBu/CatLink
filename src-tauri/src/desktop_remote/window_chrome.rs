@@ -532,6 +532,7 @@ pub fn focus_main_window<R: Runtime>(app: &AppHandle<R>) -> bool {
 #[derive(Default)]
 struct ChromeInner {
     generation: u64,
+    tracking_epoch: u64,
     toolbar_state: DesktopRemoteToolbarState,
     #[cfg_attr(not(windows), allow(dead_code))]
     expanded: bool,
@@ -603,6 +604,17 @@ impl RemoteChromeManager {
         child_pid: Option<u32>,
         seed: ToolbarSessionSeed,
     ) {
+        // Reject stale-generation takeover attempts before touching active state or toolbar windows.
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if generation < guard.generation {
+                return;
+            }
+        }
+
         // Cancel any lingering previous session before replacing state
         self.stop_and_destroy_sync();
         destroy_remote_toolbar(&app);
@@ -611,12 +623,17 @@ impl RemoteChromeManager {
         let initial_state = build_initial_toolbar_state(seed);
 
         let destroy_app = app.clone();
-        {
+        let tracking_epoch = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if generation < guard.generation {
+                return;
+            }
             guard.generation = generation;
+            guard.tracking_epoch = guard.tracking_epoch.wrapping_add(1).max(1);
+            let epoch = guard.tracking_epoch;
             guard.toolbar_state = initial_state.clone();
             guard.expanded = true;
             guard.toolbar_ready = false;
@@ -640,7 +657,8 @@ impl RemoteChromeManager {
                 guard.resize_handles = None;
                 guard.win11_dwm_supported = None;
             }
-        }
+            epoch
+        };
 
         emit_toolbar_state(&app, &initial_state);
 
@@ -649,7 +667,7 @@ impl RemoteChromeManager {
             if let Some(pid) = child_pid.filter(|p| *p != 0) {
                 let shared = Arc::clone(&self.inner);
                 tokio::spawn(async move {
-                    win32::run_tracking_loop(app, shared, generation, pid, stop_rx).await;
+                    win32::run_tracking_loop(app, shared, generation, tracking_epoch, pid, stop_rx).await;
                 });
             } else {
                 drop(stop_rx);
@@ -657,7 +675,7 @@ impl RemoteChromeManager {
         }
         #[cfg(not(windows))]
         {
-            let _ = (child_pid, stop_rx);
+            let _ = (child_pid, stop_rx, tracking_epoch);
         }
     }
 
@@ -671,6 +689,9 @@ impl RemoteChromeManager {
             if guard.generation != generation {
                 return;
             }
+            // Bump tracking_epoch so any delayed Win32 tracking loop from this generation
+            // cannot clobber a subsequent retry spawned with the same generation.
+            guard.tracking_epoch = guard.tracking_epoch.wrapping_add(1).max(1);
             let stop_tx = guard.stop_tx.take();
             let destroy_cb = guard.destroy_cb.take();
             guard.expanded = false;
@@ -2187,6 +2208,7 @@ mod win32 {
         app: AppHandle<R>,
         shared: Arc<StdMutex<ChromeInner>>,
         generation: u64,
+        tracking_epoch: u64,
         child_pid: u32,
         mut stop_rx: watch::Receiver<bool>,
     ) {
@@ -2237,7 +2259,7 @@ mod win32 {
                 let guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.generation != generation {
+                if guard.generation != generation || guard.tracking_epoch != tracking_epoch {
                     break;
                 }
                 let dragged = guard.dragging
@@ -2296,7 +2318,7 @@ mod win32 {
                         let mut guard = shared
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.generation != generation {
+                        if guard.generation != generation || guard.tracking_epoch != tracking_epoch {
                             break;
                         }
                         guard.moonlight_hwnd = active_hwnd;
@@ -2315,7 +2337,7 @@ mod win32 {
                     let mut guard = shared
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.generation == generation {
+                    if guard.generation == generation && guard.tracking_epoch == tracking_epoch {
                         guard.moonlight_hwnd = 0;
                     }
                     next_interval_ms = select_tracking_interval_ms(false, false);
@@ -2371,6 +2393,7 @@ mod win32 {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if guard.generation == generation
+                            && guard.tracking_epoch == tracking_epoch
                             && guard.orig_style.is_none_or(|(h, _)| h != active_hwnd)
                         {
                             guard.orig_style = Some((active_hwnd, cur_style));
@@ -2419,7 +2442,7 @@ mod win32 {
                 let mut guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.generation != generation {
+                if guard.generation != generation || guard.tracking_epoch != tracking_epoch {
                     break;
                 }
                 guard.win11_dwm_supported = Some(win11);
@@ -2431,7 +2454,7 @@ mod win32 {
                     let mut guard = shared
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.generation != generation {
+                    if guard.generation != generation || guard.tracking_epoch != tracking_epoch {
                         break;
                     }
                     guard.toolbar_state.fullscreen = is_fs;
@@ -2450,7 +2473,7 @@ mod win32 {
                         let mut guard = shared_start
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.generation == generation {
+                        if guard.generation == generation && guard.tracking_epoch == tracking_epoch {
                             guard.resizing = true;
                             guard.last_resize_instant = Some(std::time::Instant::now());
                         }
@@ -2460,7 +2483,7 @@ mod win32 {
                             let mut guard = shared_end
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if guard.generation != generation {
+                            if guard.generation != generation || guard.tracking_epoch != tracking_epoch {
                                 return;
                             }
                             guard.resizing = false;
@@ -2503,7 +2526,7 @@ mod win32 {
                         let mut guard = shared
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.generation == generation {
+                        if guard.generation == generation && guard.tracking_epoch == tracking_epoch {
                             guard.resize_handles = Some(ctrl.clone());
                             true
                         } else {
@@ -2533,7 +2556,7 @@ mod win32 {
                         let mut guard = shared
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.generation != generation {
+                        if guard.generation != generation || guard.tracking_epoch != tracking_epoch {
                             drop(guard);
                             destroy_remote_toolbar(&app);
                             break;
@@ -2554,7 +2577,7 @@ mod win32 {
                 let mut guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.generation == generation {
+                if guard.generation == generation && guard.tracking_epoch == tracking_epoch {
                     guard.toolbar_hwnd = 0;
                     guard.toolbar_ready = false;
                 }
@@ -2651,12 +2674,13 @@ mod win32 {
             );
         }
 
-        // Deterministic cleanup if this generation is still active when loop exits
+        // Deterministic cleanup ONLY if BOTH generation and tracking_epoch still match
+        // (prevents a GPU-TDR-stalled old tracking loop from destroying a retried toolbar).
         let (should_destroy, stored_resize) = {
             let mut guard = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.generation == generation {
+            if guard.generation == generation && guard.tracking_epoch == tracking_epoch {
                 guard.moonlight_hwnd = 0;
                 guard.toolbar_hwnd = 0;
                 guard.toolbar_ready = false;

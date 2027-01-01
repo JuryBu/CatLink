@@ -25,6 +25,10 @@ export interface LightboxImageItem {
   url: string;
   rawUrl?: string;
   name: string;
+  /** True only when `url` is a verified full-resolution original blob (set by ImageLightboxModal after upgrade). */
+  isOriginalBlob?: boolean;
+  /** Present when the lightbox already confirmed the lossless original is evicted/missing/offline. */
+  originalUnavailableHint?: string;
 }
 
 export interface ImageLightboxModalProps {
@@ -34,6 +38,8 @@ export interface ImageLightboxModalProps {
   loadOriginalImageUrl?: (rawUrl: string) => Promise<string>;
   onForwardImage?: (item: LightboxImageItem) => void;
   onShareImageExternal?: (item: LightboxImageItem) => void;
+  onSaveImageToDevice?: (item: LightboxImageItem) => void | Promise<void>;
+  onOriginalUnavailable?: (rawUrl: string, reason: string) => void;
   onSaveAsSticker?: (item: LightboxImageItem) => void;
   onClose: () => void;
 }
@@ -67,6 +73,8 @@ export function ImageLightboxModal({
   loadOriginalImageUrl,
   onForwardImage,
   onShareImageExternal,
+  onSaveImageToDevice,
+  onOriginalUnavailable,
   onSaveAsSticker,
   onClose,
 }: ImageLightboxModalProps): JSX.Element {
@@ -112,6 +120,8 @@ export function ImageLightboxModal({
   const suppressCloseClickRef = useRef<boolean>(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onOriginalUnavailableRef = useRef(onOriginalUnavailable);
+  onOriginalUnavailableRef.current = onOriginalUnavailable;
   const hasOverlayAboveRef = useRef(hasOverlayAbove);
   hasOverlayAboveRef.current = hasOverlayAbove;
 
@@ -320,6 +330,7 @@ export function ImageLightboxModal({
           setEvictedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
           setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
           setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+          onOriginalUnavailableRef.current?.(currentRawUrl, "电脑原图已回收");
           return;
         }
         if (origUrl.startsWith(SOURCE_OFFLINE_SENTINEL_PREFIX)) {
@@ -336,6 +347,7 @@ export function ImageLightboxModal({
           setOriginUnavailableHints((prev) => ({ ...prev, [currentRawUrl]: hint }));
           setFailedOriginalRaws((prev) => ({ ...prev, [currentRawUrl]: true }));
           setLoadingOriginalRaw((prev) => (prev === currentRawUrl ? null : prev));
+          onOriginalUnavailableRef.current?.(currentRawUrl, hint);
           return;
         }
         if (!origUrl || brokenBlobUrlsRef.current.has(origUrl)) {
@@ -422,6 +434,27 @@ export function ImageLightboxModal({
 
   const handleDownload = async () => {
     if (!current || downloading) return;
+    if (onSaveImageToDevice) {
+      setDownloading(true);
+      try {
+        await onSaveImageToDevice({
+          url: displayUrl || current.url,
+          rawUrl: current.rawUrl,
+          name: current.name,
+          isOriginalBlob: Boolean(
+            resolvedOriginalUrl &&
+              displayUrl === resolvedOriginalUrl &&
+              !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
+          ),
+          originalUnavailableHint: isOriginalEvicted
+            ? "电脑原图已回收"
+            : originUnavailableHint || offlineOriginalHint || undefined,
+        });
+      } finally {
+        setDownloading(false);
+      }
+      return;
+    }
     const filename = current.name || `image-${safeIdx + 1}.png`;
     const isOfflineOriginal = Boolean(offlineOriginalHint);
     const isOriginUnavailable = Boolean(originUnavailableHint);
@@ -790,6 +823,14 @@ export function ImageLightboxModal({
                   url: displayUrl || current.url,
                   rawUrl: current.rawUrl,
                   name: current.name,
+                  isOriginalBlob: Boolean(
+                    resolvedOriginalUrl &&
+                      displayUrl === resolvedOriginalUrl &&
+                      !brokenBlobUrlsRef.current.has(resolvedOriginalUrl)
+                  ),
+                  originalUnavailableHint: isOriginalEvicted
+                    ? "电脑原图已回收"
+                    : originUnavailableHint || offlineOriginalHint || undefined,
                 })
               }
               title={

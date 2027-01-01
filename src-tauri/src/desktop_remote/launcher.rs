@@ -14,9 +14,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -41,6 +41,151 @@ const REMOTE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
 const STREAM_STDERR_TAIL_BYTES: usize = 2048;
 const STREAM_STDERR_SUMMARY_MAX_CHARS: usize = 240;
 const STREAM_STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+const STREAM_RETRY_STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(120);
+const EARLY_DECODER_CRASH_WINDOW: Duration = Duration::from_secs(20);
+const DECODER_CRASH_RETRY_DELAY: Duration = Duration::from_millis(850);
+
+/// Progressive decoder fallback tiers for desktop Moonlight streaming.
+///
+/// Tier 0 (`HardwareDefault`) uses Moonlight's standard `--video-decoder hardware`.
+/// Tier 1 (`CompatNoD3d11va`) skips D3D11VA (`D3D11VA_ENABLED=0` + `--video-decoder auto`) to
+/// bypass legacy GPU driver crashes (e.g. old AMD `atidxx64.dll` 0xC0000005 / `AMDKMDAG` TDR)
+/// while still allowing DXVA2 or automatic fallback.
+/// Tier 2 (`SoftwareSafe`) forces CPU software decoding as a last-resort guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoonlightDecoderProfile {
+    HardwareDefault = 0,
+    CompatNoD3d11va = 1,
+    SoftwareSafe = 2,
+}
+
+impl MoonlightDecoderProfile {
+    pub fn from_tier(tier: u8) -> Self {
+        match tier {
+            0 => Self::HardwareDefault,
+            1 => Self::CompatNoD3d11va,
+            _ => Self::SoftwareSafe,
+        }
+    }
+
+    pub const fn tier(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn next_fallback(self) -> Option<Self> {
+        match self {
+            Self::HardwareDefault => Some(Self::CompatNoD3d11va),
+            Self::CompatNoD3d11va => Some(Self::SoftwareSafe),
+            Self::SoftwareSafe => None,
+        }
+    }
+
+    pub const fn cli_decoder_flag(self) -> &'static str {
+        match self {
+            Self::HardwareDefault => "hardware",
+            Self::CompatNoD3d11va => "auto",
+            Self::SoftwareSafe => "software",
+        }
+    }
+
+    pub const fn env_overrides(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::HardwareDefault => &[],
+            Self::CompatNoD3d11va => &[("D3D11VA_ENABLED", "0")],
+            Self::SoftwareSafe => &[("D3D11VA_ENABLED", "0"), ("DXVA2_ENABLED", "0")],
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::HardwareDefault => "硬件解码",
+            Self::CompatNoD3d11va => "兼容解码（跳过 D3D11VA）",
+            Self::SoftwareSafe => "软件安全解码",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoonlightExitOutcome {
+    pub exit_code: Option<i32>,
+    pub unix_signal: Option<i32>,
+}
+
+impl MoonlightExitOutcome {
+    pub fn from_exit_status(status: std::process::ExitStatus) -> Self {
+        #[cfg(unix)]
+        let unix_signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let unix_signal = None;
+        Self {
+            exit_code: status.code(),
+            unix_signal,
+        }
+    }
+
+    pub const fn is_clean_zero(self) -> bool {
+        matches!(self.exit_code, Some(0)) && self.unix_signal.is_none()
+    }
+}
+
+pub fn format_exit_code_hex(code: i32) -> String {
+    format!("0x{:08X}", code as u32)
+}
+
+/// Returns `true` for Windows NTSTATUS / SEH native crash exit codes (e.g. `0xC0000005` Access
+/// Violation, `0xC0000374` Heap Corruption, `0xC0000409` Stack Buffer Overrun).
+pub fn is_native_crash_exit_code(exit_code: Option<i32>) -> bool {
+    match exit_code {
+        Some(code) => code < 0,
+        None => false,
+    }
+}
+
+/// Returns `true` for native crash terminations across both Windows (NTSTATUS `< 0`) and Unix
+/// crash signals (`SIGILL=4`, `SIGABRT=6`, `SIGBUS=7`, `SIGFPE=8`, `SIGSEGV=11`).
+pub fn is_native_crash_outcome(outcome: MoonlightExitOutcome) -> bool {
+    if is_native_crash_exit_code(outcome.exit_code) {
+        return true;
+    }
+    matches!(outcome.unix_signal, Some(4 | 6 | 7 | 8 | 11))
+}
+
+/// Decides whether an unexpected early exit of `Moonlight.exe` should automatically retry on the
+/// next safer decoder profile over the already-established tunnel.
+pub fn should_auto_retry_after_early_exit(
+    outcome: MoonlightExitOutcome,
+    elapsed: Duration,
+    killed_by_user: bool,
+    current_profile: MoonlightDecoderProfile,
+) -> Option<MoonlightDecoderProfile> {
+    if killed_by_user || elapsed > EARLY_DECODER_CRASH_WINDOW || outcome.is_clean_zero() {
+        return None;
+    }
+    if outcome.exit_code.is_some() || outcome.unix_signal.is_some() {
+        current_profile.next_fallback()
+    } else {
+        None
+    }
+}
+
+/// Decides whether a non-default decoder profile proved stable enough to remember for the
+/// remainder of the current desktop process (never remembers a tier that itself crashed natively).
+pub fn should_remember_fallback_tier(
+    outcome: MoonlightExitOutcome,
+    elapsed: Duration,
+    current_profile: MoonlightDecoderProfile,
+) -> bool {
+    if current_profile == MoonlightDecoderProfile::HardwareDefault {
+        return false;
+    }
+    if is_native_crash_outcome(outcome) {
+        return false;
+    }
+    outcome.is_clean_zero() || elapsed >= EARLY_DECODER_CRASH_WINDOW
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -76,6 +221,7 @@ pub struct DesktopRemoteState {
     pub(crate) ensure_lock: Arc<tokio::sync::Mutex<()>>,
     current_generation: Arc<AtomicU64>,
     privacy_seq: Arc<AtomicU64>,
+    decoder_fallback_tier: Arc<AtomicU8>,
     pub(crate) chrome: Arc<RemoteChromeManager>,
 }
 
@@ -88,6 +234,9 @@ impl Default for DesktopRemoteState {
             ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
             current_generation: Arc::new(AtomicU64::new(0)),
             privacy_seq: Arc::new(AtomicU64::new(0)),
+            decoder_fallback_tier: Arc::new(AtomicU8::new(
+                MoonlightDecoderProfile::HardwareDefault.tier(),
+            )),
             chrome: Arc::new(RemoteChromeManager::default()),
         }
     }
@@ -742,11 +891,28 @@ pub fn collect_lan_probe_candidates(spec: &DesktopRemoteLaunchSpec) -> Vec<Strin
     out
 }
 
+#[allow(dead_code)]
 pub fn build_moonlight_stream_args(
     target_host: &str,
     app_name: &str,
     spec: &DesktopRemoteLaunchSpec,
     relay_cap_kbps: Option<u32>,
+) -> Vec<String> {
+    build_moonlight_stream_args_with_profile(
+        target_host,
+        app_name,
+        spec,
+        relay_cap_kbps,
+        MoonlightDecoderProfile::HardwareDefault,
+    )
+}
+
+pub fn build_moonlight_stream_args_with_profile(
+    target_host: &str,
+    app_name: &str,
+    spec: &DesktopRemoteLaunchSpec,
+    relay_cap_kbps: Option<u32>,
+    decoder_profile: MoonlightDecoderProfile,
 ) -> Vec<String> {
     let fps = if spec.fps == 0 {
         60
@@ -788,7 +954,7 @@ pub fn build_moonlight_stream_args(
     }
 
     args.push("--video-decoder".to_string());
-    args.push("hardware".to_string());
+    args.push(decoder_profile.cli_decoder_flag().to_string());
 
     args.push("--video-codec".to_string());
     args.push(codec.to_string());
@@ -809,6 +975,35 @@ pub fn build_moonlight_stream_args(
     }
 
     args
+}
+
+fn spawn_moonlight_stream_child(
+    exe_path: &Path,
+    install_dir: &Path,
+    target_host: &str,
+    app_name: &str,
+    spec: &DesktopRemoteLaunchSpec,
+    relay_cap_kbps: Option<u32>,
+    decoder_profile: MoonlightDecoderProfile,
+) -> std::io::Result<tokio::process::Child> {
+    let stream_args = build_moonlight_stream_args_with_profile(
+        target_host,
+        app_name,
+        spec,
+        relay_cap_kbps,
+        decoder_profile,
+    );
+    let mut stream_cmd = tokio::process::Command::new(exe_path);
+    stream_cmd
+        .args(&stream_args)
+        .current_dir(install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in decoder_profile.env_overrides() {
+        stream_cmd.env(k, v);
+    }
+    stream_cmd.spawn()
 }
 
 async fn probe_first_reachable_lan_host(
@@ -1656,15 +1851,48 @@ fn format_stderr_diagnostic_tail(raw_tail: &[u8], max_chars: usize) -> Option<St
     Some(last)
 }
 
-fn build_stream_exited_message(exit_code: Option<i32>, stderr_tail: &[u8]) -> String {
+fn build_stream_exited_message_for_outcome(
+    outcome: MoonlightExitOutcome,
+    stderr_tail: &[u8],
+) -> String {
     let base = "远控桌面会话已结束";
-    if exit_code == Some(0) {
+    if outcome.is_clean_zero() {
         return base.to_string();
     }
-    match format_stderr_diagnostic_tail(stderr_tail, STREAM_STDERR_SUMMARY_MAX_CHARS) {
-        Some(diag) => format!("{base}（{diag}）"),
-        None => base.to_string(),
+    let diag = format_stderr_diagnostic_tail(stderr_tail, STREAM_STDERR_SUMMARY_MAX_CHARS);
+    if is_native_crash_outcome(outcome) {
+        let code_label = match (outcome.exit_code, outcome.unix_signal) {
+            (Some(c), _) if c < 0 => format_exit_code_hex(c),
+            (_, Some(sig)) => format!("signal {sig}"),
+            (Some(c), _) => format!("code {c}"),
+            (None, None) => "unknown".to_string(),
+        };
+        return match diag {
+            Some(detail) => format!(
+                "远控桌面引擎异常闪退（{code_label}，常见于显卡硬解驱动崩溃；建议更新显卡驱动或在 Windows 图形设置中将 Moonlight 指定为独显：{detail}）"
+            ),
+            None => format!(
+                "远控桌面引擎异常闪退（{code_label}，常见于显卡硬解驱动崩溃；建议更新显卡驱动或在 Windows 图形设置中将 Moonlight 指定为独显）"
+            ),
+        };
     }
+    match (diag, outcome.exit_code, outcome.unix_signal) {
+        (Some(detail), _, _) => format!("{base}（{detail}）"),
+        (None, Some(code), _) => format!("{base}（异常退出码 {code}）"),
+        (None, None, Some(sig)) => format!("{base}（信号 {sig} 终止）"),
+        (None, None, None) => base.to_string(),
+    }
+}
+
+#[cfg(test)]
+fn build_stream_exited_message(exit_code: Option<i32>, stderr_tail: &[u8]) -> String {
+    build_stream_exited_message_for_outcome(
+        MoonlightExitOutcome {
+            exit_code,
+            unix_signal: None,
+        },
+        stderr_tail,
+    )
 }
 
 fn is_rfc1918_or_cgnat_or_loopback_ipv4(ip: Ipv4Addr) -> bool {
@@ -2989,17 +3217,21 @@ pub async fn launch_desktop_remote<R: Runtime>(
         },
     );
 
-    let stream_args =
-        build_moonlight_stream_args(&moonlight_target, &app_name, &spec, relay_cap_kbps);
-    let mut stream_cmd = tokio::process::Command::new(&runtime_paths.exe_path);
-    stream_cmd
-        .args(&stream_args)
-        .current_dir(&runtime_paths.install_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut child = match stream_cmd.spawn() {
+    let initial_decoder_profile = MoonlightDecoderProfile::from_tier(
+        state
+            .decoder_fallback_tier
+            .load(Ordering::SeqCst)
+            .min(MoonlightDecoderProfile::SoftwareSafe.tier()),
+    );
+    let mut child = match spawn_moonlight_stream_child(
+        &runtime_paths.exe_path,
+        &runtime_paths.install_dir,
+        &moonlight_target,
+        &app_name,
+        &spec,
+        relay_cap_kbps,
+        initial_decoder_profile,
+    ) {
         Ok(c) => c,
         Err(e) => {
             let err = format!("启动 Moonlight 串流进程失败：{e}");
@@ -3080,30 +3312,36 @@ pub async fn launch_desktop_remote<R: Runtime>(
         normalize_window_mode(&spec.window_mode),
         "fullscreen" | "borderless"
     );
+    let initial_toolbar_seed = ToolbarSessionSeed {
+        device_id: spec.device_id.clone(),
+        device_name: spec.device_name.clone(),
+        transport: effective_transport.clone(),
+        theme_mode: spec.theme_mode.clone(),
+        initial_fullscreen,
+        privacy_supported: spec.privacy_supported,
+        privacy_active: spec.privacy_active,
+        privacy_mode: spec.privacy_mode.clone(),
+        privacy_warning: spec.privacy_warning.clone(),
+    };
     state.privacy_seq.fetch_add(1, Ordering::SeqCst);
-    state.chrome.start_session(
-        app.clone(),
-        my_gen,
-        child_pid,
-        ToolbarSessionSeed {
-            device_id: spec.device_id.clone(),
-            device_name: spec.device_name.clone(),
-            transport: effective_transport.clone(),
-            theme_mode: spec.theme_mode.clone(),
-            initial_fullscreen,
-            privacy_supported: spec.privacy_supported,
-            privacy_active: spec.privacy_active,
-            privacy_mode: spec.privacy_mode.clone(),
-            privacy_warning: spec.privacy_warning.clone(),
-        },
-    );
+    state
+        .chrome
+        .start_session(app.clone(), my_gen, child_pid, initial_toolbar_seed.clone());
 
     emit_desktop_remote_event(
         app,
         DesktopRemoteEvent {
             phase: "connected".to_string(),
             percent: Some(100),
-            message: Some(format!("已连接 {} 远控桌面", spec.device_name)),
+            message: Some(if initial_decoder_profile == MoonlightDecoderProfile::HardwareDefault {
+                format!("已连接 {} 远控桌面", spec.device_name)
+            } else {
+                format!(
+                    "已连接 {} 远控桌面（{}）",
+                    spec.device_name,
+                    initial_decoder_profile.label_zh()
+                )
+            }),
             device_id: Some(spec.device_id.clone()),
             session_id: Some(spec.session_id.clone()),
             transport: Some(effective_transport.clone()),
@@ -3111,26 +3349,294 @@ pub async fn launch_desktop_remote<R: Runtime>(
         },
     );
 
-    // 6. Spawn background exit watcher: tears down tunnel, chrome overlay & state, and emits
-    // exited event ONLY when this session's generation is still the active generation.
+    // 6. Spawn background exit watcher with bounded automatic decoder fallback recovery:
+    // if Moonlight crashes early (<=20s, e.g. legacy AMD GPU driver 0xC0000005 / AMDKMDAG TDR),
+    // automatically relaunch over the same tunnel with `D3D11VA_ENABLED=0` (--video-decoder auto)
+    // and then software decoding before tearing down the session.
     let watch_app = app.clone();
     let watch_active = Arc::clone(&state.active);
     let watch_chrome = Arc::clone(&state.chrome);
     let watch_current_gen = Arc::clone(&state.current_generation);
+    let watch_decoder_fallback_tier = Arc::clone(&state.decoder_fallback_tier);
     let watch_device_id = spec.device_id.clone();
+    let watch_device_name = spec.device_name.clone();
     let watch_session_id = spec.session_id.clone();
     let watch_transport = effective_transport.clone();
+    let watch_exe_path = runtime_paths.exe_path.clone();
+    let watch_install_dir = runtime_paths.install_dir.clone();
+    let watch_target = moonlight_target.clone();
+    let watch_app_name = app_name.clone();
+    let watch_spec = spec.clone();
+    let watch_raw_target_host = raw_target_host.clone();
+    let watch_lan_candidates = lan_candidates.clone();
 
     tokio::spawn(async move {
-        let exit_code: Option<i32> = tokio::select! {
-            wait_res = child.wait() => {
-                wait_res.ok().and_then(|s| s.code())
+        tokio::pin!(kill_rx);
+        let mut current_profile = initial_decoder_profile;
+        let final_outcome: MoonlightExitOutcome;
+        let mut final_stderr_tail: Vec<u8> = Vec::new();
+        let final_killed_by_user: bool;
+        let final_elapsed: Duration;
+        let mut terminal_error_override: Option<String> = None;
+
+        loop {
+            let attempt_started = Instant::now();
+            let (outcome, killed_by_user) = tokio::select! {
+                wait_res = child.wait() => {
+                    let out = wait_res
+                        .ok()
+                        .map(MoonlightExitOutcome::from_exit_status)
+                        .unwrap_or(MoonlightExitOutcome { exit_code: None, unix_signal: None });
+                    (out, false)
+                }
+                _ = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    let out = child
+                        .wait()
+                        .await
+                        .ok()
+                        .map(MoonlightExitOutcome::from_exit_status)
+                        .unwrap_or(MoonlightExitOutcome { exit_code: None, unix_signal: None });
+                    (out, true)
+                }
+            };
+            let elapsed = attempt_started.elapsed();
+
+            // Remember session-scoped fallback tier once a non-default decoder runs stably
+            // (and never remember a tier that itself crashed natively).
+            if should_remember_fallback_tier(outcome, elapsed, current_profile) {
+                watch_decoder_fallback_tier.fetch_max(current_profile.tier(), Ordering::SeqCst);
             }
-            _ = kill_rx => {
-                let _ = child.kill().await;
-                child.wait().await.ok().and_then(|s| s.code())
+
+            let tunnel_alive = active_tunnel.as_ref().is_none_or(|t| !t.is_closed());
+            let still_active_gen = watch_current_gen.load(Ordering::SeqCst) == my_gen;
+            let next_profile_opt = if still_active_gen && tunnel_alive {
+                should_auto_retry_after_early_exit(outcome, elapsed, killed_by_user, current_profile)
+            } else {
+                None
+            };
+
+            if let Some(next_profile) = next_profile_opt {
+                // Capture bounded stderr from the failed attempt for diagnostics before aborting
+                let prev_stderr_summary = if let Some(mut handle) = stderr_task.take() {
+                    let bytes = match tokio::time::timeout(
+                        STREAM_RETRY_STDERR_JOIN_TIMEOUT,
+                        &mut handle,
+                    )
+                    .await
+                    {
+                        Ok(Ok(b)) => b,
+                        Ok(Err(_)) => Vec::new(),
+                        Err(_) => {
+                            handle.abort();
+                            Vec::new()
+                        }
+                    };
+                    format_stderr_diagnostic_tail(&bytes, 120)
+                } else {
+                    None
+                };
+
+                let live_tb = watch_chrome.toolbar_state();
+                let mut retry_seed = initial_toolbar_seed.clone();
+                if live_tb.device_id == watch_device_id {
+                    retry_seed.privacy_supported = live_tb.privacy_supported;
+                    retry_seed.privacy_active = live_tb.privacy_active;
+                    retry_seed.privacy_mode = live_tb.privacy_mode;
+                    retry_seed.privacy_warning = live_tb.privacy_warning;
+                    retry_seed.theme_mode = Some(live_tb.theme_mode);
+                    retry_seed.initial_fullscreen = live_tb.fullscreen;
+                }
+                watch_chrome.stop_session_for_generation(my_gen, &watch_app);
+
+                let native_crash = is_native_crash_outcome(outcome);
+                let code_desc = match (outcome.exit_code, outcome.unix_signal) {
+                    (Some(c), _) if c < 0 => format!("（{}）", format_exit_code_hex(c)),
+                    (_, Some(sig)) => format!("（signal {sig}）"),
+                    (Some(c), _) => format!("（退出码 {c}）"),
+                    (None, None) => String::new(),
+                };
+                let diag_suffix = prev_stderr_summary
+                    .as_deref()
+                    .map(|d| format!(" [{d}]"))
+                    .unwrap_or_default();
+                let retry_msg = if native_crash {
+                    format!(
+                        "检测到显卡硬解异常闪退{code_desc}，正在切换{}自动重连...{diag_suffix}",
+                        next_profile.label_zh()
+                    )
+                } else {
+                    format!(
+                        "远控引擎异常退出{code_desc}，正在尝试切换{}重连...{diag_suffix}",
+                        next_profile.label_zh()
+                    )
+                };
+                emit_desktop_remote_event(
+                    &watch_app,
+                    DesktopRemoteEvent {
+                        phase: "launching".to_string(),
+                        percent: None,
+                        message: Some(retry_msg),
+                        device_id: Some(watch_device_id.clone()),
+                        session_id: Some(watch_session_id.clone()),
+                        transport: Some(watch_transport.clone()),
+                        exit_code: outcome.exit_code,
+                    },
+                );
+
+                // Brief cooldown lets Windows GPU TDR recovery settle while staying instantly cancellable
+                let cancelled_during_cooldown = tokio::select! {
+                    biased;
+                    _ = &mut kill_rx => true,
+                    _ = tokio::time::sleep(DECODER_CRASH_RETRY_DELAY) => false,
+                };
+                if cancelled_during_cooldown
+                    || watch_current_gen.load(Ordering::SeqCst) != my_gen
+                {
+                    final_outcome = outcome;
+                    final_killed_by_user = true;
+                    final_elapsed = elapsed;
+                    break;
+                }
+                if active_tunnel.as_ref().is_some_and(|t| t.is_closed()) {
+                    final_outcome = outcome;
+                    final_killed_by_user = false;
+                    final_elapsed = elapsed;
+                    terminal_error_override = Some(format!(
+                        "远控引擎异常退出{code_desc}，且中继隧道已断开，请点击重试"
+                    ));
+                    break;
+                }
+
+                if use_relay {
+                    sanitize_moonlight_ini_for_relay_async(
+                        &watch_install_dir,
+                        &watch_raw_target_host,
+                        &watch_lan_candidates,
+                    )
+                    .await;
+                }
+
+                // Re-check cancellation & active session right before spawning to avoid ghost windows
+                let still_valid_before_spawn = watch_current_gen.load(Ordering::SeqCst) == my_gen
+                    && matches!(kill_rx.as_mut().try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                    && {
+                        let guard = watch_active
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.as_ref().is_some_and(|s| s.generation == my_gen)
+                    };
+                if !still_valid_before_spawn {
+                    final_outcome = outcome;
+                    final_killed_by_user = true;
+                    final_elapsed = elapsed;
+                    break;
+                }
+
+                match spawn_moonlight_stream_child(
+                    &watch_exe_path,
+                    &watch_install_dir,
+                    &watch_target,
+                    &watch_app_name,
+                    &watch_spec,
+                    relay_cap_kbps,
+                    next_profile,
+                ) {
+                    Ok(next_child) => {
+                        let new_pid = next_child.id();
+                        child = next_child;
+                        stderr_task = child.stderr.take().map(|stderr| {
+                            tokio::spawn(drain_reader_tail_bounded(stderr, STREAM_STDERR_TAIL_BYTES))
+                        });
+                        // Atomically bind new PID only if this generation is still active
+                        let committed = {
+                            let mut guard = watch_active
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if watch_current_gen.load(Ordering::SeqCst) == my_gen {
+                                if let Some(sess) = guard.as_mut().filter(|s| s.generation == my_gen) {
+                                    sess.child_pid = new_pid;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if !committed {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            if let Some(handle) = stderr_task.take() {
+                                handle.abort();
+                            }
+                            final_outcome = MoonlightExitOutcome {
+                                exit_code: None,
+                                unix_signal: None,
+                            };
+                            final_killed_by_user = true;
+                            final_elapsed = elapsed;
+                            break;
+                        }
+                        current_profile = next_profile;
+                        watch_chrome.start_session(watch_app.clone(), my_gen, new_pid, retry_seed);
+                        if watch_current_gen.load(Ordering::SeqCst) == my_gen {
+                            emit_desktop_remote_event(
+                                &watch_app,
+                                DesktopRemoteEvent {
+                                    phase: "connected".to_string(),
+                                    percent: Some(100),
+                                    message: Some(format!(
+                                        "已切换{}恢复连接 {}",
+                                        next_profile.label_zh(),
+                                        watch_device_name
+                                    )),
+                                    device_id: Some(watch_device_id.clone()),
+                                    session_id: Some(watch_session_id.clone()),
+                                    transport: Some(watch_transport.clone()),
+                                    exit_code: None,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    Err(spawn_err) => {
+                        final_outcome = outcome;
+                        final_killed_by_user = false;
+                        final_elapsed = elapsed;
+                        terminal_error_override = Some(format!(
+                            "远控引擎异常退出{code_desc}，自动切换{}失败：{spawn_err}",
+                            next_profile.label_zh()
+                        ));
+                        break;
+                    }
+                }
             }
-        };
+
+            final_outcome = outcome;
+            final_killed_by_user = killed_by_user;
+            final_elapsed = elapsed;
+            if !outcome.is_clean_zero() {
+                if let Some(mut handle) = stderr_task.take() {
+                    final_stderr_tail = match tokio::time::timeout(
+                        STREAM_STDERR_JOIN_TIMEOUT,
+                        &mut handle,
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(_)) => Vec::new(),
+                        Err(_) => {
+                            handle.abort();
+                            Vec::new()
+                        }
+                    };
+                }
+            } else if let Some(handle) = stderr_task.take() {
+                handle.abort();
+            }
+            break;
+        }
 
         let _ = session_stop_tx.send(true);
         watch_chrome.stop_session_for_generation(my_gen, &watch_app);
@@ -3155,37 +3661,28 @@ pub async fn launch_desktop_remote<R: Runtime>(
         let _ = done_tx.send(());
 
         if was_current_active && watch_current_gen.load(Ordering::SeqCst) == my_gen {
-            let stderr_tail = if exit_code != Some(0) {
-                if let Some(mut handle) = stderr_task.take() {
-                    match tokio::time::timeout(STREAM_STDERR_JOIN_TIMEOUT, &mut handle).await {
-                        Ok(Ok(bytes)) => bytes,
-                        Ok(Err(_)) => Vec::new(),
-                        Err(_) => {
-                            handle.abort();
-                            Vec::new()
-                        }
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                if let Some(handle) = stderr_task.take() {
-                    handle.abort();
-                }
-                Vec::new()
-            };
-
-            let exit_message = build_stream_exited_message(exit_code, &stderr_tail);
+            let is_crash_error = terminal_error_override.is_some()
+                || (!final_killed_by_user
+                    && !final_outcome.is_clean_zero()
+                    && (final_elapsed <= EARLY_DECODER_CRASH_WINDOW
+                        || is_native_crash_outcome(final_outcome)));
+            let exit_message = terminal_error_override.unwrap_or_else(|| {
+                build_stream_exited_message_for_outcome(final_outcome, &final_stderr_tail)
+            });
             emit_desktop_remote_event(
                 &watch_app,
                 DesktopRemoteEvent {
-                    phase: "exited".to_string(),
+                    phase: if is_crash_error {
+                        "error".to_string()
+                    } else {
+                        "exited".to_string()
+                    },
                     percent: None,
                     message: Some(exit_message),
                     device_id: Some(watch_device_id),
                     session_id: Some(watch_session_id),
                     transport: Some(watch_transport),
-                    exit_code,
+                    exit_code: final_outcome.exit_code,
                 },
             );
         } else if let Some(handle) = stderr_task.take() {
@@ -3938,5 +4435,158 @@ mod tests {
         assert!(out.windows(4).any(|w| w == [0xD7, 0xC0, 0xC3, 0xE6]));
         // Second pass is idempotent
         assert_eq!(sanitize_moonlight_ini_bytes_for_relay(&out, "127.0.0.2", &[]), None);
+    }
+
+    #[test]
+    fn decoder_fallback_profiles_and_early_crash_recovery_policy() {
+        let spec = sample_spec();
+
+        // Tier progression & env overrides
+        assert_eq!(MoonlightDecoderProfile::from_tier(0), MoonlightDecoderProfile::HardwareDefault);
+        assert_eq!(MoonlightDecoderProfile::from_tier(1), MoonlightDecoderProfile::CompatNoD3d11va);
+        assert_eq!(MoonlightDecoderProfile::from_tier(2), MoonlightDecoderProfile::SoftwareSafe);
+        assert_eq!(MoonlightDecoderProfile::from_tier(99), MoonlightDecoderProfile::SoftwareSafe);
+
+        assert_eq!(
+            MoonlightDecoderProfile::HardwareDefault.next_fallback(),
+            Some(MoonlightDecoderProfile::CompatNoD3d11va)
+        );
+        assert_eq!(
+            MoonlightDecoderProfile::CompatNoD3d11va.next_fallback(),
+            Some(MoonlightDecoderProfile::SoftwareSafe)
+        );
+        assert_eq!(MoonlightDecoderProfile::SoftwareSafe.next_fallback(), None);
+
+        assert!(MoonlightDecoderProfile::HardwareDefault.env_overrides().is_empty());
+        assert_eq!(
+            MoonlightDecoderProfile::CompatNoD3d11va.env_overrides(),
+            &[("D3D11VA_ENABLED", "0")]
+        );
+        assert_eq!(
+            MoonlightDecoderProfile::SoftwareSafe.env_overrides(),
+            &[("D3D11VA_ENABLED", "0"), ("DXVA2_ENABLED", "0")]
+        );
+
+        let compat_args = build_moonlight_stream_args_with_profile(
+            "127.0.0.2",
+            "Desktop",
+            &spec,
+            Some(18_000),
+            MoonlightDecoderProfile::CompatNoD3d11va,
+        );
+        assert!(compat_args.windows(2).any(|w| w == ["--video-decoder", "auto"]));
+
+        let sw_args = build_moonlight_stream_args_with_profile(
+            "127.0.0.2",
+            "Desktop",
+            &spec,
+            Some(18_000),
+            MoonlightDecoderProfile::SoftwareSafe,
+        );
+        assert!(sw_args.windows(2).any(|w| w == ["--video-decoder", "software"]));
+
+        // Windows Access Violation 0xC0000005 (-1073741819) & Unix SIGSEGV early crash trigger fallback
+        let access_violation = Some(0xC000_0005_u32 as i32);
+        let av_outcome = MoonlightExitOutcome {
+            exit_code: access_violation,
+            unix_signal: None,
+        };
+        let sigsegv_outcome = MoonlightExitOutcome {
+            exit_code: None,
+            unix_signal: Some(11),
+        };
+        let clean_outcome = MoonlightExitOutcome {
+            exit_code: Some(0),
+            unix_signal: None,
+        };
+
+        assert!(is_native_crash_exit_code(access_violation));
+        assert!(is_native_crash_outcome(av_outcome));
+        assert!(is_native_crash_outcome(sigsegv_outcome));
+        assert!(!is_native_crash_exit_code(Some(0)));
+        assert!(!is_native_crash_exit_code(Some(1)));
+        assert_eq!(format_exit_code_hex(access_violation.unwrap()), "0xC0000005");
+
+        assert_eq!(
+            should_auto_retry_after_early_exit(
+                av_outcome,
+                Duration::from_secs(10),
+                false,
+                MoonlightDecoderProfile::HardwareDefault,
+            ),
+            Some(MoonlightDecoderProfile::CompatNoD3d11va)
+        );
+        assert_eq!(
+            should_auto_retry_after_early_exit(
+                sigsegv_outcome,
+                Duration::from_secs(4),
+                false,
+                MoonlightDecoderProfile::CompatNoD3d11va,
+            ),
+            Some(MoonlightDecoderProfile::SoftwareSafe)
+        );
+        assert_eq!(
+            should_auto_retry_after_early_exit(
+                av_outcome,
+                Duration::from_secs(5),
+                false,
+                MoonlightDecoderProfile::SoftwareSafe,
+            ),
+            None
+        );
+
+        // Normal exit, user-initiated kill, or late exit (>20s) NEVER auto-retries
+        assert_eq!(
+            should_auto_retry_after_early_exit(
+                clean_outcome,
+                Duration::from_secs(3),
+                false,
+                MoonlightDecoderProfile::HardwareDefault,
+            ),
+            None
+        );
+        assert_eq!(
+            should_auto_retry_after_early_exit(
+                av_outcome,
+                Duration::from_secs(3),
+                true,
+                MoonlightDecoderProfile::HardwareDefault,
+            ),
+            None
+        );
+        assert_eq!(
+            should_auto_retry_after_early_exit(
+                av_outcome,
+                Duration::from_secs(25),
+                false,
+                MoonlightDecoderProfile::HardwareDefault,
+            ),
+            None
+        );
+
+        // Fallback memory: remembers clean/long-lived fallback tier, NEVER remembers a tier that crashed natively
+        assert!(!should_remember_fallback_tier(
+            av_outcome,
+            Duration::from_secs(30),
+            MoonlightDecoderProfile::CompatNoD3d11va
+        ));
+        assert!(should_remember_fallback_tier(
+            clean_outcome,
+            Duration::from_secs(12),
+            MoonlightDecoderProfile::CompatNoD3d11va
+        ));
+        assert!(should_remember_fallback_tier(
+            MoonlightExitOutcome { exit_code: None, unix_signal: None },
+            Duration::from_secs(25),
+            MoonlightDecoderProfile::SoftwareSafe
+        ));
+
+        // Diagnostic message formats hex crash code, Unix signal & actionable GPU hint
+        let crash_msg = build_stream_exited_message(access_violation, b"");
+        assert!(crash_msg.contains("0xC0000005"));
+        assert!(crash_msg.contains("显卡硬解"));
+        let sig_msg = build_stream_exited_message_for_outcome(sigsegv_outcome, b"");
+        assert!(sig_msg.contains("signal 11"));
+        assert_eq!(build_stream_exited_message(Some(0), b"ignored"), "远控桌面会话已结束");
     }
 }

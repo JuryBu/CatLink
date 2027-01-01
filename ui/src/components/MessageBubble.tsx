@@ -88,6 +88,7 @@ import {
 import type { ActiveQuoteHighlight } from "../utils/quoteHighlight";
 import { sanitizeRasterImageDataUrl } from "../utils/storageBudget";
 import { formatFullTimestamp, formatMessageBubbleTime } from "../utils/dateFormat";
+import { orderClipboardImageCandidates } from "../utils/imageSharePolicy";
 import { deriveLastMessagePreview, resolveValidClientCreatedAtMs } from "../utils/messagePreview";
 import {
   extractReplyPreviewMeta,
@@ -165,9 +166,21 @@ export interface MessageBubbleProps {
   onCopyCode: (key: string, text: string) => void;
   onOpenLightbox: (images: LightboxImageItem[], initialIndex: number) => void;
   onForwardImage?: (source: { url: string; rawUrl?: string; name?: string }) => void;
-  onShareImageExternal?: (source: { url: string; rawUrl?: string; name?: string }) => void;
+  onShareImageExternal?: (source: {
+    url: string;
+    rawUrl?: string;
+    name?: string;
+    isOriginalBlob?: boolean;
+    originalUnavailableHint?: string;
+  }) => void;
   onSaveImageAsSticker?: (source: { url: string; rawUrl?: string; name?: string }) => void;
-  onSaveImageToDevice?: (source: { url: string; rawUrl?: string; name?: string }) => void;
+  onSaveImageToDevice?: (source: {
+    url: string;
+    rawUrl?: string;
+    name?: string;
+    isOriginalBlob?: boolean;
+    originalUnavailableHint?: string;
+  }) => void;
   onImageActionToast?: (text: string, tone?: "info" | "success" | "error") => void;
   onJumpToQuote?: (target: { msgId?: string; quoteText?: string; sourceMsgId: string }) => void;
   onJumpToEntity?: (entityId: string, ref?: ContextReference) => void;
@@ -431,27 +444,31 @@ async function copyImageSourceToClipboard(url: string, rawUrl?: string): Promise
     return false;
   }
 
-  const candidates = [url, rawUrl].filter((u, idx, arr): u is string => Boolean(u && arr.indexOf(u) === idx));
-  let blob: Blob | null = null;
-  for (const candidate of candidates) {
-    try {
-      const resp = await fetch(candidate);
-      if (resp.ok) {
-        const b = await resp.blob();
-        if (b.size > 0) {
-          blob = b;
-          break;
-        }
-      }
-    } catch {
-      // try next candidate
-    }
-  }
-  if (!blob) return false;
+  const candidates = orderClipboardImageCandidates(url, rawUrl);
+  if (candidates.length === 0) return false;
 
-  // Convert non-PNG images to PNG via canvas because ClipboardItem broadly supports image/png
-  let pngBlob: Blob = blob;
-  if (blob.type.toLowerCase() !== "image/png") {
+  const resolvePngBlob = async (): Promise<Blob> => {
+    let blob: Blob | null = null;
+    for (const candidate of candidates) {
+      try {
+        const resp = await fetch(candidate);
+        if (resp.ok) {
+          const b = await resp.blob();
+          if (b.size > 0) {
+            blob = b;
+            break;
+          }
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    if (!blob) throw new Error("image_fetch_failed");
+
+    if (blob.type.toLowerCase() === "image/png") {
+      return blob;
+    }
+
     const objUrl = URL.createObjectURL(blob);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -470,23 +487,36 @@ async function copyImageSourceToClipboard(url: string, rawUrl?: string): Promise
           canvas.toBlob((res) => resolve(res), "image/png");
         });
         if (converted && converted.size > 0) {
-          pngBlob = converted;
+          return converted;
         }
       }
+      return blob;
     } catch {
-      // fallback to original blob below
+      return blob;
     } finally {
       URL.revokeObjectURL(objUrl);
     }
-  }
+  };
 
+  // Start clipboard.write synchronously within the click gesture via Promise-backed ClipboardItem
+  // so slow 5G original fetches never expire the browser user-activation window (~5s).
+  const pngBlobPromise = resolvePngBlob();
   try {
     await navigator.clipboard.write([
-      new ClipboardItem({ [pngBlob.type || "image/png"]: pngBlob }),
+      new ClipboardItem({ "image/png": pngBlobPromise }),
     ]);
     return true;
   } catch {
-    return false;
+    // Fallback for WebViews that reject Promise values inside ClipboardItem
+    try {
+      const pngBlob = await pngBlobPromise;
+      await navigator.clipboard.write([
+        new ClipboardItem({ [pngBlob.type || "image/png"]: pngBlob }),
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 

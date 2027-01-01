@@ -707,7 +707,7 @@ test("v0.5.11 desktop smooth compositing, MPO preservation, idle animation pause
   const katexLoaderTs = readRepoFile("ui/src/utils/katexLoader.ts");
 
   // 1. Windowed Moonlight disables double-VSync/frame-pacing stalls on Windows DWM
-  const streamArgsBody = extractRustFnBody(launcherRs, "pub fn build_moonlight_stream_args");
+  const streamArgsBody = extractRustFnBody(launcherRs, "pub fn build_moonlight_stream_args_with_profile");
   assert.ok(
     streamArgsBody.includes('display_mode_flag == "windowed"') &&
       streamArgsBody.includes('"--no-vsync"') &&
